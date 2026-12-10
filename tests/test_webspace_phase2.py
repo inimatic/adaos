@@ -269,7 +269,9 @@ def test_build_local_desktop_catalog_snapshot_uses_runtime_skill_decls(monkeypat
         lambda: SimpleNamespace(role="member", node_id="node-1", node_settings=SimpleNamespace(node_names=[])),
     )
 
-    def _fake_collect(self, mode: str = "mixed", *, include_remote: bool = True) -> list[dict[str, object]]:  # noqa: ARG001
+    def _fake_collect(self, mode: str = "mixed", *, include_remote: bool = True,
+                      include_component_updates: bool = True) -> list[dict[str, object]]:  # noqa: ARG001
+        assert include_component_updates is False
         captured_modes.append(mode)
         return [
             {
@@ -369,7 +371,9 @@ def test_build_local_desktop_catalog_snapshot_prefers_live_ydoc_values_over_decl
         lambda: SimpleNamespace(role="member", node_id="node-1", node_settings=SimpleNamespace(node_names=[])),
     )
 
-    def _fake_collect(self, mode: str = "mixed", *, include_remote: bool = True) -> list[dict[str, object]]:  # noqa: ARG001
+    def _fake_collect(self, mode: str = "mixed", *, include_remote: bool = True,
+                      include_component_updates: bool = True) -> list[dict[str, object]]:  # noqa: ARG001
+        assert include_component_updates is False
         return [
             {
                 "skill": "infrastate_skill",
@@ -466,7 +470,9 @@ def test_build_local_desktop_catalog_snapshot_reads_node_scoped_defaults_from_lo
         lambda: SimpleNamespace(role="member", node_id="node-1", node_settings=SimpleNamespace(node_names=[])),
     )
 
-    def _fake_collect(self, mode: str = "mixed", *, include_remote: bool = True) -> list[dict[str, object]]:  # noqa: ARG001
+    def _fake_collect(self, mode: str = "mixed", *, include_remote: bool = True,
+                      include_component_updates: bool = True) -> list[dict[str, object]]:  # noqa: ARG001
+        assert include_component_updates is False
         return [
             {
                 "skill": "infrastate_skill",
@@ -587,7 +593,9 @@ def test_build_local_desktop_catalog_snapshot_prefers_live_room_doc_without_sync
         lambda: SimpleNamespace(role="member", node_id="node-1", node_settings=SimpleNamespace(node_names=[])),
     )
 
-    def _fake_collect(self, mode: str = "mixed", *, include_remote: bool = True) -> list[dict[str, object]]:  # noqa: ARG001
+    def _fake_collect(self, mode: str = "mixed", *, include_remote: bool = True,
+                      include_component_updates: bool = True) -> list[dict[str, object]]:  # noqa: ARG001
+        assert include_component_updates is False
         return [
             {
                 "skill": "infrastate_skill",
@@ -685,7 +693,9 @@ async def test_build_local_desktop_catalog_snapshot_async_reads_local_unscoped_s
         lambda: SimpleNamespace(role="member", node_id="node-1", node_settings=SimpleNamespace(node_names=[])),
     )
 
-    def _fake_collect(self, mode: str = "mixed", *, include_remote: bool = True) -> list[dict[str, object]]:  # noqa: ARG001
+    def _fake_collect(self, mode: str = "mixed", *, include_remote: bool = True,
+                      include_component_updates: bool = True) -> list[dict[str, object]]:  # noqa: ARG001
+        assert include_component_updates is False
         return [
             {
                 "skill": "infrastate_skill",
@@ -783,7 +793,9 @@ async def test_build_local_desktop_catalog_snapshot_async_keeps_catalog_when_ydo
         lambda: SimpleNamespace(role="member", node_id="node-1", node_settings=SimpleNamespace(node_names=[])),
     )
 
-    def _fake_collect(self, mode: str = "mixed", *, include_remote: bool = True) -> list[dict[str, object]]:  # noqa: ARG001
+    def _fake_collect(self, mode: str = "mixed", *, include_remote: bool = True,
+                      include_component_updates: bool = True) -> list[dict[str, object]]:  # noqa: ARG001
+        assert include_component_updates is False
         return [
             {
                 "skill": "member_skill",
@@ -1249,7 +1261,9 @@ def test_remote_member_catalog_skips_unavailable_scenario_apps_from_capacity_fal
         lambda scenario_id, *, space: scenario_id != "missing_prompt_scenario",
     )
 
-    def _load_webui(self, skill_name: str, space: str = "default") -> dict[str, object]:  # noqa: ARG001
+    def _load_webui(self, skill_name: str, space: str = "default", *,
+                    include_component_updates: bool = True) -> dict[str, object]:  # noqa: ARG001
+        assert include_component_updates is False
         return {
             "apps": [
                 {

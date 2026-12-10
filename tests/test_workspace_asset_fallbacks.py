@@ -604,6 +604,85 @@ def test_selected_shared_webui_does_not_cache_global_notice_or_follow_its_change
     assert refreshed["component_update"]["candidate"]["id"] == "second"
 
 
+def test_skill_catalog_hydrates_current_notices_once_without_reloading_sources(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from adaos.services.component_updates import ComponentUpdateService
+    from adaos.services.scenario.webspace_components.container import WebspaceRuntimeContainer
+
+    runtime_base = tmp_path / "runtime"
+    skills_root = runtime_base / "workspace" / "skills"
+    names = ("web_desktop_skill", "one", "two")
+    for name in names:
+        skill = skills_root / name
+        skill.mkdir(parents=True)
+        (skill / "skill.yaml").write_text(f"name: {name}\nversion: 1.0.0\n", encoding="utf-8")
+        (skill / "webui.json").write_text(json.dumps({"apps": [{"id": name}]}), encoding="utf-8")
+
+    service = ComponentUpdateService(tmp_path / "state")
+    for name in names:
+        service.record_aprobation(
+            component_type="skill", component_id=name,
+            aprobation={"trial": {"candidate_id": f"{name}-first", "status": "trial"}},
+        )
+    monkeypatch.setattr("adaos.services.component_updates.ComponentUpdateService", lambda: service)
+    monkeypatch.setattr(webspace_runtime_module, "_RUNTIME", WebspaceRuntimeContainer.create_default())
+    monkeypatch.setattr(webspace_runtime_module, "_local_node_id", lambda: "fixture-node")
+    monkeypatch.setattr(webspace_runtime_module, "get_local_capacity", lambda: {
+        "skills": [{"name": name, "active": True} for name in (*names, "no-webui")],
+    })
+    monkeypatch.setattr(webspace_runtime_module, "_skill_decls_cache_ttl_s", lambda: 60.0)
+    runtime = WebspaceScenarioRuntime(SimpleNamespace(paths=_PathsStub(
+        base_dir=runtime_base, repo_root=tmp_path / "repo",
+    )))
+    reads, source_reads = [], []
+    read, read_bytes = ComponentUpdateService._read, Path.read_bytes
+
+    def tracked_read(self):
+        reads.append(self.state_path)
+        return read(self)
+
+    def tracked_bytes(path):
+        if path.name == "webui.json":
+            source_reads.append(path)
+        return read_bytes(path)
+
+    monkeypatch.setattr(ComponentUpdateService, "_read", tracked_read)
+    monkeypatch.setattr(Path, "read_bytes", tracked_bytes)
+    first = runtime._collect_skill_decls("workspace", include_remote=False)
+    assert len(first) == 4  # retain the existing built-in desktop contribution
+    assert len(reads) == 1
+    assert len(source_reads) == len(names)
+    assert all(d["component_update"]["candidate"]["id"] == f"{d['skill']}-first" for d in first)
+    fingerprint = runtime._last_skill_decls_fingerprint
+
+    service.record_aprobation(
+        component_type="skill", component_id="one",
+        aprobation={"trial": {"candidate_id": "one-second", "status": "trial"}},
+    )
+    reads.clear()
+    source_reads.clear()
+    observed = runtime._collect_skill_decls("workspace", include_remote=False)
+    assert len(reads) == 1 and not source_reads
+    assert next(d for d in observed if d["skill"] == "one")["component_update"]["candidate"]["id"] == "one-second"
+    assert next(d for d in first if d["skill"] == "one")["component_update"]["candidate"]["id"] == "one-first"
+    assert runtime._last_skill_decls_fingerprint != fingerprint
+
+    # Source-only consumers never load notice history, including when the
+    # aggregate cache is evicted but the individual declarations are resident.
+    reads.clear()
+    webspace_runtime_module._RUNTIME.cache.clear_skill_declarations()
+    raw = runtime._collect_skill_decls("workspace", include_remote=False, include_component_updates=False)
+    assert not reads and not source_reads
+    assert all("component_update" not in d for d in raw)
+    assert runtime._last_skill_decls_fingerprint == webspace_runtime_module._fingerprint_json_like(raw)
+
+    single = runtime._load_webui("one", "default")
+    assert single["component_update"]["candidate"]["id"] == "one-second"
+    assert len(reads) == 1 and not source_reads
+    assert "component_update" not in runtime._load_webui("one", "default", include_component_updates=False)
+
+
 def test_webspace_runtime_load_webui_normalizes_staged_load_hints(tmp_path: Path) -> None:
     runtime_base = tmp_path / "runtime"
     repo_root = tmp_path / "repo"

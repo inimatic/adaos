@@ -42,7 +42,10 @@ def source_preparation_timings(external_inputs: Any) -> dict[str, float]:
         return {}
     result = {}
     for name in ("dependency_preflight", "skill_declarations", "desktop_scenarios", "selected_ui", "shared_ui",
-                 "launcher_metadata", "launcher_icons"):
+                 "launcher_metadata", "launcher_icons", "skill_catalog.capacity",
+                 "skill_catalog.active_source_identity", "skill_catalog.local_sources",
+                 "skill_catalog.member_sources", "skill_catalog.source_snapshot",
+                 "skill_catalog.current_notices", "skill_catalog.observed_fingerprint"):
         value = details.get(name)
         if type(value) in (int, float) and 0 <= value < 600000:
             result["prepare_sources." + name] = value

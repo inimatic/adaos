@@ -1673,7 +1673,9 @@ def _local_catalog_decl_entries(decls: List[Dict[str, Any]]) -> dict[str, Any]:
 
 def build_local_desktop_catalog_snapshot(*, mode: str = "workspace", include_remote: bool = True) -> dict[str, Any]:
     runtime = WebspaceScenarioRuntime()
-    snapshot = _local_catalog_decl_entries(runtime._collect_skill_decls(mode=mode, include_remote=include_remote))
+    snapshot = _local_catalog_decl_entries(runtime._collect_skill_decls(
+        mode=mode, include_remote=include_remote, include_component_updates=False,
+    ))
     try:
         return _overlay_current_ydoc_defaults(snapshot, webspace_id=default_webspace_id())
     except Exception:
@@ -1683,7 +1685,9 @@ def build_local_desktop_catalog_snapshot(*, mode: str = "workspace", include_rem
 
 async def build_local_desktop_catalog_snapshot_async(*, mode: str = "workspace", include_remote: bool = True) -> dict[str, Any]:
     runtime = WebspaceScenarioRuntime()
-    snapshot = _local_catalog_decl_entries(runtime._collect_skill_decls(mode=mode, include_remote=include_remote))
+    snapshot = _local_catalog_decl_entries(runtime._collect_skill_decls(
+        mode=mode, include_remote=include_remote, include_component_updates=False,
+    ))
     timeout_s = _local_catalog_ydoc_overlay_timeout_s()
     try:
         return await asyncio.wait_for(
@@ -5776,6 +5780,7 @@ class WebspaceScenarioRuntime:
         self._last_rebuild_ydoc_timings_ms: Dict[str, float] | None = None
         self._last_resolver_debug: Dict[str, Any] | None = None
         self._last_collect_inputs_timings_ms: Dict[str, float] | None = None
+        self._last_skill_catalog_timings_ms: Dict[str, float] | None = None
         self._last_apply_summary: Dict[str, Any] | None = None
         self._last_apply_phase_timings_ms: Dict[str, float] | None = None
         self._last_materialized_payload: Dict[str, Any] | None = None
@@ -6230,6 +6235,7 @@ class WebspaceScenarioRuntime:
         log_missing: bool = False,
         root_override: Path | None = None,
         source_authority_override: str | None = None,
+        include_component_updates: bool = True,
     ) -> dict[str, Any] | None:
         return _RUNTIME.skill_catalog.load_webui(
             self,
@@ -6239,6 +6245,7 @@ class WebspaceScenarioRuntime:
             log_missing=log_missing,
             root_override=root_override,
             source_authority_override=source_authority_override,
+            include_component_updates=include_component_updates,
         )
 
     def _collect_skill_decls(
@@ -6246,12 +6253,14 @@ class WebspaceScenarioRuntime:
         mode: str = "mixed",
         *,
         include_remote: bool = True,
+        include_component_updates: bool = True,
     ) -> list[dict[str, Any]]:
         return _RUNTIME.skill_catalog.collect_skill_decls(
             self,
             _skill_catalog_operations(self.ctx),
             mode,
             include_remote=include_remote,
+            include_component_updates=include_component_updates,
         )
 
     def _collect_remote_skill_decls(self) -> list[dict[str, Any]]:
@@ -6769,6 +6778,7 @@ class WebspaceScenarioRuntime:
         stage_started = time.perf_counter()
         declarations = self._collect_skill_decls(source_mode)
         declaration_ms = _elapsed_ms(stage_started)
+        declaration_timings = dict(self._last_skill_catalog_timings_ms or {})
         fingerprint = str(getattr(self, "_last_skill_decls_fingerprint", "") or "").strip()
         prepared = self._prepare_materialization_external_sources_sync(
             webspace_id,
@@ -6785,6 +6795,7 @@ class WebspaceScenarioRuntime:
             **external.get("source_stage_timings_ms", {}),
             "dependency_preflight": dependency_preflight_ms,
             "skill_declarations": declaration_ms,
+            **{f"skill_catalog.{key}": value for key, value in declaration_timings.items()},
         }
         return prepared[0], prepared[1], prepared[2], external
 
