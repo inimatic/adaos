@@ -1,0 +1,583 @@
+"""Generate both reviewed workspace archetypes via a signed-in subscription.
+
+Use the ordinary native registry prompt assembly, Core TaskSpec interpretation,
+PersonalBuilderJobs input admission and durable AI attempts, with an explicit
+qualification-only AIProvider for the already signed-in Codex CLI. No account
+credentials are read/exported, no paid API fallback, tools, external owner
+commands, product installation or publication. The reviewed input contains
+requirements and layout, not a retained semantic candidate. Preserve actual
+model output and compiler/admission failures, including unsuccessful attempts.
+
+Run only with authorization to use the existing ChatGPT subscription. Output
+must be beneath a managed task directory, separate from the normal runtime.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import ipaddress
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import traceback
+from pathlib import Path
+
+from jsonschema import Draft202012Validator
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+# The acceptance oracle is specified independently of the generated candidate.
+# Stable identifiers are part of the reviewed task, not a JSON payload to copy.
+TASKS = {
+    "builder": {
+        "instruction": "Create a fixture-only Builder review workspace for a conference translation application, with conversation, exact edition inspection, observed verification and a clearly unavailable external approval.",
+        "acceptance": [
+            ("conversation", "In dialogue use builder-dialogue, with two messages (user asks for conference translation, assistant says Private Alpha is being checked and no release made). Preserve a locally editable unsent draft."),
+            ("edition-summary", "In result use builder-authority. Distinguish Working revision:work-r2, Desktop revision:old-r1, Public Beta v0.1.0 and Public Stable v0.1.1. These are illustrative fixture facts, not deployment."),
+            ("editions", "In result, editions is a List with exact Details: artifact-old-r1 (Private Beta v0.1.0, Desktop, trial completed, eligible but not current, revision:old-r1, trial verdict evidence); artifact-work-r2 (Private Alpha v0.2.0, working, verification running, eligible and current, revision:work-r2, check receipt); artifact-future-r3 (Private Stable unavailable, neither eligible nor current, revision:future-r3, no evidence). Initially inspect artifact-work-r2. Inspecting old must not change current."),
+            ("verification", "In result use builder-operation: operation-work-r2 revision 2, running, 1 of 3 checks; compile completed, verify running, review pending. builder-metric shows 1 check completed of 3, not revenue."),
+            ("professional", "In inspector use builder-pro with illustrative source and permission evidence and unavailable Preview/Trial bindings. In commands use builder-next with honest unavailable real owner acceptance and invitation. No executable owner command."),
+        ],
+        "inspection": "editions", "presentation": "list",
+        "records": {
+            "artifact-old-r1": ("revision:old-r1", False, True),
+            "artifact-work-r2": ("revision:work-r2", True, True),
+            "artifact-future-r3": ("revision:future-r3", False, False),
+        },
+        "initial": "artifact-work-r2", "followup": "artifact-old-r1",
+        "operations": {"builder-operation": ("operation-work-r2", 2, "running")},
+        "metric": ("builder-metric", 1),
+        "other": {"builder-dialogue": ("ui.chat", "dialogue"), "builder-authority": ("static.markdown", "result"),
+                  "builder-pro": ("static.markdown", "inspector"), "builder-next": ("static.markdown", "commands")},
+    },
+    "pm": {
+        "instruction": "Create a fixture-only product manager workspace coordinating independent application and site creation toward the first qualified user, with persistent dialogue, exact result inspection, parallel operation observation and unavailable external acceptance.",
+        "acceptance": [
+            ("conversation", "In dialogue use pm-dialogue, with two messages (user asks for a first-customer demonstration, assistant says Builder and Site Studio run independently and video marketing is optional). Preserve a locally editable unsent draft."),
+            ("goal", "In goal use pm-goal: a first qualified user, demonstration not commercial revenue."),
+            ("executors", "In result, executors is Cards with exact Details: executor-site (Site Studio, ready for review, eligible not current, site:landing/rev-12, criterion offer and contact); executor-app (Builder, running, eligible and current, application:demo/rev-9, criterion multilingual workflow); executor-video (optional Video marketing, input required, neither eligible nor current, video:not-bound, no evidence). Initially inspect executor-app. Inspecting Site Studio cannot change Builder's operation."),
+            ("parallel", "In result use pm-operation for operation-build-9 revision 9 running, pm-site-operation for operation-site-12 revision 12 completed; independent observations, not one combined executor. pm-metric shows 3 observed executors, not revenue."),
+            ("review", "In commands use pm-next as feedback.taskProgress (id external-acceptance-unbound, revision 0, status unknown, no progress or stages). Message: External acceptance unavailable; no owner decision is bound; payment and publication unavailable. Bind the representative state to this distinct fixture observation, not Markdown or an active executor. No executable owner command."),
+        ],
+        "inspection": "executors", "presentation": "cards",
+        "records": {
+            "executor-site": ("site:landing/rev-12", False, True),
+            "executor-app": ("application:demo/rev-9", True, True),
+            "executor-video": ("video:not-bound", False, False),
+        },
+        "initial": "executor-app", "followup": "executor-site",
+        "operations": {"pm-operation": ("operation-build-9", 9, "running"),
+                       "pm-site-operation": ("operation-site-12", 12, "completed")},
+        "metric": ("pm-metric", 3),
+        "other": {"pm-dialogue": ("ui.chat", "dialogue"), "pm-goal": ("static.markdown", "goal"),
+                  "pm-next": ("feedback.taskProgress", "commands")},
+        "unbound_decision": ("pm-next", "external-acceptance-unbound"),
+    },
+}
+
+def write(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+def sha(value):
+    return hashlib.sha256(value).hexdigest()
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+def require(value, message):
+    if not value:
+        raise ValueError(message)
+
+class CodexSubscriptionProvider:
+    """Closed text/JSON-schema provider, only for an isolated qualification."""
+    def __init__(self, series, run_id, model):
+        from adaos.e2e.request_budget import RequestBudget
+        self.series, self.run_id, self.model = series, run_id, model
+        self.budget = RequestBudget(series / "subscription-attempts.sqlite3", maximum=32, limits={"native": 32})
+        self.executable = shutil.which("codex")
+        if not self.executable:
+            raise RuntimeError("Codex CLI not found")
+        # Remove API-key and connection overrides, while allowing the existing
+        # locally signed-in subscription to be used by the CLI itself.
+        self.env = {key: value for key, value in os.environ.items() if not (
+            key.upper().startswith("ADAOS_") or key.upper() in {
+                "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE",
+                "OPENAI_ORGANIZATION", "OPENAI_PROJECT", "ANTHROPIC_API_KEY"
+            })}
+        status = subprocess.run([self.executable, "login", "status"], env=self.env, capture_output=True, timeout=20)
+        require(status.returncode == 0 and b"chatgpt" in (status.stdout + status.stderr).lower(),
+                "A signed-in existing ChatGPT subscription is required")
+        self.binding = "qualification:existing-codex-subscription:" + run_id
+
+    def binding_ref(self): return self.binding
+    def status(self): return {"status": "connected", "binding_ref": self.binding, "transport": "codex_subscription_qualification"}
+    def models(self, refresh=False): return [{"id": self.model}]
+
+    def stream(self, model, inputs, instructions, cancelled, **options):
+        from adaos.services.ai.chatgpt import AccountError
+        require(model == self.model and options.get("expected_binding") == self.binding, "Unexpected provider selection")
+        format = (options.get("text") or {}).get("format") or {}
+        require(format.get("type") == "json_schema" and format.get("strict") is True and not options.get("web_search"),
+                "Qualification requires a strict text schema and no web/tool egress")
+        effort = options.get("reasoning_effort") or "low"
+        require(effort in {"low", "medium", "high", "xhigh", "max"}, "Unexpected reasoning control")
+        if cancelled.is_set(): return
+        packet = {"model": model, "instructions": instructions, "inputs": inputs,
+                  "reasoning_effort": effort, "text": options["text"]}
+        # Explicit role boundaries: this is the actual normalized Core input,
+        # delivered as a text-only request through the independent CLI.
+        prompt = "\n\n".join([instructions, *(row["content"] for row in inputs)])
+        ordinal = self.budget.reserve("native", self.run_id + ":" + sha(canonical(packet)))
+        directory = self.series / "attempts" / f"{ordinal:03d}"
+        directory.mkdir(parents=True, exist_ok=False)
+        write(directory / "normalized-request.json", packet)
+        (directory / "delivered-prompt.txt").write_bytes(prompt.encode("utf-8"))
+        schema, answer = directory / "candidate-schema.json", directory / "candidate.json"
+        write(schema, format["schema"])
+        options["on_wire_request"]({"transport": "existing_codex_cli_subscription", "ordinal": ordinal,
+            "normalized_input_sha256": sha(canonical(packet)), "prompt_sha256": sha(prompt.encode("utf-8")),
+            "schema_sha256": sha(canonical(format["schema"]))})
+        command = [self.executable, "-a", "never", "exec", "--ephemeral", "--ignore-user-config",
+                   "--skip-git-repo-check", "-s", "read-only", "--disable", "shell_tool", "--disable", "apps",
+                   "--disable", "multi_agent", "-m", model, "-c", f'model_reasoning_effort="{effort}"',
+                   "-c", 'approval_policy="never"', "-c", 'web_search="disabled"', "--json", "--output-schema", str(schema.resolve()),
+                   "-o", str(answer.resolve()), "-"]
+        started = time.monotonic()
+        print(json.dumps({"provider_attempt": ordinal, "schema": format.get("name"),
+                          "model": model, "prompt_bytes": len(prompt.encode("utf-8"))}), flush=True)
+        try:
+            # No retry on a timeout or ambiguous completion. The durable
+            # reservation remains consumed and the exact primary input retained.
+            result = subprocess.run(command, input=prompt.encode("utf-8"), cwd=directory, env=self.env,
+                                    capture_output=True, timeout=540)
+        except subprocess.TimeoutExpired as exc:
+            (directory / "events.jsonl").write_bytes(exc.stdout or b"")
+            (directory / "provider.stderr").write_bytes(exc.stderr or b"")
+            self.budget.observe(ordinal, status="timeout_unknown")
+            raise AccountError("qualification_codex_timeout_unknown") from exc
+        (directory / "events.jsonl").write_bytes(result.stdout)
+        (directory / "provider.stderr").write_bytes(result.stderr)
+        events = []
+        for line in result.stdout.decode("utf-8", errors="replace").splitlines():
+            try: events.append(json.loads(line))
+            except ValueError: continue
+        completed = [row for row in events if row.get("type") == "turn.completed"]
+        thread = next((row.get("thread_id") for row in events if row.get("type") == "thread.started"), None)
+        usage = (completed[-1].get("usage") or {}) if completed else {}
+        observed = {key: usage[key] for key in ("input_tokens", "output_tokens") if type(usage.get(key)) is int}
+        if type(usage.get("cached_input_tokens")) is int:
+            observed["input_tokens_details"] = {"cached_tokens": usage["cached_input_tokens"]}
+        if type(usage.get("reasoning_output_tokens")) is int:
+            observed["output_tokens_details"] = {"reasoning_tokens": usage["reasoning_output_tokens"]}
+        if len(observed) >= 2 and all(key in observed for key in ("input_tokens", "output_tokens")):
+            observed["total_tokens"] = observed["input_tokens"] + observed["output_tokens"]
+        options["on_usage"](observed)
+        tools = [row for row in events if str(row.get("type", "")).startswith("item.") and
+                 (row.get("item") or {}).get("type") in {"command_execution", "mcp_tool_call", "web_search",
+                                                       "file_change", "collab_tool_call"}]
+        error_text = (result.stdout + result.stderr).decode("utf-8", errors="replace").lower()
+        limit = any(token in error_text for token in ("usage limit", "usage_limit", "rate limit", "rate_limit", "extra credits"))
+        ok = result.returncode == 0 and answer.is_file() and bool(completed) and not tools
+        outcome = "completed" if ok else ("subscription_limit" if limit else "provider_failed")
+        self.budget.observe(ordinal, job_id=thread, status=outcome)
+        write(directory / "receipt.json", {"ordinal": ordinal, "status": outcome, "exit_code": result.returncode,
+              "model": model, "thread_id": thread, "usage": usage, "elapsed_seconds": round(time.monotonic()-started, 3),
+              "unexpected_tool_events": len(tools), "answer_sha256": sha(answer.read_bytes()) if answer.is_file() else None})
+        if not ok: raise AccountError("qualification_codex_" + outcome)
+        if not cancelled.is_set(): yield answer.read_text(encoding="utf-8")
+
+def reviewed_task(name, project_ref):
+    from adaos.services.builder_intent import capture_intent, compile_prototype_brief
+    spec = TASKS[name]
+    # Only the previously reviewed interface contract is consumed. The
+    # retained candidate and generated artifacts are not supplied to the model.
+    design = read(ROOT / "tests/fixtures/composable_workspaces" / f"{name}.brief.json")["interface_context"]
+    design["acceptance"] = [{"id": identity, "kind": "interaction", "statement": statement}
+                            for identity, statement in spec["acceptance"]]
+    # A reviewed explicit nonready Preview slot, never real owner readiness.
+    identity = f"{name}-preview-slot"
+    group = next(row for row in design["layout"]["workspace"]["groups"] if row["region_ref"] == "result")
+    group["members"].append({"ref": "surface:" + identity, "slot": "body"})
+    design["functional_surface_refs"].append("visual.workspacePreview")
+    design["capability_refs"].append("visual.workspacePreview")
+    design["acceptance"].append({"id": "preview", "kind": "interaction",
+        "statement": f"In result use {identity} as an explicitly not_selected Preview fixture, never invent a target or live readiness. Use bilingual English/Russian text everywhere."})
+    intent = capture_intent(spec["instruction"], locale="en", project_ref=project_ref,
+        source={"kind": "chat", "ref": "native-workspace-qualification"})
+    return intent, compile_prototype_brief(intent, interface_context=design)
+
+def oracle(name, result, brief, *, selected=None):
+    spec = TASKS[name]
+    doc = result["semantic_document"]
+    require(doc["layout"] == brief["interface_context"]["layout"], "Reviewed layout changed")
+    require(not any(doc[key] for key in ("resources", "views", "commands", "relationships")), "Fixture gained CRUD or effect authority")
+    surfaces = {row["id"]: row for row in doc["capability_surfaces"]}
+    expected = {**spec["other"], spec["inspection"]: ("ui.list", "result"),
+                **{key: ("feedback.taskProgress", "result") for key in spec["operations"]},
+                spec["metric"][0]: ("visual.metricTile", "result"), name+"-preview-slot": ("visual.workspacePreview", "result")}
+    require(set(surfaces) == set(expected), f"Different surface inventory: {sorted(surfaces)}")
+    for identity, (capability, region) in expected.items():
+        row = surfaces[identity]
+        require((row["capability_ref"], row["region_role"], row["binding_mode"]) == (capability, region, "fixture"),
+                f"Unexpected binding/region: {identity}")
+    collection = surfaces[spec["inspection"]]
+    require(collection["presentation"] == spec["presentation"], "Different collection presentation")
+    require(collection["fixture"]["initial_selection_ref"] == (selected or spec["initial"]), "Different local selection")
+    records = {item["id"]: (item["reference"], item["current"], item["eligible"]) for item in collection["fixture"]["items"]}
+    require(records == spec["records"], f"Exact fixture identity/eligibility/current not preserved: {records}")
+    require(all((item["evidence"] is not None) == item["eligible"] for item in collection["fixture"]["items"]), "Evidence for unavailable or missing eligible item")
+    for identity, observation in spec["operations"].items():
+        task = surfaces[identity]["fixture"]
+        require((task["id"], task["revision"], task["status"]) == observation, f"Different operation observation: {identity}")
+    if "unbound_decision" in spec:
+        identity, task_id = spec["unbound_decision"]
+        decision = surfaces[identity]["fixture"]
+        require((decision["id"], decision["revision"], decision["status"], decision["progress"], decision["stages"]) ==
+                (task_id, 0, "unknown", None, []), "Unbound decision falsely claims active/settled owner work")
+        require(decision["message"] is not None and "unavailable" in decision["message"]["en"].lower(),
+                "Missing explicit unavailable decision")
+        from adaos.services.builder.prototype_context import prototype_state_requirements
+        for state in prototype_state_requirements(brief):
+            if state.get("id"):
+                binding = next(row for row in doc["requirement_bindings"] if row["requirement_ref"] == state["id"])
+                require("surface:" + identity in binding["semantic_refs"], "Representative state not bound to exact decision observation")
+    if name == "builder":
+        stages = surfaces["builder-operation"]["fixture"]
+        require((stages["progress"]["completed"], stages["progress"]["total"]) == (1, 3), "Different verification progress")
+        require({row["id"]: row["status"] for row in stages["stages"]} ==
+                {"compile": "completed", "verify": "running", "review": "pending"}, "Different verification stages")
+    require(surfaces[spec["metric"][0]]["fixture"]["value"] == spec["metric"][1], "Different fixture metric")
+    require(surfaces[name+"-dialogue"]["proof"]["message_count"] == 2, "History differs")
+    require(surfaces[name+"-preview-slot"]["fixture"] == {"status": "not_selected"}, "Preview falsely implies authority")
+    require(not doc.get("capability_gaps"), "Unresolved reference capability gap")
+    return {"status": "passed", "surface_ids": sorted(surfaces), "selection": selected or spec["initial"],
+            "current": next(key for key, value in records.items() if value[1]),
+            "operation_ids": sorted(spec["operations"]), "preview": "not_selected", "real_effects": 0}
+
+def isolate_runtime(base):
+    # No ambient Root/registry/API connections. The only external process is
+    # the separately authorized subscription CLI with a stripped environment.
+    for key in ("ADAOS_ROOT_TOKEN", "ADAOS_ROOT_LLM_TOKEN", "ADAOS_LLM_ROOT_TOKEN", "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY", "ADAOS_AI_BRIDGE_URL", "ADAOS_AI_BRIDGE_TOKEN"):
+        os.environ.pop(key, None)
+    local = "http://127.0.0.1:1"
+    os.environ.update(ADAOS_BASE_DIR=str(base), ADAOS_CREDENTIAL_VAULT_BACKEND="file",
+        ADAOS_BUILDER_PROTOTYPE_MCP_ENABLED="0", ADAOS_API_BASE=local, ADAOS_ROOT_LLM_BASE_URL=local,
+        ADAOS_LLM_ROOT_BASE_URL=local, ADAOS_ZONE_ID="lo", ADAOS_SUBNET_ID="cw-native-qualification",
+        ADAOS_RUNTIME_TRANSITION_ROLE="active", ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED="1",
+        ADAOS_TESTING="1", ENV_TYPE="dev", PIP_NO_INDEX="1", UV_OFFLINE="1")
+    def local_address(value):
+        if value in (None, "", "localhost", b"localhost"): return True
+        try: return ipaddress.ip_address(value).is_loopback
+        except ValueError: return False
+    connect, connect_ex, resolve = socket.socket.connect, socket.socket.connect_ex, socket.getaddrinfo
+    def guarded_connect(sock, address):
+        if isinstance(address, tuple) and not local_address(address[0]): raise OSError("qualification outbound socket denied")
+        return connect(sock, address)
+    def guarded_connect_ex(sock, address):
+        if isinstance(address, tuple) and not local_address(address[0]): raise OSError("qualification outbound socket denied")
+        return connect_ex(sock, address)
+    def guarded_resolve(host, *args, **kwargs):
+        if not local_address(host): raise OSError("qualification outbound DNS denied")
+        return resolve(host, *args, **kwargs)
+    socket.socket.connect, socket.socket.connect_ex, socket.getaddrinfo = guarded_connect, guarded_connect_ex, guarded_resolve
+    from adaos.apps.bootstrap import init_ctx
+    from adaos.services.settings import Settings
+    ctx = init_ctx(Settings(base_dir=base, env_type="dev", profile="test", owner_id="cw-native-owner",
+        subnet_id="cw-native-qualification", api_base=local, skills_monorepo_url=None, scenarios_monorepo_url=None))
+    require(Path(ctx.paths.state_dir()).resolve().is_relative_to(base.resolve()), "Runtime escaped isolated base")
+    return ctx
+
+def authority_workflow(directory, project_ref, name):
+    """Create an isolated editable Change, not an already accepted head."""
+    from adaos.services.builder.workflow import BuilderWorkflowService
+    identity = project_ref.partition(":")[2]
+    scenarios, skills = directory / "authority-scenarios", directory / "authority-skills"
+    root = scenarios / identity
+    root.mkdir(parents=True)
+    skills.mkdir()
+    # A minimal ordinary initial canvas, not the target composition and not a
+    # source revision. Core will own the first admitted generation publication.
+    (root / "scenario.yaml").write_text(f"id: {identity}\nname: {identity}\ntype: desktop\nversion: 0.1.0\nui:\n  manifest: webui.json\ndepends: []\n", encoding="utf-8")
+    write(root / "scenario.json", {"id": identity, "version": "0.1.0", "ui": {"manifest": "webui.json"}})
+    write(root / "webui.json", {"schema": "adaos.webui.v1", "ui": {"application": {"desktop": {"pageSchema": {
+        "id": "initial-canvas", "layout": {"version": 2, "pattern": "document", "regions": [{
+            "id": "main", "role": "main", "priority": 100, "scroll": "page", "presentation": {"wide": "pane", "compact": "stack"}}]},
+        "widgets": [{"id": "initial-instruction", "type": "static.markdown", "area": "main", "inputs": {"markdown": "Initial canvas. No generated result."}}]}}}}})
+    workflow = BuilderWorkflowService(skills, scenarios, state_dir=directory / "authority-state")
+    workflow.transition("scenario", identity, "plan_change_set", metadata={"change_set_id": "cw-native-initial",
+        "request": TASKS[name]["instruction"], "issues": [{"issue_id": "workspace", "title": "Reviewed workbench",
+            "lane": "prototype", "acceptance_criteria": [item[1] for item in TASKS[name]["acceptance"]]}]})
+    return workflow
+
+def generate(name, directory, project_ref, native, metadata, provider, model, effort, *, authority=None):
+    from adaos.services.builder.task_pipeline import prepare_generation_request
+    from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
+    from adaos.services.builder_context import canonical as message_json, digest
+    from adaos.services.builder.model_controls import reasoning_for_model
+    intent, brief = reviewed_task(name, project_ref)
+    write(directory / "reviewed-intent.json", intent)
+    write(directory / "reviewed-brief.json", brief)
+    dynamic = {"scenario_id": project_ref.partition(":")[2], "title": name + " workspace",
+               "instruction": intent["statement"], "context_policy": {"mode": "replace",
+                    "accepted_brief": "authoritative", "prior_semantic_baseline": "omitted"}}
+    stable = native._semantic_prototype_stable_context(version="v2")
+    system = native._builder_llm_system_prompt(output_mode="semantic_v2", prompt_profile={"id": "qualification"})
+    request = {"output_mode": "semantic_v2", "base_request": {**stable, **dynamic}, "dynamic_request": dynamic,
+        "system_prompt": system, "stable_user_prompt": message_json({"stable_builder_context": stable}),
+        "capability_user_prompt": message_json({"semantic_capability_context": {}}),
+        "user_prompt": message_json({"builder_request": dynamic}), "task_source": {"intent": intent, "brief": brief}}
+    reasoning = reasoning_for_model(model, effort)
+    journal = directory / "generation"
+    run_options = {}
+    if authority is not None:
+        from adaos.services.builder.generation_journals import GenerationJournals
+        from adaos.services.builder.interpretation_runs import InterpretationRuns
+        from adaos.services.builder.generation_runs import GenerationRuns
+        journals = GenerationJournals(authority)
+        owner = journals.prepare(project_ref)
+        journal = journals.resolve(owner["journal_ref"])
+        write(directory / "generation-journal-owner.json", owner)
+        run_options = {"run_observer": InterpretationRuns(authority), "generation_run_observer": GenerationRuns(authority)}
+        metadata = {**metadata, "builder_generation_run_protocol": "v1"}
+    prepared = prepare_generation_request(request, metadata=metadata, model=model, reasoning=reasoning,
+        provider=provider, journal_dir=journal, timeout=600, **run_options)
+    require(prepared["prototype_brief"]["interface_context"] == brief["interface_context"], "Native task lost reviewed interface")
+    write(directory / "prepared.json", prepared)
+    messages, purposes = native._builder_llm_messages(prepared, prepared["user_prompt"])
+    text = {"verbosity": "low", "format": {"type": "json_schema", "name": "adaos_builder_semantic_prototype_candidate",
+                                          "strict": True, "schema": prepared["provider_output_schema"]}}
+    request_id = "cw-native-candidate:" + digest({"plan": prepared["generation_plan"], "messages": messages})[7:39]
+    if authority is not None:
+        from adaos.services.builder.provider_jobs import PlannedBuilderJobs
+        provider = PlannedBuilderJobs(provider, prepared["generation_plan"], journal_dir=journal,
+                                       run_observer=run_options["generation_run_observer"])
+    submitted = provider.submit(messages, model=model, reasoning=reasoning, text=text, request_id=request_id,
+        generation_plan=prepared["generation_plan"], tools=[], tool_choice="none", profile_scope="development",
+        provider_max_attempts=1)
+    write(directory / "generation-submitted.json", submitted)
+    job = provider.wait(submitted["job_id"], base_url=submitted.get("_client", {}).get("base_url"), timeout_s=600)
+    write(directory / "generation-job.json", job)
+    require(job["status"] == "succeeded", "Candidate provider failed: " + str(job.get("error")))
+    candidate = json.loads(job["output_text"])
+    write(directory / "actual-candidate.json", candidate)
+    Draft202012Validator(prepared["provider_output_schema"]).validate(candidate)
+    result = compile_semantic_prototype_candidate(candidate, brief=prepared["prototype_brief"], project_ref="project:"+project_ref.partition(":")[2])
+    write(directory / "compiled.json", result)
+    verdict = oracle(name, result, prepared["prototype_brief"])
+    write(directory / "primary-oracle.json", verdict)
+    evidence = {"job_id": job["job_id"], "usage": job["usage"], "semantic_digest": result["semantic_digest"],
+        "webui_digest": digest(result["webui"]), "candidate_sha256": sha(canonical(candidate)), "oracle": verdict,
+        "input_admission": submitted.get("context_admission"), "generation_plan": prepared["generation_plan"]["digest"]}
+    if authority is not None:
+        # All original inputs, durable attempt observation and retained output
+        # are checked by the ordinary Core authority protocol; no synthetic
+        # output envelope or acceptance is constructed in the witness.
+        from adaos.services.builder.generation_authoring import (
+            prepare_generation_publication, commit_generation_publication, generation_publication_projection)
+        output = job.get("generation_output") or {}
+        require(output.get("output_ref"), "Actual generation job did not retain its output")
+        publication = prepare_generation_publication(authority, journal_dir=journal, request_id=request_id,
+                                                     output_ref=output["output_ref"])
+        write(directory / "authority-preparation.json", publication)
+        ref = publication["publication_ref"]
+        args = {"journal_dir": journal, "request_id": request_id, "output_ref": output["output_ref"], "publication_ref": ref}
+        committed = commit_generation_publication(authority, **args)
+        write(directory / "authority-commit.json", committed)
+        projection = generation_publication_projection(authority, publication_ref=ref)
+        write(directory / "authority-projection.json", projection)
+        require(projection["is_current"] and projection["semantic_document"] == result["semantic_document"],
+                "Committed native source differs from the independently checked candidate")
+        require(commit_generation_publication(authority, **args).get("duplicate") is True,
+                "Generation authority replay did not observe the original publication")
+        evidence["authority"] = {"output_ref": output["output_ref"], "publication_ref": ref,
+            "revision": projection["revision"], "webui_digest": projection["webui_digest"],
+            "exact_semantic_digest": projection["semantic_digest"], "generation_run": prepared["execution_run_binding"],
+            "duplicate_replay": True, "human_acceptance": False, "production_publication": False}
+    return result, prepared, evidence
+
+def followup(name, directory, project_ref, result, prepared, provider_adapter, model, effort):
+    from adaos.services.ai.service import RESOURCE_REF
+    from adaos.services.builder.workflow import BuilderWorkflowService
+    from adaos.services.builder.semantic_graph import SemanticGraphService
+    from adaos.services.builder.semantic_admission import SemanticAdmissionService
+    from adaos.services.builder.semantic_proposer import SemanticProposer
+    from adaos.sdk.builder import semantic_ui as sdk
+    spec = TASKS[name]
+    identity = project_ref.partition(":")[2]
+    scenarios = directory / "managed-scenarios"
+    skills = directory / "managed-skills"
+    skills.mkdir()
+    root = scenarios / identity
+    root.mkdir(parents=True)
+    before = result["semantic_document"]
+    write(root / "semantic.webui.json", before)
+    write(root / "webui.json", result["webui"])
+    write(root / "scenario.json", {"id": identity, "version": "0.1.0", "ui": {"manifest": "webui.json"}})
+    (root / "scenario.yaml").write_text(f"id: {identity}\nversion: 0.1.0\n", encoding="utf-8")
+    write(root / "ui_revisions/001.json", {"schema": "adaos.builder.ui_revision.v1", "revision": "001",
+        "scenario_id": identity, "after_webui": result["webui"]})
+    (root / "ui_revisions/current.txt").write_text("001\n", encoding="utf-8")
+    for locale, messages in result["locale_dictionaries"].items():
+        write(root / f"assets/i18n/{locale}.json", messages)
+    # This local managed-project seed is exact compiler output, not a claim
+    # that a native publication or human acceptance was completed.
+    workflow = BuilderWorkflowService(skills, scenarios, state_dir=directory / "managed-state")
+    workflow.transition("scenario", identity, "plan_change_set", metadata={"change_set_id": "workspace-change",
+        "request": "Change only the default local inspected fixture.", "issues": [{"issue_id": "presentation",
+            "title": "Local inspection default", "lane": "prototype",
+            "acceptance_criteria": ["All owner observations remain unchanged."]}]})
+    graph = SemanticGraphService(workflow)
+    admission = SemanticAdmissionService(graph)
+    ref = "surface:" + spec["inspection"]
+    packet = admission.begin(project_ref=project_ref,
+        instruction=f"Initially inspect {spec['followup']} instead of {spec['initial']}, preserving every record, current marker, operation, layout and other property.",
+        source_message_id="native-followup", write_refs=[ref], write_properties={ref: ["fixture.initial_selection_ref"]},
+        operation_kinds=["surface.inspection.selection.set"])
+    write(directory / "followup-admission.json", packet)
+    proposed = SemanticProposer(admission).propose(project_ref=project_ref, admission_id=packet["admission_id"], model=model,
+        reasoning_effort=effort, timeout_s=600, ai_resource_ref=RESOURCE_REF, subscription_output_policy="provider_default",
+        ai_expected_binding=provider_adapter.binding_ref())
+    write(directory / "followup-proposal.json", proposed)
+    require(proposed["status"] == "planned", "Model did not deliver an admitted proposal")
+    transaction = graph.apply(proposed["request"])
+    write(directory / "followup-transaction.json", transaction)
+    after = read(root / "semantic.webui.json")
+    expected = copy.deepcopy(before)
+    surface = next(row for row in expected["capability_surfaces"] if row["id"] == spec["inspection"])
+    surface["fixture"]["initial_selection_ref"] = surface["proof"]["selected_ref"] = spec["followup"]
+    require(after == expected, "Follow-up modified a property outside the exact local inspection intent")
+    verdict = oracle(name, {"semantic_document": after}, prepared["prototype_brief"], selected=spec["followup"])
+    require(graph.apply(proposed["request"])["replayed"] is True, "Managed transaction not idempotent")
+    require(sdk.replay(after, transaction["inverse_ops"], write_refs=[ref])["semantic_document"] == before,
+            "Exact inverse did not restore semantic source")
+    inspected = graph.inspect(project_ref=project_ref)
+    require(inspected["status"] == "verified" and transaction["revision"] == "002", "Persisted source/revision is unverified")
+    write(directory / "followup-inspection.json", inspected)
+    return {"status": "passed", "revision": transaction["revision"], "write_ref": ref, "inverse_restored": True,
+            "job_id": proposed["provider_job_id"], "usage": proposed.get("execution_metrics"), "oracle": verdict}
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--registry-root", type=Path, required=True)
+    parser.add_argument("--series-dir", type=Path, required=True)
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--reasoning", default="low", choices=("low", "medium", "high"))
+    parser.add_argument("--case", action="append", choices=tuple(TASKS), required=True)
+    parser.add_argument("--plan-only", action="store_true")
+    parser.add_argument("--primary-only", action="store_true")
+    parser.add_argument("--followup-from", help="Run a new bounded follow-up using a prior exact retained primary, not new generation")
+    parser.add_argument("--authority-run", action="store_true",
+                        help="Use the ordinary v1 Core-owned interpretation, generation Run and Prototype publication protocol")
+    parser.add_argument("--authorized-subscription", action="store_true")
+    args = parser.parse_args()
+    require(args.run_id.isalnum() or all(part.isalnum() for part in args.run_id.split("-")), "Use a bounded run identity")
+    if not args.plan_only: require(args.authorized_subscription, "Explicit subscription authorization is required")
+    series = args.series_dir.resolve()
+    # The named series is a repository-managed scratch task, not user runtime.
+    require(".tmp" in series.parts or "tmp" in series.parts, "Use a managed task scratch directory")
+    run = series / "runs" / args.run_id
+    run.mkdir(parents=True, exist_ok=False)
+    root = args.registry_root.resolve() / "skills/builder_skill"
+    source = root / "handlers/main.py"
+    receipt = {"schema": "adaos.e2e.composable_workspace_native_qualification.v1", "run_id": args.run_id,
+        "model": args.model, "reasoning": args.reasoning, "registry_source_sha256": sha(source.read_bytes()),
+        "transport": "qualification_only_existing_signed_in_codex_subscription", "no_paid_api_or_owner_effects": True,
+        "cases": []}
+    write(run / "receipt.json", receipt)
+    if args.plan_only:
+        from adaos.services.builder.task_pipeline import admit_task_source
+        from adaos.services.builder.source_literals import source_preflight_findings
+        for name in args.case:
+            intent, brief = reviewed_task(name, "scenario:cw_native_" + name)
+            task = admit_task_source(intent["statement"], metadata={"prototype_intent": intent, "prototype_brief": brief})
+            require(not source_preflight_findings(task["task_spec"]), "Source preflight rejected reviewed synthetic task")
+            write(run / name / "reviewed-task.json", task)
+        return
+    provider_adapter = CodexSubscriptionProvider(series, args.run_id, args.model)
+    ctx = isolate_runtime(run / "runtime")
+    from adaos.services.ai import service as ai_service
+    from adaos.services.personalization_runtime import current_user_id
+    from adaos.services.policy.caller import verified_caller, SubjectRef, ScopeRef
+    from adaos.services.policy.invocation import verified_invocation
+    from adaos.services.policy.skill_capabilities import require_skill_capability
+    from adaos.services.builder.personal_prototype import PersonalBuilderJobs
+    from adaos.e2e.prototype_context_ablation import native_builder
+    owner = current_user_id(ctx)
+    owner_ref = "user:" + owner
+    state = Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir()).resolve()
+    srv = ai_service.AIService(state / "ai" / sha(owner_ref.encode()), owner_ref, provider=provider_adapter)
+    ai_service._SERVICES[(str(state), owner_ref)] = srv
+    ctx.skill_ctx.set_loaded("builder_skill", root)
+    require_skill_capability(ctx, "ai.inference")
+    native = native_builder(source)
+    metadata = {"builder_task_pipeline": True, "builder_interpretation_output_mode": "typed",
+        "builder_context_strategy": "full", "builder_context_retrieval": "inline",
+        "builder_ai_resource_ref": ai_service.RESOURCE_REF, "builder_subscription_output_policy": "provider_default",
+        "builder_ai_expected_binding": provider_adapter.binding_ref(), "builder_llm_model": args.model,
+        "builder_provider_call_limit": 3, "builder_candidate_repair_limit": 0}
+    jobs = PersonalBuilderJobs(metadata)
+    with verified_caller(SubjectRef("user", owner), ScopeRef("webspace", "desktop")):
+        for name in args.case:
+            directory = run / name
+            directory.mkdir(exist_ok=False)
+            project_ref = "scenario:cw_native_" + name
+            row = {"case": name, "project_ref": project_ref, "status": "started"}
+            receipt["cases"].append(row)
+            write(run / "receipt.json", receipt)
+            try:
+                request = args.run_id + ":" + name
+                if args.followup_from:
+                    prior = run.parent / args.followup_from
+                    require(prior.resolve().parent == run.parent.resolve(), "Prior primary must belong to the same managed series")
+                    prior_receipt = read(prior / "receipt.json")
+                    primary = next((item.get("primary") for item in prior_receipt["cases"] if item["case"] == name), None)
+                    require(primary and primary["oracle"]["status"] == "passed", "No qualified primary to reuse")
+                    require(prior_receipt["model"] == args.model and prior_receipt["registry_source_sha256"] == receipt["registry_source_sha256"],
+                            "Retained primary requires the same registry and model")
+                    prepared = read(prior / name / "prepared.json")
+                    candidate = read(prior / name / "actual-candidate.json")
+                    Draft202012Validator(prepared["provider_output_schema"]).validate(candidate)
+                    from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
+                    result = compile_semantic_prototype_candidate(candidate, brief=prepared["prototype_brief"],
+                        project_ref="project:"+project_ref.partition(":")[2])
+                    require(result["webui"] == read(prior / name / "compiled.json")["webui"] and result["semantic_digest"] == primary["semantic_digest"],
+                            "Retained primary no longer recompiles exactly")
+                    oracle(name, result, prepared["prototype_brief"])
+                    row.update(primary=primary, primary_retained_from=args.followup_from)
+                    write(directory / "compiled.json", result)
+                else:
+                    with verified_invocation(request_id=request, idempotency_key=request, webspace_id="desktop"):
+                        authority = authority_workflow(directory, project_ref, name) if args.authority_run else None
+                        result, prepared, row["primary"] = generate(name, directory, project_ref, native, metadata, jobs, args.model, args.reasoning,
+                                                                    authority=authority)
+                row["status"] = "primary_passed"
+                if not args.primary_only:
+                    request += ":followup"
+                    with verified_invocation(request_id=request, idempotency_key=request, webspace_id="desktop"):
+                        row["followup"] = followup(name, directory, project_ref, result, prepared, provider_adapter, args.model, args.reasoning)
+                    row["status"] = "passed"
+            except Exception as exc:
+                row.update(status="failed", error_type=type(exc).__name__, error=str(exc))
+                (directory / "failure.txt").write_text(traceback.format_exc(), encoding="utf-8")
+                if getattr(exc, "findings", None): row["findings"] = exc.findings
+            receipt["budget"] = provider_adapter.budget.snapshot()
+            write(run / "receipt.json", receipt)
+            print(json.dumps({"case": name, "status": row["status"], "error": row.get("error")}, ensure_ascii=False), flush=True)
+            if any(item["status"] in {"subscription_limit", "timeout_unknown"} for item in receipt["budget"]["attempts"]):
+                break
+    if any(row["status"] not in {"passed", "primary_passed"} for row in receipt["cases"]): sys.exit(1)
+
+if __name__ == "__main__":
+    main()

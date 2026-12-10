@@ -8,6 +8,24 @@ import { chromium } from '@playwright/test'
 const app = new URL(process.env.ADAOS_CW_PREVIEW_APP_URL || 'http://127.0.0.1:9989/')
 const core = new URL(process.env.ADAOS_CW_PREVIEW_CORE_URL || 'http://127.0.0.1:9990/')
 const runtime = new URL(process.env.ADAOS_CW_PREVIEW_RUNTIME_AUTHORITY || 'http://127.0.0.1:8778/')
+const installed = process.env.ADAOS_CW_BUILDER_DELIVERY === '1'
+const resumeInstalled = process.env.ADAOS_CW_BUILDER_DELIVERY_RESUME === '1'
+const nativeCase = process.env.ADAOS_CW_NATIVE_CASE || ''
+const authorityNative = process.env.ADAOS_CW_NATIVE_AUTHORITY === '1'
+const decisionWitness = process.env.ADAOS_CW_DECISION_WITNESS === '1'
+const decisionOnly = process.env.ADAOS_CW_DECISION_ONLY === '1'
+const boundDecision = process.env.ADAOS_CW_BOUND_DECISION === '1'
+const boundPreview = process.env.ADAOS_CW_BOUND_PREVIEW === '1'
+assert.ok(['','builder','pm'].includes(nativeCase))
+const hostScenario = installed?'builder':boundDecision?'pm_reference':'cw_preview_host'
+const previewWidget = installed?'design-preview-inline':'host-preview'
+const targetScenario = nativeCase?'cw_native_'+nativeCase:'builder_reference'
+const surface = nativeCase==='pm'?'executors':'editions'
+const currentSelection = nativeCase==='pm'?'executor-app':'artifact-work-r2'
+const otherSelection = nativeCase==='pm'?'executor-site':'artifact-old-r1'
+const unavailableSelection = nativeCase==='pm'?'executor-video':'artifact-future-r3'
+const currentReference = nativeCase==='pm'?'application:demo/rev-9':'revision:work-r2'
+const otherReference = nativeCase==='pm'?'site:landing/rev-12':'revision:old-r1'
 for (const url of [app,core,runtime]) assert.equal(url.hostname,'127.0.0.1','Use only the isolated loopback stand')
 assert.ok(!['8777','8778','3030'].includes(core.port),'Do not use the developer runtime')
 assert.ok(!['8777','8778','3030'].includes(app.port),'Do not use the developer Client')
@@ -37,7 +55,7 @@ const proxy=http.createServer((req,res)=>{
   upstream.on('error',()=>{if(!res.headersSent)res.writeHead(502);res.end()})
   req.pipe(upstream)
 })
-proxy.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>sockets.delete(socket))})
+proxy.on('connection',socket=>{sockets.add(socket);socket.on('error',()=>socket.destroy());socket.on('close',()=>sockets.delete(socket))})
 const bridge=(socket,target,onConnect)=>{
   const upstream=net.createConnection({host:target.hostname,port:Number(target.port)},()=>onConnect(upstream))
   sockets.add(upstream);upstream.on('close',()=>{sockets.delete(upstream);socket.destroy()})
@@ -70,14 +88,30 @@ const api=async(route,method='GET')=>{
   const response=await fetch(new URL(route,core),{method,headers:{'X-AdaOS-Token':'fixture-workspace-preview'}})
   assert.equal(response.status,200,route);return response.json()
 }
+const toolRead=async(name,arguments_)=>{
+  const response=await fetch(new URL('/api/tools/call',core),{method:'POST',headers:{'X-AdaOS-Token':'fixture-workspace-preview','Content-Type':'application/json'},
+    body:JSON.stringify({tool:name,arguments:arguments_,context:{webspace_id:'desktop',current_scenario:'builder'},intent:'read',dev:false})})
+  const payload=await response.json();assert.equal(response.status,200,JSON.stringify(payload).slice(0,1500))
+  return payload.result??payload
+}
 const snapshot=page=>page.evaluate(()=>{
   const a=window.ng?.getComponent(document.querySelector('app-root')),y=a?.ydoc,m=y?.getRenderMaterializationSnapshot?.(),sync=y?.getSyncRuntimeSnapshot?.()
+  const schema=y?.toJSON?.(y?.getPath?.('ui/application/desktop/pageSchema'))
   return {webspace:y?.getWebspaceId?.(),scenario:m?.currentScenario,revision:m?.materializationRevision,fingerprint:m?.sourceFingerprint,
     ready:m?.ready,previewStatus:y?.getWorkspacePreviewFrameStatus?.(),preferred:y?.getPreferredWebspaceId?.(),
+    layout:schema?.layout?.pattern,compactPeers:schema?.layout?.compactPeers,
+    peerSource:schema?.layout?.regions?.filter(x=>schema?.layout?.compactPeers?.regionIds?.includes(x.id)),
+    selection:y?.toJSON?.(y?.getPath?.('data/builder/selection'))?.object_id,
+    workspaces:[...document.querySelectorAll('ada-workspace-layout')].map(el=>{
+      const widget=window.ng?.getComponent(el)
+      return {compact:widget?.compact,bodyRegions:widget?.bodyAreas?.map(x=>x.id),peerRegions:widget?.peerAreas?.map(x=>x.id),
+        variant:widget?.plan?.variantId,peers:widget?.plan?.compactPeers,
+        areas:widget?.plan?.areas?.map(({id,role,label,label_i18n,presentation})=>({id,role,label,label_i18n,presentation})),width:el.clientWidth}
+    }),
     sync:sync&&{state:sync.connectionState,providerSynced:sync.providerSynced,providerLive:sync.providerLive,initFailure:sync.lastInitFailureReason,missing:m?.missingBranches}}
 })
 let active
-async function open(width,height){
+async function openPage(width,height){
   const context=await browser.newContext({viewport:{width,height}})
   const allowed=new Set([app.origin,runtime.origin])
   await context.route(target=>!allowed.has(target.origin)&&!['data:','blob:'].includes(target.protocol),route=>route.abort())
@@ -100,30 +134,352 @@ async function open(width,height){
   const probe=await page.goto(new URL('/api/ping?realtime_ingress=1',runtime).href,{timeout:15000})
   assert.equal((await probe.json()).subnet_id,'cw-preview-subnet')
   assert.ok(proxyReads.slice(count).some(row=>row.authority===runtime.host&&row.path==='/api/ping'),'Browser must use the isolated proxy')
-  const url=new URL(app);for(const [key,value] of Object.entries({zone:'lo',webspace_id:'desktop',scenario_id:'cw_preview_host',debug:'1'}))url.searchParams.set(key,value)
+  const url=new URL(app);for(const [key,value] of Object.entries({zone:'lo',webspace_id:'desktop',scenario_id:hostScenario,debug:'1'}))url.searchParams.set(key,value)
   await page.goto(url.href,{waitUntil:'domcontentloaded',timeout:60000})
-  const panel=page.locator('[data-webui-widget-id="host-preview"]')
+  return {context,page}
+}
+async function open(width,height,revision='002'){
+  const {context,page}=await openPage(width,height)
+  const panel=page.locator(`[data-webui-widget-id="${previewWidget}"]`)
   await panel.locator('[data-preview-status="ready"]').waitFor({timeout:75000})
   const iframe=panel.locator('iframe');await iframe.waitFor({state:'visible',timeout:5000})
   const child=await (await iframe.elementHandle()).contentFrame()
-  await child.locator('[data-webui-widget-id="editions-inspection"]').waitFor({timeout:30000})
+  const detail=child.locator(`[data-webui-widget-id="${surface}-inspection"]`)
+  await detail.waitFor({timeout:30000})
   const parentBefore=await snapshot(page),childBefore=await snapshot(child)
   assert.equal(parentBefore.webspace,'desktop');assert.equal(parentBefore.preferred,'desktop')
-  assert.equal(childBefore.webspace,'desktop-dev');assert.equal(childBefore.scenario,'builder_reference')
-  assert.equal(childBefore.revision,'002');assert.equal(childBefore.previewStatus,'ready');assert.equal(childBefore.preferred,'desktop')
-  const exact=(await api('/fixture/receipts')).receipts.at(-1).observed.destination
+  assert.equal(childBefore.webspace,'desktop-dev');assert.equal(childBefore.scenario,targetScenario)
+  assert.equal(childBefore.revision,revision);assert.equal(childBefore.previewStatus,'ready');assert.equal(childBefore.preferred,'desktop')
+  const ownerReceipt=await api('/fixture/receipts')
+  const exact=ownerReceipt.receipts.at(-1).observed.destination
+  if(authorityNative){
+    assert.equal(ownerReceipt.authority_publication.materialized_ui_digest,exact.expected_ui_digest)
+    assert.equal(ownerReceipt.authority_publication.revision,revision)
+    assert.equal(ownerReceipt.authority_publication.project_ref,'scenario:'+targetScenario)
+  }
   assert.equal(childBefore.fingerprint,'prototype_sha256_'+exact.expected_ui_digest.slice(7))
   const dimensions=await panel.evaluate(el=>({width:el.getBoundingClientRect().width,document:document.documentElement.scrollWidth,view:innerWidth}))
   assert.ok(dimensions.document<=dimensions.view+2,'Preview must not widen the desktop')
-  await child.locator('[data-focus-ref="artifact-old-r1"]').first().click({timeout:15000})
-  await child.locator('[data-webui-widget-id="editions-inspection"]').getByText('revision:old-r1',{exact:false}).waitFor({timeout:8000})
-  assert.equal((await snapshot(page)).webspace,'desktop');assert.equal((await snapshot(child)).revision,'002')
-  await page.screenshot({path:path.join(output,`${width}-inline.png`),animations:'disabled'})
-  checks.push({check:'live_exact_interactive_preview',width,parent:parentBefore,child:childBefore,owner:exact,dimensions})
+  const row=id=>child.locator(`[data-focus-ref="${id}"]`).first()
+  if(nativeCase){
+    const initial=revision==='001'?currentSelection:otherSelection
+    const initialRef=revision==='001'?currentReference:otherReference
+    await detail.getByText(initialRef,{exact:true}).waitFor({timeout:10000})
+    assert.equal(await row(initial).getAttribute('aria-pressed'),'true')
+    assert.equal(await row(currentSelection).getAttribute('aria-current'),'step')
+    assert.ok(await row(unavailableSelection).isDisabled() || await row(unavailableSelection).getAttribute('aria-disabled')==='true',
+      'Unavailable exact record must not be selectable')
+    // The newly generated nonready nested Preview must not invent an iframe.
+    const nested=child.locator(`[data-webui-widget-id="${nativeCase}-preview-slot"]`)
+    await nested.locator('[data-preview-status="not_selected"]').waitFor({timeout:10000})
+    assert.equal(await nested.locator('iframe').count(),0)
+  }
+  await row(otherSelection).click({timeout:15000})
+  await detail.getByText(otherReference,{exact:true}).waitFor({timeout:8000})
+  assert.equal(await row(currentSelection).getAttribute('aria-current'),'step')
+  assert.equal((await snapshot(page)).webspace,'desktop');assert.equal((await snapshot(child)).revision,revision)
+  await page.screenshot({path:path.join(output,nativeCase?`${revision}-${width}-inline.png`:`${width}-inline.png`),animations:'disabled'})
+  checks.push({check:'live_exact_interactive_preview',width,parent:parentBefore,child:childBefore,owner:exact,dimensions,
+    ...(authorityNative?{authority:ownerReceipt.authority_publication}:{})})
   console.log(JSON.stringify({check:'live_exact_interactive_preview',width,revision:childBefore.revision}))
   return {context,page,panel,iframe,child}
 }
+async function nativeContinuity(witness,width,revision){
+  const {page,child}=witness
+  const detail=child.locator(`[data-webui-widget-id="${surface}-inspection"]`)
+  const chat=child.locator(`[data-webui-widget-id="${nativeCase}-dialogue"] textarea`)
+  const mode=id=>child.locator(`[data-webui-widget-id="workspace-mode-switcher"] [data-command-id="${id}"]`)
+  const peer=id=>child.locator(`[data-region-peer="${id}"]`)
+  const task=nativeCase==='pm'?'operation-build-9':'operation-work-r2'
+  const status=()=>child.locator(`[data-task-id="${task}"]`).getAttribute('data-task-status')
+  assert.equal(await status(),'running')
+  if(nativeCase==='pm'){
+    assert.equal(await child.locator('[data-task-id="operation-site-12"]').getAttribute('data-task-status'),'completed')
+    assert.equal(await child.locator('[data-task-id="external-acceptance-unbound"]').getAttribute('data-task-status'),'unknown')
+  }
+  if(await peer('dialogue').isVisible())await peer('dialogue').click()
+  await chat.fill('Unsent generated workspace draft',{timeout:15000})
+  if(nativeCase==='builder'){
+    await mode('pro').click()
+    await child.locator('[data-region-id="inspector"]').waitFor({state:'attached',timeout:12000})
+    await mode('basic').click()
+  }else{
+    await mode('presentation').click()
+    await child.locator('[data-region-id="goal"]').waitFor({state:'attached',timeout:12000})
+    assert.equal(await chat.count(),0)
+    await mode('work').click()
+  }
+  if(await peer('dialogue').isVisible() && !await chat.isVisible())await peer('dialogue').click()
+  assert.equal(await chat.inputValue({timeout:12000}),'Unsent generated workspace draft')
+  if(await peer('result').isVisible())await peer('result').click()
+  await detail.getByText(otherReference,{exact:true}).waitFor({timeout:10000})
+  assert.equal(await status(),'running')
+  assert.equal(await child.locator(`[data-focus-ref="${currentSelection}"]`).first().getAttribute('aria-current'),'step')
+  await page.screenshot({path:path.join(output,`native-${revision}-${width}-restored.png`),animations:'disabled'})
+  checks.push({check:'actual_generated_source_local_state_modes_and_independent_observations',case:nativeCase,width,revision,
+    unsentDraft:true,exactInspection:otherReference,current:currentSelection,operationStatus:await status()})
+}
+async function nativeDelivery(){
+  for(const revision of authorityNative?['001']:['001','002']){
+    if(revision==='002')await api('/fixture/revision/002?advertise=true','POST')
+    for(const [width,height] of [[1440,960],[390,844]]){
+      const witness=await open(width,height,revision)
+      await nativeContinuity(witness,width,revision)
+      await witness.context.close();active=undefined
+    }
+  }
+}
+async function decisions(witness){
+  const {page}=witness, decision=kind=>page.locator(`[data-webui-widget-id="host-decision-${kind}"]`)
+  const initial=await api('/fixture/decision-receipt')
+  assert.equal(initial.revision,'001');assert.equal(initial.selection,'artifact-work-r2')
+  assert.equal(initial.projections.current.status,'awaiting_decision')
+  assert.equal(initial.projections.stale.response_id,null)
+  // First try the obsolete address. The fresh canonical list must not open
+  // the unrelated current option set or submit any choice.
+  const stale=decision('stale').getByRole('button',{name:/Review decision|Рассмотреть решение|Проверить решение/i})
+  await stale.click({timeout:15000})
+  await page.getByText(/This exact decision is no longer available|Это точное решение больше недоступно|Это решение больше недоступно/i).first().waitFor({timeout:15000})
+  assert.equal(await page.locator('.pending-actions-panel:visible .pending-action-item__actions button:visible').count(),0)
+  const rejected=await api('/fixture/decision-receipt')
+  assert.equal(rejected.revision,'001');assert.equal(rejected.semantic_now,initial.semantic_now)
+  assert.equal(rejected.projections.current.response_id,null)
+  checks.push({check:'stale_exact_decision_address_cannot_substitute_current',revision:rejected.revision})
+  const current=decision('current').getByRole('button',{name:/Review decision|Рассмотреть решение|Проверить решение/i})
+  await current.click({timeout:15000})
+  const panel=page.locator('.pending-actions-panel:visible').last()
+  await panel.getByText('Which option should be applied?',{exact:true}).first().waitFor({timeout:20000})
+  assert.equal(await panel.locator('.pending-action-item').count(),1)
+  await page.screenshot({path:path.join(output,'actual-pending-decision.png'),animations:'disabled'})
+  await panel.getByRole('button',{name:/1\. Inspect prior exact edition initially/}).click({timeout:15000})
+  let committed
+  for(let attempt=0;attempt<60;attempt++){
+    committed=await api('/fixture/decision-receipt')
+    if(committed.projections.current.dispatch_status==='succeeded')break
+    await new Promise(resolve=>setTimeout(resolve,500))
+  }
+  assert.equal(committed.projections.current.dispatch_status,'succeeded')
+  assert.equal(committed.projections.current.attempt_count,1)
+  assert.equal(committed.projections.current.actor_id,'user:cw-preview-owner')
+  assert.equal(committed.revision,'002');assert.equal(committed.selection,'artifact-old-r1')
+  assert.equal(committed.only_local_selection_changed,true)
+  assert.equal(committed.projections.stale.response_id,null)
+  assert.equal(committed.dispatches.length,1)
+  checks.push({check:'canonical_browser_decision_commits_exact_real_semantic_option',receipt:committed})
+  await witness.context.close();active=undefined
+  const reopened=await open(390,844)
+  const restored=reopened.page.locator('[data-webui-widget-id="host-decision-current"]')
+  await restored.locator('[data-task-status="completed"]').waitFor({timeout:15000})
+  assert.equal(await restored.getByRole('button',{name:/Review decision|Рассмотреть решение|Проверить решение/i}).count(),0)
+  const durable=await api('/fixture/decision-receipt')
+  assert.equal(durable.semantic_now,committed.semantic_now)
+  assert.equal(durable.projections.current.dispatch_id,committed.projections.current.dispatch_id)
+  assert.equal(durable.projections.current.attempt_count,1)
+  await reopened.context.close();active=undefined
+  checks.push({check:'reopened_decision_observes_one_durable_owner_effect',dispatch:durable.projections.current.dispatch_id})
+}
+async function chooseProfile(page,option){
+  const header=page.locator('[data-webui-widget-id="design-workbench-header"]')
+  let trigger=header.locator('[data-command-id="view-profile"]')
+  if(!await trigger.isVisible()){
+    await header.locator('.auto-overflow__more').click({timeout:10000})
+    trigger=page.locator('ion-popover [data-command-id="view-profile"]:visible').last()
+  }
+  await trigger.click({timeout:10000})
+  await page.locator(`ion-popover [data-command-option="${option}"]:visible`).last().click({timeout:10000})
+}
+const slot=lock=>Object.values(lock.slots).find(row=>row.project_id==='adaos_builder')
+async function boundDecisions(){
+  const witness=await openPage(1440,960)
+  const {context,page}=witness
+  const initial=await api('/fixture/decision-receipt')
+  const bound=await api('/fixture/decision-binding-receipt')
+  const owner=bound.binding.bindings[0].owner_address
+  assert.equal(bound.binding.bindings[0].surface_ref,'surface:pm-next')
+  assert.deepEqual(owner.decision_address,initial.addresses.current.address)
+  assert.equal(initial.revision,'001')
+  const exactPath='/api/node/yjs/webspaces/desktop/conversation/decision-observation'
+  const observe=address=>api(exactPath+'?'+new URLSearchParams({node_id:'cw-preview-node',address:JSON.stringify(address)}))
+  const stale=await observe(initial.addresses.stale.address)
+  assert.equal(stale.task.status,'unknown');assert.equal(stale.next_action,null)
+  const observed=await observe(owner.decision_address)
+  assert.equal(observed.task.status,'input_required')
+  assert.deepEqual(observed.next_action,initial.addresses.current)
+  const buildTask=page.locator('[data-webui-widget-id="pm-operation"] [data-task-id="'+bound.operations["pm-operation"]+'"]')
+  const siteTask=page.locator('[data-webui-widget-id="pm-site-operation"] [data-task-id="'+bound.operations["pm-site-operation"]+'"]')
+  await buildTask.and(page.locator('[data-task-status="running"]')).waitFor({timeout:40000})
+  await siteTask.and(page.locator('[data-task-status="completed"]')).waitFor({timeout:40000})
+  await page.locator('[data-focus-ref="executor-site"]').first().click({timeout:15000})
+  await page.locator('[data-webui-widget-id="executors-inspection"]').getByText('site:landing/rev-12',{exact:true}).waitFor({timeout:12000})
+  assert.equal(await buildTask.getAttribute('data-task-status'),'running')
+  const failed=await api('/fixture/bound-operation/fail','POST')
+  assert.equal(failed.status,'failed')
+  await buildTask.and(page.locator('[data-task-status="failed"]')).waitFor({timeout:30000})
+  assert.equal(await siteTask.getAttribute('data-task-status'),'completed')
+  checks.push({check:'actual_two_owner_streams_survive_selection_and_independent_failure',failed:failed.operation_id,
+    other:bound.operations["pm-site-operation"]})
+  let composedPreview, exactPreview, previewRead
+  if(boundPreview){
+    const port=bound.binding.bindings.find(binding=>binding.surface_ref==='surface:pm-preview-slot')
+    exactPreview=port.owner_address.preview_address
+    const previewPath='/api/node/yjs/webspaces/desktop/builder/preview-observation'
+    previewRead=()=>api(previewPath+'?'+new URLSearchParams({node_id:'cw-preview-node',address:JSON.stringify(exactPreview)}))
+    assert.deepEqual(await previewRead(),exactPreview)
+    composedPreview=page.locator('[data-webui-widget-id="pm-preview-slot"]')
+    await composedPreview.locator('[data-preview-status="ready"]').waitFor({timeout:75000})
+    const frame=composedPreview.locator('iframe')
+    // The result region is independently scrollable. Scroll the outer
+    // admitted Preview into view before operating inside its child.
+    await frame.scrollIntoViewIfNeeded()
+    const child=await (await frame.elementHandle()).contentFrame()
+    await child.locator('[data-webui-widget-id="editions-inspection"]').waitFor({timeout:30000})
+    const childState=await snapshot(child)
+    assert.equal(childState.revision,'002');assert.equal(childState.scenario,'builder_reference')
+    assert.equal(childState.fingerprint,'prototype_sha256_'+exactPreview.destination.expected_ui_digest.slice(7))
+    await child.locator('[data-focus-ref="artifact-old-r1"]').first().click({timeout:15000})
+    await child.locator('[data-webui-widget-id="editions-inspection"]').getByText('revision:old-r1',{exact:true}).waitFor({timeout:10000})
+    assert.equal((await snapshot(page)).webspace,'desktop')
+    assert.equal(await buildTask.getAttribute('data-task-status'),'failed')
+    await page.screenshot({path:path.join(output,'pm-bound-exact-preview.png'),animations:'disabled'})
+    checks.push({check:'automation_bound_exact_preview_coexists_with_independent_operation_ports',owner:exactPreview,child:childState})
+  }
+  const widget=page.locator('[data-webui-widget-id="pm-next"]')
+  const review=widget.getByRole('button',{name:/Review decision|Рассмотреть решение|Проверить решение/i})
+  await review.waitFor({timeout:45000})
+  assert.ok(proxyReads.some(row=>row.authority===runtime.host&&row.path===exactPath&&row.method==='GET'),
+    'Derived PM port must use the actual scoped owner API')
+  await review.click({timeout:15000})
+  const panel=page.locator('.pending-actions-panel:visible').last()
+  await panel.getByText('Which option should be applied?',{exact:true}).first().waitFor({timeout:20000})
+  const beforeSelection=await api('/fixture/decision-receipt')
+  assert.equal(beforeSelection.semantic_now,initial.semantic_now);assert.equal(beforeSelection.revision,'001')
+  assert.equal(beforeSelection.projections.current.response_id,null)
+  await page.screenshot({path:path.join(output,'pm-bound-current-decision.png'),animations:'disabled'})
+  checks.push({check:'actual_automation_bound_pm_port_and_exact_stale_denial',binding:bound,stale,
+    owner:observed,sourceUnchanged:beforeSelection.semantic_now})
+  await panel.getByRole('button',{name:/Inspect prior exact edition initially/i}).click({timeout:15000})
+  let terminal
+  for(let attempt=0;attempt<100;attempt++){
+    terminal=await api('/fixture/decision-receipt')
+    if(terminal.projections.current.dispatch_status==='succeeded')break
+    await new Promise(resolve=>setTimeout(resolve,200))
+  }
+  assert.equal(terminal.projections.current.dispatch_status,'succeeded')
+  assert.equal(terminal.projections.current.attempt_count,1)
+  assert.equal(terminal.projections.current.actor_id,'user:cw-preview-owner')
+  assert.equal(terminal.revision,'002')
+  assert.equal(terminal.selection,'artifact-old-r1')
+  assert.equal(terminal.only_local_selection_changed,true)
+  assert.equal(terminal.projections.stale.response_id,null)
+  const terminalObservation=await observe(owner.decision_address)
+  assert.equal(terminalObservation.task.status,'completed');assert.equal(terminalObservation.next_action,null)
+  await widget.locator('[data-task-status="completed"]').waitFor({timeout:35000})
+  assert.equal(await review.count(),0)
+  await page.screenshot({path:path.join(output,'pm-bound-settled-live.png'),animations:'disabled'})
+  checks.push({check:'actual_bound_owner_choice_and_live_terminal_observation',terminal,observation:terminalObservation})
+  if(boundPreview){
+    const before=await api('/fixture/receipts')
+    const changed=await api('/fixture/preview-revoke','POST')
+    assert.equal(changed.selected.revision,'003')
+    const stalePreview=await previewRead()
+    assert.notEqual(stalePreview.status,'ready');assert.equal(stalePreview.destination,undefined)
+    await composedPreview.locator('[data-preview-status="stale"],[data-preview-status="denied"],[data-preview-status="unavailable"]').waitFor({timeout:26000})
+    await composedPreview.locator('iframe').waitFor({state:'hidden',timeout:6000})
+    assert.deepEqual((await api('/fixture/receipts')).current_rebuild_receipt,before.current_rebuild_receipt)
+    await page.screenshot({path:path.join(output,'pm-bound-preview-revoked.png'),animations:'disabled'})
+    checks.push({check:'bound_preview_refuses_independent_retarget_without_new_materialization',stale:stalePreview})
+  }
+  await context.close();active=undefined
+  const compact=await openPage(390,844)
+  const compactWidget=compact.page.locator('[data-webui-widget-id="pm-next"]')
+  await compactWidget.locator('[data-task-status="completed"]').waitFor({timeout:35000})
+  assert.equal(await compactWidget.getByRole('button',{name:/Review decision|Рассмотреть решение|Проверить решение/i}).count(),0)
+  if(boundPreview){
+    const slot=compact.page.locator('[data-webui-widget-id="pm-preview-slot"]')
+    await slot.locator('[data-preview-status="stale"],[data-preview-status="denied"],[data-preview-status="unavailable"],[data-preview-status="not_selected"]').waitFor({timeout:20000})
+    assert.equal(await slot.locator('iframe').count(),0)
+  }
+  assert.equal(await compact.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+2),true)
+  assert.deepEqual(await api('/fixture/decision-receipt'),terminal)
+  await compact.page.screenshot({path:path.join(output,'pm-bound-settled-compact.png'),animations:'disabled'})
+  checks.push({check:'reopened_compact_bound_pm_port_retains_terminal_owner_without_replay'})
+  await compact.context.close();active=undefined
+}
+
+async function installedDelivery(){
+  const before=await api('/fixture/builder-delivery')
+  let upgraded
+  if(resumeInstalled){
+    assert.equal(before.records.length,3,'Only resume an already completed upgrade and rollback observation')
+    assert.equal(before.records[1].operation.status,'failed')
+    assert.equal(before.records[1].operation.runtime_rollback.status,'completed')
+    assert.equal(before.records[2].operation.status,'completed')
+    upgraded={lock:before.current_lock}
+    checks.push({check:'resume_exact_completed_installed_upgrade',lock:before.current_lock.lock_digest,
+      release:slot(before.current_lock).release_digest})
+  }else{
+  const original=slot(before.current_lock)
+  assert.equal(before.records.length,1);assert.ok(original.release_digest)
+  const baseline=await openPage(1440,960)
+  await baseline.page.locator('[data-webui-widget-id="design-workbench-header"]').waitFor({timeout:90000})
+  const first=await snapshot(baseline.page)
+  assert.equal(first.scenario,'builder');assert.equal(first.ready,true)
+  assert.equal(await baseline.page.locator('[data-webui-widget-id="design-preview-inline"]').count(),0)
+  await baseline.page.screenshot({path:path.join(output,'builder-prior-installed.png'),animations:'disabled'})
+  await baseline.context.close();active=undefined
+  const refused=await api('/fixture/builder-delivery/failed-upgrade','POST')
+  assert.equal(refused.operation.status,'failed');assert.equal(refused.operation.runtime_rollback.status,'completed')
+  assert.equal(refused.lock.lock_digest,before.current_lock.lock_digest);assert.equal(slot(refused.lock).release_digest,original.release_digest)
+  const restored=await openPage(1440,960)
+  await restored.page.locator('[data-webui-widget-id="design-workbench-header"]').waitFor({timeout:90000})
+  assert.equal(await restored.page.locator('[data-webui-widget-id="design-preview-inline"]').count(),0)
+  const restoredSnapshot=await snapshot(restored.page)
+  assert.equal(restoredSnapshot.scenario,'builder');assert.equal(restoredSnapshot.ready,true)
+  checks.push({check:'actual_prior_package_and_health_triggered_rollback',release:original.release_digest,
+    lock:refused.lock.lock_digest,initial:first,restored:restoredSnapshot,rollback:refused.operation.runtime_rollback})
+  await restored.context.close();active=undefined
+  upgraded=await api('/fixture/builder-delivery/upgrade','POST')
+  assert.notEqual(slot(upgraded.lock).release_digest,original.release_digest)
+  }
+  const selected=slot(upgraded.lock)
+  const owner=await toolRead('builder_sdk_control_skill:get_project',{object_type:'scenario',object_id:'builder_reference',webspace_id:'desktop'})
+  assert.equal(owner.preview_inspection.status,'ready');assert.equal(owner.preview_inspection.destination.expected_revision,'002')
+  const wide=await open(1440,960)
+  const observed=await snapshot(wide.page)
+  assert.equal(observed.layout,'workbench');assert.equal(observed.selection,'builder_reference')
+  assert.equal(await wide.page.locator('[data-region-id="main"]').isVisible(),true)
+  assert.equal(await wide.page.locator('[data-region-id="conversation"]').isVisible(),true)
+  await wide.page.screenshot({path:path.join(output,'builder-current-basic.png'),animations:'disabled'})
+  await chooseProfile(wide.page,'detailed')
+  await wide.page.locator('[data-webui-widget-id="builder-runtime-revisions"]').waitFor({timeout:15000})
+  await wide.page.screenshot({path:path.join(output,'builder-current-pro.png'),animations:'disabled'})
+  await chooseProfile(wide.page,'basic')
+  await wide.page.locator('[data-webui-widget-id="builder-runtime-revisions"]').waitFor({state:'hidden',timeout:15000})
+  await wide.context.close();active=undefined
+  const compact=await open(390,844)
+  console.log(JSON.stringify({check:'installed_compact_layout',snapshot:await snapshot(compact.page)}))
+  await compact.page.locator('[data-region-peer="conversation"]').click({timeout:10000})
+  const draft=compact.page.locator('[data-webui-widget-id="design-conversation-side-task"] textarea')
+  await draft.fill('Unsent installed-workbench fixture draft',{timeout:15000})
+  await compact.page.locator('[data-region-peer="main"]').click({timeout:10000})
+  await compact.page.locator('[data-region-peer="conversation"]').click({timeout:10000})
+  assert.equal(await draft.inputValue(),'Unsent installed-workbench fixture draft')
+  await compact.page.screenshot({path:path.join(output,'builder-current-compact-dialogue.png'),animations:'disabled'})
+  await compact.context.close();active=undefined
+  checks.push({check:'actual_installed_builder_basic_pro_compact_and_owner_read',selection:selected.release_digest,lock:upgraded.lock.lock_digest,
+    owner:owner.preview_inspection,materialization:observed,unsentDraft:true})
+}
 try{
+  if(installed){
+    await installedDelivery()
+  }else if(boundDecision){
+    await boundDecisions()
+  }else if(nativeCase){
+    await nativeDelivery()
+  }else if(decisionWitness && decisionOnly){
+    await api('/fixture/revision/002?advertise=true','POST')
+    await decisions(await open(1440,960))
+  }else{
   const wide=await open(1440,960)
   await api('/fixture/revision/003','POST')
   await wide.panel.locator('[data-preview-status="stale"], [data-preview-status="unavailable"]').waitFor({timeout:45000})
@@ -138,7 +494,32 @@ try{
   await wide.context.close();active=undefined
   await api('/fixture/revision/002?advertise=true','POST')
   const compact=await open(390,844)
+  const beforeRevocation=await api('/fixture/receipts')
+  const revocation=await api('/fixture/preview-revoke','POST')
+  assert.equal(revocation.selected.revision,'003');assert.equal(revocation.materialized.expected_revision,'002')
+  await compact.panel.locator('[data-preview-status="denied"], [data-preview-status="unavailable"], [data-preview-status="stale"]').waitFor({timeout:24000})
+  await compact.iframe.waitFor({state:'hidden',timeout:5000})
+  await compact.child.locator('[data-webui-widget-id="editions-inspection"]').waitFor({state:'detached',timeout:5000})
+  const revoked=await snapshot(compact.child).catch(()=>({frameUnavailable:true}))
+  assert.notEqual(revoked.previewStatus,'ready')
+  // On denied owner read the child may discard its local room/render state.
+  // The server's retained materialization receipt, not the now hidden
+  // client snapshot, proves that no successor revision was materialized.
+  const afterRevocation=await api('/fixture/receipts')
+  assert.equal(afterRevocation.preview_target.revision,'003')
+  assert.equal(afterRevocation.receipts.length,beforeRevocation.receipts.length)
+  assert.ok(beforeRevocation.current_rebuild_receipt)
+  assert.deepEqual(afterRevocation.current_rebuild_receipt,beforeRevocation.current_rebuild_receipt)
+  await compact.page.screenshot({path:path.join(output,'390-owner-revoked.png'),animations:'disabled'})
+  checks.push({check:'owner_revoked_without_new_materialization',revocation,child:revoked,
+    retainedRebuild:afterRevocation.current_rebuild_receipt})
   await compact.context.close();active=undefined
+  if(decisionWitness){
+    await api('/fixture/revision/002?advertise=true','POST')
+    const decisionPage=await open(1440,960)
+    await decisions(decisionPage)
+  }
+  }
   await writeFile(path.join(output,'receipt.json'),JSON.stringify({ok:true,checks,errors,routing:{logical:runtime.origin,isolated:core.origin,observations:proxyReads.filter(row=>row.authority===runtime.host).slice(-60)}},null,2))
   console.log(JSON.stringify({ok:true,checks:checks.length,pageErrors:errors.length}))
 }catch(error){
