@@ -153,6 +153,24 @@ def test_ping_remains_available_before_node_context_initialization(monkeypatch) 
     assert "node_id" not in payload
 
 
+def test_checkout_ping_does_not_read_unrelated_slot_state(monkeypatch) -> None:
+    from adaos import build_info
+
+    monkeypatch.setenv("ADAOS_SUPERVISOR_SOURCE_MODE", "checkout")
+    monkeypatch.setenv("ADAOS_RUNTIME_INSTANCE_ID", "rt-checkout")
+    monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "active")
+    monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "1")
+    calls = []
+    monkeypatch.setattr(api_server, "active_slot", lambda: calls.append("slot") or "B")
+    monkeypatch.setattr(build_info, "_active_slot_manifest", lambda: calls.append("manifest") or {})
+    payload = asyncio.run(api_server.ping())
+    assert payload["runtime"]["slot"] is None
+    assert payload["runtime"]["source"]["mode"] == "checkout"
+    assert payload["runtime"]["runtime_instance_id"] == "rt-checkout"
+    assert payload["runtime"]["shared_state_write_authorized"] is True
+    assert calls == []
+
+
 def test_ping_exposes_runtime_identity_for_candidate(monkeypatch) -> None:
     monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "candidate")
     monkeypatch.setenv("ADAOS_RUNTIME_INSTANCE_ID", "rt-b-c-12345678")

@@ -1611,10 +1611,13 @@ def _runtime_identity_public_payload() -> dict[str, Any]:
 
     identity = runtime_identity_snapshot()
     slot_name = ""
-    try:
-        slot_name = str(active_slot() or "").strip().upper()
-    except Exception:
-        slot_name = ""
+    # A checkout already has an admitted boot source and no slot. Do not
+    # synchronously observe the unrelated next-boot slot marker on ping.
+    if os.getenv("ADAOS_SUPERVISOR_SOURCE_MODE") != "checkout":
+        try:
+            slot_name = str(active_slot() or "").strip().upper()
+        except Exception:
+            slot_name = ""
     runtime_port = None
     try:
         runtime_port_value = int(str(os.getenv("ADAOS_RUNTIME_PORT") or "").strip() or "0")
@@ -1627,8 +1630,6 @@ def _runtime_identity_public_payload() -> dict[str, Any]:
         identity.get("shared_state_write_authorized", runtime_shared_state_write_authorized())
     )
     source = runtime_source_identity()
-    if os.getenv("ADAOS_SUPERVISOR_SOURCE_MODE") == "checkout":
-        slot_name = ""
     return {
         "runtime_instance_id": str(identity.get("runtime_instance_id") or "").strip() or None,
         "source": {

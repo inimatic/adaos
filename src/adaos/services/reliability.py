@@ -447,6 +447,7 @@ def _new_event_loop_lag_runtime() -> dict[str, Any]:
         "schema": "adaos.runtime.event_loop_lag.v1",
         "monitor_started_at": None,
         "last_sample_at": None,
+        "last_sample_monotonic": None,
         "last_lag_ms": None,
         "max_lag_ms": 0.0,
         "interval_sec": None,
@@ -1488,6 +1489,7 @@ def record_runtime_event_loop_lag_sample(
     diagnostic_work: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     now = time.time()
+    observed_monotonic = time.monotonic()
     try:
         normalized_lag_ms = round(max(0.0, float(lag_ms)), 3)
     except Exception:
@@ -1506,6 +1508,7 @@ def record_runtime_event_loop_lag_sample(
         if monitor_started_at is not None and not state.get("monitor_started_at"):
             state["monitor_started_at"] = float(monitor_started_at)
         state["last_sample_at"] = now
+        state["last_sample_monotonic"] = observed_monotonic
         state["last_lag_ms"] = normalized_lag_ms
         state["max_lag_ms"] = max(float(state.get("max_lag_ms") or 0.0), normalized_lag_ms)
         state["interval_sec"] = normalized_interval_sec

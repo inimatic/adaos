@@ -2011,6 +2011,10 @@ def _listener_running(host: str, port: int, *, timeout: float = 0.35) -> bool:
     return _PROCESS_SUPERVISOR.listener_running(host, port, timeout=timeout)
 
 
+_RUNTIME_API_TRANSIENT_ERRORS = frozenset({"ReadTimeout", "ConnectTimeout", "ConnectionError", "Timeout"})
+_RUNTIME_API_CONFIRMATION_TIMEOUT_SEC = 10.0
+
+
 def _runtime_api_probe(base_url: str, *, token: str | None, timeout: float = 0.75) -> dict[str, Any]:
     headers = {"Accept": "application/json"}
     if token:
@@ -7355,6 +7359,48 @@ class SupervisorManager:
             if listener_running
             else {"ready": False, "runtime": {}, "error_type": "listener_unavailable"}
         )
+        api_confirmation = None
+        unhealthy_since = self._runtime_unhealthy_since
+        observed_at = time.time() if now is None else float(now)
+        last_identity = self._managed_runtime_api_identity
+        # The 60s steady-state threshold also caught a live, repeatedly
+        # progressing Core on a saturated workstation. A fresh callback
+        # from the exact previously verified process justifies one final,
+        # bounded HTTP observation, not a new health/authority lease.
+        if (
+            listener_running
+            and api_probe.get("error_type") in _RUNTIME_API_TRANSIENT_ERRORS
+            and self._runtime_unhealthy_kind == "api_unready"
+            and unhealthy_since is not None
+            and observed_at - max(unhealthy_since, self._last_start_at or unhealthy_since)
+                >= _runtime_api_restart_timeout_sec()
+            and not self._managed_runtime_boot_pending
+            and not (update_state == "applying" and update_phase == "apply")
+            and managed_matches_active_slot is not False
+            and self._managed_transition_role == "active"
+            and self._managed_runtime_api_identity_verified
+            and last_identity.get("runtime_instance_id") == self._managed_runtime_instance_id
+            and last_identity.get("transition_role") == "active"
+            and last_identity.get("runtime_port") == runtime_port
+            and last_identity.get("shared_state_write_authorized") is True
+            and proc.poll() is None
+        ):
+            from adaos.services.runtime_work_budget import observe_runtime_loop_progress
+
+            live_progress = observe_runtime_loop_progress(
+                _supervisor_state_dir().parent,
+                expected_instance=self._managed_runtime_instance_id,
+                managed_pid=proc.pid,
+            )
+            if live_progress is not None:
+                api_confirmation = {**live_progress, "initial_error_type": api_probe.get("error_type"),
+                                    "timeout_sec": _RUNTIME_API_CONFIRMATION_TIMEOUT_SEC}
+                confirmation_started = time.monotonic()
+                api_probe = _runtime_api_probe(
+                    runtime_url, token=self.token, timeout=_RUNTIME_API_CONFIRMATION_TIMEOUT_SEC,
+                )
+                api_confirmation.update({"elapsed_ms": round((time.monotonic() - confirmation_started) * 1000, 3),
+                                         "error_type": api_probe.get("error_type")})
         api_ready = bool(api_probe.get("ready"))
         api_identity_matches = self._refresh_managed_runtime_api_identity(
             current_slot=current_slot,
@@ -7371,6 +7417,12 @@ class SupervisorManager:
             and identity.get("runtime_port") == runtime_port
         )
         binding_ready = bool(api_ready and identity_current)
+        if api_confirmation is not None:
+            api_confirmation["current_ready"] = binding_ready
+            # A response without the expected authority is not confirmation.
+            # A definitive mismatch still goes through the existing fence.
+            api_ready = binding_ready
+            _LOG.info("runtime health final confirmation observation=%s", api_confirmation)
         if binding_ready:
             self._managed_runtime_boot_pending = False
         last_identity = self._managed_runtime_api_identity
@@ -7398,7 +7450,7 @@ class SupervisorManager:
             # its timestamp or retain it across a definitive negative result.
             previous = read_active_binding(binding_path) if (
                 previously_verified and not binding_ready
-                and api_probe.get("error_type") in {"ReadTimeout", "ConnectTimeout", "ConnectionError", "Timeout"}
+                and api_probe.get("error_type") in _RUNTIME_API_TRANSIENT_ERRORS
                 and proc.poll() is None and self._managed_transition_role == "active"
             ) else None
             retained = bool(
@@ -7453,6 +7505,8 @@ class SupervisorManager:
             )
         )
         decision = self._recovery_policy.record_evaluation(evaluation)
+        if decision is not None and api_confirmation is not None:
+            decision = {**decision, "api_confirmation": api_confirmation}
         if self.uses_checkout and decision and decision.get("reason") == "supervisor.runtime.slot_mismatch":
             decision = {**decision, "reason": "supervisor.runtime.checkout_source_mismatch",
                         "message": "active runtime did not prove its admitted checkout source/instance"}
@@ -7470,6 +7524,7 @@ class SupervisorManager:
                 "runtime_state": runtime_state,
                 "runtime_serving_state": serving_state,
                 "runtime_authority_state": authority_state,
+                "runtime_health_confirmation": api_confirmation,
                 "runtime_boot_progress": progress,
                 "managed_executable": managed_executable,
                 "managed_cwd": managed_cwd,

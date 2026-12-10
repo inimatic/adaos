@@ -7545,6 +7545,111 @@ def test_runtime_self_heal_honors_current_generation_boot_before_steady_timeout(
     assert timeouts == [3.0] * 5
 
 
+@pytest.mark.parametrize("outcome,confirmation_expected", [
+    ("ready", True),
+    ("timeout", True),
+    ("wrong_instance", True),
+    ("missing_identity", True),
+    ("not_ready", True),
+    ("stale_progress", False),
+    ("definitive_error", False),
+    ("wrong_progress_owner", False),
+])
+def test_runtime_self_heal_confirms_only_fresh_exact_loop_progress(
+    monkeypatch, tmp_path, outcome, confirmation_expected,
+) -> None:
+    import os
+
+    import psutil
+
+    from adaos.services.runtime_work_budget import publish_observation
+
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="fixture")
+    manager._proc = SimpleNamespace(pid=os.getpid(), poll=lambda: None)
+    manager._desired_running = True
+    manager._last_start_at = 100.0
+    manager._managed_runtime_instance_id = "rt-observed"
+    manager._managed_transition_role = "active"
+    manager._managed_slot = "A"
+    manager._managed_runtime_boot_pending = False
+    monkeypatch.setattr(supervisor, "active_slot", lambda: "A")
+    monkeypatch.setattr(supervisor, "_listener_running", lambda *_: True)
+    monkeypatch.setattr(supervisor, "_runtime_api_restart_timeout_sec", lambda: 60.0)
+    state = tmp_path / "state"
+    supervisor_root = state / "supervisor"
+    supervisor_root.mkdir(parents=True)
+    monkeypatch.setattr(supervisor, "_supervisor_state_dir", lambda: supervisor_root)
+    status = supervisor_root / "runtime.json"
+    status.write_text(json.dumps({"runtime_instance_id": "rt-observed"}))
+    observations = []
+    monkeypatch.setattr(manager, "_publish_status_observation", lambda **kw: observations.append(kw["fields"]))
+    identity = {
+        "slot": "A", "transition_role": "active", "runtime_instance_id": "rt-observed",
+        "runtime_port": 8777, "shared_state_write_authorized": True,
+    }
+    good = {"ready": True, "readiness_state": "ready", "runtime": identity, "error_type": None}
+    timeout = {"ready": False, "runtime": {}, "error_type": "ReadTimeout"}
+    current = good
+    timeouts = []
+
+    def probe(*_, **kw):
+        timeouts.append(kw["timeout"])
+        if kw["timeout"] == supervisor._RUNTIME_API_CONFIRMATION_TIMEOUT_SEC:
+            if outcome == "ready":
+                return good
+            if outcome == "wrong_instance":
+                return {**good, "runtime": {**identity, "runtime_instance_id": "other"}}
+            if outcome == "missing_identity":
+                return {**good, "runtime": {}}
+            if outcome == "not_ready":
+                return {**good, "ready": False, "readiness_state": "failed"}
+            return timeout
+        return current
+
+    monkeypatch.setattr(supervisor, "_runtime_api_probe", probe)
+    assert manager._runtime_self_heal_decision(now=101.0) is None
+    binding_path = supervisor_root / "realtime-binding.json"
+    initial_binding = json.loads(binding_path.read_text())
+    assert initial_binding["ready"] is True
+    current = timeout
+    assert manager._runtime_self_heal_decision(now=110.0) is None
+    assert manager._runtime_unhealthy_since == 110.0
+    assert publish_observation(
+        state, state="protecting", limit=1, runtime_instance_id="rt-observed", supervised=True,
+        creation_time=psutil.Process().create_time(),
+        loop_progress_monotonic=time.monotonic() - (10.0 if outcome == "stale_progress" else 0.0),
+    )
+    if outcome == "wrong_progress_owner":
+        manager._proc = SimpleNamespace(pid=-1, poll=lambda: None)
+    if outcome == "definitive_error":
+        current = {**timeout, "error_type": "HTTPError"}
+    decision = manager._runtime_self_heal_decision(now=171.0)
+    confirmation = observations[-1]["runtime_health_confirmation"]
+    assert (confirmation is not None) is confirmation_expected
+    assert timeouts == [3.0, 3.0, 3.0] + (
+        [supervisor._RUNTIME_API_CONFIRMATION_TIMEOUT_SEC] if confirmation_expected else []
+    )
+    binding = json.loads(binding_path.read_text())
+    if outcome == "ready":
+        assert decision is None and manager._runtime_unhealthy_since is None
+        assert confirmation["current_ready"] is True
+        assert binding["ready"] is True and binding["runtime_instance_id"] == "rt-observed"
+        assert observations[-1]["runtime_serving_state"] == "ready"
+    else:
+        assert decision is not None
+        if outcome == "wrong_instance":
+            assert decision["reason"] == "supervisor.runtime.slot_mismatch"
+            assert manager._runtime_unhealthy_since is None
+        else:
+            assert decision["reason"] == "supervisor.runtime.api_unready"
+            assert manager._runtime_unhealthy_since == 110.0
+        assert observations[-1]["runtime_api_ready"] is False
+        assert not binding["ready"] or binding["observed_at"] == initial_binding["observed_at"]
+        if confirmation_expected:
+            assert decision["api_confirmation"]["current_ready"] is False
+
+
 def test_runtime_self_heal_restart_records_compact_evidence(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
