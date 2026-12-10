@@ -5266,18 +5266,15 @@ def test_node_members_endpoint_returns_hub_member_connection_state(monkeypatch) 
         lambda: SimpleNamespace(node_id="hub-1", subnet_id="sn_1", role="hub", node_names=[]),
     )
     monkeypatch.setattr("adaos.apps.api.node_api.route_info", lambda role: ("hub", None))
-    monkeypatch.setattr("adaos.apps.api.node_api.runtime_lifecycle_snapshot", lambda: {"node_state": "ready", "draining": False})
-    monkeypatch.setattr("adaos.apps.api.node_api.is_ready", lambda: True)
+    def full_snapshot_forbidden(*args, **kwargs):
+        pytest.fail("member inventory must not render full reliability/incident evidence")
+    monkeypatch.setattr("adaos.services.reliability.reliability_snapshot", full_snapshot_forbidden)
     monkeypatch.setattr(
-        "adaos.apps.api.node_api.reliability_snapshot",
+        "adaos.apps.api.node_api.hub_member_connection_state_snapshot",
         lambda **kwargs: {
-            "runtime": {
-                "hub_member_connection_state": {
-                    "assessment": {"state": "nominal", "reason": "linked"},
-                    "member_total": 1,
-                    "known_total": 1,
-                }
-            }
+            "assessment": {"state": "nominal", "reason": "linked"},
+            "member_total": 1,
+            "known_total": 1,
         },
     )
 
