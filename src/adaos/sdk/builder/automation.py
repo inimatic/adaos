@@ -283,8 +283,9 @@ def retry_failed(
     execution_budget: Mapping[str, Any] | None = None,
     agent_profile: Mapping[str, Any] | None = None,
     expected_retained_recovery: Mapping[str, Any] | None = None,
+    expected_validation_retry: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Retry a failed run without accepting a replacement user instruction."""
+    """Retry an exact failed run, or revalidate its attested retained candidate."""
 
     service = _service()
     result = (
@@ -296,6 +297,7 @@ def retry_failed(
             execution_budget=execution_budget,
             agent_profile=agent_profile,
             **({"expected_retained_recovery": expected_retained_recovery} if expected_retained_recovery is not None else {}),
+            **({"expected_validation_retry": expected_validation_retry} if expected_validation_retry is not None else {}),
         )
         or {}
     )
@@ -350,11 +352,13 @@ def get_state(
     object_id: str | None = None,
     webspace_id: str = "desktop",
     conversation_id: str | None = None,
+    include_validation_retry: bool = False,
 ) -> dict[str, Any]:
-    """Return the compact render-safe automation projection."""
+    """Return compact status; explicit review may request exact retained validation."""
 
+    service = _service()
     result = dict(
-        _service().projection(
+        service.projection(
             object_type=object_type,
             object_id=object_id,
             webspace_id=webspace_id,
@@ -370,6 +374,9 @@ def get_state(
         result.pop("error", None)
     elif result.get("ok"):
         result.setdefault("session_present", True)
+    if include_validation_retry:
+        session = result.get("session")
+        result["validation_retry"] = service.validation_retry_offer(session) if isinstance(session, Mapping) else None
     return result
 
 

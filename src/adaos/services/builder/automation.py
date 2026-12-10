@@ -6228,6 +6228,54 @@ class BuilderAutomationService:
             == str(session.get("object_id") or "").strip()
         )
 
+    def validation_retry_offer(self, session: Mapping[str, Any]) -> dict[str, Any] | None:
+        """A bounded, exact candidate offer for the attended Repeat checks action.
+
+        Only requested by the explicit diagnosis/review surface. The full
+        preflight is deliberately not part of routine status polling.
+        """
+        from adaos.domain.development_validation import (
+            MAX_PACKAGED_PYTEST_WALL_SECONDS, MAX_PRESERVED_PYTEST_WALL_SECONDS, preserved_test_wall_limit,
+        )
+
+        task_id = str(session.get("current_task_id") or "").strip()
+        failure = session.get("last_failure") or {}
+        failure_id = str(failure.get("failure_id") or "").strip()
+        session_id = str(session.get("session_id") or "").strip()
+        if (session.get("status") != "failed" or not task_id or not session_id or not failure_id
+                or failure.get("task_id") != task_id):
+            return None
+        run = Path(self.runs_root) / _safe_token(task_id)
+        timeout = retained_test_timeout_seconds(run)
+        if not timeout or not _retained_validation_boundary(run, failure):
+            return None
+        wall = preserved_test_wall_limit(session.get("execution_budget"))
+        next_timeout = min(max(timeout * 2, MAX_PACKAGED_PYTEST_WALL_SECONDS),
+                           wall, MAX_PRESERVED_PYTEST_WALL_SECONDS)
+        if next_timeout <= timeout:
+            return None
+        try:
+            checked = self.preflight_preserved_candidate(object_type=session["object_type"],
+                object_id=session["object_id"], source_task_id=task_id)
+        except (KeyError, ValueError):
+            return None
+        admission = checked.get("preflight") or {}
+        checkpoint = admission.get("checkpoint") or {}
+        if (not admission.get("eligible") or checkpoint.get("model_policy") != "forbid"
+                or checkpoint.get("source_task_id") != task_id or checkpoint.get("failure_id") != failure_id
+                or checked.get("session_id") != session_id
+                or checked.get("iteration") != int(session.get("iteration") or 0)):
+            return None
+        return {
+            "schema": "adaos.builder.validation_retry_offer.v1", "model_policy": "forbid",
+            "session_id": session_id, "iteration": checked["iteration"],
+            "source_task_id": task_id, "failure_id": failure_id,
+            "candidate_digest": checkpoint["candidate_digest"],
+            "source_snapshot_digest": checkpoint["source_snapshot_digest"],
+            "preflight_digest": checkpoint["preflight_digest"],
+            "timeout_seconds": timeout, "next_timeout_seconds": next_timeout,
+        }
+
     def validate_preserved_candidate(
         self,
         *,
@@ -7304,11 +7352,26 @@ class BuilderAutomationService:
         execution_budget: Mapping[str, Any] | None = None,
         agent_profile: Mapping[str, Any] | None = None,
         expected_retained_recovery: Mapping[str, Any] | None = None,
+        expected_validation_retry: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Retry the unchanged governed request after a terminal executor failure."""
 
         kind, project_id = self._project_ref(object_type, object_id)
         observed = self.get_session(kind, project_id)
+        if expected_validation_retry is not None:
+            # The rendered Repeat checks action promises no new model turn.
+            # The exact displayed candidate/failed check must still be admitted.
+            if expected_retained_recovery is not None or execution_budget is not None or agent_profile is not None:
+                raise ValueError("Repeat checks cannot replace the admitted execution scope")
+            with _LOCK:
+                current = self.get_session(kind, project_id)
+                actual = self.validation_retry_offer(self.refresh_session(current)) if current else None
+                if not actual or actual != dict(expected_validation_retry):
+                    raise ValueError("The retained validation offer changed; review the current failed check")
+                result = self.validate_preserved_candidate(object_type=kind, object_id=project_id,
+                    source_task_id=actual["source_task_id"], validation_timeout_seconds=actual["next_timeout_seconds"])
+                result.update(retried_unchanged_request=True, model_started=False)
+                return result
         if expected_retained_recovery is not None:
             actual = self.retained_recovery_offer(kind, project_id, session=observed or {})
             if not actual or actual != dict(expected_retained_recovery):

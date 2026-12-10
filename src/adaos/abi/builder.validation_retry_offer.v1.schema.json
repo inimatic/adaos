@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "adaos.builder.validation_retry_offer.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "model_policy",
+    "session_id",
+    "iteration",
+    "source_task_id",
+    "failure_id",
+    "candidate_digest",
+    "source_snapshot_digest",
+    "preflight_digest",
+    "timeout_seconds",
+    "next_timeout_seconds"
+  ],
+  "properties": {
+    "schema": {
+      "const": "adaos.builder.validation_retry_offer.v1"
+    },
+    "model_policy": {
+      "const": "forbid"
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "iteration": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "source_task_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "failure_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "candidate_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "source_snapshot_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "preflight_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "timeout_seconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 900
+    },
+    "next_timeout_seconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 900
+    }
+  }
+}

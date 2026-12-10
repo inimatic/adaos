@@ -5318,6 +5318,62 @@ def test_retry_prefers_exact_packaged_timeout_report_over_generic_classification
         assert result["model_started"] is False and result["model_policy"] == "forbid"
 
 
+def test_attended_repeat_checks_offer_binds_exact_candidate_and_never_falls_through(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    task, failure_id = "task.reviewed", "failure.reviewed"
+    path = "scenarios/recipes/tests"
+    message = f"Generated project validation failed: {path}: packaged pytest timed out after 60 seconds:"
+    classification = {"schema": "adaos.builder.failure_classification.v1",
+                      "candidate_checkpoint_ready": True, "model_rerun_required": True}
+    failure = {"stage": "deterministic_validation", "failure_class": "application_failure",
+               "message": message, "task_id": task, "failure_id": failure_id,
+               "details": {"classification": classification}}
+    run = service.runs_root / task
+    (run / "runtime").mkdir(parents=True)
+    (run / "output").mkdir()
+    (run / "runtime" / "state.json").write_text(json.dumps({
+        "status":"failed", "stage":"deterministic_validation", "error":message,
+        "classification":classification}), encoding="utf-8")
+    (run / "output" / "test_report.json").write_text(json.dumps({
+        "ok":False,"checks":[{"kind":"pytest.packaged","path":path,"ok":False,"status":"timeout","timeout_seconds":60}],
+        "errors":[f"{path}: packaged pytest timed out after 60 seconds:"]}),encoding="utf-8")
+    session = {"status":"failed","session_id":"automation.scenario.recipes","iteration":2,
+        "object_type":"scenario","object_id":"recipes","current_task_id":task,"last_failure":failure,
+        "execution_budget":{"max_wall_seconds":600}}
+    checkpoint = {"model_policy":"forbid","source_task_id":task,"failure_id":failure_id,
+        "candidate_digest":"sha256:"+"a"*64,"source_snapshot_digest":"sha256:"+"b"*64,
+        "preflight_digest":"sha256:"+"c"*64}
+    monkeypatch.setattr(type(service), "preflight_preserved_candidate", lambda *_args, **kwargs: {
+        "session_id":session["session_id"],"iteration":session["iteration"],
+        "preflight":{"eligible":True,"checkpoint":checkpoint}})
+    monkeypatch.setattr(type(service), "get_session", lambda *_: session)
+    monkeypatch.setattr(type(service), "refresh_session", lambda _, value:value)
+    offer = service.validation_retry_offer(session)
+    schema = json.loads((Path(__file__).resolve().parents[1]/"src/adaos/abi/builder.validation_retry_offer.v1.schema.json").read_text("utf-8"))
+    Draft202012Validator(schema).validate(offer)
+    assert offer["timeout_seconds"] == 60 and offer["next_timeout_seconds"] == 300
+    assert service.validation_retry_offer({**session,"status":"running"}) is None
+    assert service.validation_retry_offer({**session,"execution_budget":{"max_wall_seconds":60}}) is None
+    calls = []
+    monkeypatch.setattr(type(service), "validate_preserved_candidate", lambda _self, **kwargs:
+        calls.append(kwargs) or {"ok":True,"status":"automation_queued","model_policy":"forbid"})
+    monkeypatch.setattr(type(service), "submit_turn", lambda *_args, **kwargs: pytest.fail("No model retry"))
+    for invalid in ({**offer,"candidate_digest":"sha256:"+"d"*64}, {**offer,"iteration":1}):
+        with pytest.raises(ValueError, match="offer changed"):
+            service.retry_failed(object_type="scenario",object_id="recipes",expected_validation_retry=invalid)
+    with pytest.raises(ValueError, match="cannot replace"):
+        service.retry_failed(object_type="scenario",object_id="recipes",expected_validation_retry=offer,
+                             execution_budget={"max_wall_seconds":900})
+    assert not calls
+    result = service.retry_failed(object_type="scenario",object_id="recipes",expected_validation_retry=offer)
+    assert result["model_started"] is False
+    assert calls == [{"object_type":"scenario","object_id":"recipes","source_task_id":task,"validation_timeout_seconds":300}]
+    checkpoint["candidate_digest"]="sha256:"+"e"*64
+    with pytest.raises(ValueError, match="offer changed"):
+        service.retry_failed(object_type="scenario",object_id="recipes",expected_validation_retry=offer)
+    assert len(calls)==1
+
+
 def test_retry_after_typed_source_failure_does_not_select_validation_only(tmp_path, monkeypatch):
     service = _service(tmp_path)
     classification = {
