@@ -867,9 +867,8 @@ def test_core_reconciliation_prepares_once_and_ready_tick_does_not_scan(tmp_path
     projection = ApplicationRegistryProjection(tmp_path)
     owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
     monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
-    assert reconcile_navigation_projection(owner)["status"] == "ready"
-    assert projection.navigation.work_state() == "operations_unprepared"
-    assert reconcile_navigation_projection(owner)["status"] == "ready"
+    prepared = reconcile_navigation_projection(owner)
+    assert prepared["status"] == "ready" and prepared["operations"]["status"] == "ready"
     assert projection.navigation.work_state() == "ready"
     monkeypatch.setattr(ApplicationStore, "list_applications", lambda *_: pytest.fail("ready reconciliation scanned definitions"))
     monkeypatch.setattr(ApplicationStore, "authoritative_operation_summaries", lambda *_: pytest.fail("ready reconciliation scanned operations"))

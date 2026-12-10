@@ -1381,6 +1381,7 @@ class ApplicationStore:
 
     def latest_operation_summaries(
         self, application_id: str | None = None, *, application_ids: Iterable[str] | None = None,
+        require_addressed: bool = False,
     ) -> tuple[dict[str, Any], ...]:
         """Current per-Application status without copying historical execution plans."""
         from .registry_operations import operation_summary_payload
@@ -1404,6 +1405,9 @@ class ApplicationStore:
                     or (value["operation_id"] == prior["operation_id"] and int(value["revision"]) >= int(prior["revision"]))):
                 latest[value['application_id']] = value
         if indexed is None:
+            if require_addressed:
+                from .registry_navigation import NavigationProjectionUnavailable
+                raise NavigationProjectionUnavailable("operation_profile_unprepared")
             for value in self._operation_summaries():
                 observe(value)
         else:

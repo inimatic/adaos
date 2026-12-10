@@ -36,15 +36,34 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None) -> dict:
     publishers = PublisherDirectory(owner)
     grouped = {}
     applications = {}
-    latest_operations = {item['application_id']: item for item in store.latest_operation_summaries()}
     from .registry_navigation import NavigationProjectionUnavailable
+    require_addressed = bool(getattr(owner, "application_registry_profile_required", False))
+
+    def deferred(reason: str) -> dict:
+        # A periodic observation is not the owner recovery worker. During
+        # startup it must not compete with its own registry preparation by
+        # walking the same inventory. Keep the last journal facts intact;
+        # unavailable is not an empty current Application collection.
+        _LOG.info("Application lifecycle observation deferred reason=%s", reason)
+        return {"status": "deferred", "reason": reason}
+
     try:
         definitions = store._navigation_projection().lifecycle_definition_facts()
-    except NavigationProjectionUnavailable:
+    except NavigationProjectionUnavailable as exc:
+        if require_addressed:
+            return deferred(exc.reason_code)
         definitions = None
-    # Only explicit startup/dirty-profile recovery needs the legacy owner
-    # inventory. The current observation needs these prepared header facts,
-    # not the body of every installed/uninstalled definition file.
+    if definitions is None and require_addressed:
+        return deferred("definition_profile_unprepared")
+    try:
+        latest_operations = {item['application_id']: item for item in
+                             store.latest_operation_summaries(require_addressed=require_addressed)}
+    except NavigationProjectionUnavailable as exc:
+        if require_addressed:
+            return deferred(exc.reason_code)
+        raise
+    # Standalone/legacy tooling retains an explicit compatibility read.
+    # The serving observer needs prepared header facts, not every body.
     for application in definitions if definitions is not None else store.list_applications():
         grouped[application.application_id] = []
         applications[application.application_id] = application
@@ -136,7 +155,14 @@ def reconcile_navigation_projection(owner, *, cancelled=lambda: False) -> dict:
     projection = ApplicationRegistryProjection(state).navigation
     work = projection.work_state()
     if work == "unprepared":
-        return projection.rebuild(ApplicationStore(state), cancelled=cancelled)
+        store = ApplicationStore(state)
+        result = projection.rebuild(store, cancelled=cancelled)
+        if result.get("status") == "ready" and not cancelled():
+            # Complete the independent operation owner phase before
+            # spending another reconciliation tick on unrelated work.
+            # Each method retains its own authority lock/transaction.
+            result = {**result, "operations": projection.rebuild_operations(store, cancelled=cancelled)}
+        return result
     if work == "operations_unprepared":
         return projection.rebuild_operations(ApplicationStore(state), cancelled=cancelled)
     if work == "pending":

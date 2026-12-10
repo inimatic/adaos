@@ -1012,6 +1012,51 @@ def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_
     assert changed["events"][0]["observation"]["application_revision"] == 2
 
 
+def test_serving_lifecycle_observer_defers_until_both_owner_profiles_are_ready(tmp_path, monkeypatch):
+    from adaos.services.applications.lifecycle_runtime import observe_lifecycle_leases
+    from adaos.services.applications.lifecycle_events import LifecycleEvents
+    from adaos.services.applications.store import ApplicationStore
+    from test_application_registry_navigation import application
+
+    store = ApplicationStore(tmp_path)
+    value = application("sample")
+    store.save_application(value, expected_revision=0)
+    nav = store._navigation_projection()
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path),
+                            application_registry_profile_required=True)
+    events = LifecycleEvents(tmp_path)
+    monkeypatch.setattr("adaos.services.publisher_directory.PublisherDirectory",
+                        lambda _: SimpleNamespace(resolve=lambda ref, value: {"display_name": ref}))
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("serving observation must not compete with its own owner preparation")
+
+    with monkeypatch.context() as guard:
+        guard.setattr(ApplicationStore, "list_applications", forbidden)
+        guard.setattr(ApplicationStore, "_operation_summaries", forbidden)
+        guard.setattr(ApplicationStore, "list_installations", forbidden)
+        assert observe_lifecycle_leases(owner) == {"status": "deferred", "reason": "definition_profile_unprepared"}
+    assert events.poll()["events"] == []
+    nav.rebuild(store)
+    with monkeypatch.context() as guard:
+        guard.setattr(ApplicationStore, "list_applications", forbidden)
+        guard.setattr(ApplicationStore, "_operation_summaries", forbidden)
+        guard.setattr(ApplicationStore, "list_installations", forbidden)
+        assert observe_lifecycle_leases(owner) == {"status": "deferred", "reason": "operation_profile_unprepared"}
+    assert events.poll()["events"] == []
+    nav.rebuild_operations(store)
+    monkeypatch.setattr(ApplicationStore, "list_applications", forbidden)
+    monkeypatch.setattr(ApplicationStore, "_operation_summaries", forbidden)
+    assert observe_lifecycle_leases(owner) == {"applications": 1, "changed": 1}
+    previous = events.poll()
+    assert len(previous["events"]) == 1
+    # An unsettled mutable definition cannot be projected as absent or
+    # trigger a second inventory walk by the serving observer.
+    nav.begin_definition(value.application_id, replace(value, revision=2))
+    assert observe_lifecycle_leases(owner)["status"] == "deferred"
+    assert events.poll(cursor=previous["observation_cursor"])["events"] == []
+
+
 def test_core_clock_observes_stable_package_identity_adoption(operations, monkeypatch):
     ops, _, _, candidate = operations
     from adaos.services.applications.lifecycle_runtime import observe_lifecycle_leases
