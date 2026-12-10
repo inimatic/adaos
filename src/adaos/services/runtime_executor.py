@@ -133,6 +133,12 @@ def runtime_control_work_pending() -> bool:
         )
 
 
+def runtime_attachment_pending_limit() -> int:
+    with _LOCK:
+        configured = int(_STATE.get("attachment_control_pending_limit") or 0)
+    return configured or _control_pending_limit("attachment_control", _control_workers("attachment_control"))
+
+
 async def install_runtime_default_executor() -> dict[str, Any]:
     """Install a fully started executor before runtime readiness is advertised."""
 

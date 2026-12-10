@@ -2304,13 +2304,16 @@ async def _runtime_context(app: FastAPI):
         await start_observer()
     # Start Yjs websocket server background task
     try:
+        from adaos.services.yjs.gateway_ws import prewarm_realtime_attachment_dependencies
+        with _StartupTimer("prewarm_realtime_attachment_dependencies"):
+            await asyncio.to_thread(prewarm_realtime_attachment_dependencies)
         with _StartupTimer("start_y_server"):
             await start_y_server()
     except Exception:
         logging.getLogger("adaos.yjs.gateway").warning("failed to start Yjs websocket server", exc_info=True)
     # Start router early so ui.notify/ui.say from boot sequence are routed.
     if runtime_transition_role() != "candidate":
-        delivery_worker.start()
+        await asyncio.to_thread(delivery_worker.start)
     try:
         with _StartupTimer("start_router_service"):
             await router_service.start()
@@ -3523,7 +3526,7 @@ async def _wait_for_promoted_service_start_admission(reason: str) -> dict[str, A
 async def _start_service_skills_after_promotion(reason: str) -> None:
     delivery_worker = getattr(app.state, "conversation_delivery_worker", None)
     if delivery_worker is not None:
-        delivery_worker.start()
+        await asyncio.to_thread(delivery_worker.start)
     materialization_task = asyncio.create_task(
         _commit_startup_materializations_after_promotion(reason),
         name="runtime-promote-materialization-commit",
