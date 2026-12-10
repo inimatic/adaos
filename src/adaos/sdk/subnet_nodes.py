@@ -23,6 +23,7 @@ from adaos.sdk._registry_read import (
 )
 from adaos.sdk.core._ctx import require_ctx
 from adaos.sdk.core.contracts import public_contract
+from adaos.services.registry.subnet_node_registry_read import subnet_node_registry_read_profile
 from adaos.services.policy.skill_capabilities import require_skill_capability
 
 
@@ -145,6 +146,7 @@ def _call_subnet_node_registry_tool(
     pagination={"supported": True, "arguments": ["limit", "cursor"], "cursor": "opaque"},
     stability="beta",
     since="1.5.0",
+    runtime_support={"registry_read_profile": subnet_node_registry_read_profile(), "registry_operation": "query"},
 )
 def read_subnet_node_catalog_page(
     *,
@@ -193,6 +195,7 @@ def read_subnet_node_catalog_page(
     pagination={"supported": False, "arguments": []},
     stability="beta",
     since="1.5.0",
+    runtime_support={"registry_read_profile": subnet_node_registry_read_profile(), "registry_operation": "get"},
 )
 def read_subnet_node_catalog_entry(
     node_id: Annotated[str, {"minLength": 1, "maxLength": 300}],
@@ -230,6 +233,7 @@ def read_subnet_node_catalog_entry(
     pagination={"supported": True, "arguments": ["after", "limit"], "cursor": "cut"},
     stability="beta",
     since="1.5.0",
+    runtime_support={"registry_read_profile": subnet_node_registry_read_profile(), "registry_operation": "changes"},
 )
 def read_subnet_node_changes(
     after: RegistryCutInput,

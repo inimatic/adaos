@@ -49,6 +49,45 @@ def test_plane_discovery_hides_planes_without_visible_contracts() -> None:
     assert "subnet_nodes" in {item["plane_id"] for item in with_subnet["planes"]}
 
 
+def test_registry_profile_discovery_is_typed_owner_specific_and_shared_with_sdk() -> None:
+    from jsonschema import validate
+    from adaos.sdk import applications, subnet_nodes
+    from adaos.services.applications.registry_read import application_registry_read_profile
+    from adaos.services.registry.subnet_node_registry_read import subnet_node_registry_read_profile
+    from adaos.services.root_mcp.registry_read_schema import registry_read_profile_schema
+    from adaos.services.root_mcp.service import _mcp_plane_item_schema, _mcp_tool_contract_schema, get_tool_contract
+
+    cases = (
+        ("applications", "applications.read", application_registry_read_profile(),
+         ("applications.list", "applications.show", "applications.changes"),
+         (applications.read_application_catalog_page, applications.read_application_catalog_entry,
+          applications.read_application_catalog_change_snapshot, applications.read_application_catalog_changes)),
+        ("subnet_nodes", "subnet.nodes.read", subnet_node_registry_read_profile(),
+         ("subnet.nodes.list", "subnet.nodes.show", "subnet.nodes.changes"),
+         (subnet_nodes.read_subnet_node_catalog_page, subnet_nodes.read_subnet_node_catalog_entry,
+          subnet_nodes.read_subnet_node_changes)),
+    )
+    for plane_id, capability, profile, tool_ids, functions in cases:
+        args = {**_arguments(["development.read.descriptors", capability]), "plane_id": plane_id}
+        plane = _handle_get_plane(args, dry_run=True)["plane"]
+        assert plane["registry_read_profile"] == profile
+        validate(plane, _mcp_plane_item_schema())
+        validate(profile, registry_read_profile_schema())
+        assert profile["required_capability"] == capability and profile["entitlement"] is False
+        assert profile["authority_routing"] == "local_only" and profile["retained_snapshots"] is False
+        assert profile["changes"]["filtered"] is False and "last_known" not in profile["read_modes"]
+        for tool_id in tool_ids:
+            contract = get_tool_contract(tool_id).to_dict()
+            assert contract["metadata"]["registry_read_profile"] == profile
+            validate(contract, _mcp_tool_contract_schema())
+        for fn in functions:
+            assert fn.__adaos_public_contract__["runtime_support"]["registry_read_profile"] == profile
+    assert cases[0][2]["changes"]["collection_ref"] == "applications:aggregate_catalog"
+    assert cases[0][2]["page"]["collection_ref"] == "applications:catalog"
+    assert cases[1][2]["explicit_subnet_scope"] is True
+    assert "capacity" in cases[1][2]["cut_excludes"]
+
+
 def test_root_contract_http_endpoint_uses_verified_grants(monkeypatch) -> None:
     import asyncio
     import sys

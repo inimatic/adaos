@@ -6,11 +6,14 @@ from collections.abc import Mapping
 from typing import get_args
 
 from adaos.ports.resource_registry import (
+    CURRENT_REGISTRY_READ_MODES,
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_CUT_REF_LENGTH,
     MAX_REGISTRY_CUT_TOKEN_LENGTH,
     MAX_REGISTRY_EVENT_REF_LENGTH,
     MAX_REGISTRY_REASON_CODE_LENGTH,
+    MAX_REGISTRY_PAGE_ITEMS,
     MAX_REGISTRY_RESOURCE_REF_LENGTH,
     REGISTRY_CHANGE_KINDS,
     REGISTRY_REASON_CODE_PATTERN,
@@ -22,7 +25,48 @@ from .model import schema_object
 
 
 REGISTRY_READ_WITNESS_FIELDS = ("consistency", "read_mode", "cut")
-_REGISTRY_READ_RESULT_MODES = ("current", "at_least", "exact")
+_REGISTRY_READ_RESULT_MODES = CURRENT_REGISTRY_READ_MODES
+
+
+def registry_read_profile_schema() -> dict[str, object]:
+    """Optional discovery description; never an entitlement or wire request."""
+    collection = {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CUT_REF_LENGTH}
+    names = {"type": "array", "items": {"type": "string"}, "uniqueItems": True}
+    properties = {
+        "schema": {"const": "adaos.registry.read_profile.v1"},
+        "stability": {"const": "provisional"},
+        "provider": {"type": "string"},
+        "resource_kind": {"type": "string"},
+        "required_capability": {"type": "string"},
+        "scope_kind": {"const": "subnet"},
+        "authority_routing": {"const": "local_only"},
+        "explicit_subnet_scope": {"type": "boolean"},
+        "read_modes": {"type": "array", "items": {"enum": list(CURRENT_REGISTRY_READ_MODES)},
+                       "minItems": 1, "maxItems": len(CURRENT_REGISTRY_READ_MODES), "uniqueItems": True},
+        "exact": {"const": "current_cut_only"},
+        "at_least": {"const": "same_epoch_current_or_later"},
+        "retained_snapshots": {"const": False},
+        "cut_binding": {"type": "string"},
+        "page": schema_object(properties={
+            "collection_ref": collection, "maximum_items": {"const": MAX_REGISTRY_PAGE_ITEMS},
+            "cursor": {"const": "current_cut_opaque"},
+        }, required=["collection_ref", "maximum_items", "cursor"]),
+        "changes": schema_object(properties={
+            "collection_ref": collection, "maximum_items": {"const": MAX_REGISTRY_CHANGE_BATCH_ITEMS},
+            "filtered": {"const": False}, "semantics": {"const": "invalidation"},
+            "snapshot_query": schema_object(properties={
+                "view": {"type": "string"}, "aggregate_only": {"type": "boolean"},
+                "include_projects": {"type": "boolean"}, "offset": {"type": "integer", "minimum": 0},
+                "cursor": {"type": "string", "maxLength": MAX_REGISTRY_CURSOR_LENGTH},
+            }, additional_properties=True),
+            "resume": {"const": "complete_snapshot_cut"},
+        }, required=["collection_ref", "maximum_items", "filtered", "semantics", "snapshot_query", "resume"]),
+        "cut_covers": names,
+        "cut_excludes": names,
+        "policy": {"const": "verified_ingress_and_current_scope_recheck"},
+        "entitlement": {"const": False},
+    }
+    return schema_object(properties=properties, required=list(properties))
 
 
 def registry_cut_schema() -> dict[str, object]:

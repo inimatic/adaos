@@ -21,6 +21,7 @@ from adaos.ports.resource_registry import (
     DEFAULT_REGISTRY_PAGE_ITEMS,
     RegistryChange, RegistryChangeBatch, RegistryCursorCodec, RegistryCut, RegistryPage,
     RegistryPolicyObservation, RegistryReadConstraint, RegistryRecord,
+    describe_current_registry_profile,
 )
 
 from .registry_catalog import CatalogSummaryPage
@@ -36,6 +37,22 @@ _CURRENT_CUT_FIELD_MASK = "application-membership.v1"
 _ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 _FILTERS = ("installed_only", "catalog_only", "available_only", "include_projects")
 _REQUEST_FIELDS = frozenset((*_FILTERS, "owner_application_id", "query", "webspace_id", "offset", "limit", "cursor", "view", "aggregate_only"))
+
+
+def application_registry_read_profile() -> dict[str, Any]:
+    """One description shared by the actual provider, Root and SDK discovery."""
+    return describe_current_registry_profile(
+        provider="applications", resource_kind="application", capability="applications.read",
+        collection=_COLLECTION, change_collection=_AGGREGATE_COLLECTION,
+        snapshot_query={"view": "summary", "aggregate_only": True, "include_projects": True,
+                        "offset": 0, "cursor": ""},
+        explicit_subnet_scope=False,
+        cut_binding="same_authority_collection_query_actor_visibility",
+        covers=("catalog_membership", "committed_application_aggregate_revisions"),
+        excludes=("legacy_project_only_alias_changes", "independently_hydrated_operation_state",
+                  "independently_hydrated_placement_state", "independently_hydrated_home_state",
+                  "execution_and_data_readiness"),
+    )
 
 
 def _read_current_page(**options) -> CatalogSummaryPage | None:

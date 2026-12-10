@@ -28,6 +28,7 @@ from adaos.ports.resource_registry import (
     RegistryPolicyObservation,
     RegistryReadConstraint,
     RegistryRecord,
+    describe_current_registry_profile,
 )
 from adaos.services.registry.subnet_repo import SubnetRepo
 
@@ -39,6 +40,18 @@ _FIELD_MASK = "stable-directory-descriptor"
 _MAX_LIMIT = MAX_REGISTRY_PAGE_ITEMS
 _MAX_CURSOR_LENGTH = MAX_REGISTRY_CURSOR_LENGTH
 _NODE_ID = re.compile(r"^[^\x00]{1,300}$")
+
+
+def subnet_node_registry_read_profile() -> dict[str, Any]:
+    return describe_current_registry_profile(
+        provider="subnet_nodes", resource_kind="subnet.node", capability="subnet.nodes.read",
+        collection=_COLLECTION, change_collection=_COLLECTION,
+        snapshot_query={"cursor": ""},
+        explicit_subnet_scope=True,
+        cut_binding="same_authority_collection_actor_visibility",
+        covers=("node_id", "subnet_id", "roles", "hostname"),
+        excludes=("liveness", "capacity", "endpoints", "runtime_observations"),
+    )
 
 
 class SubnetNodeRegistryReadProvider:

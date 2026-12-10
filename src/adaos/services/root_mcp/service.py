@@ -383,6 +383,8 @@ def _placeholder_operational_contracts() -> list[RootMcpToolContract]:
 
 
 def _mcp_plane_item_schema() -> dict[str, Any]:
+    from .registry_read_schema import registry_read_profile_schema
+
     string_list = {"type": "array", "items": {"type": "string"}}
     return schema_object(
         properties={
@@ -397,6 +399,7 @@ def _mcp_plane_item_schema() -> dict[str, Any]:
             "tool_prefixes": string_list,
             "capability_profiles": string_list,
             "backing_store": {"type": "string"},
+            "registry_read_profile": registry_read_profile_schema(),
         },
         required=[
             "plane_id",
@@ -415,6 +418,8 @@ def _mcp_plane_item_schema() -> dict[str, Any]:
 
 
 def _mcp_tool_contract_schema() -> dict[str, Any]:
+    from .registry_read_schema import registry_read_profile_schema
+
     return schema_object(
         properties={
             "id": {"type": "string"},
@@ -427,7 +432,11 @@ def _mcp_tool_contract_schema() -> dict[str, Any]:
             "stability": {"type": "string"},
             "side_effects": {"type": "string"},
             "availability": {"type": "string", "enum": [item.value for item in RootMcpAvailability]},
-            "metadata": {"type": "object", "additionalProperties": True},
+            "metadata": {"type": "object", "additionalProperties": True, "properties": {
+                "registry_provider": {"type": "string"},
+                "read_profile": {"type": "string"},
+                "registry_read_profile": registry_read_profile_schema(),
+            }},
         },
         required=[
             "id",

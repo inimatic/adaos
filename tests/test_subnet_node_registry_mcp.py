@@ -97,6 +97,29 @@ def test_subnet_repo_cache_reuses_and_rebinds_by_authority_sql_handle(tmp_path: 
     assert schema_checks == [first_sql, second_sql]
 
 
+def test_published_node_change_snapshot_uses_its_actual_local_read_contract(registry):
+    from adaos.services.registry.subnet_node_registry_read import subnet_node_registry_read_profile
+    from adaos.services.root_mcp.policy import RootMcpPolicyDecision
+
+    profile = subnet_node_registry_read_profile()
+    contract = mcp_service.get_tool_contract("subnet.nodes.list")
+    with registry_read.verified_registry_ingress(
+        contract, RootMcpPolicyDecision(True), actor="bearer:root", auth_method="bearer",
+        arguments=profile["changes"]["snapshot_query"], scope={"subnet_id": "alpha"},
+        auth_context={"actor": "bearer:root", "method": "bearer", "verified": True,
+                      "capabilities": ["subnet.nodes.read"]},
+    ):
+        assert registry_read.current_subnet_node_registry_reader() is not None
+        assert registry_read.current_application_registry_reader() is None
+    initial = _call("subnet.nodes.list", capabilities=["subnet.nodes.read"], scope={"subnet_id": "alpha"},
+                    arguments=profile["changes"]["snapshot_query"])
+    assert initial.ok and not initial.result["page"]["has_more"]
+    cut = initial.result["page"]["cut"]
+    assert cut["collection_ref"] == profile["changes"]["collection_ref"]
+    assert _call("subnet.nodes.changes", capabilities=["subnet.nodes.read"], scope={"subnet_id": "alpha"},
+                 arguments={"after": cut}).ok
+
+
 def test_root_mcp_reads_scoped_node_descriptors_and_observes_changes(registry):
     contracts = {item.id: item for item in mcp_service.list_tool_contracts()}
     assert contracts["subnet.nodes.list"].required_capability == "subnet.nodes.read"

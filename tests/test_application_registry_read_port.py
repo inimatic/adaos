@@ -14,7 +14,9 @@ from adaos.services.applications.registry_read import (
 )
 from adaos.services.applications.trusted_metadata import MetadataSigner
 from adaos.services.root_mcp import opaque_cursor, service as mcp_service
-from adaos.services.root_mcp.registry_read import current_application_registry_reader
+from adaos.services.root_mcp.registry_read import (
+    current_application_registry_reader, current_subnet_node_registry_reader, verified_registry_ingress,
+)
 from test_application_registry_catalog import catalog, ready  # synthetic owner fixture
 from test_application_registry_navigation import application
 
@@ -46,6 +48,49 @@ def reader(catalog, monkeypatch):
 def page(r, **request):
     return r.provider.query({"limit": 1, **request}, actor=r.actor, scope=r.scope,
                             read=RegistryReadConstraint())
+
+
+def test_published_application_change_snapshot_query_is_the_actual_supported_profile(reader):
+    from adaos.services.applications.registry_read import application_registry_read_profile
+
+    profile = application_registry_read_profile()
+    first = reader.provider.query(profile["changes"]["snapshot_query"], actor=reader.actor, scope=reader.scope,
+                                  read=RegistryReadConstraint())
+    assert first.status == "ready" and first.next_cursor is None and first.cut is not None
+    assert first.cut.collection_ref == profile["changes"]["collection_ref"]
+    batch = reader.provider.changes(after=first.cut, actor=reader.actor, scope=reader.scope, limit=10)
+    assert batch.status == "ready"
+
+
+def test_verified_ingress_only_binds_the_matching_registry_owner(monkeypatch):
+    from adaos.services.root_mcp.policy import RootMcpPolicyDecision
+
+    monkeypatch.setattr(sdk, "_local_subnet_ref", lambda: "subnet:publisher")
+    application = mcp_service.get_tool_contract("applications.list")
+    subnet = mcp_service.get_tool_contract("subnet.nodes.list")
+    auth = {"actor": "bearer:root", "method": "bearer", "verified": True,
+            "capabilities": ["applications.read", "subnet.nodes.read"]}
+    def ingress(contract, arguments):
+        return verified_registry_ingress(
+            contract, RootMcpPolicyDecision(True), actor="bearer:root",
+            auth_method="bearer", arguments=arguments, scope={"subnet_id": "publisher"}, auth_context=auth,
+        )
+
+    with ingress(application, {"view": "summary"}):
+        assert current_application_registry_reader() is not None
+        assert current_subnet_node_registry_reader() is None
+    with ingress(subnet, {}):
+        assert current_application_registry_reader() is None
+    for contract, arguments in (
+        (application, {"view": "full"}),
+        (replace(application, required_capability="subnet.nodes.read"), {"view": "summary"}),
+        (replace(application, metadata={**application.metadata, "registry_provider": "subnet_nodes"}), {"view": "summary"}),
+        (replace(subnet, required_capability="applications.read"), {}),
+    ):
+        with ingress(contract, arguments):
+            assert current_application_registry_reader() is None
+            assert current_subnet_node_registry_reader() is None
+    assert current_application_registry_reader() is None
 
 
 def test_current_scoped_cursor_and_resource_revision_are_distinct(reader):

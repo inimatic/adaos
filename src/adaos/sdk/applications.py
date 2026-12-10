@@ -53,6 +53,7 @@ from adaos.services.applications import (
 from adaos.services.applications.configuration import ApplicationConfigurationStore
 from adaos.services.applications.conditions import enrich_application_conditions
 from adaos.services.applications.read_observation import observe_read, read_phase
+from adaos.services.applications.registry_read import application_registry_read_profile
 from adaos.services.applications.presentation import catalog_icon as _catalog_icon
 from adaos.services.applications.runtime_credentials import (
     ApplicationRuntimeCredentials,
@@ -2262,6 +2263,7 @@ def _call_application_registry_tool(
     },
     stability="beta",
     since="1.5.0",
+    runtime_support={"registry_read_profile": application_registry_read_profile(), "registry_operation": "query"},
 )
 def read_application_catalog_page(
     *,
@@ -2344,6 +2346,7 @@ def read_application_catalog_page(
     pagination={"supported": False, "arguments": []},
     stability="beta",
     since="1.5.0",
+    runtime_support={"registry_read_profile": application_registry_read_profile(), "registry_operation": "get"},
 )
 def read_application_catalog_entry(
     application_id: Annotated[str, {"minLength": 1, "maxLength": 128}],
@@ -2387,6 +2390,7 @@ def read_application_catalog_entry(
     pagination={"supported": True, "arguments": ["limit", "cursor"], "cursor": "opaque"},
     stability="experimental",
     since="1.5.0",
+    runtime_support={"registry_read_profile": application_registry_read_profile(), "registry_operation": "change_snapshot"},
 )
 def read_application_catalog_change_snapshot(
     *,
@@ -2443,6 +2447,7 @@ def read_application_catalog_change_snapshot(
     pagination={"supported": True, "arguments": ["after", "limit"], "cursor": "cut"},
     stability="experimental",
     since="1.5.0",
+    runtime_support={"registry_read_profile": application_registry_read_profile(), "registry_operation": "changes"},
 )
 def read_application_catalog_changes(
     after: RegistryCutInput,

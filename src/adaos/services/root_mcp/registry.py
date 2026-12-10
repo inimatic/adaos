@@ -63,6 +63,10 @@ DESCRIPTOR_CACHE_CLASS_DEFAULTS: dict[str, dict[str, Any]] = {
 
 
 def _plane_registry_payload() -> dict[str, Any]:
+    from adaos.services.applications.registry_read import application_registry_read_profile
+    from adaos.services.companion.plane import TOOLS as companion_tools
+    from adaos.services.registry.subnet_node_registry_read import subnet_node_registry_read_profile
+
     return {
         "available": True,
         "kind": "mcp_plane_registry",
@@ -81,7 +85,12 @@ def _plane_registry_payload() -> dict[str, Any]:
                     "grounded_status",
                 ],
                 "descriptor_ids": ["mcp_plane_registry", "nlu_teacher_schema"],
-                "tool_prefixes": ["companion."],
+                # Some of the Companion owner's semantic tools intentionally
+                # have other namespaces. Advertise their exact names rather
+                # than claiming the whole general operations namespace.
+                "tool_prefixes": ["companion.", *sorted(
+                    name for name in companion_tools if not name.startswith("companion.")
+                )],
                 "capability_profiles": ["CompanionOperator"],
                 "backing_store": "webspace contextual action surface + Root MCP receipt ledger + Dev Tickets",
             },
@@ -97,6 +106,7 @@ def _plane_registry_payload() -> dict[str, Any]:
                 "tool_prefixes": ["applications."],
                 "capability_profiles": ["ApplicationsCatalogReader", "ApplicationsOperator"],
                 "backing_store": "Application Core + Artifact Pipeline + ProjectDeployment",
+                "registry_read_profile": application_registry_read_profile(),
             },
             {
                 "plane_id": "subnet_nodes",
@@ -110,6 +120,7 @@ def _plane_registry_payload() -> dict[str, Any]:
                 "tool_prefixes": ["subnet.nodes."],
                 "capability_profiles": ["SubnetObserver"],
                 "backing_store": "SubnetRepo stable node descriptors through RegistryReadPort",
+                "registry_read_profile": subnet_node_registry_read_profile(),
             },
             {
                 "plane_id": "public_sites",

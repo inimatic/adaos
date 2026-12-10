@@ -172,7 +172,10 @@ def test_descriptor_search_cursor_returns_the_next_compact_page(monkeypatch) -> 
 
 def test_large_root_catalog_lists_are_bounded_and_continuable() -> None:
     contracts = root_mcp_service._handle_list_contracts(  # type: ignore[attr-defined]
-        {"limit": 1}, dry_run=False
+        {"limit": 1, "_mcp_context": {
+            "actor": "owner:fixture", "auth_method": "owner_token", "scope": {},
+            "auth_context": {"capabilities": ["development.read.contracts", "development.read.descriptors"]},
+        }}, dry_run=False
     )
     descriptors = root_mcp_service._handle_list_descriptor_sets(  # type: ignore[attr-defined]
         {"limit": 1}, dry_run=False

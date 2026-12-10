@@ -26,6 +26,7 @@ ResourceRevision = str | int
 RegistryReadMode = Literal["current", "at_least", "exact", "last_known"]
 RegistryChangeKind = Literal["upsert", "remove"]
 REGISTRY_READ_MODES = ("current", "at_least", "exact", "last_known")
+CURRENT_REGISTRY_READ_MODES = ("current", "at_least", "exact")
 REGISTRY_CHANGE_KINDS = ("upsert", "remove")
 MAX_REGISTRY_CUT_REF_LENGTH = 200
 MAX_REGISTRY_CUT_TOKEN_LENGTH = 4096
@@ -50,6 +51,44 @@ RegistryReadFailureStatus = Literal[
 ]
 T_co = TypeVar("T_co", covariant=True)
 _REGISTRY_REASON_CODE = re.compile(REGISTRY_REASON_CODE_PATTERN)
+
+
+def describe_current_registry_profile(
+    *, provider: str, resource_kind: str, capability: str,
+    collection: str, change_collection: str, snapshot_query: Mapping[str, Any],
+    explicit_subnet_scope: bool, cut_binding: str,
+    covers: tuple[str, ...], excludes: tuple[str, ...],
+) -> dict[str, Any]:
+    """Describe an implemented local read profile, not a capability grant.
+
+    The provider supplies the owner semantics and snapshot query. This common
+    descriptive shape is projected into discovery; it neither creates a new
+    reader nor claims that every RegistryReadPort supports these guarantees.
+    """
+    return {
+        "schema": "adaos.registry.read_profile.v1",
+        "stability": "provisional",
+        "provider": provider,
+        "resource_kind": resource_kind,
+        "required_capability": capability,
+        "scope_kind": "subnet",
+        "authority_routing": "local_only",
+        "explicit_subnet_scope": explicit_subnet_scope,
+        "read_modes": list(CURRENT_REGISTRY_READ_MODES),
+        "exact": "current_cut_only",
+        "at_least": "same_epoch_current_or_later",
+        "retained_snapshots": False,
+        "cut_binding": cut_binding,
+        "page": {"collection_ref": collection, "maximum_items": MAX_REGISTRY_PAGE_ITEMS,
+                 "cursor": "current_cut_opaque"},
+        "changes": {"collection_ref": change_collection, "maximum_items": MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+                    "filtered": False, "semantics": "invalidation", "snapshot_query": dict(snapshot_query),
+                    "resume": "complete_snapshot_cut"},
+        "cut_covers": list(covers),
+        "cut_excludes": list(excludes),
+        "policy": "verified_ingress_and_current_scope_recheck",
+        "entitlement": False,
+    }
 
 
 def _valid_resource_revision(value: Any) -> bool:

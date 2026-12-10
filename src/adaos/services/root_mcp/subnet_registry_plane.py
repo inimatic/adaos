@@ -12,6 +12,7 @@ from adaos.ports.resource_registry import (
     RegistryReadConstraint,
 )
 from adaos.services.root_mcp_errors import RootMcpToolError
+from adaos.services.registry.subnet_node_registry_read import subnet_node_registry_read_profile
 
 from .model import (
     RootMcpSurface,
@@ -53,12 +54,13 @@ def _descriptor_schema() -> dict[str, Any]:
     }, required=["node_id", "subnet_id", "roles", "hostname"])
 
 
-def _base_metadata(read_profile: str) -> dict[str, str]:
+def _base_metadata(read_profile: str) -> dict[str, Any]:
     return {
         "published_by": "plane:subnet_nodes",
         "adapter": "adaos.services.registry.SubnetRepo",
         "registry_provider": _PROVIDER,
         "read_profile": read_profile,
+        "registry_read_profile": subnet_node_registry_read_profile(),
     }
 
 

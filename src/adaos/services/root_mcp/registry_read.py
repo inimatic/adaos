@@ -126,6 +126,22 @@ def _verified_principal(
                         service=SubjectRef("service", "root-mcp"))
 
 
+def _registry_provider(contract: RootMcpToolContract, arguments: Mapping[str, Any]) -> str | None:
+    """Bind an existing read contract to exactly its capability and owner."""
+    provider = str((contract.metadata or {}).get("registry_provider") or "")
+    if provider == "applications" and contract.required_capability == "applications.read" and (
+        contract.id == "applications.changes"
+        or (contract.id == "applications.list" and arguments.get("view", "summary") == "summary")
+        or (contract.id == "applications.show" and arguments.get("view") == "summary")
+    ):
+        return provider
+    if provider == "subnet_nodes" and contract.required_capability == "subnet.nodes.read" and contract.id in {
+        "subnet.nodes.list", "subnet.nodes.show", "subnet.nodes.changes",
+    }:
+        return provider
+    return None
+
+
 @contextmanager
 def verified_registry_ingress(
     contract: RootMcpToolContract, decision: RootMcpPolicyDecision, *,
@@ -133,15 +149,7 @@ def verified_registry_ingress(
     scope: Mapping[str, Any], auth_context: Mapping[str, Any] | None,
 ) -> Iterator[None]:
     bound = None
-    provider = str((contract.metadata or {}).get("registry_provider") or "")
-    application_query = provider == "applications" and (
-        contract.id in {"applications.list", "applications.changes"}
-        or contract.id == "applications.show" and arguments.get("view") == "summary"
-    )
-    subnet_node_query = provider == "subnet_nodes" and contract.id in {
-        "subnet.nodes.list", "subnet.nodes.show", "subnet.nodes.changes",
-    }
-    if (application_query or subnet_node_query) and decision.allowed and contract.required_capability:
+    if _registry_provider(contract, arguments) is not None and decision.allowed:
         auth = dict(auth_context or {})
         principal = _verified_principal(
             actor,
@@ -318,7 +326,7 @@ def _root_mcp_registry_policy(
 def current_application_registry_reader() -> RegistryReaderBinding | None:
     """Return a local provider only for an actual verified Root MCP ingress."""
     ingress = _INGRESS.get()
-    if ingress is None:
+    if ingress is None or _registry_provider(ingress.contract, ingress.arguments) != "applications":
         return None
     from adaos.sdk.applications import _local_subnet_ref
     from adaos.sdk.core.errors import SdkRuntimeNotInitialized
@@ -351,12 +359,7 @@ def current_subnet_node_registry_reader() -> RegistryReaderBinding | None:
     must name the local subnet explicitly.
     """
     ingress = _INGRESS.get()
-    if (
-        ingress is None
-        or str((ingress.contract.metadata or {}).get("registry_provider") or "") != "subnet_nodes"
-        or ingress.contract.id not in {"subnet.nodes.list", "subnet.nodes.show", "subnet.nodes.changes"}
-        or ingress.contract.required_capability != "subnet.nodes.read"
-    ):
+    if ingress is None or _registry_provider(ingress.contract, ingress.arguments) != "subnet_nodes":
         return None
 
     from adaos.services.agent_context import get_ctx

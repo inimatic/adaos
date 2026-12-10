@@ -11,6 +11,7 @@ from adaos.ports.resource_registry import (
     DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
     DEFAULT_REGISTRY_PAGE_ITEMS,
 )
+from adaos.services.applications.registry_read import application_registry_read_profile
 
 from .model import (
     ROOT_MCP_RESPONSE_SCHEMA,
@@ -1769,6 +1770,8 @@ def contracts() -> list[RootMcpToolContract]:
                 **published,
                 "handler": "applications_list",
                 "registry_provider": "applications",
+                "read_profile": "application_catalog_page",
+                "registry_read_profile": application_registry_read_profile(),
                 "webui_data_binding": {
                     **application_read_binding,
                     "result_paths": {
@@ -1793,7 +1796,8 @@ def contracts() -> list[RootMcpToolContract]:
             ), error_schema=_registry_read_error_schema()),
             required_capability="applications.read",
             metadata={**published, "handler": "applications_changes", "registry_provider": "applications",
-                      "read_profile": "aggregate_catalog_changes"},
+                      "read_profile": "aggregate_catalog_changes",
+                      "registry_read_profile": application_registry_read_profile()},
         ),
         RootMcpToolContract(
             id="applications.show",
@@ -1826,6 +1830,8 @@ def contracts() -> list[RootMcpToolContract]:
                 **published,
                 "handler": "applications_show",
                 "registry_provider": "applications",
+                "read_profile": "application_catalog_get",
+                "registry_read_profile": application_registry_read_profile(),
                 "webui_data_binding": {
                     **application_read_binding,
                     "result_paths": {
