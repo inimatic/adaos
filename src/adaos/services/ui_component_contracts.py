@@ -1,4 +1,4 @@
-"""Owned collection/editor declaration and deterministic consumer projections.
+"""Owned component family declarations and deterministic consumer projections.
 
 This is a bounded C2 contract, not a second capability registry. Component ids
 describe renderer roles; concrete tools never establish a semantic identity.
@@ -84,7 +84,10 @@ def _surface_grammar_cached(mappings_json: str, canonical_schema: str, candidate
                         visit(child)
             visit({"$ref": "#/$defs/" + mapping["definition"]})
             closures[name] = closure
-        result[capability] = copy.deepcopy({**mapping, "grammar_digest": canonical_payload_digest(closures)})
+        from .builder.semantic_schema_bounds import provider_schema_bounds
+        candidate_bounds = provider_schema_bounds({"$defs": closures["builder.semantic_prototype_candidate.v2.schema.json"]})
+        result[capability] = copy.deepcopy({**mapping, "grammar_digest": canonical_payload_digest(closures),
+                                           "candidate_authoring_bounds": candidate_bounds})
     return result
 
 
@@ -126,8 +129,14 @@ def validate_component_contract(value: Mapping[str, Any]) -> dict[str, Any]:
     ids = [item["id"] for item in result["components"]]
     if len(ids) != len(set(ids)):
         raise ValueError("component_contract.duplicate_component")
+    # A cross-family dependency is legal only through an explicitly declared
+    # realization of another owned component, verified in the family union.
+    dependency_refs = set(ids) | {
+        identity for identity, realization in result["realizations"].items()
+        if realization["owner"] != result["contract_id"] and identity.startswith("ui.")
+    }
     for item in result["components"]:
-        if not set(item["dependencies"]) <= set(ids) or not set(item["required_inputs"]) <= set(item["properties"]):
+        if not set(item["dependencies"]) <= dependency_refs or not set(item["required_inputs"]) <= set(item["properties"]):
             raise ValueError("component_contract.unresolved_dependency")
         shape_refs = result["shape_refs"].get(item["id"], {})
         if not set(shape_refs) <= set(item["properties"]) or not set(shape_refs.values()) <= set(result["input_shapes"]):
@@ -137,6 +146,8 @@ def validate_component_contract(value: Mapping[str, Any]) -> dict[str, Any]:
     mapping_ids = [item["id"] for item in result["mappings"]]
     if len(mapping_ids) != len(set(mapping_ids)):
         raise ValueError("component_contract.duplicate_mapping")
+    if any(not set(item.get("context_mapping_refs", [])) <= set(mapping_ids) for item in result["components"]):
+        raise ValueError("component_contract.context_mapping_unresolved")
     for mapping in result["mappings"]:
         if mapping["relation"] not in {"projection", "refinement", "alternative"}:
             raise ValueError("component_contract.relation_invalid")
@@ -155,6 +166,25 @@ def validate_component_contract(value: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
+@lru_cache(maxsize=8)
+def _composition_digest(canonical: str, candidate: str, brief: str) -> str:
+    # Retain all three typed forms of the accepted composition contract.
+    shapes = {}
+    for name, text in (("semantic", canonical), ("candidate", candidate), ("brief", brief)):
+        definitions = json.loads(text)["$defs"]
+        from .builder.semantic_workspace import WORKSPACE_DEFINITIONS
+        shapes[name] = {key: definitions[key] for key in WORKSPACE_DEFINITIONS}
+    if not shapes["semantic"] or not shapes["candidate"] or not shapes["brief"]:
+        raise ValueError("component_contract.workspace_composition_unresolved")
+    return canonical_payload_digest(shapes)
+
+
+def _workspace_composition_grammar_digest() -> str:
+    return _composition_digest(*(CONTRACT_PATH.with_name(name).read_text(encoding="utf-8") for name in (
+        "webui.semantic.v2.schema.json", "builder.semantic_prototype_candidate.v2.schema.json",
+        "builder.prototype_brief.v1.schema.json")))
+
+
 def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[str, Any]:
     contract = validate_component_contract(value) if value is not None else load_component_contract()
     source_digest = canonical_payload_digest(contract)
@@ -165,20 +195,31 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
     surface_contracts = _surface_grammar(contract)
     if surface_contracts:
         provenance["semantic_surface_grammar_digest"] = canonical_payload_digest(surface_contracts)
+        if contract["contract_id"] == "ui.workspace_observation":
+            provenance["workspace_composition_grammar_digest"] = _workspace_composition_grammar_digest()
     units = []
     for component in contract["components"]:
         identity = component["id"]
         content = {**copy.deepcopy(component), "constraints": contract["constraints"],
                    "state_ownership": contract["state_ownership"],
-                   "mappings": [item for item in contract["mappings"] if identity in item["required"]]}
+                   "mappings": [item for item in contract["mappings"]
+                                if identity in item["required"] or item["id"] in component.get("context_mapping_refs", [])]}
         if component["role"] == "editor":
             content["field_types"] = contract["field_types"]
-        realization_refs = {ref for mapping in content["mappings"] for ref in mapping["required"]}
+        realization_refs = {ref for mapping in content["mappings"] for ref in mapping["required"]} | set(component["dependencies"])
         content["realizations"] = {ref: item for ref, item in contract["realizations"].items() if ref in realization_refs}
         content["input_shapes"] = {name: contract["input_shapes"][ref] for name, ref in contract["shape_refs"].get(identity, {}).items()}
         if surface_contracts:
             content["semantic_surfaces"] = {capability: surface for capability, surface in surface_contracts.items()
                 if any(mapping["id"] == surface["mapping_id"] for mapping in content["mappings"])}
+            if component.get("context_mapping_refs"):
+                from .builder.semantic_schema_bounds import provider_schema_bounds
+                from .builder.semantic_workspace import WORKSPACE_DEFINITIONS
+                definitions = json.loads(CONTRACT_PATH.with_name("builder.semantic_prototype_candidate.v2.schema.json")
+                                         .read_text(encoding="utf-8"))["$defs"]
+                content["composition_authoring_bounds"] = provider_schema_bounds({
+                    "$defs": {name: definitions[name] for name in WORKSPACE_DEFINITIONS}
+                })
         locator = {"descriptor_id": "ui_capability_catalog", "item_id": identity,
                    "expected_source_digest": source_digest}
         units.append({"id": identity, "provenance": copy.deepcopy(provenance), "locator": locator,
@@ -193,12 +234,14 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
 
 def project_workspace_component_contract() -> dict[str, Any]:
     paths = (WORKSPACE_CONTRACT_PATH, CONTRACT_PATH.with_name("ui.component_contract.v1.schema.json"),
-             CONTRACT_PATH.with_name("webui.semantic.v2.schema.json"), CONTRACT_PATH.with_name("builder.semantic_prototype_candidate.v2.schema.json"))
+             CONTRACT_PATH.with_name("webui.semantic.v2.schema.json"), CONTRACT_PATH.with_name("builder.semantic_prototype_candidate.v2.schema.json"),
+             CONTRACT_PATH.with_name("builder.prototype_brief.v1.schema.json"))
     return copy.deepcopy(_workspace_projection_cached(*(path.read_text(encoding="utf-8") for path in paths)))
 
 
 @lru_cache(maxsize=8)
-def _workspace_projection_cached(content: str, schema: str, canonical_schema: str, candidate_schema: str) -> dict[str, Any]:
+def _workspace_projection_cached(content: str, schema: str, canonical_schema: str, candidate_schema: str,
+                                 brief_schema: str) -> dict[str, Any]:
     # Schema texts are part of the key, not merely the declaration's version.
     return project_component_contract(_validated_source(content, schema))
 
@@ -206,10 +249,123 @@ def _workspace_projection_cached(content: str, schema: str, canonical_schema: st
 def component_family_projections() -> list[dict[str, Any]]:
     """No duplicate component IDs: cross-family mappings reference realizations."""
     projections = [project_component_contract(), project_workspace_component_contract()]
-    ids = [unit["id"] for projection in projections for unit in projection["retrieval_units"]]
-    if len(ids) != len(set(ids)):
+    units = [unit for projection in projections for unit in projection["retrieval_units"]]
+    by_id = {unit["id"]: unit for unit in units}
+    if len(units) != len(by_id):
         raise ValueError("component_contract.family_component_duplicate")
+    for projection in projections:
+        for unit in projection["retrieval_units"]:
+            for identity in unit["dependencies"]:
+                target = by_id.get(identity)
+                if target is None:
+                    raise ValueError("component_contract.family_dependency_unresolved:" + identity)
+                if target["provenance"] != unit["provenance"]:
+                    realization = unit["content"].get("realizations", {}).get(identity)
+                    # A required dependency can be referenced by a mapping or
+                    # by the family carrier. Resolve the actual declaration,
+                    # never infer ownership from a string prefix.
+                    if not realization or realization["owner"] != target["provenance"]["contract_id"]:
+                        raise ValueError("component_contract.family_dependency_owner:" + identity)
     return projections
+
+
+COMPONENT_FAMILY_SET_SCHEMA = "adaos.ui.component_family_set.v1"
+
+
+def component_family_snapshot() -> dict[str, Any]:
+    """A selected context graph, not a new component declaration.
+
+    Units keep their original locator, owner, version and content. A run pins
+    the union and the requested dependency closure, so a retry cannot use a
+    different family revision. The existing single-family snapshot is unchanged.
+    """
+    projections = component_family_projections()
+    families = [copy.deepcopy(projection["provenance"]) for projection in projections]
+    applicability = families[0]["applicability"]
+    if any(item["applicability"] != applicability for item in families):
+        raise ValueError("component_contract.family_applicability_conflict")
+    provenance = {
+        "owner": families[0]["owner"], "contract_id": "ui.component_family_selection",
+        "version": "1.0.0", "projection_version": "1", "applicability": applicability,
+        "source_digest": canonical_payload_digest(families), "families": families,
+    }
+    return {
+        "schema": COMPONENT_FAMILY_SET_SCHEMA, "provenance": provenance,
+        "retrieval_units": [copy.deepcopy(unit) for projection in projections for unit in projection["retrieval_units"]],
+        "discovery_policy": {projection["provenance"]["contract_id"]: projection["discovery_policy"] for projection in projections},
+    }
+
+
+def admitted_workspace_surface_refs(brief: Mapping[str, Any] | None) -> set[str]:
+    """Ordinary renderer capability selection is not a functional-surface grant."""
+    interface = (brief or {}).get("interface_context") or {}
+    layout = interface.get("layout") or {}
+    if "functional_surface_refs" in interface:
+        selected = set(interface["functional_surface_refs"])
+    elif isinstance(layout, Mapping) and isinstance(layout.get("workspace"), Mapping):
+        # The reviewed composition is itself an opt-in workspace profile.
+        selected = set(interface.get("capability_refs") or [])
+    else:
+        return set()
+    return selected.intersection(load_workspace_component_contract()["surface_mappings"])
+
+
+def snapshot_family_sources(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Verify a mixed context graph without creating a synthetic family owner."""
+    provenance = snapshot["provenance"]
+    if snapshot.get("schema") != COMPONENT_FAMILY_SET_SCHEMA:
+        if any(unit["provenance"] != provenance for unit in snapshot["retrieval_units"]):
+            raise ValueError("component_contract.projection_unit_source_conflict")
+        return [provenance]
+    families = provenance.get("families") or []
+    family_ids = [family["contract_id"] for family in families]
+    if (len(families) < 2 or len(family_ids) != len(set(family_ids))
+            or provenance.get("source_digest") != canonical_payload_digest(families)
+            or any(family["applicability"] != provenance.get("applicability") for family in families)
+            or any(family["owner"] != provenance.get("owner") for family in families)
+            or set(snapshot["discovery_policy"]) != set(family_ids)):
+        raise ValueError("component_contract.invalid_family_set")
+    units = snapshot["retrieval_units"]
+    ids = {unit["id"] for unit in units}
+    if (len(ids) != len(units)
+            or any(unit["provenance"] not in families or set(unit["dependencies"]) - ids for unit in units)
+            or {unit["provenance"]["contract_id"] for unit in units} != set(family_ids)):
+        raise ValueError("component_contract.invalid_family_set_units")
+    return families
+
+
+def component_context_for_workspace(brief: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Project model facts only for an explicitly accepted workspace profile."""
+    interface = ((brief or {}).get("interface_context") or {})
+    layout = interface.get("layout") or {}
+    composition = layout.get("workspace") if isinstance(layout, Mapping) else None
+    surfaces = admitted_workspace_surface_refs(brief)
+    if not surfaces and not isinstance(composition, Mapping):
+        return None
+    declaration = load_workspace_component_contract()
+    snapshot = component_family_snapshot()
+    # Retain the existing resource family because a mixed document may also
+    # use ordinary resource views. Add only the needed workspace mapping units.
+    roots = {unit["id"] for unit in snapshot["retrieval_units"]
+             if unit["provenance"]["contract_id"] == "ui.collection_editor"}
+    mapping_ids = {declaration["surface_mappings"][ref]["mapping_id"] for ref in surfaces}
+    if isinstance(composition, Mapping):
+        # layout.group carries the explicitly declared mode/peer context.
+        roots.add("layout.group")
+        if composition.get("groups"):
+            mapping_ids.add("workspace.group")
+        if composition.get("mode_switcher"):
+            mapping_ids.add("workspace.mode")
+        if composition.get("compact_peers"):
+            mapping_ids.add("workspace.compact_peers")
+    known = {unit["id"] for unit in snapshot["retrieval_units"]}
+    roots.update(ref for mapping in declaration["mappings"] if mapping["id"] in mapping_ids
+                 for ref in mapping["required"] if ref in known)
+    from adaos.services.contract_context_admission import dependency_closure
+    required = dependency_closure(snapshot, sorted(roots))
+    pin = {"snapshot_digest": canonical_payload_digest(snapshot), "required_ids": required,
+           "family_sources": copy.deepcopy(snapshot["provenance"]["families"])}
+    return {"snapshot": snapshot, "required_ids": required, "pin": pin}
 
 
 def semantic_realization_choices() -> dict[str, Any]:

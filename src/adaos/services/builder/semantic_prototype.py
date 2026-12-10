@@ -887,9 +887,7 @@ def semantic_prototype_candidate_contract(*, version: str = "v1") -> dict[str, A
     return copy.deepcopy(_validator(filename).schema)
 
 
-_PROVIDER_OMITTED_ASSERTIONS = frozenset({
-    "minItems", "maxItems", "minLength", "maxLength", "minimum", "maximum", "pattern", "uniqueItems",
-})
+from .semantic_schema_bounds import PROVIDER_OMITTED_ASSERTIONS as _PROVIDER_OMITTED_ASSERTIONS, provider_schema_bounds
 
 
 def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequence[str] = ("en", "ru"), brief: Mapping[str, Any] | None = None, _view_variants: bool = True, _strict_objects: bool = True, requirement_mode: str = "explicit", _workspace_candidate: bool = False, _surface_candidate_refs: set[str] | None = None) -> dict[str, Any]:
@@ -1072,22 +1070,15 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
 def semantic_prototype_generation_guidance() -> dict[str, Any]:
     from .semantic_construction import source_transition_guidance
     contract = semantic_prototype_candidate_contract(version="v2")
-    constraints: dict[str, Any] = {}
-
-    def collect_bounds(node: Any, pointer: str) -> None:
-        if not isinstance(node, dict):
-            return
-        bounds = {key: value for key, value in node.items() if key in _PROVIDER_OMITTED_ASSERTIONS}
-        if bounds:
-            constraints[pointer] = bounds
-        for key, value in node.items():
-            if isinstance(value, dict):
-                collect_bounds(value, f"{pointer}/{key}")
-            elif isinstance(value, list):
-                for index, branch in enumerate(value):
-                    collect_bounds(branch, f"{pointer}/{key}/{index}")
-
-    collect_bounds(contract, "#")
+    # The shared legacy authoring kernel must not grow with every family.
+    # Workspace-specific omitted assertions travel in the selected C2 units,
+    # sealed with the accepted Brief, rather than in all resource tasks.
+    from .semantic_surfaces import SURFACE_DEFINITIONS
+    from .semantic_workspace import WORKSPACE_DEFINITIONS
+    guidance_schema = copy.deepcopy(contract)
+    for name in (*SURFACE_DEFINITIONS, *WORKSPACE_DEFINITIONS):
+        guidance_schema["$defs"].pop(name, None)
+    constraints = provider_schema_bounds(guidance_schema)
     return {
         "contract": SEMANTIC_PROTOTYPE_CANDIDATE_V2_SCHEMA,
         "stage": copy.deepcopy(PROTOTYPE_STAGE_CONTRACT),
@@ -4463,6 +4454,14 @@ def _validate_semantic_prototype_v2(
                 "semantic capability surfaces are outside the accepted Prototype "
                 f"interface context: {undeclared}"
             )
+        from .semantic_surfaces import admitted_fixture_surface_refs
+        admitted_fixtures = admitted_fixture_surface_refs(brief)
+        fixture_caps = {surface["capability_ref"] for surface in document["capability_surfaces"]
+                        if surface.get("binding_mode") == "fixture"}
+        if fixture_caps - admitted_fixtures:
+            _fail("semantic fixture surfaces require the accepted functional workspace profile")
+        if set(interface_context.get("functional_surface_refs") or []) - fixture_caps:
+            _fail("semantic capability surfaces must include the explicitly accepted functional surfaces")
         if "visual.sitePreview" in accepted_capabilities and "visual.sitePreview" not in declared_capabilities:
             _fail(
                 "semantic capability surfaces must include visual.sitePreview from the "

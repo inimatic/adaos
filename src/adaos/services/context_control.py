@@ -416,6 +416,9 @@ class ContextControlService:
         return result
 
     def publish_component_projection(self, snapshot: Mapping[str, Any]) -> dict[str, Any]:
+        from adaos.services.ui_component_contracts import COMPONENT_FAMILY_SET_SCHEMA
+        if snapshot.get('schema') == COMPONENT_FAMILY_SET_SCHEMA:
+            raise ContextConflict('A selected family set is a run snapshot, not an active component declaration')
         with self._transaction():
             active = self._active_component_digest(snapshot['provenance'])
             if active and active != snapshot['provenance']['source_digest']:
@@ -444,15 +447,23 @@ class ContextControlService:
             return self._store_component_projection_atomic(snapshot, promote=promote)
 
     def _store_component_projection_atomic(self, snapshot: Mapping[str, Any], *, promote: bool) -> dict[str, Any]:
-        provenance = snapshot['provenance']
-        with self._connect() as connection:
-            prior = connection.execute("SELECT metadata_json FROM capsules WHERE kind = 'platform' AND authority_ref = ? AND json_extract(metadata_json, '$.component_contract_id') = ? AND json_extract(metadata_json, '$.component_contract_version') = ?",
-                (provenance['owner'], provenance['contract_id'], provenance['version'])).fetchall()
-        if any(json.loads(row['metadata_json']).get('component_contract_digest') != provenance['source_digest'] for row in prior):
-            raise ContextConflict('Immutable component contract identity/version conflict')
+        from adaos.services.ui_component_contracts import snapshot_family_sources
+        sources = snapshot_family_sources(snapshot)
+        if promote and len(sources) != 1:
+            raise ContextConflict('A selected family set cannot be promoted as a component declaration')
+        unit_ids = {unit["id"] for unit in snapshot["retrieval_units"]}
+        if any(set(unit["dependencies"]) - unit_ids for unit in snapshot["retrieval_units"]):
+            raise ContextConflict('Component context projection requires its complete family dependency closure')
+        for provenance in sources:
+            with self._connect() as connection:
+                prior = connection.execute("SELECT metadata_json FROM capsules WHERE kind = 'platform' AND authority_ref = ? AND json_extract(metadata_json, '$.component_contract_id') = ? AND json_extract(metadata_json, '$.component_contract_version') = ?",
+                    (provenance['owner'], provenance['contract_id'], provenance['version'])).fetchall()
+            if any(json.loads(row['metadata_json']).get('component_contract_digest') != provenance['source_digest'] for row in prior):
+                raise ContextConflict('Immutable component contract identity/version conflict')
         capsules = {}
         snapshot_times = []
         for unit in snapshot["retrieval_units"]:
+            provenance = unit["provenance"]
             with self._connect() as connection:
                 rows = connection.execute("SELECT * FROM capsules WHERE kind = 'platform' AND authority_ref = ? AND json_extract(metadata_json, '$.component_contract_digest') = ? AND revoked_at IS NULL ORDER BY recorded_at",
                     (provenance['owner'], provenance['source_digest'])).fetchall()
@@ -487,6 +498,7 @@ class ContextControlService:
                     "to_capsule_id": capsules[dependency]["capsule_id"], "relation_type": "requires", "required": True})
                 snapshot_times.append(edge['recorded_at'])
         if promote:
+            provenance = sources[0]
             snapshot_ref = self.put_artifact(snapshot)['ref']
             with self._connect() as connection:
                 connection.execute('''INSERT INTO component_contract_heads VALUES (?, ?, ?, ?, ?)

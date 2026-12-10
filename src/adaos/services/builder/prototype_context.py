@@ -433,6 +433,10 @@ def compile_prototype_model_context(brief: Mapping[str, Any], *, compact: bool =
         context["interface_context"] = copy.deepcopy(
             dict(value["interface_context"])
         )
+        from adaos.services.ui_component_contracts import component_context_for_workspace
+        workspace_context = component_context_for_workspace(value)
+        if workspace_context:
+            context["component_family_context"] = workspace_context["pin"]
     task_contract = value.get("task_contract")
     if isinstance(task_contract, Mapping):
         context["task_acceptance"] = {key: copy.deepcopy(task_contract[key])

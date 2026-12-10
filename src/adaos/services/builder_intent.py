@@ -981,6 +981,11 @@ def _validated_interface_context(value: Mapping[str, Any]) -> dict[str, Any]:
                 f"must equal viewport width minus shell and both gutters ({calculated})"
             )
 
+    if "functional_surface_refs" in context:
+        from adaos.services.ui_component_contracts import load_workspace_component_contract
+        declared = set(context["functional_surface_refs"])
+        if not declared <= set(context["capability_refs"]) & set(load_workspace_component_contract()["surface_mappings"]):
+            raise ValueError("Prototype functional surfaces require explicitly admitted capability contracts")
     regions = context["layout"]["regions"]
     region_ids = [str(region["id"]) for region in regions]
     if len(region_ids) != len(set(region_ids)):

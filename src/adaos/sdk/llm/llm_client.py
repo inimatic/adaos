@@ -685,8 +685,15 @@ def _llm_root_payload(
             payload["patch_stream"] = patch_stream
     # Only typed Builder carriers opt into platform-fact admission. Generic LLM
     # requests keep their original shape and do not gain Builder authority.
-    from adaos.services.contract_context_admission import current_component_input_scope
+    from adaos.services.contract_context_admission import current_component_input_scope, workspace_generation_scope
     contract_scope = current_component_input_scope()
+    workspace_scope = workspace_generation_scope(normalized_messages, generation_plan)
+    if workspace_scope:
+        if contract_scope and (contract_scope["snapshot"] != workspace_scope["snapshot"]
+                               or contract_scope.get("required_ids") != workspace_scope["required_ids"]):
+            from adaos.services.contract_context_admission import ContractInputRejected
+            raise ContractInputRejected([{"code": "contract.workspace_snapshot_conflict"}])
+        contract_scope = workspace_scope
     builder_contract = contract_scope is not None
     for message in normalized_messages:
         try:
@@ -712,13 +719,13 @@ def _llm_root_payload(
         required_ids = contract_scope.get('required_ids') if contract_scope else None
         payload, _contract_admission = prepare_component_input(payload, snapshot=snapshot, required_ids=required_ids)
         normalized_messages = payload['messages']
+        from adaos.services.builder.generation_plan import admit_generation_input
+        admit_generation_input(normalized_messages, model=model, text=text, reasoning=reasoning,
+                               tools=tools, tool_choice=tool_choice, transport=generation_transport, plan=generation_plan)
         payload = _responses_payload(payload, normalized_messages)
         ContextControlService().admit_model_input(payload, snapshot=snapshot,
             required_ids=_contract_admission['required_closure'], run_ref='llm-request:' + str(request_id)
             if request_id else None)
-        from adaos.services.builder.generation_plan import admit_generation_input
-        admit_generation_input(normalized_messages, model=model, text=text, reasoning=reasoning,
-                               tools=tools, tool_choice=tool_choice, transport=generation_transport, plan=generation_plan)
         return payload, normalized_messages
     from adaos.services.builder.generation_plan import admit_generation_input
     admit_generation_input(normalized_messages, model=model, text=text, reasoning=reasoning,

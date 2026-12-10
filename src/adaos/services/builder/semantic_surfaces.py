@@ -30,8 +30,8 @@ SURFACE_DEFINITIONS = (
 
 
 def admitted_fixture_surface_refs(brief: Mapping[str, Any] | None) -> set[str]:
-    refs = ((brief or {}).get("interface_context") or {}).get("capability_refs") or []
-    return set(refs).intersection(load_workspace_component_contract()["surface_mappings"])
+    from adaos.services.ui_component_contracts import admitted_workspace_surface_refs
+    return admitted_workspace_surface_refs(brief)
 
 
 def surface_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any] | None, locales: list[str],
