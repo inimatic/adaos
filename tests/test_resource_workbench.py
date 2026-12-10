@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
 
@@ -58,6 +58,17 @@ def test_trace_append_preserves_existing_journal_retention_and_utf8(tmp_path: Pa
     from adaos.services.resources.storage import ResourceStorage
     assert title.encode("utf-8") in ResourceStorage(service.root).path.read_bytes()
     assert ResourceWorkbenchService(state_dir=tmp_path).traces(limit=1)[0] == appended
+
+
+def test_zero_limit_trace_and_event_reads_do_not_touch_owner_state(tmp_path, monkeypatch):
+    from adaos.services.resources.storage import ResourceStorage
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("a zero limit must not hydrate journal state")
+    monkeypatch.setattr(ResourceStorage, "_connect", forbidden)
+    monkeypatch.setattr(ResourceWorkbenchService, "_read_event_state", forbidden)
+    service = ResourceWorkbenchService(state_dir=tmp_path)
+    assert service.traces(limit=0) == []
+    assert service.events(limit=0) == []
 
 
 def test_resource_definitions_validate_and_include_dev_tickets_and_demo_metrics(tmp_path: Path) -> None:
@@ -586,6 +597,8 @@ def test_resource_api_uses_verified_caller_for_query_and_operation_audit(
     assert query_trace["actor"] == {"id": "user:verified", "role": "owner"}
     assert query_trace["subject"] == {"id": "user:verified", "kind": "user"}
     assert query_trace["request"]["actor"] == query_trace["actor"]
+    assert query_trace["access_decision"]["profile"] == "verified_node_owner"
+    assert query_trace["access_decision"]["capability_admission"] == "node_owner"
 
     operated = client.post(
         "/api/resources/operate",
@@ -603,3 +616,27 @@ def test_resource_api_uses_verified_caller_for_query_and_operation_audit(
     assert operation_trace["actor"] == {"id": "user:verified", "role": "owner"}
     assert operation_trace["subject"] == {"id": "user:verified", "kind": "user"}
     assert operated.json()["event"]["actor"] == operation_trace["actor"]
+
+
+def test_workbench_http_inventory_and_traces_share_owner_admission(tmp_path):
+    from adaos.domain.personalization_access import SubjectRef
+    service = ResourceWorkbenchService(state_dir=tmp_path)
+    app = FastAPI()
+    app.include_router(resources_api.router, prefix="/api/resources")
+    app.dependency_overrides[resources_api._get_service] = lambda: service
+    def scoped_caller(request: Request):
+        request.state.adaos_verified_caller = SubjectRef("session", "scope-fixture")
+        request.state.adaos_owner_node_credential = False
+    app.dependency_overrides[resources_api.require_token] = scoped_caller
+    client = TestClient(app)
+    for route in ("definitions", "definitions/demo.metric", "traces", "events"):
+        response = client.get("/api/resources/" + route)
+        assert response.status_code == 403
+    assert client.post("/api/resources/query", json={"resource_type": "demo.metric"}).status_code == 403
+    request = {"resource_type": "demo.metric", "operation_id": "list", "idempotency_key": "fixture"}
+    assert client.post("/api/resources/operation-outcome", json=request).status_code == 403
+    assert client.post("/api/resources/operation-recovery",
+                       json={**request, "resume_ref": "a" * 32}).status_code == 403
+    assert client.put("/api/resources/prototypes/prototype.fixture/attachments",
+                      params={"field_id": "file", "filename": "fixture.txt"}, content=b"fixture").status_code == 403
+    assert client.get("/api/resources/prototypes/prototype.fixture/attachments/" + "a" * 64 + "/fixture.txt").status_code == 403

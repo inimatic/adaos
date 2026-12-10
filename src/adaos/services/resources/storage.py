@@ -61,29 +61,32 @@ class ResourceStorage:
             yield connection
 
     def import_json(self, path: Path, *, stream: str | None = None) -> None:
-        name = f"journal:{stream}" if stream else "states"
         with self._connect() as connection:
+            self._import_json(connection, path, stream=stream)
+
+    def _import_json(self, connection: sqlite3.Connection, path: Path, *, stream: str | None) -> None:
+        name = f"journal:{stream}" if stream else "states"
+        if connection.execute("SELECT 1 FROM resource_imports WHERE name=?", (name,)).fetchone():
+            return
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
             if connection.execute("SELECT 1 FROM resource_imports WHERE name=?", (name,)).fetchone():
                 return
-            with connection:
-                connection.execute("BEGIN IMMEDIATE")
-                if connection.execute("SELECT 1 FROM resource_imports WHERE name=?", (name,)).fetchone():
-                    return
-                value = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-                if not isinstance(value, Mapping):
-                    raise ValueError(f"invalid resource legacy document: {path.name}")
-                if stream:
-                    items = value.get("items", [])
-                    if not isinstance(items, list) or any(not isinstance(item, Mapping) for item in items):
-                        raise ValueError(f"invalid resource legacy journal: {path.name}")
-                    connection.executemany("INSERT INTO resource_journal(stream, body) VALUES (?, ?)", [(stream, _encode(item)) for item in items[-1000:]])
-                else:
-                    resources = value.get("resources", {})
-                    if not isinstance(resources, Mapping) or any(not isinstance(item, Mapping) for item in resources.values()):
-                        raise ValueError(f"invalid resource legacy registry: {path.name}")
-                    for key, state in resources.items():
-                        self._put(connection, str(key), state)
-                connection.execute("INSERT INTO resource_imports(name) VALUES (?)", (name,))
+            value = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+            if not isinstance(value, Mapping):
+                raise ValueError(f"invalid resource legacy document: {path.name}")
+            if stream:
+                items = value.get("items", [])
+                if not isinstance(items, list) or any(not isinstance(item, Mapping) for item in items):
+                    raise ValueError(f"invalid resource legacy journal: {path.name}")
+                connection.executemany("INSERT INTO resource_journal(stream, body) VALUES (?, ?)", [(stream, _encode(item)) for item in items[-1000:]])
+            else:
+                resources = value.get("resources", {})
+                if not isinstance(resources, Mapping) or any(not isinstance(item, Mapping) for item in resources.values()):
+                    raise ValueError(f"invalid resource legacy registry: {path.name}")
+                for key, state in resources.items():
+                    self._put(connection, str(key), state)
+            connection.execute("INSERT INTO resource_imports(name) VALUES (?)", (name,))
 
     @staticmethod
     def _put(connection: sqlite3.Connection, key: str, state: Mapping[str, Any]) -> None:
@@ -115,15 +118,39 @@ class ResourceStorage:
         with self._connect() as connection:
             return {key: json.loads(body) for key, body in connection.execute(sql, params)}
 
-    def append(self, stream: str, payload: Mapping[str, Any]) -> None:
-        with self._connect() as connection, connection:
-            connection.execute("INSERT INTO resource_journal(stream, body) VALUES (?, ?)", (stream, _encode(payload)))
-            connection.execute(
-                "DELETE FROM resource_journal WHERE stream=? AND sequence <= "
-                "(SELECT sequence FROM resource_journal WHERE stream=? ORDER BY sequence DESC LIMIT 1 OFFSET 1000)",
-                (stream, stream),
-            )
-
-    def journal(self, stream: str) -> list[dict[str, Any]]:
+    def append(self, stream: str, payload: Mapping[str, Any], *, legacy_path: Path | None = None) -> None:
         with self._connect() as connection:
-            return [json.loads(body) for (body,) in connection.execute("SELECT body FROM resource_journal WHERE stream=? ORDER BY sequence", (stream,))]
+            if legacy_path is not None:
+                self._import_json(connection, legacy_path, stream=stream)
+            with connection:
+                connection.execute("INSERT INTO resource_journal(stream, body) VALUES (?, ?)", (stream, _encode(payload)))
+                connection.execute(
+                    "DELETE FROM resource_journal WHERE stream=? AND sequence <= "
+                    "(SELECT sequence FROM resource_journal WHERE stream=? ORDER BY sequence DESC LIMIT 1 OFFSET 1000)",
+                    (stream, stream),
+                )
+
+    def journal(self, stream: str, *, resource_type: str | None = None, limit: int | None = None,
+                legacy_path: Path | None = None) -> list[dict[str, Any]]:
+        if limit is not None and limit <= 0:
+            return []
+        sql = "SELECT body FROM resource_journal WHERE stream=?"
+        params: list[Any] = [stream]
+        if resource_type is not None:
+            # This stream already has a hard 1,000-record retention bound.
+            # Apply selection before Python payload hydration; no new index
+            # or durable schema migration is necessary for this small stream.
+            sql += " AND trim(json_extract(body, '$.resource_type'))=?"
+            params.append(resource_type)
+        if limit is None:
+            sql += " ORDER BY sequence"
+        else:
+            sql += " ORDER BY sequence DESC LIMIT ?"
+            params.append(limit)
+        with self._connect() as connection:
+            if legacy_path is not None:
+                self._import_json(connection, legacy_path, stream=stream)
+            result = [json.loads(body) for (body,) in connection.execute(sql, params)]
+        if limit is not None:
+            result.reverse()
+        return result

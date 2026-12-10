@@ -91,11 +91,36 @@ def test_concurrent_first_import_and_append_has_no_duplicates_or_lost_rows(tmp_p
 
     def append(index):
         store = ResourceStorage(tmp_path)
-        store.import_json(path, stream="traces")
-        store.append("traces", {"id": index})
+        store.append("traces", {"id": index}, legacy_path=path)
 
     with ThreadPoolExecutor(max_workers=4) as executor:
         list(executor.map(append, range(20)))
     rows = ResourceStorage(tmp_path).journal("traces")
     assert len(rows) == 21
     assert {row["id"] for row in rows} == {"legacy", *range(20)}
+
+
+def test_bounded_journal_read_selects_before_hydrating_and_keeps_order(tmp_path, monkeypatch):
+    from adaos.services.resources import storage as module
+    path = tmp_path / "traces.json"
+    history = [{"id": i, "resource_type": "one" if i % 5 == 0 else "other"} for i in range(1000)]
+    path.write_text(json.dumps({"items": history}), encoding="utf-8")
+    store = ResourceStorage(tmp_path)
+    assert store.journal("traces", legacy_path=path, limit=3) == history[-3:]
+    original = module.json.loads
+    hydrated = []
+    def read(raw, *args, **kwargs):
+        hydrated.append(1)
+        return original(raw, *args, **kwargs)
+    monkeypatch.setattr(module.json, "loads", read)
+    result = store.journal("traces", resource_type="one", limit=4, legacy_path=path)
+    assert result == [item for item in history if item["resource_type"] == "one"][-4:]
+    assert len(hydrated) == 4
+    hydrated.clear()
+    assert store.journal("traces", resource_type="unknown", limit=4, legacy_path=path) == []
+    assert hydrated == []
+    result[0]["id"] = -1
+    assert store.journal("traces", resource_type="one", limit=4)[0]["id"] == 980
+    hydrated.clear()
+    assert store.journal("traces", limit=0, legacy_path=path) == []
+    assert hydrated == []

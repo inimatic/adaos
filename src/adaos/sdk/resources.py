@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from adaos.domain.personalization_access import SubjectRef
 from adaos.sdk.core import SdkRuntimeNotInitialized
 from adaos.sdk.data.context import get_current_skill
+from adaos.services.resources.read_authority import ResourceReadAuthority
 from adaos.services.resources.workbench import ResourceWorkbenchService
 
 
@@ -26,11 +28,40 @@ def _owned_type(resource_type: str) -> tuple[str, dict[str, str]]:
     return token, actor
 
 
-def definition(resource_type: str) -> dict[str, Any] | None:
-    """Return one resource declaration owned by the current skill."""
+def _read_authority(actor: Mapping[str, str]) -> ResourceReadAuthority:
+    from adaos.sdk import access
+    from adaos.services.policy.caller import current_caller
+    from adaos.services.policy.invocation import current_envelope
+    from adaos.services.policy.lifecycle import current_lifecycle_authority
 
-    token, _actor = _owned_type(resource_type)
-    return ResourceWorkbenchService().definition(token)
+    skill_name = actor["id"].removeprefix("skill:")
+    caller = current_caller()
+    lifecycle = current_lifecycle_authority()
+    if lifecycle is not None:
+        service = SubjectRef("service", "skill_lifecycle")
+        return ResourceReadAuthority.scoped_skill(skill_name, service, access.require)
+    envelope = current_envelope()
+    if envelope is not None:
+        if caller is None or caller != envelope.principal.actor:
+            raise PermissionError("resource_caller_required")
+        # A legacy resource without explicit read capabilities may be used
+        # inside the already admitted exact owner invocation. This is not a
+        # standalone caller grant for all tools or a different component.
+        # Explicit resource requirements still narrow that permission ceiling.
+        return ResourceReadAuthority.scoped_skill(
+            skill_name, caller, access.require, subject=envelope.principal.subject,
+            default_capability=envelope.permission_id,
+        )
+    if caller is None:
+        return ResourceReadAuthority.internal_skill(skill_name)
+    return ResourceReadAuthority.scoped_skill(skill_name, caller, access.require)
+
+
+def definition(resource_type: str) -> dict[str, Any] | None:
+    """Observe one owned declaration under the current read authority."""
+
+    token, actor = _owned_type(resource_type)
+    return ResourceWorkbenchService().definition(token, read_authority=_read_authority(actor))
 
 
 def query(
@@ -41,7 +72,12 @@ def query(
     sort: Sequence[Any] | None = None,
     limit: int | None = None,
 ) -> dict[str, Any]:
-    """Query one current-skill resource without exposing actor escalation."""
+    """Query one owned resource with current declared read admission.
+
+    The Core-bound actor and subject are not supplied by the caller. Legacy
+    internal skill reads have no user-grant claim; declared caller capabilities
+    require verified authority. Scoped row/field policies are not supported.
+    """
 
     token, actor = _owned_type(resource_type)
     request: dict[str, Any] = {
@@ -54,7 +90,7 @@ def query(
     }
     if limit is not None:
         request["limit"] = int(limit)
-    return ResourceWorkbenchService().query(request)
+    return ResourceWorkbenchService().query(request, read_authority=_read_authority(actor))
 
 
 def operate(

@@ -16,6 +16,8 @@ from adaos.services.resources import (
 from adaos.services.resources.local import declaration_paths
 from adaos.services.skill.validation import SkillValidationService
 from adaos.services.agent_context import get_ctx
+from test_application_invocation_authority import graph, envelope_for  # noqa: F401 - joined invocation fixture
+from test_sdk_caller_access import caller_access  # noqa: F401 - shared native policy fixture
 
 
 def _bundle(*, title: str = "Work items") -> dict:
@@ -188,6 +190,184 @@ def test_current_local_query_rejects_a_changed_owner_cut(tmp_path, monkeypatch, 
     with pytest.raises(ResourceConflict, match="resource_owner_changed_during_observation"):
         service.query({"resource_type": "skill.flowboard_skill.work_items", "limit": limit})
     assert service.traces(resource_type="skill.flowboard_skill.work_items", limit=1)[0]["status"] == "conflict"
+
+
+def test_declared_collection_read_denial_precedes_provider_dispatch(tmp_path, monkeypatch):
+    from adaos.services.resources import ResourceAccessDenied
+    bundle = _bundle()
+    bundle["resource_definition"]["access"]["role_fixtures"]["guest"]["list"] = "denied"
+    owner = LocalCrudResourceService(state_dir=tmp_path)
+    owner.materialize(bundle)
+    service = ResourceWorkbenchService(state_dir=tmp_path)
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("denied query entered the provider")
+    monkeypatch.setattr(ResourceWorkbenchService, "_query_items", forbidden)
+    with pytest.raises(ResourceAccessDenied, match="role_guest_denied"):
+        service.query({"resource_type": bundle["resource_definition"]["resource_type"],
+                       "actor": {"id": "fixture:guest", "role": "guest"}})
+    trace = service.traces(limit=1)[0]
+    assert trace["status"] == "permission_denied" and trace["access_decision"]["profile"] == "internal_compatibility"
+
+
+def test_sdk_current_skill_resource_read_uses_native_caller_policy_and_rechecks(tmp_path, monkeypatch, caller_access):
+    from adaos.domain.personalization_access import ScopeRef
+    from adaos.sdk import resources
+    from adaos.services.personalization_access import PersonalizationAccessService, PersonalizationAccessStore
+    from adaos.services.policy.caller import verified_caller
+    from test_sdk_caller_access import OWNER, READER
+    ctx, path = caller_access
+    bundle = _bundle()
+    resource_type = "skill.sample.work_items"
+    bundle["owner_ref"] = "skill:sample"
+    definition = bundle["resource_definition"]
+    definition["resource_type"] = resource_type
+    definition["authority"]["binding"] = "sample"
+    definition["access"]["read"] = {"required_capabilities": ["workspace.read"]}
+    local = LocalCrudResourceService(state_dir=tmp_path)
+    local.materialize(bundle)
+    service = ResourceWorkbenchService(state_dir=tmp_path, local_service=local)
+    monkeypatch.setattr(resources, "get_current_skill", lambda: ctx.skill_ctx.get())
+    monkeypatch.setattr(resources, "ResourceWorkbenchService", lambda: service)
+    with verified_caller(READER, ScopeRef("skill", "sample")):
+        assert resources.definition(resource_type)["resource_type"] == resource_type
+        result = resources.query(resource_type, limit=1)
+        assert [r["id"] for r in result["items"]] == ["one"]
+        assert result["trace"]["access_decision"]["profile"] == "verified_skill_scope"
+        assert result["trace"]["actor"] == {"id": READER.ref(), "role": "member"}
+        assert result["trace"]["subject"] == {"id": READER.ref(), "kind": "user"}
+    with verified_caller(None), pytest.raises(PermissionError, match="resource_caller_required"):
+        resources.query(resource_type, limit=1)
+    with verified_caller(None), pytest.raises(PermissionError, match="resource_caller_required"):
+        resources.definition(resource_type)
+    with verified_caller(READER, ScopeRef("skill", "another")), pytest.raises(PermissionError, match="resource_capability_denied"):
+        resources.query(resource_type, limit=1)
+    # The existing access owner changes the real grant between reading the
+    # provider and delivering the result. The same current decision refuses.
+    original = ResourceWorkbenchService._query_items
+    def revoke_after_read(owner, *args, **kwargs):
+        result = original(owner, *args, **kwargs)
+        PersonalizationAccessService(PersonalizationAccessStore(path), owner=OWNER).revoke_grant("reader-data", actor=OWNER)
+        return result
+    monkeypatch.setattr(ResourceWorkbenchService, "_query_items", revoke_after_read)
+    with verified_caller(READER, ScopeRef("skill", "sample")), pytest.raises(PermissionError, match="resource_capability_denied"):
+        resources.query(resource_type, limit=1)
+    assert service.traces(limit=1)[0]["status"] == "permission_denied"
+
+
+def test_sdk_owned_read_keeps_the_exact_accepted_invocation_ceiling(tmp_path, monkeypatch, caller_access, graph):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from adaos.domain.personalization_access import SubjectRef
+    from adaos.sdk import resources
+    from adaos.services.applications.invocation_attempt import LocalInvocationAttempt
+    from adaos.services.policy.caller import verified_caller
+    from adaos.services.policy.invocation import (
+        admitted_invocation, invocation_execution_scope, mark_invocation_accepted, verified_invocation,
+    )
+
+    ctx, _ = caller_access
+    ctx.skill_ctx.get = lambda: SimpleNamespace(name="worker")
+    owner = LocalCrudResourceService(state_dir=tmp_path)
+    for suffix, required in (("work_items", None), ("restricted_items", "workspace.read")):
+        bundle = _bundle()
+        bundle["owner_ref"] = "skill:worker"
+        definition = bundle["resource_definition"]
+        definition["resource_type"] = f"skill.worker.{suffix}"
+        definition["authority"]["binding"] = "worker"
+        if required:
+            definition["access"]["read"] = {"required_capabilities": [required]}
+        owner.materialize(bundle)
+    service = ResourceWorkbenchService(state_dir=tmp_path, local_service=owner)
+    monkeypatch.setattr(resources, "get_current_skill", lambda: ctx.skill_ctx.get())
+    monkeypatch.setattr(resources, "ResourceWorkbenchService", lambda: service)
+    original = envelope_for(graph)
+    envelope = replace(original, permission_id="board.read",
+        principal=replace(original.principal, subject=SubjectRef("user", "effective-subject")))
+    attempt = LocalInvocationAttempt(envelope)
+    with verified_caller(envelope.principal.actor), verified_invocation(
+        request_id=envelope.control.request_id, idempotency_key=envelope.control.idempotency_key, webspace_id="desktop",
+    ), admitted_invocation(envelope, attempt=attempt), invocation_execution_scope():
+        with pytest.raises(PermissionError, match="resource_capability_denied"):
+            resources.query("skill.worker.work_items", limit=1)
+        mark_invocation_accepted()
+        result = resources.query("skill.worker.work_items", limit=1)
+        assert result["items"][0]["id"] == "one"
+        decision = result["trace"]["access_decision"]
+        assert decision["required_capabilities"] == ["board.read"]
+        assert decision["admission_bases"] == ["application_invocation_authorized"]
+        assert result["trace"]["actor"]["id"] == envelope.principal.actor.ref()
+        assert result["trace"]["subject"]["id"] == "user:effective-subject"
+        with pytest.raises(PermissionError, match="resource_capability_denied"):
+            resources.query("skill.worker.restricted_items", limit=1)
+
+
+def test_sdk_definition_rechecks_actual_owner_after_read_admission(tmp_path, monkeypatch, caller_access):
+    from adaos.domain.personalization_access import ScopeRef
+    from adaos.sdk import access, resources
+    from adaos.services.policy.caller import verified_caller
+    from test_sdk_caller_access import READER
+
+    ctx, _ = caller_access
+    bundle = _bundle()
+    resource_type = "skill.sample.work_items"
+    bundle["owner_ref"] = "skill:sample"
+    definition = bundle["resource_definition"]
+    definition["resource_type"] = resource_type
+    definition["authority"]["binding"] = "sample"
+    definition["access"]["read"] = {"required_capabilities": ["workspace.read"]}
+    owner = LocalCrudResourceService(state_dir=tmp_path)
+    owner.materialize(bundle)
+    service = ResourceWorkbenchService(state_dir=tmp_path, local_service=owner)
+    monkeypatch.setattr(resources, "get_current_skill", lambda: ctx.skill_ctx.get())
+    monkeypatch.setattr(resources, "ResourceWorkbenchService", lambda: service)
+    original = access.require
+    changed = copy.deepcopy(bundle)
+    changed["resource_definition"]["title"] = "Current declaration"
+    def require(capability):
+        decision = original(capability)
+        owner.materialize(changed)
+        return decision
+    monkeypatch.setattr(access, "require", require)
+    with verified_caller(READER, ScopeRef("skill", "sample")), pytest.raises(ResourceConflict):
+        resources.definition(resource_type)
+    monkeypatch.setattr(access, "require", original)
+    with verified_caller(READER, ScopeRef("skill", "sample")):
+        assert resources.definition(resource_type)["title"] == "Current declaration"
+
+
+@pytest.mark.parametrize("extension", [
+    {"fields": {"title": {"visibility": "owner_only"}}},
+    {"rows": {"owner": "current_subject"}},
+    {"read": {"required_capabilities": ["workspace.read"], "row_scope": "current_subject"}},
+])
+def test_scoped_read_refuses_unqualified_field_or_row_policy(tmp_path, extension):
+    from adaos.domain.personalization_access import SubjectRef
+    from adaos.services.resources.read_authority import ResourceReadAuthority
+    bundle = _bundle()
+    definition = bundle["resource_definition"]
+    definition["access"].update(extension)
+    owner = LocalCrudResourceService(state_dir=tmp_path)
+    owner.materialize(bundle)
+    service = ResourceWorkbenchService(state_dir=tmp_path)
+    authority = ResourceReadAuthority.scoped_skill("flowboard_skill", SubjectRef("user", "reader"), lambda _: None)
+    with pytest.raises(PermissionError, match="resource_scoped_policy_unavailable"):
+        service.query({"resource_type": definition["resource_type"]}, read_authority=authority)
+    assert service.traces(limit=1)[0]["status"] == "permission_denied"
+
+
+def test_scoped_read_does_not_treat_unsupported_role_condition_as_allow(tmp_path):
+    from adaos.domain.personalization_access import SubjectRef
+    from adaos.services.resources.read_authority import ResourceReadAuthority
+    bundle = _bundle()
+    definition = bundle["resource_definition"]
+    definition["access"]["role_fixtures"]["member"]["query"] = "approval_required"
+    owner = LocalCrudResourceService(state_dir=tmp_path)
+    owner.materialize(bundle)
+    service = ResourceWorkbenchService(state_dir=tmp_path)
+    authority = ResourceReadAuthority.scoped_skill("flowboard_skill", SubjectRef("user", "reader"),
+        lambda _: pytest.fail("unqualified read condition reached caller admission"))
+    with pytest.raises(PermissionError, match="resource_read_policy_unavailable"):
+        service.query({"resource_type": definition["resource_type"]}, read_authority=authority)
 
 
 def test_local_resource_survives_declaration_refresh_and_supports_crud(tmp_path: Path) -> None:
