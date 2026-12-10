@@ -23,10 +23,10 @@ def placement(tmp_path, monkeypatch):
     before_save = []
 
     class Store:
-        def runtime_application_ids_for_entrypoint(self, ref):
+        def runtime_application_ids_for_entrypoint(self, ref, **_kwargs):
             return ("sample",) if ref == "scenario:editor" else ()
 
-        def list_application_runtime_selections(self, application_id):
+        def list_application_runtime_selections(self, application_id, **_kwargs):
             assert application_id == "sample"
             return channel.read()
 

@@ -600,16 +600,20 @@ def indexed_trial_resolution(ctx: AgentContext, webspace_id: str, kind: str, com
     return (NativeTrialRuntime.resolve(ctx, candidate, selection.release_digest), selection) if selection else (None, None)
 
 
-def addressed_scenario_release_authority(ctx: AgentContext, webspace_id: str, scenario_id: str):
+def addressed_scenario_release_authority(ctx: AgentContext, webspace_id: str, scenario_id: str,
+                                         *, workspace_is_dev: bool | None = None):
     """Read the current selected release witness; do not warm or attach a runtime.
 
-    As for the materialization identity, an unbound desktop may observe the
-    already selected Trial that its normal Open would attach. An unprepared
-    projection is not permission to enumerate the compatibility catalog.
+    Explicit Open follows the admitted Application channel even before its
+    first placement here. An implicit installed Stable is not the Open
+    destination when the existing Trial channel will attach this desktop.
+    An unprepared projection is not permission for compatibility discovery.
     """
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
-    if application_workspace_is_dev(ctx, webspace_id) is not False:
+    if workspace_is_dev is None:
+        workspace_is_dev = application_workspace_is_dev(ctx, webspace_id)
+    if workspace_is_dev is not False:
         return None
     navigation = ApplicationRegistryProjection(Path(ctx.paths.state_dir())).navigation
     generation = navigation.current_generation()
@@ -619,11 +623,12 @@ def addressed_scenario_release_authority(ctx: AgentContext, webspace_id: str, sc
         ctx, webspace_id, "scenario", scenario_id,
         workspace_is_dev=False, require_addressed=True,
     )
-    if authority is None:
-        witness = _indexed_trial_selection_witness(ctx, webspace_id, "scenario", scenario_id)
-        if witness is None:
-            raise TrialRuntimeUnavailable("Application component projection is not prepared")
-        authority = witness[0]
+    if authority is None or isinstance(authority, InstalledApplicationAuthority):
+        from .runtime_placement import scenario_runtime_channel
+
+        placements = scenario_runtime_channel(ApplicationStore(Path(ctx.paths.state_dir())), scenario_id, require_addressed=True)
+        if placements and placements[0].runtime_root_ref != "workspace":
+            authority = next((item for item in placements if item.webspace_id == webspace_id), placements[0])
     if not navigation.catalog_cut_current(generation):
         raise TrialRuntimeUnavailable("Application component projection changed")
     return authority

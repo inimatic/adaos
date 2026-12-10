@@ -255,7 +255,7 @@ class ApplicationStore:
             source="definition_candidates",
         )
 
-    def runtime_application_ids_for_entrypoint(self, presentation_ref: str) -> tuple[str, ...]:
+    def runtime_application_ids_for_entrypoint(self, presentation_ref: str, *, require_addressed: bool = False) -> tuple[str, ...]:
         """Find candidate owners with a channel or legacy runtime selection.
 
         Channel filenames and definition directories use the same identity
@@ -273,6 +273,8 @@ class ApplicationStore:
             raise RuntimeChannelConflict(str(exc)) from exc
         if projected is not None:
             return projected
+        if require_addressed:
+            raise RuntimeChannelConflict("Application entrypoint projection is not prepared")
         fallback_started = time.perf_counter()
         root = self.root
         keys = {path.stem for path in (root / "runtime_channels").glob("*.sqlite3")}
@@ -1069,7 +1071,7 @@ class ApplicationStore:
         return values
 
     def list_application_runtime_selections(
-        self, application_id: str, *, authority_only: bool = False,
+        self, application_id: str, *, authority_only: bool = False, require_addressed: bool = False,
     ) -> tuple[RuntimeSelection, ...]:
         """Read one authority channel, preserving its empty removal tombstone."""
         from .runtime_channel import ApplicationRuntimeChannel
@@ -1078,6 +1080,10 @@ class ApplicationStore:
         if values is None:
             candidates = None if authority_only else self._navigation_projection().selections_for_application(application_id)
             if candidates is None:
+                if require_addressed:
+                    from .registry_navigation import NavigationProjectionUnavailable
+
+                    raise NavigationProjectionUnavailable("application_selection_projection_unprepared")
                 values = tuple(item for item in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
                                if item.application_id == application_id)
             else:

@@ -13,6 +13,29 @@ from .store import ApplicationRevisionConflict, ApplicationStore
 from .trial_runtime import TrialRuntimeUnavailable
 
 
+def scenario_runtime_channel(store: ApplicationStore, scenario_id: str, *, require_addressed: bool = False):
+    """Observe the exact channel that explicit Open can attach; no placement write."""
+    from .registry_navigation import NavigationProjectionUnavailable
+
+    owners = []
+    for application_id in store.runtime_application_ids_for_entrypoint(
+        f"scenario:{scenario_id}", **({"require_addressed": True} if require_addressed else {}),
+    ):
+        try:
+            placements = store.list_application_runtime_selections(
+                application_id, **({"require_addressed": True} if require_addressed else {}),
+            )
+        except NavigationProjectionUnavailable as exc:
+            raise RuntimeChannelConflict(str(exc)) from exc
+        if placements and store.release_has_runtime_entrypoint(
+            application_id, placements[0].release_digest, f"scenario:{scenario_id}",
+        ):
+            owners.append(placements)
+    if len(owners) > 1:
+        raise RuntimeChannelConflict("Ambiguous Application owner for scenario")
+    return owners[0] if owners else ()
+
+
 def attach_scenario_runtime(
     ctx,
     webspace_id: str,
@@ -45,18 +68,9 @@ def attach_scenario_runtime(
         return False
     state = Path(ctx.paths.state_dir())
     store = ApplicationStore(state)
-    owners = []
-    for application_id in store.runtime_application_ids_for_entrypoint(f"scenario:{scenario_id}"):
-        placements = store.list_application_runtime_selections(application_id)
-        if placements and store.release_has_runtime_entrypoint(
-            application_id, placements[0].release_digest, f"scenario:{scenario_id}",
-        ):
-            owners.append(placements)
-    if not owners:
+    selections = scenario_runtime_channel(store, scenario_id, require_addressed=release_expectation is not None)
+    if not selections:
         return False
-    if len(owners) > 1:
-        raise RuntimeChannelConflict("Ambiguous Application owner for scenario")
-    selections = owners[0]
     selected = selections[0]
     if release_expectation is not None:
         # A stale observation may not attach a desktop to a different release

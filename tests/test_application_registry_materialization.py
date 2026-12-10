@@ -364,3 +364,61 @@ def test_trial_launcher_materialization_uses_the_current_webspace_placement_cut(
         (app.application_id, "editor", value.release_digest),
     ]
     assert runtime_selection.trial_launcher_entries(ctx, "empty-room") == []
+
+
+def test_unbound_desktop_observes_the_beta_it_will_open_not_its_old_stable_view(tmp_path, monkeypatch):
+    from collections import OrderedDict
+    from adaos.domain.application import ApplicationReleaseExpectation
+    from adaos.services.applications import lifecycle, runtime_placement
+    from adaos.services.scenario.application_switch_observation import observe_application_switches
+    from adaos.services.scenario.webspace_components.cache import WebspaceCacheState
+    from adaos.services.skill import service_supervisor
+    from adaos.services.workspaces import index
+    from adaos.services.yjs import projection_convergence as convergence
+
+    store, nav, ctx, app, stable = fixture_state(tmp_path)
+    beta = release(app, version="1.1.0")
+    store.put_release(beta)
+    selected = selection(beta, room="other-room")
+    store.save_runtime_selection(selected, expected_revision=0)
+    room = "unbound-desktop"
+    row = SimpleNamespace(is_dev=False, effective_source_mode="workspace", effective_kind="workspace")
+    monkeypatch.setattr(index, "get_workspace", lambda _: row)
+    monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
+    admission = lambda *_, **__: {"admission": "admitted", "admission_kind": "installed_local_beta"}
+    monkeypatch.setattr(lifecycle, "observe_runtime_admission", admission)
+    monkeypatch.setattr(runtime_placement, "observe_runtime_admission", admission)
+    for name in ("_projections", "_navigations", "_navigation_requests", "_selector_commits"):
+        monkeypatch.setattr(convergence, name, OrderedDict())
+    cache = WebspaceCacheState()
+    monkeypatch.setattr(webspace_runtime, "_RUNTIME", replace(webspace_runtime._RUNTIME, cache=cache))
+    monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(webspace_runtime, "_skill_sources_fingerprint_for_materialization", lambda *_: "skills")
+    monkeypatch.setattr(webspace_runtime, "_scenario_source_fingerprint_for_materialization", lambda *_, **__: "old-stable-source")
+    monkeypatch.setattr(webspace_runtime, "describe_webspace_overlay_state", lambda *_: {"desktop": {}})
+    monkeypatch.setattr(service_supervisor, "observe_application_service_execution", lambda _: ((), False))
+    monkeypatch.setattr(ApplicationStore, "list_runtime_selections", lambda *_: pytest.fail("global selection scan"))
+    monkeypatch.setattr(runtime_selection.NativeTrialRuntime, "resolve", lambda *_: pytest.fail("passive Trial warming"))
+
+    # Materialization of the old local view still sees the installed Stable;
+    # explicit Open joins the current exact Beta channel in the other room.
+    old = webspace_runtime._scenario_switch_materialization_identity(webspace_id=room, scenario_id="editor", source_mode="workspace")
+    assert old["application_release_digest"] == stable.release_digest
+    intended = runtime_selection.addressed_scenario_release_authority(ctx, room, "editor")
+    assert intended == selected
+    request = "nav:old-stable"
+    assert convergence.claim_navigation(room, request, target=convergence.NavigationTarget("editor"))
+    convergence.publish(room, {"generation": "old", "scenario_id": "editor", "payload_hash": "old-hash", "complete": True,
+        "navigation_id": request, "identity": old})
+    observation = observe_application_switches(room)
+    assert observation["state"] == "ready"
+    assert len(observation["entries"]) == 1
+    entry = observation["entries"][0]
+    assert (entry["release_digest"], entry["view_state"], entry["selectable"]) == (beta.release_digest, "cold", True)
+    with pytest.raises(FileNotFoundError):
+        store.get_runtime_selection(room, app.application_id)
+
+    expectation = ApplicationReleaseExpectation(app.application_id, beta.release_digest)
+    assert webspace_runtime._verify_expected_scenario_release(room, "editor", expectation)
+    assert runtime_placement.attach_scenario_runtime(ctx, room, "editor", workspace=row, release_expectation=expectation)
+    assert store.get_runtime_selection(room, app.application_id).release_digest == beta.release_digest

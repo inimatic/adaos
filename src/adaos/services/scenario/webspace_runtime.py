@@ -4200,6 +4200,8 @@ def _scenario_switch_materialization_identity(
             application_id=application_id,
             release_digest=application_release_digest,
             runtime_root_ref=getattr(effective_authority, "runtime_root_ref", None),
+            selected_placement=(isinstance(effective_authority, RuntimeSelection)
+                                and effective_authority.webspace_id == target_webspace),
             runtime_authority_source=runtime_authority_source,
         )
     phases_ms["canonical_identity"] = _elapsed_ms(phase_started)

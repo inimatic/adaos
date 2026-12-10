@@ -42,6 +42,7 @@ def observation_fixture(monkeypatch, tmp_path):
         assert kwargs["basis"] is basis and kwargs["require_addressed"] is True
         name = kwargs["scenario_id"]
         kwargs["authority_sink"]["runtime_root_ref"] = "workspace"
+        kwargs["authority_sink"]["selected_placement"] = True
         return identity(name)
 
     monkeypatch.setattr(runtime, "_scenario_switch_materialization_identity", selected)

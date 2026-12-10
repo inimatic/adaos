@@ -55,6 +55,9 @@ def observe_application_switches(webspace_id: str) -> dict[str, Any]:
     from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.applications.runtime_channel import RuntimeChannelConflict
     from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
+    from adaos.services.applications.runtime_selection import addressed_scenario_release_authority
+    from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
+    from adaos.domain.application import RuntimeSelection
     from adaos.services.skill.service_supervisor import observe_application_service_execution
     from adaos.services.yjs import projection_convergence as convergence
 
@@ -132,10 +135,32 @@ def observe_application_switches(webspace_id: str) -> dict[str, Any]:
             unqualified += 1
             continue
         release = str(identity["application_release_digest"])
+        runtime_root = authority.get("runtime_root_ref")
+        placement_needed = False
+        if authority.get("selected_placement") is not True:
+            # The observed/materialized release and the explicit Open
+            # destination differ for an installed Stable whose Beta channel
+            # is selected in another desktop. The same placement owner that
+            # Open uses supplies the intended release, without attaching it.
+            try:
+                intended = addressed_scenario_release_authority(ctx, webspace_id, scenario, workspace_is_dev=False)
+                if intended is None or intended.application_id != item[4]:
+                    unqualified += 1
+                    continue
+                if isinstance(intended, RuntimeSelection):
+                    if trial_launcher_blocker(observe_runtime_admission(state_dir, intended)):
+                        unqualified += 1
+                        continue
+                    placement_needed = intended.runtime_root_ref != "workspace" and intended.webspace_id != webspace_id
+                release, runtime_root = intended.release_digest, intended.runtime_root_ref
+            except (NavigationProjectionUnavailable, TrialRuntimeUnavailable, RuntimeChannelConflict, OSError, RuntimeError, ValueError):
+                unqualified += 1
+                continue
+        payload_qualifies = not placement_needed and identity["application_release_digest"] == release
         key = runtime._materialized_webspace_cache_key(identity, cache_mode="payload_only")
-        in_memory = bool(key and cache.resident_payload_matches(key, identity))
+        in_memory = bool(payload_qualifies and key and cache.resident_payload_matches(key, identity))
         exact_projected = (
-            projected.get("complete") is True and projected.get("scenario_id") == scenario
+            payload_qualifies and projected.get("complete") is True and projected.get("scenario_id") == scenario
             and projected.get("identity") == identity
         )
         if pending_scenario == scenario:
@@ -148,7 +173,7 @@ def observe_application_switches(webspace_id: str) -> dict[str, Any]:
             warm_witnesses[scenario] = (key, identity)
         else:
             view_state = "cold"
-        states = execution_by_identity.get((item[4], release, authority.get("runtime_root_ref")), [])
+        states = execution_by_identity.get((item[4], release, runtime_root), [])
         if "running" in states:
             execution_state = "running"
         elif "listener_ready" in states:
@@ -172,8 +197,11 @@ def observe_application_switches(webspace_id: str) -> dict[str, Any]:
     # A read spanning a changed authority or intent is not a coherent switch
     # observation. Actual Open still goes through normal admission.
     try:
+        current_workspace = workspaces.get_workspace(webspace_id)
         current = (
-            registry.catalog_cut_current(basis.registry_generation)
+            current_workspace is not None and not current_workspace.is_dev
+            and current_workspace.effective_source_mode == basis.source_mode
+            and registry.catalog_cut_current(basis.registry_generation)
             and runtime._scenario_identity_desktop_overlay(webspace_id) == basis.desktop_overlay
             and convergence.current_navigation_fence(webspace_id) == fence
             and _projection_marker(convergence.snapshot(webspace_id)) == _projection_marker(projected)
