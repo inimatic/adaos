@@ -150,7 +150,24 @@ class Distribution:
             zero_change_dml_calls=self.zero_change_dml_calls, bins=list(self.bins),
         )
 
-    def snapshot(self):
+    def combined(self, other: Distribution):
+        # Published distributions are replaced, not mutated. Export holds the
+        # aggregation lock only while taking a shallow snapshot of references.
+        return Distribution(
+            count=self.count + other.count, total_ns=self.total_ns + other.total_ns,
+            max_ns=max(self.max_ns, other.max_ns), cpu_ns=self.cpu_ns + other.cpu_ns,
+            cpu_samples=self.cpu_samples + other.cpu_samples,
+            failures=self.failures + other.failures,
+            busy_failures=self.busy_failures + other.busy_failures, rows=self.rows + other.rows,
+            event_loop_count=self.event_loop_count + other.event_loop_count,
+            event_loop_wall_ns=self.event_loop_wall_ns + other.event_loop_wall_ns,
+            engine_changes=self.engine_changes + other.engine_changes,
+            dml_api_calls=self.dml_api_calls + other.dml_api_calls,
+            zero_change_dml_calls=self.zero_change_dml_calls + other.zero_change_dml_calls,
+            bins=[a + b for a, b in zip(self.bins, other.bins)],
+        )
+
+    def snapshot(self, *, quantiles=True):
         # Quantiles are bucket upper bounds, not interpolated exact samples.
         def percentile(q):
             rank = max(1, math.ceil(self.count * q))
@@ -160,7 +177,7 @@ class Distribution:
                 if seen >= rank:
                     return BUCKETS_MS[index] if index < len(BUCKETS_MS) else None
             return None
-        return {
+        result = {
             "count": self.count, "total_ns": self.total_ns, "max_ns": self.max_ns,
             "cpu_ns": self.cpu_ns, "cpu_samples": self.cpu_samples,
             "failures": self.failures, "busy_failures": self.busy_failures,
@@ -169,9 +186,11 @@ class Distribution:
             "event_loop_wall_ns": self.event_loop_wall_ns,
             "engine_changes": self.engine_changes,
             "dml_api_calls": self.dml_api_calls, "zero_change_dml_calls": self.zero_change_dml_calls,
-            "p50_upper_ms": percentile(0.5), "p95_upper_ms": percentile(0.95),
-            "p99_upper_ms": percentile(0.99),
         }
+        if quantiles:
+            result.update(p50_upper_ms=percentile(0.5), p95_upper_ms=percentile(0.95),
+                          p99_upper_ms=percentile(0.99))
+        return result
 
 
 class LocalMeasurements:
@@ -241,6 +260,9 @@ class Metrology:
             "native_iteration_starts": 0, "partition_overlap_spans": 0,
         }
         self._reporter_failures = 0
+        self._reporter_exports = 0
+        self._reporter_last_wall_ns = 0
+        self._reporter_max_wall_ns = 0
 
     def next_id(self):
         return next(self._ids)
@@ -258,7 +280,7 @@ class Metrology:
                 if current is None:
                     self._series[key] = value.copy()
                 else:
-                    current.merge(value)
+                    self._series[key] = current.combined(value)
             self._slow_overwritten += local.slow_overwritten
             for item in local.slow:
                 if len(self._slow) == self._slow.maxlen:
@@ -268,9 +290,12 @@ class Metrology:
                 self._totals[key] += value
             self._merged_batches += 1
 
-    def reporter_failure(self):
+    def reporter_completed(self, duration_ns: int, *, failed: bool):
         with self._lock:
-            self._reporter_failures += 1
+            self._reporter_failures += int(failed)
+            self._reporter_exports += int(not failed)
+            self._reporter_last_wall_ns = duration_ns
+            self._reporter_max_wall_ns = max(self._reporter_max_wall_ns, duration_ns)
 
     def summary(self):
         with self._lock:
@@ -280,24 +305,36 @@ class Metrology:
                     "series_overflow_observations": self._series_overflow,
                     "slow_events_retained": len(self._slow),
                     "slow_events_overwritten": self._slow_overwritten,
-                    "reporter_failures": self._reporter_failures}
+                    "reporter_failures": self._reporter_failures,
+                    "reporter_exports": self._reporter_exports,
+                    "reporter_last_wall_ns": self._reporter_last_wall_ns,
+                    "reporter_max_wall_ns": self._reporter_max_wall_ns}
 
-    def snapshot(self):
+    def snapshot(self, *, quantiles=True):
+        waiting_at = time.perf_counter_ns()
         with self._lock:
-            # Keep serialization and quantile materialization outside the
-            # aggregation lock. The fixed cardinality is part of the contract.
-            copies = [(key, d.copy()) for key, d in self._series.items()]
+            acquired_at = time.perf_counter_ns()
+            # Published distributions are immutable by ownership convention;
+            # publish replaces values. Don't copy thousands of histograms
+            # while closing connections are waiting on the aggregation lock.
+            copies = list(self._series.items())
             slow = list(self._slow)
             totals = dict(self._totals)
             overflow = self._series_overflow
             overwritten = self._slow_overwritten
             batches = self._merged_batches
             failures = self._reporter_failures
+            exports = self._reporter_exports
+            export_last = self._reporter_last_wall_ns
+            export_max = self._reporter_max_wall_ns
             captured_at_ns = time.time_ns()
+            copy_wall_ns = time.perf_counter_ns() - acquired_at
+        if quantiles:
+            copies.sort(key=lambda item: item[1].total_ns, reverse=True)
         series = [
             {"database_id": key[0], "caller": key[1], "phase": key[2],
-             "statement_kind": key[3], **value.snapshot()}
-            for key, value in sorted(copies, key=lambda item: item[1].total_ns, reverse=True)
+             "statement_kind": key[3], **value.snapshot(quantiles=quantiles)}
+            for key, value in copies
         ]
         return {
             "schema": SCHEMA, "enabled": enabled(), "pid": self.pid, "generation": self.generation,
@@ -312,7 +349,11 @@ class Metrology:
             "histogram_upper_ms": list(BUCKETS_MS), "histogram_overflow": "above_last_bucket",
             "totals": totals, "merged_batches": batches, "series_cap": _SERIES_LIMIT,
             "series_overflow_observations": overflow, "slow_events_overwritten": overwritten,
-            "reporter_failures": failures, "series": series, "recent_slow_spans": slow,
+            "reporter_failures": failures, "reporter_exports": exports,
+            "reporter_last_wall_ns": export_last, "reporter_max_wall_ns": export_max,
+            "aggregation_copy_wall_ns": copy_wall_ns,
+            "aggregation_lock_wait_ns": acquired_at - waiting_at,
+            "series": series, "recent_slow_spans": slow,
         }
 
 
@@ -660,6 +701,8 @@ class _Reporter:
     def flush(self):
         if self.pid != os.getpid() or not self._lock.acquire(timeout=0.1):
             return
+        started = time.perf_counter_ns()
+        failed = True
         temporary = None
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
@@ -670,13 +713,14 @@ class _Reporter:
             for attempt in range(4):
                 try:
                     os.replace(temporary, destination)
+                    failed = False
                     break
                 except PermissionError:
                     if attempt == 3:
                         raise
                     time.sleep(0.01)
         except Exception:
-            get_metrology().reporter_failure()
+            pass  # Status/duration below; never fail the node on export.
         finally:
             if temporary is not None:
                 try:
@@ -684,6 +728,7 @@ class _Reporter:
                 except OSError:
                     pass
             self._lock.release()
+            get_metrology().reporter_completed(time.perf_counter_ns() - started, failed=failed)
 
     def run(self):
         while True:
@@ -709,7 +754,7 @@ def start_reporter(state_dir: Path, supplier: Callable[[], dict]):
         try:
             threading.Thread(target=reporter.run, name="sqlite-metrology-export", daemon=True).start()
         except RuntimeError:
-            get_metrology().reporter_failure()
+            get_metrology().reporter_completed(0, failed=True)
             return
         _REPORTER = reporter
         atexit.register(reporter.flush)

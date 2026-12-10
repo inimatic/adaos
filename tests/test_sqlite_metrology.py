@@ -414,6 +414,9 @@ def test_opt_in_background_export_overwrites_one_bounded_receipt(tmp_path, monke
     receipts, errors = read_receipts(directory)
     assert not errors and len(receipts) == 1 and receipts[0]["pid"] == process.pid
     assert receipts[0]["totals"]["connections_completed"] == 3
+    assert receipts[0]["reporter_exports"] >= 1
+    assert receipts[0]["reporter_last_wall_ns"] > 0
+    assert all("p95_upper_ms" not in row for row in receipts[0]["series"])
 
 
 def test_histograms_and_series_limits_account_for_all_overflow(monkeypatch):
@@ -428,6 +431,29 @@ def test_histograms_and_series_limits_account_for_all_overflow(monkeypatch):
     assert snapshot["series_overflow_observations"] == 7
     assert sum(row["count"] for row in snapshot["series"]) == 10
     assert all(row["p99_upper_ms"] is None for row in snapshot["series"])
+
+
+def test_export_snapshot_stays_consistent_during_concurrent_publication():
+    recorder = metrics.get_metrology()
+    def publish():
+        for _ in range(200):
+            local = metrics.LocalMeasurements("db")
+            local.observe("caller:1", "gate_hold", 123_000)
+            recorder.publish(local)
+            time.sleep(0)
+    thread = threading.Thread(target=publish)
+    thread.start()
+    try:
+        while thread.is_alive():
+            view = recorder.snapshot(quantiles=False)
+            if view["series"]:
+                row = view["series"][0]
+                assert sum(row["buckets"]) == row["count"] == view["merged_batches"]
+                assert row["total_ns"] == row["count"] * 123_000
+            time.sleep(0)
+    finally:
+        thread.join(3)
+    assert recorder.snapshot()["merged_batches"] == 200
 
 
 def test_interval_does_not_subtract_or_reuse_cumulative_maximum():

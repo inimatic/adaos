@@ -101,18 +101,26 @@ def observer_capacity():
         recorder.publish(local)
     retained, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    timings = []
-    for _ in range(5):
-        start = time.perf_counter_ns()
-        encoded = json.dumps(recorder.snapshot(), separators=(",", ":")).encode("utf-8")
-        timings.append((time.perf_counter_ns() - start) / 1e6)
+    snapshots = {}
+    for mode in ("full", "export"):
+        timings, copy_timings = [], []
+        for _ in range(5):
+            start = time.perf_counter_ns()
+            data = recorder.snapshot(quantiles=mode == "full")
+            encoded = json.dumps(data, separators=(",", ":")).encode("utf-8")
+            timings.append((time.perf_counter_ns() - start) / 1e6)
+            copy_timings.append(data["aggregation_copy_wall_ns"] / 1e6)
+        snapshots[mode] = {
+            "snapshot_json_bytes": len(encoded),
+            "snapshot_plus_json_p50_ms": statistics.median(timings),
+            "snapshot_plus_json_max_ms": max(timings),
+            "aggregation_copy_max_ms": max(copy_timings),
+        }
     return {
         "series": recorder.summary()["series_count"],
         "python_allocations_retained_bytes": retained,
         "python_allocations_peak_bytes": peak,
-        "snapshot_json_bytes": len(encoded),
-        "snapshot_plus_json_p50_ms": statistics.median(timings),
-        "snapshot_plus_json_max_ms": max(timings),
+        "snapshots": snapshots,
     }
 
 

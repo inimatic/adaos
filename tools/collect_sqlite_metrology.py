@@ -280,6 +280,11 @@ class IntervalCollector:
                 "deep_iteration": last["deep_iteration"],
                 "series_overflow_observations": overflow, "slow_events_overwritten": overwritten,
                 "reporter_failures": failures, "totals": totals,
+                "reporter_exports_in_interval": last.get("reporter_exports", 0)
+                - first.get("reporter_exports", 0),
+                "reporter_last_wall_ns": last.get("reporter_last_wall_ns"),
+                "reporter_cumulative_max_wall_ns": last.get("reporter_max_wall_ns"),
+                "aggregation_copy_wall_ns_at_last_capture": last.get("aggregation_copy_wall_ns"),
                 "active_connections_at_last_capture": last["active_connections"],
                 "active_gate_holders_at_last_capture": last["active_gate_holders"],
                 "active_connection_count_at_last_capture": last["active_connection_count"],

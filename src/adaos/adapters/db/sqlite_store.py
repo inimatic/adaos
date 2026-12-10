@@ -603,7 +603,7 @@ def sqlite_connection_diagnostics_snapshot() -> dict[str, Any]:
     return result
 
 
-def sqlite_metrology_snapshot() -> dict[str, Any]:
+def sqlite_metrology_snapshot(*, quantiles=True) -> dict[str, Any]:
     """Detailed local receipt. Never enter a SQLite connection or writer gate."""
     with _SQLITE_DIAGNOSTICS_LOCK:
         pid = os.getpid()
@@ -618,7 +618,7 @@ def sqlite_metrology_snapshot() -> dict[str, Any]:
                 observation = span.observation()
                 if gate._measured_span is span:
                     holders.append(observation)
-    result = metrology.get_metrology().snapshot()
+    result = metrology.get_metrology().snapshot(quantiles=quantiles)
     result["active_connection_count"] = len(active)
     result["active_connections"] = [
         {"connection_origin": caller, "thread_name": name, "thread_id": thread_id,
@@ -1015,7 +1015,10 @@ class SQLite(SQL):
         self._metrology_iteration = self._metrology_enabled and metrology.iteration_enabled()
         self._database_id = metrology.database_identity(self._db_path) if self._metrology_enabled else ""
         if self._metrology_enabled:
-            metrology.start_reporter(self._db_path.parent, sqlite_metrology_snapshot)
+            # The interval reader computes quantiles from bucket deltas.
+            # Don't calculate/sort cumulative quantiles on the node.
+            metrology.start_reporter(self._db_path.parent,
+                                    lambda: sqlite_metrology_snapshot(quantiles=False))
         with self._connect_configured(read_only=False, foreign_keys=False,
                                       caller="adaos.sqlite.bootstrap",
                                       chain=("adaos.sqlite.bootstrap",)) as con:
