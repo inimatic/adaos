@@ -6296,6 +6296,33 @@ def private_inference_status(webspace_id: str, ids: str = Query(max_length=2800)
                         headers={"Cache-Control": "private, no-store"})
 
 
+@router.get("/yjs/webspaces/{webspace_id}/conversation/decision-observation", dependencies=[Depends(require_desktop_caller)])
+def exact_decision_observation(webspace_id: str, node_id: str = Query(min_length=1, max_length=128),
+                               address: str = Query(min_length=1, max_length=4096)):
+    from adaos.services.pending_action_projection import observe_exact_pending_decision
+
+    actor = current_desktop_principal().actor
+    config = getattr(get_ctx(), "config", None)
+    if actor.kind != "user" or not node_id or node_id != getattr(config, "node_id", None):
+        raise HTTPException(status_code=404, detail="exact_decision_unavailable")
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate decision address property")
+            result[key] = value
+        return result
+    try:
+        observed = observe_exact_pending_decision(
+            json.loads(address, object_pairs_hook=unique_object),
+            principal={"kind": actor.kind, "id": actor.id, "actor_id": actor.ref()},
+            webspace_id=webspace_id,
+        )
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise HTTPException(status_code=404, detail="exact_decision_unavailable") from exc
+    return JSONResponse(observed, headers={"Cache-Control": "private, no-store"})
+
+
 @router.get("/yjs/webspaces/{webspace_id}/access", dependencies=[Depends(require_desktop_caller)])
 async def node_desktop_access(webspace_id: str) -> dict[str, Any]:
     from adaos.services.desktop_access import DesktopAccessService, DESKTOP_PERMISSIONS

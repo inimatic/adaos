@@ -80,7 +80,7 @@ def capture_automation_sources(*, workflow, object_type, object_id, acceptance,
             raise ValueError("Workspace observation binding lacks its admitted owner scope")
         from .workspace_owner_bindings import bind_workspace_observations
         bound = bind_workspace_observations(publication, acceptance=acceptance, profile=observation_profile,
-                                           state_dir=state_dir, scope=observation_scope)
+                                           state_dir=state_dir, scope=observation_scope, retain_existing=preserve_materialized_source)
     if preserve_materialized_source:
         # The same design has already become implemented DEV source. Later
         # repairs must start from that mutable source, preserving user edits.

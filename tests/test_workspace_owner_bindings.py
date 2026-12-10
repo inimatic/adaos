@@ -172,3 +172,108 @@ def test_worker_validates_sealed_observation_before_mutable_dev_sync_even_on_rec
                 acceptance=acceptance, state_dir=state, artifacts=[("scenario", name, source)], attachments=[],
                 created_at="2026-12-10T00:00:02Z", observation_profile=profile, observation_scope=SCOPE,
                 preserve_materialized_source=True)
+
+
+def decision_reference():
+    from adaos.services.agent_context import get_ctx
+    from adaos.services import conversation_interactions as interactions
+    from adaos.services.pending_action_projection import project_pending_action_from_store, task_review_reference
+    from adaos.e2e.composable_workspace_owner import setup_decision_reference
+    ctx = get_ctx()
+    ctx.config = SimpleNamespace(node_id=SCOPE.node_id,subnet_id=SCOPE.subnet_ref.removeprefix("subnet:"))
+    state = Path(ctx.paths.state_dir())
+    interaction = interactions.create_interaction(interaction_id="interaction.review.port",conversation_id="conversation.review.port",
+        owner="builder.semantic_options",prompt="Review the exact result?",
+        input_spec={"kind":"choice","choices":[{"value":"accept","label":"Accept"}]},
+        actions=[{"action_id":"accept","label":"Accept","value":"accept","risk":"read","command":"fixture.accept",
+                  "confirmation_required":False,"principal_scope":[SCOPE.actor_ref],
+                  "target_ref":{"kind":"artifact","id":"exact-reviewed"}}],
+        metadata={"reply_webspace_id":SCOPE.webspace_id})
+    presentation=interactions.negotiate_presentation(interaction,interactions.standard_capability_profile("web"))
+    address=task_review_reference(project_pending_action_from_store(interaction["interaction_id"],principal={"actor_id":SCOPE.actor_ref}))["address"]
+    return (*setup_decision_reference(FIXTURES,state,address,SCOPE),state,interaction,presentation)
+
+
+@pytest.mark.parametrize("fault", [None,"node","subnet","scope","actor","address","mapping","stale","wrong_fixture","token"])
+def test_exact_decision_binding_is_reviewed_immutable_tokenless(tmp_path, fault):
+    from adaos.services import conversation_interactions as interactions, conversation_store
+    from adaos.services.builder.workspace_owner_bindings import decision_observation_data_source
+    publication,acceptance,profile,surface,state,interaction,presentation=decision_reference()
+    before=copy.deepcopy(publication)
+    scope=SCOPE
+    binding=profile["workspace_observation_bindings"][0]
+    if fault=="node":
+        scope=replace(scope,node_id="other-node")
+        binding["node_id"]=scope.node_id
+    elif fault=="subnet": scope=replace(scope,subnet_ref="subnet:other")
+    elif fault=="scope": binding["webspace_id"]="other-desktop"
+    elif fault=="actor": scope=replace(scope,actor_ref="user:unrelated")
+    elif fault=="address": binding["decision_address"]["plan_digest"]="sha256:"+"f"*64
+    elif fault=="mapping": profile["implementation_mappings"][0]["implementation_ref"]="pending-action:unrelated"
+    elif fault=="stale":
+        interactions.transition_interaction(interaction["interaction_id"],"cancel",expected_generation=interaction["generation"],reason="fixture superseded")
+    elif fault=="wrong_fixture":
+        operation=next(row for row in publication["document"]["capability_surfaces"] if row["id"]=="pm-operation")
+        binding.update(surface_ref="surface:pm-operation",expected_surface_digest=digest(operation))
+        profile["implementation_mappings"][0]["logical_ref"]=binding["surface_ref"]
+    elif fault=="token": binding["decision_address"]["token"]="not-an-address"
+    before_interaction=conversation_store.get_interaction(interaction["interaction_id"])
+    if fault:
+        with pytest.raises(ValueError):
+            bind_workspace_observations(publication,acceptance=acceptance,profile=profile,state_dir=state,scope=scope)
+    else:
+        bound=bind_workspace_observations(publication,acceptance=acceptance,profile=profile,state_dir=state,scope=scope)
+        receipt=bound["receipt"]["bindings"][0]
+        port=find_widget(bound["webui"],surface["id"])
+        assert port["dataSource"]==decision_observation_data_source(receipt["owner_address"])
+        assert port["inputs"]=={"taskKey":"task"} and not port.get("actions")
+        assert receipt["owner_address"]["decision_address"]==binding["decision_address"]
+        assert receipt["owner_effects"]==[] and receipt["observed_identity"]==interaction["interaction_id"]
+        assert "token" not in json.dumps(bound["receipt"])
+        for row in publication["document"]["capability_surfaces"]:
+            if row["id"]!=surface["id"]:
+                assert find_widget(bound["webui"],row["id"])==find_widget(before["compiled"]["webui"],row["id"])
+    assert publication==before
+    assert conversation_store.get_interaction(interaction["interaction_id"])==before_interaction
+
+
+def test_exact_decision_worker_retains_settled_address_on_repair_and_refuses_forged_retarget(tmp_path):
+    from adaos.services import conversation_interactions as interactions, conversation_store
+    from adaos.services.skill_factory_worker import LocalSkillFactoryWorker
+    publication,acceptance,profile,surface,state,interaction,presentation=decision_reference()
+    workflow=SimpleNamespace(_committed_prototype_publication=lambda *_:publication)
+    source=tmp_path/"dev/scenarios/pm_reference";source.mkdir(parents=True)
+    (source/"webui.json").write_text(json.dumps(publication["compiled"]["webui"]),encoding="utf-8")
+    args=dict(workflow=workflow,object_type="scenario",object_id=source.name,
+        acceptance=acceptance,state_dir=state,artifacts=[("scenario",source.name,source)],attachments=[],
+        created_at="2026-12-10T00:00:00Z",observation_profile=profile,observation_scope=SCOPE)
+    reference=capture_automation_sources(**args)
+    workspace=tmp_path/"worker"
+    materialize_source_snapshot(state_dir=state,reference=reference,workspace=workspace)
+    worker=LocalSkillFactoryWorker(state_dir=state,repo_root=tmp_path,dev_skills_root=tmp_path/"dev/skills",dev_scenarios_root=source.parent)
+    assignment={"target":{"type":"scenario","id":source.name},"forge":{"source_snapshot":reference}}
+    worker._sync_artifacts(assignment,workspace)
+    receipt=(source/"workspace.owner-bindings.json").read_bytes()
+    accepted=interactions.submit_action_token(presentation["actions"][0]["token"],actor_id=SCOPE.actor_ref,idempotency_key="fixture:reviewed-port")
+    claimed=conversation_store.claim_interaction_dispatch(accepted["response"]["response_id"],lease_owner="worker:fixture")
+    conversation_store.complete_interaction_dispatch(claimed["dispatch_id"],lease_owner="worker:fixture",status="succeeded",outcome={"fixture":True})
+    with pytest.raises(BuilderWorkflowError,match="not currently reviewable"):
+        capture_automation_sources(**args)
+    preserved=capture_automation_sources(**args,preserve_materialized_source=True)
+    assert preserved["digest"] and (source/"workspace.owner-bindings.json").read_bytes()==receipt
+    port_path=workspace/"scenarios"/source.name/"webui.json"
+    candidate=json.loads(port_path.read_text(encoding="utf-8"))
+    find_widget(candidate,surface["id"])["dataSource"]["params"]["address"]="{}"
+    port_path.write_text(json.dumps(candidate),encoding="utf-8")
+    with pytest.raises(BuilderWorkflowError,match="owner port changed"):
+        worker._sync_artifacts(assignment,workspace)
+    original=json.loads((source/"webui.json").read_text(encoding="utf-8"))
+    assert find_widget(original,surface["id"])!=find_widget(candidate,surface["id"])
+    assert (source/"workspace.owner-bindings.json").read_bytes()==receipt
+
+
+def test_decision_profile_uses_exact_existing_address_abi():
+    from importlib.resources import files
+    profile=json.loads(files("adaos.abi").joinpath("builder.binding_profile.v1.schema.json").read_text(encoding="utf-8"))
+    action=json.loads(files("adaos.abi").joinpath("ui.task_next_action.v1.schema.json").read_text(encoding="utf-8"))
+    assert profile["$defs"]["pendingActionAddress"]==action["$defs"]["pendingActionAddress"]

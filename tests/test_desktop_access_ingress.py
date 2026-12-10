@@ -486,3 +486,39 @@ def test_sdk_implicit_address_uses_verified_invocation_desktop(authority):
         assert resolve_sdk_desktop() == 'b'
         with pytest.raises(CallerAccessDenied):
             resolve_sdk_desktop('a')
+
+def test_exact_decision_observation_route_rechecks_desktop_and_interaction_authority(authority):
+    import json
+    from adaos.apps.api import node_api
+    from adaos.services.agent_context import get_ctx
+    from adaos.services import conversation_interactions as interactions
+    from adaos.services.pending_action_projection import project_pending_action_from_store, task_review_reference
+
+    get_ctx().config = SimpleNamespace(node_id="owner-node",subnet_id="subnet",token="owner-node-secret")
+    owner=authority.access.owner
+    guest=SubjectRef("user","guest")
+    authority.share(DesktopPrincipal(owner),"desktop",guest)
+    guest_headers={"X-AdaOS-Desktop-Credential":credential(authority,guest)}
+    owner_headers={"X-AdaOS-Token":"owner-node-secret"}
+    interaction=interactions.create_interaction(interaction_id="interaction.http.exact",conversation_id="conversation.http.exact",
+        owner="skill:fixture",prompt="Owner review?",input_spec={"kind":"choice","choices":[{"value":"ok","label":"OK"}]},
+        actions=[{"action_id":"ok","label":"OK","value":"ok","command":"fixture.ok","risk":"read",
+                  "confirmation_required":False,"principal_scope":[owner.ref()]}],
+        metadata={"reply_webspace_id":"desktop"})
+    interactions.negotiate_presentation(interaction,interactions.standard_capability_profile("web"))
+    address=task_review_reference(project_pending_action_from_store(interaction["interaction_id"],principal={"actor_id":owner.ref()}))["address"]
+    app=FastAPI()
+    app.include_router(node_api.router,prefix="/api/node")
+    path="/api/node/yjs/webspaces/desktop/conversation/decision-observation"
+    params={"node_id":"owner-node","address":json.dumps(address)}
+    with TestClient(app) as client:
+        observed=client.get(path,params=params,headers=owner_headers)
+        assert observed.status_code==200 and observed.headers["cache-control"]=="private, no-store"
+        assert observed.json()["next_action"]["address"]==address
+        assert client.get(path,params=params,headers=guest_headers).status_code==404
+        assert client.get(path,params=params).status_code==401
+        assert client.get(path,params={**params,"node_id":"wrong"},headers=owner_headers).status_code==404
+        assert client.get(path.replace("/desktop/","/other/"),params=params,headers=owner_headers).status_code==404
+        assert client.get(path,params={**params,"address":'{"a":1,"a":2}'},headers=owner_headers).status_code==404
+        assert client.get(path,params=params,headers={**owner_headers,"X-AdaOS-Route-Authenticated":"1",
+            "X-AdaOS-Route-Principal":"unverified"}).status_code==401

@@ -25,11 +25,19 @@ from adaos.services.skill_factory_sources import materialize_source_snapshot
 
 SCOPE = ObservationOwnerScope("user:owner", "subnet:local", "desktop", "owner-node")
 
-def setup_reference(fixtures: Path, tmp_path: Path, name: str = "builder"):
+def accepted_reference(fixtures: Path, state: Path, name: str, *, decision_fixture: bool = False):
     brief = json.loads((fixtures / f"{name}.brief.json").read_text(encoding="utf-8"))
     document = json.loads((fixtures / f"{name}.semantic.webui.json").read_text(encoding="utf-8"))
     project = f"scenario:{name}_reference"
-    state = tmp_path / "state"
+    if decision_fixture:
+        if name != "pm":
+            raise ValueError("Use the independently specified PM decision fixture")
+        surface = next(row for row in document["capability_surfaces"] if row["id"] == "pm-next")
+        surface.update(capability_ref="feedback.taskProgress", binding_contract="adaos.ui.task_progress.v1",
+            fixture={"id":"review-unbound","revision":0,"status":"unknown",
+                     "label":{"en":"Exact result review not bound","ru":"Согласование точного результата не подключено"},
+                     "message":None,"progress":None,"stages":[]},
+            proof={"kind":"operation_observation","status":"unknown"})
     publications = PrototypePublications(state)
     publication = publications.prepare(document, brief=brief, project_ref=project, change_id="fixture-change", revision="002")
     publication = publications.load(publication["publication_ref"])
@@ -48,6 +56,14 @@ def setup_reference(fixtures: Path, tmp_path: Path, name: str = "builder"):
                        "status": "passed", "evidence_ref": "fixture:isolated-" + mode} for mode, width in (("wide",1440),("compact",390))],
         prototype_resources=compiled["prototype_resources"], locale_dictionaries=compiled["locale_dictionaries"],
         intent=intent, prototype_brief=brief, meaning_evidence=meaning)
+    return publication, acceptance
+
+
+def setup_reference(fixtures: Path, tmp_path: Path, name: str = "builder"):
+    state = tmp_path / "state"
+    publication, acceptance = accepted_reference(fixtures, state, name)
+    document = publication["document"]
+    project = publication["seed"]["project_ref"]
     store = ApplicationStore(state)
     # Actual durable domain journal and public owner activity projector. No
     # installation/publication worker, credentials or network is invoked.
@@ -69,6 +85,25 @@ def setup_reference(fixtures: Path, tmp_path: Path, name: str = "builder"):
     binding_state = put_profile(normalize_binding_state({}, project_ref=project), profile)
     binding_state = select_profile(binding_state, profile["profile_id"], phase="prototype", confirmed=True)
     return publication, acceptance, selected_observation_profile({"data_binding": binding_state}), state, store, operation, surface
+
+
+def setup_decision_reference(fixtures: Path, state: Path, address: dict, scope: ObservationOwnerScope):
+    """One explicitly reviewed fixture-to-owner port, with no human/production claim."""
+    publication, acceptance = accepted_reference(fixtures, state, "pm", decision_fixture=True)
+    surface = next(row for row in publication["document"]["capability_surfaces"] if row["id"] == "pm-next")
+    ref = "surface:" + surface["id"]
+    implementation = address["projection_id"]
+    profile = {"schema":"adaos.builder.binding_profile.v1", "profile_id":"fixture:reviewed-decision", "mode":"sandbox",
+        "logical_schema_ref":"adaos.ui.task_progress.v1", "source_ref":implementation,
+        "sensitivity":"internal", "capabilities":["feedback.taskProgress"], "read_policy":"sandbox", "write_policy":"none",
+        "owner":"builder.semantic_options", "expires_at":None, "redaction":"policy",
+        "implementation_mappings":[{"logical_ref":ref,"implementation_ref":implementation,"status":"mapped"}],
+        "workspace_observation_bindings":[{"surface_ref":ref,"expected_surface_digest":digest(surface),
+            "binding_contract":"adaos.ui.task_progress.v1","decision_address":address,
+            "webspace_id":scope.webspace_id,"node_id":scope.node_id}]}
+    binding_state = put_profile(normalize_binding_state({}, project_ref=publication["seed"]["project_ref"]), profile)
+    binding_state = select_profile(binding_state, profile["profile_id"], phase="prototype", confirmed=True)
+    return publication, acceptance, selected_observation_profile({"data_binding":binding_state}), surface
 
 
 

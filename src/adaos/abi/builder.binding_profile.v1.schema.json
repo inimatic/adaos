@@ -22,20 +22,36 @@
     "expires_at": { "type": ["string", "null"], "format": "date-time" },
     "redaction": { "enum": ["none", "policy", "required"] },
     "workspace_observation_bindings": {
-      "description": "Explicit reviewed Automation-only replacement of a fixture TaskProgress port with an exact locally owned operation observation. Read-only; never an operation command.",
+      "description": "Explicit reviewed Automation-only replacement of a fixture TaskProgress port. Observes an exact local Application operation or an exact Pending Action; navigation is not a decision or execution command.",
       "type": "array", "minItems": 1, "maxItems": 8,
       "items": {
-        "type": "object", "additionalProperties": false,
-        "required": ["surface_ref", "expected_surface_digest", "binding_contract", "application_id", "operation_id", "webspace_id", "node_id"],
-        "properties": {
-          "surface_ref": {"type": "string", "pattern": "^surface:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
-          "expected_surface_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
-          "binding_contract": {"const": "adaos.ui.task_progress.v1"},
-          "application_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
-          "operation_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
-          "webspace_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
-          "node_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"}
-        }
+        "oneOf": [
+          {
+            "type": "object", "additionalProperties": false,
+            "required": ["surface_ref", "expected_surface_digest", "binding_contract", "application_id", "operation_id", "webspace_id", "node_id"],
+            "properties": {
+              "surface_ref": {"type": "string", "pattern": "^surface:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
+              "expected_surface_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+              "binding_contract": {"const": "adaos.ui.task_progress.v1"},
+              "application_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
+              "operation_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
+              "webspace_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
+              "node_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"}
+            }
+          },
+          {
+            "type": "object", "additionalProperties": false,
+            "required": ["surface_ref", "expected_surface_digest", "binding_contract", "decision_address", "webspace_id", "node_id"],
+            "properties": {
+              "surface_ref": {"type": "string", "pattern": "^surface:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
+              "expected_surface_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+              "binding_contract": {"const": "adaos.ui.task_progress.v1"},
+              "decision_address": {"$ref": "#/$defs/pendingActionAddress"},
+              "webspace_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
+              "node_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"}
+            }
+          }
+        ]
       }
     },
     "implementation_mappings": {
@@ -50,6 +66,65 @@
         },
         "additionalProperties": false
       }
+    }
+  },
+  "$defs": {
+    "pendingActionAddress": {
+      "type": "object",
+      "required": [
+        "projection_id",
+        "interaction_ref",
+        "subject_digest",
+        "plan_digest"
+      ],
+      "properties": {
+        "projection_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "interaction_ref": {
+          "type": "object",
+          "required": [
+            "id",
+            "generation",
+            "presentation_generation",
+            "presentation_id"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 300
+            },
+            "generation": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "presentation_generation": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "presentation_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 300
+            }
+          },
+          "additionalProperties": false
+        },
+        "subject_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "plan_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      },
+      "additionalProperties": false
     }
   },
   "allOf": [{"if": {"required": ["workspace_observation_bindings"]}, "then": {

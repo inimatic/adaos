@@ -486,3 +486,85 @@ def test_legacy_lab_drafts_stay_in_chat_and_explicit_gates_keep_their_process():
             action = project_pending_action(interaction, presentation)
             assert action["process"] == {"id": "repair.eval.1", "title": "Release request", "stage": "Review"}
             assert action["owner"] == common["owner"]
+
+def _exact_review(*, actor="user:owner", identity="interaction.exact-review", expires_at=None):
+    from adaos.services.pending_action_projection import task_review_reference
+    interaction = conversation_interactions.create_interaction(
+        interaction_id=identity, conversation_id="conversation.exact-review", owner="skill:reviewer",
+        prompt="Review the retained candidate (fixture)?",
+        input_spec={"kind":"choice","choices":[{"value":"accept","label":"Accept"}]},
+        actions=[{"action_id":"accept","label":"Accept","command":"fixture.review.accept",
+                  "value":"accept","risk":"read","confirmation_required":False,"principal_scope":[actor],
+                  "target_ref":{"kind":"artifact","id":"fixed-result"}}],
+        metadata={"reply_webspace_id":"desktop","participants":["user:reader"]}, expires_at=expires_at)
+    presentation = conversation_interactions.negotiate_presentation(interaction, conversation_interactions.standard_capability_profile("web"))
+    address = task_review_reference(project_pending_action_from_store(identity, principal={"actor_id":actor}))["address"]
+    return conversation_store.get_interaction(identity), presentation, address
+
+
+def test_exact_decision_observes_only_current_presented_owner_and_retains_settled_dispatch():
+    from adaos.services.pending_action_projection import observe_exact_pending_decision
+    interaction, presentation, address = _exact_review()
+    identity = interaction["interaction_id"]
+    principal = {"kind":"user","id":"owner","actor_id":"user:owner"}
+    def read(target=address, who=principal, webspace="desktop"):
+        return observe_exact_pending_decision(target, principal=who, webspace_id=webspace)
+    initial = read()
+    assert initial == {"task":{"id":identity,"revision":0,"status":"input_required","can_cancel":False},
+                       "next_action":{"type":"review_pending_action","address":address}}
+    assert "token" not in json.dumps(initial) and "command" not in json.dumps(initial)
+    assert read(who={"kind":"user","id":"reader"})["next_action"] is None
+    with pytest.raises(PendingActionProjectionError):
+        read(who={"kind":"user","id":"stranger"})
+    with pytest.raises(PendingActionProjectionError):
+        read(webspace="foreign-desktop")
+    with pytest.raises(PendingActionProjectionError):
+        read(who={"kind":"transport","id":"owner","actor_id":"user:owner"})
+    for field in ("plan_digest","subject_digest"):
+        altered = {**address,field:"sha256:"+"0"*64}
+        assert read(altered) == {"task":{"id":identity,"status":"unknown","can_cancel":False},"next_action":None}
+    altered = copy.deepcopy(address)
+    altered["interaction_ref"]["presentation_id"] += "-different"
+    assert read(altered)["task"]["status"] == "unknown"
+    assert "revision" not in read(altered)["task"]
+    with pytest.raises(PendingActionProjectionError):
+        read({**address,"action_token":"not-an-address"})
+    with pytest.raises(PendingActionProjectionError):
+        read({**address,"projection_id":"some-other-projection"})
+    assert conversation_store.get_interaction(identity) == interaction
+
+    response = conversation_interactions.submit_action_token(presentation["actions"][0]["token"],
+        actor_id="user:owner",idempotency_key="fixture:exact-review")
+    waiting = read()
+    assert waiting["task"]["status"] == "queued" and waiting["next_action"] is None
+    claimed = conversation_store.claim_interaction_dispatch(response["response"]["response_id"],lease_owner="worker:review")
+    assert read()["task"]["status"] == "running"
+    conversation_store.complete_interaction_dispatch(claimed["dispatch_id"],lease_owner="worker:review",status="succeeded",
+        outcome={"receipt":"fixture:actual-owner-completion"})
+    terminal = read()
+    assert terminal["task"]["status"] == "completed" and terminal["next_action"] is None
+    assert terminal["task"]["revision"] >= 1
+    assert read() == terminal
+
+
+def test_exact_decision_stale_cancelled_expired_unknown_are_not_reopened(monkeypatch):
+    from adaos.services.pending_action_projection import observe_exact_pending_decision
+    principal = {"kind":"user","id":"owner"}
+    interaction, presentation, address = _exact_review(identity="interaction.exact-review.cancel")
+    identity = interaction["interaction_id"]
+    conversation_interactions.transition_interaction(identity, "cancel", expected_generation=interaction["generation"], reason="fixture superseded")
+    result = observe_exact_pending_decision(address,principal=principal,webspace_id="desktop")
+    assert result["next_action"] is None and result["task"]["status"] == "unknown"
+    interaction, _, address = _exact_review(identity="interaction.exact-review.expired",expires_at="2099-01-01T00:00:00Z")
+    with monkeypatch.context() as clock:
+        clock.setattr(conversation_interactions,"_now",lambda:"2099-01-02T00:00:00+00:00")
+        result = observe_exact_pending_decision(address,principal=principal,webspace_id="desktop")
+        assert result["next_action"] is None and result["task"]["status"] == "unknown"
+    interaction, presentation, address = _exact_review(identity="interaction.exact-review.unresolved")
+    response = conversation_interactions.submit_action_token(presentation["actions"][0]["token"],
+        actor_id="user:owner",idempotency_key="fixture:exact-review:unknown")
+    claimed = conversation_store.claim_interaction_dispatch(response["response"]["response_id"],lease_owner="worker:review")
+    conversation_store.complete_interaction_dispatch(claimed["dispatch_id"],lease_owner="worker:review",status="outcome_unknown",
+        outcome={"receipt":"fixture:unresolved-owner-outcome"})
+    result = observe_exact_pending_decision(address,principal=principal,webspace_id="desktop")
+    assert result["task"]["status"] == "unknown" and result["next_action"] is None
