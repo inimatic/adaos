@@ -2271,6 +2271,11 @@ async def _runtime_context(app: FastAPI):
         )
         event_loop_watchdog.start()
     app.state.runtime_event_loop_watchdog = event_loop_watchdog
+    from adaos.services.realtime_sidecar import RealtimeSidecarDiagMonitor
+
+    sidecar_diag_monitor = RealtimeSidecarDiagMonitor()
+    sidecar_diag_monitor.start()
+    app.state.sidecar_diag_monitor = sidecar_diag_monitor
     from adaos.services.runtime_pressure import RuntimePressureMonitor
     pressure_monitor = RuntimePressureMonitor(observe_event_loop=_runtime_event_loop_lag_monitor_enabled(),
                                               shared_state_dir=Path(get_ctx().paths.state_dir()))
@@ -2993,6 +2998,8 @@ async def _runtime_context(app: FastAPI):
     try:
         yield
     finally:
+        sidecar_diag_monitor.stop()
+        app.state.sidecar_diag_monitor = None
         await asyncio.to_thread(stop_worker, maintenance_service)
         try:
             watchdog = getattr(app.state, "runtime_event_loop_watchdog", None)
@@ -3184,6 +3191,12 @@ async def lifespan(app: FastAPI):
             finally:
                 await lifecycle.stop()
     finally:
+        # Also stop the independent reader if startup failed before the
+        # runtime context entered its normal shutdown finalizer.
+        sidecar_monitor = getattr(app.state, "sidecar_diag_monitor", None)
+        if sidecar_monitor is not None:
+            sidecar_monitor.stop()
+            app.state.sidecar_diag_monitor = None
         if reporting_task:
             reporting_task.cancel()
             try:

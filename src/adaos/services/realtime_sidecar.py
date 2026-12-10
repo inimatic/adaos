@@ -22,7 +22,7 @@ from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from urllib.error import URLError
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 from urllib.request import Request as UrlRequest
@@ -155,11 +155,6 @@ _ROUTE_TUNNEL_RUNTIME_STATE: dict[str, dict[str, Any]] = {
         "last_upstream_close_terminal": None,
         "last_upstream_close_at": None,
     },
-}
-_ROUTE_TUNNEL_DIAG_CACHE: dict[str, Any] = {
-    "checked_at": 0.0,
-    "record_ts": 0.0,
-    "contract": {},
 }
 _REALTIME_SIDECAR_DIAG_CACHE: dict[str, Any] = {
     "generation": 0,
@@ -639,27 +634,32 @@ def _media_proxy_listener_url(*, host: str, port: int) -> str:
     return f"http://{str(host or '').strip() or DEFAULT_LOOPBACK_HOST}:{int(port)}"
 
 
-def _route_tunnel_upstream_host() -> str:
-    dynamic = _route_tunnel_supervisor_runtime_endpoint()
-    if dynamic is not None:
-        return dynamic[0]
-    direct = _route_tunnel_direct_runtime_endpoint()
-    if direct is not None:
-        return direct[0]
-    raw = str(os.getenv("ADAOS_RUNTIME_HOST") or "").strip()
-    if raw:
-        return raw
-    return DEFAULT_LOOPBACK_HOST
+def _route_tunnel_configured_endpoint() -> tuple[str, int]:
+    host = str(os.getenv("ADAOS_RUNTIME_HOST") or "").strip() or DEFAULT_LOOPBACK_HOST
+    return host, runtime_env_int("ADAOS_RUNTIME_PORT", DEFAULT_RUNTIME_PORT, minimum=1)
 
 
-def _route_tunnel_upstream_port() -> int:
+def _read_route_tunnel_upstream_endpoint() -> tuple[str, int]:
+    """Resolve the current configured target once; may perform filesystem I/O."""
     dynamic = _route_tunnel_supervisor_runtime_endpoint()
     if dynamic is not None:
-        return dynamic[1]
+        return dynamic
     direct = _route_tunnel_direct_runtime_endpoint()
     if direct is not None:
-        return direct[1]
-    return runtime_env_int("ADAOS_RUNTIME_PORT", DEFAULT_RUNTIME_PORT, minimum=1)
+        return direct
+    return _route_tunnel_configured_endpoint()
+
+
+def _route_tunnel_snapshot_endpoint() -> tuple[str, int]:
+    # An owner-loop status projection needs no synchronous Supervisor read.
+    # It uses the process configuration and independently observed sidecar
+    # evidence below. Actual supervised route admission still reads the
+    # authoritative writer binding in its attachment worker.
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return _read_route_tunnel_upstream_endpoint()
+    return _route_tunnel_configured_endpoint()
 
 
 def _route_tunnel_direct_runtime_endpoint() -> tuple[str, int] | None:
@@ -712,7 +712,11 @@ def _route_tunnel_supervisor_state_endpoint() -> tuple[str, int] | None:
         return None
     try:
         path = current_base_dir() / "state" / "supervisor" / "runtime.json"
-        payload = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        with path.open("rb") as stream:
+            raw = stream.read(256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
+            return None
+        payload = json.loads(raw)
     except Exception:
         return None
     endpoint = _route_tunnel_runtime_endpoint_from_payload(payload if isinstance(payload, dict) else {})
@@ -770,8 +774,7 @@ def _route_tunnel_listener_base_url(*, host: str, port: int) -> str:
 
 def _reset_route_tunnel_runtime_state() -> None:
     paths = _route_tunnel_runtime_paths()
-    upstream_host = _route_tunnel_upstream_host()
-    upstream_port = _route_tunnel_upstream_port()
+    upstream_host, upstream_port = _route_tunnel_snapshot_endpoint()
     listener_host = _route_tunnel_listener_host()
     for kind, path in paths.items():
         listener_port = _route_tunnel_listener_port(kind)
@@ -855,21 +858,33 @@ def _media_proxy_runtime_state() -> dict[str, Any]:
     return dict(_MEDIA_PROXY_RUNTIME_STATE)
 
 
-def realtime_sidecar_route_tunnel_listeners(*, role: str | None = None) -> dict[str, Any]:
+def realtime_sidecar_route_tunnel_listeners(
+    *, role: str | None = None, upstream_endpoint: tuple[str, int] | None = None,
+) -> dict[str, Any]:
     enabled = bool(_route_tunnel_proxy_enabled(role=role))
     lifecycle_manager = _realtime_sidecar_lifecycle_manager()
-    upstream_host = _route_tunnel_upstream_host()
-    upstream_port = _route_tunnel_upstream_port()
+    default_upstream = upstream_endpoint or _route_tunnel_snapshot_endpoint()
     listener_host = _route_tunnel_listener_host()
     paths = _route_tunnel_runtime_paths()
+    record = None
+    if lifecycle_manager == "supervisor" and not _truthy(os.getenv("ADAOS_REALTIME_CHILD"), default=False):
+        record = realtime_sidecar_diag_cache_snapshot(max_age_s=1.0).get("record")
     listeners: dict[str, Any] = {}
     for kind, path in paths.items():
         port = _route_tunnel_listener_port(kind)
         runtime_state = _route_tunnel_runtime_state(kind)
+        upstream_host, upstream_port = default_upstream
         if not bool(runtime_state.get("listener_ready")):
-            diag_state = _route_tunnel_runtime_state_from_supervisor_diag(kind)
+            diag_state = _route_tunnel_runtime_state_from_supervisor_diag(kind, record)
             if diag_state:
                 runtime_state.update(diag_state)
+                # Pair listener and upstream with the same observation rather
+                # than combining a new binding with an independently read
+                # runtime.json (or a prior active slot).
+                host = diag_state.get("upstream_host")
+                observed_port = diag_state.get("upstream_port")
+                if host in {"127.0.0.1", "localhost", "::1"} and type(observed_port) is int and 0 < observed_port <= 65535:
+                    upstream_host, upstream_port = host, observed_port
         listener_ready = bool(runtime_state.get("listener_ready"))
         listener_url = str(runtime_state.get("listener_url") or "").strip() or _route_tunnel_listener_url(
             host=listener_host,
@@ -946,10 +961,12 @@ def realtime_sidecar_route_tunnel_ws_bases(*, path: str | None = None, role: str
     return bases
 
 
-def realtime_sidecar_route_tunnel_contract(*, role: str | None = None) -> dict[str, Any]:
+def realtime_sidecar_route_tunnel_contract(
+    *, role: str | None = None, upstream_endpoint: tuple[str, int] | None = None,
+) -> dict[str, Any]:
     enabled = bool(realtime_sidecar_enabled(role=role))
     lifecycle_manager = _realtime_sidecar_lifecycle_manager()
-    listeners = realtime_sidecar_route_tunnel_listeners(role=role)
+    listeners = realtime_sidecar_route_tunnel_listeners(role=role, upstream_endpoint=upstream_endpoint)
 
     def _entry(kind: str, *, logical_channels: list[str], ownership_blocker: str) -> dict[str, Any]:
         listener = listeners.get(kind) if isinstance(listeners.get(kind), dict) else {}
@@ -1384,7 +1401,40 @@ def realtime_sidecar_diag_cache_snapshot(
         }
 
 
-def _route_tunnel_runtime_state_from_supervisor_diag(kind: str) -> dict[str, Any]:
+class RealtimeSidecarDiagMonitor:
+    """Refresh sidecar evidence even without browser requests or loop progress.
+
+    Use the same single-flight cache as demand refresh. The dedicated reader
+    neither waits for a task on the Core owner loop nor competes for its
+    default executor. The record's own timestamps remain authoritative;
+    repeatedly reading an old file cannot renew a runtime binding.
+    """
+
+    def __init__(self, *, enabled: Callable[[], bool] = realtime_sidecar_enabled, interval_s: float = 0.5) -> None:
+        self._enabled = enabled
+        self._interval_s = max(0.1, float(interval_s))
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="adaos-sidecar-observation", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        # A blocked filesystem read is not part of Core shutdown admission.
+        # Its late result still has the original observation timestamp.
+        self._stop.set()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                if self._enabled():
+                    _refresh_realtime_sidecar_diag_cache_sync()
+            except Exception:
+                pass
+            self._stop.wait(self._interval_s)
+
+
+def _route_tunnel_runtime_state_from_supervisor_diag(kind: str, record: dict[str, Any] | None) -> dict[str, Any]:
     """Read supervisor-owned listener evidence from the sidecar process.
 
     Runtime and supervisor processes do not share the sidecar child's in-memory
@@ -1392,31 +1442,20 @@ def _route_tunnel_runtime_state_from_supervisor_diag(kind: str) -> dict[str, Any
     contract; without it the runtime incorrectly routes browser WS/YWS back to
     its own FastAPI listener even while the sidecar proxy is ready.
     """
-    if str(os.getenv("ADAOS_REALTIME_CHILD") or "").strip().lower() in {"1", "true", "yes", "on"}:
-        return {}
-    if _realtime_sidecar_lifecycle_manager() != "supervisor":
-        return {}
     key = str(kind or "").strip().lower()
-    if key not in {"ws", "yws"}:
+    if key not in {"ws", "yws"} or not isinstance(record, dict):
         return {}
-    now_mono = time.monotonic()
-    checked_at = float(_ROUTE_TUNNEL_DIAG_CACHE.get("checked_at") or 0.0)
-    if now_mono - checked_at >= 1.0:
-        diag_cache = realtime_sidecar_diag_cache_snapshot(max_age_s=1.0)
-        cached_record = diag_cache.get("record")
-        record = dict(cached_record) if isinstance(cached_record, dict) else {}
-        _ROUTE_TUNNEL_DIAG_CACHE["checked_at"] = now_mono
-        _ROUTE_TUNNEL_DIAG_CACHE["record_ts"] = float(record.get("ts") or 0.0) if record else 0.0
-        contract = record.get("route_tunnel_contract") if isinstance(record.get("route_tunnel_contract"), dict) else {}
-        _ROUTE_TUNNEL_DIAG_CACHE["contract"] = dict(contract)
-    record_ts = float(_ROUTE_TUNNEL_DIAG_CACHE.get("record_ts") or 0.0)
+    try:
+        record_ts = float(record.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        return {}
     try:
         diag_every_s = max(0.1, float(os.getenv("ADAOS_REALTIME_DIAG_EVERY_S", "2") or "2"))
     except Exception:
         diag_every_s = 2.0
-    if record_ts <= 0 or (time.time() - record_ts) > max(10.0, diag_every_s * 3.0):
+    if record_ts <= 0 or not 0 <= time.time() - record_ts <= max(10.0, diag_every_s * 3.0):
         return {}
-    contract = _ROUTE_TUNNEL_DIAG_CACHE.get("contract")
+    contract = record.get("route_tunnel_contract")
     entry = contract.get(key) if isinstance(contract, dict) and isinstance(contract.get(key), dict) else {}
     if not bool(entry.get("handoff_ready")) or str(entry.get("current_owner") or "").strip().lower() != "sidecar":
         return {}
@@ -2603,8 +2642,7 @@ def _sidecar_runtime_lifecycle_state(
                 runtime["runtime_state"] = "unavailable"
         return runtime
 
-    host = _route_tunnel_upstream_host()
-    port = _route_tunnel_upstream_port()
+    host, port = _read_route_tunnel_upstream_endpoint()
     # A bound TCP listener can still be booting, draining, or stuck. In
     # api_serve mode there is no supervisor readiness observation to reuse.
     # This runs in the lifecycle worker thread, independently of Core's loop.
@@ -3127,6 +3165,7 @@ class RealtimeSidecarServer:
         self._lifecycle_fingerprint: str | None = None
         self._lifecycle_report_status: dict[str, Any] = {}
         self._local_runtime_binding_status: dict[str, Any] = {}
+        self._local_route_endpoint: tuple[str, int] | None = None
         self._stopped = asyncio.Event()
         self._shutdown_requested = asyncio.Event()
         self._stats = _RelayStats()
@@ -3233,7 +3272,9 @@ class RealtimeSidecarServer:
             "active_session_total": len(self._live_session_tasks()),
             "ownership_boundary": "transport_only",
             "enablement_policy": realtime_sidecar_enablement_policy(),
-            "route_tunnel_contract": realtime_sidecar_route_tunnel_contract(),
+            "route_tunnel_contract": realtime_sidecar_route_tunnel_contract(
+                upstream_endpoint=self._local_route_endpoint,
+            ),
             "media_proxy_contract": realtime_sidecar_media_proxy_contract(),
             "rtc_peer_contract": _rtc_companion_contract(),
             "root_route_contract": _root_route_companion_contract(),
@@ -3324,12 +3365,14 @@ class RealtimeSidecarServer:
         """
         if not env_bool("ADAOS_SUPERVISOR_ENABLED"):
             self._local_runtime_binding_status = {}
+            self._local_route_endpoint = await asyncio.to_thread(_read_route_tunnel_upstream_endpoint)
             return
         try:
             runtime = await asyncio.to_thread(_sidecar_runtime_lifecycle_state, probe_readiness=True)
             ready = runtime.get("runtime_api_ready") is True and await self._runtime_listener_ready_for_lifecycle(runtime)
         except Exception:
             self._local_runtime_binding_status = {}
+            self._local_route_endpoint = None
             return
         # Replace both fields together; readers during the probe may see the
         # previous observation with its original, non-renewed timestamp.
@@ -3337,6 +3380,11 @@ class RealtimeSidecarServer:
             "runtime_binding": runtime.get("runtime_binding") if ready else None,
             "runtime_binding_observation": runtime.get("runtime_binding_observation"),
         }
+        binding = self._local_runtime_binding_status["runtime_binding"]
+        if isinstance(binding, dict) and binding.get("runtime_host") in {"127.0.0.1", "localhost", "::1"}:
+            self._local_route_endpoint = (binding["runtime_host"], binding["runtime_port"])
+        else:
+            self._local_route_endpoint = _route_tunnel_runtime_endpoint_from_payload(runtime)
 
     async def _runtime_listener_ready_for_lifecycle(
         self,
@@ -3345,7 +3393,7 @@ class RealtimeSidecarServer:
         runtime = (
             dict(runtime_state)
             if isinstance(runtime_state, dict)
-            else _sidecar_runtime_lifecycle_state()
+            else await asyncio.to_thread(_sidecar_runtime_lifecycle_state)
         )
         if runtime.get("desired_running") is False or runtime.get("managed_alive") is False:
             return False
@@ -3371,7 +3419,8 @@ class RealtimeSidecarServer:
         try:
             from adaos.services.node_config import load_config
 
-            node_role = str(getattr(load_config(), "role", "") or "").strip().lower()
+            config = await asyncio.to_thread(load_config)
+            node_role = str(getattr(config, "role", "") or "").strip().lower()
         except Exception:
             node_role = ""
         if node_role and node_role != "hub":
@@ -3425,7 +3474,8 @@ class RealtimeSidecarServer:
                 if runtime_listener_missing_since is not None
                 else 0.0
             )
-            payload = build_sidecar_lifecycle_report(
+            payload = await asyncio.to_thread(
+                build_sidecar_lifecycle_report,
                 base_dir=current_base_dir(),
                 transport_snapshot=self._diag_snapshot(),
                 runtime_listener_ready=runtime_listener_ready,
@@ -3599,7 +3649,9 @@ class RealtimeSidecarServer:
         self._lifecycle_task = None
         if planned_shutdown and lifecycle_reporting:
             try:
-                payload = build_sidecar_lifecycle_report(
+                runtime_state = await asyncio.to_thread(_sidecar_runtime_lifecycle_state)
+                payload = await asyncio.to_thread(
+                    build_sidecar_lifecycle_report,
                     base_dir=current_base_dir(),
                     transport_snapshot=self._diag_snapshot(),
                     runtime_listener_ready=False,
@@ -3607,7 +3659,7 @@ class RealtimeSidecarServer:
                     revision=self._lifecycle_revision + 1,
                     shutdown_kind="planned",
                     shutdown_reason="service_stop",
-                    runtime_state=_sidecar_runtime_lifecycle_state(),
+                    runtime_state=runtime_state,
                     supervisor_enabled=env_bool("ADAOS_SUPERVISOR_ENABLED"),
                 )
                 await asyncio.wait_for(
@@ -4264,8 +4316,7 @@ class RealtimeSidecarServer:
             if ":" in host and not host.startswith("["):
                 host = "[" + host + "]"
             return f"ws://{host}:{binding['runtime_port']}{requested_path}"
-        target_host = _route_tunnel_upstream_host()
-        target_port = _route_tunnel_upstream_port()
+        target_host, target_port = _read_route_tunnel_upstream_endpoint()
         return f"ws://{target_host}:{target_port}{requested_path}"
 
     async def _wait_route_tunnel_target(self, *, requested_path: str,
