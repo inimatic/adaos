@@ -488,8 +488,16 @@ class ComponentUpdateService:
                  if not source.get("verdict") and (state["notices"].get(
                      review_notice_id(source), {}
                  ).get("source_kind") != "builder_local_trial")}
+        authority = getattr(ctx, "authority_context", None) or ctx
+        from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
         for room in rooms:
-            self.reconcile_local_trials(room)
+            try:
+                self.reconcile_local_trials(room,
+                    require_addressed=bool(getattr(authority, "application_registry_profile_required", False)))
+            except NavigationProjectionUnavailable as exc:
+                # Discovery may wait for its metadata cut; existing addressed
+                # review actions retain their own independent recovery rail.
+                _log.debug("Local Trial notice reconciliation deferred reason=%s", exc.reason_code)
         return reconcile(self, ctx) if sources else []
 
     def list_notices(
@@ -561,7 +569,8 @@ class ComponentUpdateService:
             self._project_core_transition(notice, webspace_id=webspace_id)
         return result
 
-    def reconcile_local_trials(self, webspace_id: str, *, application_id: str | None = None) -> int:
+    def reconcile_local_trials(self, webspace_id: str, *, application_id: str | None = None,
+                               require_addressed: bool = False) -> int:
         from adaos.sdk.builder import applications, lifecycle, workflow
         from adaos.sdk.developer import projects
         from adaos.services.applications.store import ApplicationStore
@@ -583,7 +592,9 @@ class ComponentUpdateService:
         from adaos.services.applications.development import ApplicationDevelopmentCoordinator
         from adaos.services.applications.release_notes import publication_notes
         development_operations = ApplicationDevelopmentCoordinator(
-            Path(self.state_dir or current_state_dir())).publication_summaries(application_id)
+            Path(self.state_dir or current_state_dir()), require_addressed=require_addressed).publication_summaries(
+                application_ids=tuple(sorted({selection.application_id for selection in selections})),
+                subnet_ref=publisher)
         count = 0
         for selection in selections:
             if selection.webspace_id != webspace_id or selection.source not in {"local_trial", "stable_installation"}:

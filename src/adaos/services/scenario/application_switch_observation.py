@@ -23,6 +23,16 @@ def unavailable_application_switches(webspace_id: str, reason: str, *, state: st
     }
 
 
+def _ready_application_switches(webspace_id: str, entries: list[dict[str, Any]], *,
+                                truncated: bool, unqualified: int = 0) -> dict[str, Any]:
+    return {
+        "schema": SCHEMA, "webspace_id": webspace_id, "state": "ready",
+        "open_precondition": "application_release.v1",
+        "observed_at": time.time(), "entries": entries,
+        "truncated": truncated, "unqualified_total": unqualified,
+    }
+
+
 def _guest_shared(identity: Any, webspace_id: str) -> bool:
     return bool(
         isinstance(identity, Mapping)
@@ -76,23 +86,12 @@ def observe_application_switches(
     ctx = runtime.get_ctx()
     state_dir = Path(ctx.paths.state_dir())
     registry = ApplicationRegistryProjection(state_dir).navigation
-    stage_started = time.perf_counter()
-    try:
-        basis = runtime.prepare_scenario_switch_identity_basis(
-            webspace_id, row.effective_source_mode, workspace_row=row,
-        )
-    except (NavigationProjectionUnavailable, OSError, RuntimeError, ValueError):
-        basis = None
-    mark("shared_basis", stage_started)
-    if basis is None:
+    if runtime._scenario_loader_space(row.effective_source_mode) == "dev":
         return unavailable_application_switches(webspace_id, "addressed_launcher_cut_unavailable")
 
-    # primary desktop entries are the existing admitted launcher projection;
-    # never enumerate Application definitions or infer a launcher from a
-    # cached page name alone.
+    # Residency/recent/committed-navigation facts are already bounded
+    # observations, not a reason to load a materialization or source tree.
     stage_started = time.perf_counter()
-    visible = {item[0]: item for item in basis.desktop_scenarios if len(item) >= 5 and item[4]}
-    by_application = {item[4]: item[0] for item in visible.values()}
     projected = convergence.snapshot(webspace_id)
     navigation = convergence.current_navigation_projection(webspace_id)
     fence = convergence.current_navigation_fence(webspace_id)
@@ -103,9 +102,73 @@ def observe_application_switches(
     resident = cache.resident_payload_identities(webspace_id, limit=MAX_ENTRIES)
     recent = convergence.recent_confirmed_navigation_targets(webspace_id, limit=8)
     mark("projection_and_residency", stage_started)
+    services = None
+    service_truncated = False
+    local_evidence = (
+        (projected.get("complete") is True and _guest_shared(projected.get("identity"), webspace_id))
+        or bool(pending_scenario) or bool(recent)
+        or any(_guest_shared(item.identity, webspace_id) for item in resident)
+    )
+    if not local_evidence:
+        # A newly opened or restarted desktop may have no possible switch
+        # targets at all. Require a current launcher cut before observing
+        # service owners, but do not reconstruct an entire shared content
+        # identity merely to prove that an empty candidate set is empty.
+        stage_started = time.perf_counter()
+        try:
+            empty_cut = registry.desktop_catalog_cut(space=row.effective_source_mode)
+        except (NavigationProjectionUnavailable, OSError, RuntimeError, ValueError):
+            empty_cut = None
+        mark("empty_candidate_cut", stage_started)
+        if empty_cut is None:
+            return unavailable_application_switches(webspace_id, "addressed_launcher_cut_unavailable")
+        stage_started = time.perf_counter()
+        services, service_truncated = observe_application_service_execution(state_dir)
+        mark("service_execution", stage_started)
+        if not any(item.state in {"running", "listener_ready"} for item in services):
+            stage_started = time.perf_counter()
+            try:
+                current_workspace = workspaces.get_workspace(webspace_id)
+                current = (
+                    current_workspace is not None and not current_workspace.is_dev
+                    and current_workspace.effective_source_mode == row.effective_source_mode
+                    and registry.desktop_catalog_cut(space=row.effective_source_mode) == empty_cut
+                    and convergence.current_navigation_fence(webspace_id) == fence
+                    and _projection_marker(convergence.snapshot(webspace_id)) == _projection_marker(projected)
+                    and _status_marker(runtime.describe_webspace_rebuild_state(webspace_id)) == _status_marker(status)
+                    and convergence.recent_confirmed_navigation_targets(webspace_id, limit=8) == recent
+                    and not any(_guest_shared(item.identity, webspace_id) for item in
+                                cache.resident_payload_identities(webspace_id, limit=MAX_ENTRIES))
+                )
+            except (NavigationProjectionUnavailable, OSError, RuntimeError, ValueError):
+                current = False
+            mark("current_cut_recheck", stage_started)
+            timings["shared_basis"] = 0.0
+            if not current:
+                return unavailable_application_switches(webspace_id, "observation_changed", state="changing")
+            return _ready_application_switches(webspace_id, [],
+                truncated=bool(service_truncated or len(resident) == MAX_ENTRIES))
+
     stage_started = time.perf_counter()
-    services, service_truncated = observe_application_service_execution(state_dir)
-    mark("service_execution", stage_started)
+    try:
+        basis = runtime.prepare_scenario_switch_identity_basis(
+            webspace_id, row.effective_source_mode, workspace_row=row, timing_sink=timings,
+        )
+    except (NavigationProjectionUnavailable, OSError, RuntimeError, ValueError):
+        basis = None
+    mark("shared_basis", stage_started)
+    if basis is None:
+        return unavailable_application_switches(webspace_id, "addressed_launcher_cut_unavailable")
+
+    # primary desktop entries are the existing admitted launcher projection;
+    # never enumerate Application definitions or infer a launcher from a
+    # cached page name alone.
+    visible = {item[0]: item for item in basis.desktop_scenarios if len(item) >= 5 and item[4]}
+    by_application = {item[4]: item[0] for item in visible.values()}
+    if services is None:
+        stage_started = time.perf_counter()
+        services, service_truncated = observe_application_service_execution(state_dir)
+        mark("service_execution", stage_started)
     execution_by_identity = defaultdict(list)
     for service in services:
         execution_by_identity[(service.application_id, service.release_digest, service.runtime_root_ref)].append(service.state)
@@ -154,6 +217,10 @@ def observe_application_switches(
             if open_ms:
                 timings["candidate_identity"] = round(max(0.0, timings["candidate_identity"] - open_ms), 3)
                 timings["candidate_open_authority"] = round(timings.get("candidate_open_authority", 0.0) + open_ms, 3)
+            for key, value in identity_timings.items():
+                if key != "open_authority":
+                    phase = f"candidate_identity.{key}"
+                    timings[phase] = round(timings.get(phase, 0.0) + value, 3)
         item = visible[scenario]
         if (not _guest_shared(identity, webspace_id) or identity["application_id"] != item[4]):
             unqualified += 1
@@ -252,10 +319,6 @@ def observe_application_switches(
     rank = {"foreground": 0, "retained": 1, "preparing": 2, "warm_view": 3, "cold": 4}
     entries.sort(key=lambda entry: (rank[entry["view_state"]],
                                    entry["execution_state"] not in {"running", "listener_ready"}))
-    return {
-        "schema": SCHEMA, "webspace_id": webspace_id, "state": "ready",
-        "open_precondition": "application_release.v1",
-        "observed_at": time.time(), "entries": entries,
-        "truncated": bool(candidate_truncated or service_truncated or len(resident) == MAX_ENTRIES),
-        "unqualified_total": unqualified,
-    }
+    return _ready_application_switches(webspace_id, entries,
+        truncated=bool(candidate_truncated or service_truncated or len(resident) == MAX_ENTRIES),
+        unqualified=unqualified)

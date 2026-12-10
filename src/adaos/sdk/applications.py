@@ -1502,9 +1502,17 @@ def get_current_builder_application(
     }
 
 
-def _local_development_index() -> dict[str, dict[str, Any]]:
-    operations = ApplicationDevelopmentCoordinator(_state_dir()).summaries()
+def _local_development_index(application_id: str | None = None) -> dict[str, dict[str, Any]]:
     local_subnet = _local_subnet_ref().lower()
+    from adaos.sdk.core.errors import SdkRuntimeNotInitialized
+    try:
+        ctx = require_ctx("sdk.applications")
+        owner = getattr(ctx, "authority_context", None) or ctx
+    except SdkRuntimeNotInitialized:
+        owner = None
+    operations = ApplicationDevelopmentCoordinator(_state_dir(),
+        require_addressed=bool(getattr(owner, "application_registry_profile_required", False))).summaries(
+            application_id, subnet_ref=local_subnet)
     grouped: dict[str, list[dict[str, Any]]] = {}
     for operation in operations:
         if str(operation.get("subnet_ref") or "").lower() != local_subnet:
@@ -2554,7 +2562,11 @@ def get_lifecycle_for_source(source_kind: str, source_id: str, *, webspace_id: s
 
 
 def list_lifecycle_operations(application_id: str, *, limit: int = 50) -> dict[str, Any]:
-    """Read correlated operational, runtime, authoring and publication journals."""
+    """Read correlated operational, runtime, authoring and publication journals.
+
+    On a serving Core, an unprepared addressed owner profile raises
+    NavigationProjectionUnavailable rather than publishing a partial page.
+    """
     from adaos.services.applications.lifecycle import ApplicationLifecycleService
     return ApplicationLifecycleService(require_ctx("sdk.applications.lifecycle")).operations(application_id, limit=limit)
 
@@ -2905,7 +2917,7 @@ def get_application(
         if item["application"]["application_id"] == token:
             model = _enrich_application_models(
                 [item],
-                development=_local_development_index(),
+                development=_local_development_index(application_id=token),
                 webspace_id=webspace_id,
             )[0]
             local = (
@@ -4446,8 +4458,15 @@ def list_releases(application_id: str, *, view: str = "full") -> list[dict[str, 
     if view not in {"full", "summary"}:
         raise ValueError("view must be full or summary")
     token = str(application_id or "").strip()
+    from adaos.sdk.core.errors import SdkRuntimeNotInitialized
     try:
-        releases = _service().list_releases(token)
+        ctx = require_ctx("sdk.applications")
+        owner = getattr(ctx, "authority_context", None) or ctx
+    except SdkRuntimeNotInitialized:
+        owner = None
+    address = {"require_addressed": True} if getattr(owner, "application_registry_profile_required", False) else {}
+    try:
+        releases = _service().list_releases(token, **address)
     except FileNotFoundError:
         projections = _workspace_project_read_models((), application_id=token)
         if not projections:

@@ -99,3 +99,24 @@ def test_dashboard_collection_is_an_explicitly_published_read_path():
     assert paths['dashboard_positions'] == 'response.result.application.dashboard.positions'
     record = contract.output_schema['properties']['result']['properties']['application']
     assert record['properties']['dashboard']['properties']['positions']['type'] == 'array'
+
+
+@pytest.mark.parametrize("reason,retryable", [
+    ("authoring_operation_profile_unprepared", True),
+    ("distribution_operation_membership_changed", True),
+    ("authoring_operation_source_unavailable", False),
+])
+def test_correlated_lifecycle_read_reports_native_owner_unavailability_not_empty(monkeypatch, reason, retryable):
+    from adaos.sdk import applications
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.root_mcp.applications_plane import handlers
+    from adaos.services.root_mcp_errors import RootMcpToolError
+
+    def unavailable(*_args, **_kwargs):
+        raise NavigationProjectionUnavailable(reason)
+
+    monkeypatch.setattr(applications, "list_lifecycle_operations", unavailable)
+    with pytest.raises(RootMcpToolError) as exc:
+        handlers()["applications.lifecycle.operations"]({"application_id": "fixture"}, dry_run=False)
+    assert exc.value.code == "application_registry_unavailable"
+    assert exc.value.details == {"reason_code": reason, "retryable": retryable}

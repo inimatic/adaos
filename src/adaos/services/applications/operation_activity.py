@@ -63,11 +63,11 @@ def _publication_task(operation, candidate_version):
     return task
 
 
-def activity_snapshot(state: Path, application_id: str, webspace_id: str) -> dict:
+def activity_snapshot(state: Path, application_id: str, webspace_id: str, *, require_addressed: bool = False) -> dict:
     store = ApplicationStore(state)
     rows = []
     seen = set()
-    for operation in store.list_operations(application_id):
+    for operation in store.list_operations(application_id, require_addressed=require_addressed):
         action = operation.plan.get("action")
         if operation.plan.get("webspace_id") not in {None, webspace_id}:
             continue
@@ -109,8 +109,8 @@ def activity_snapshot(state: Path, application_id: str, webspace_id: str) -> dic
 
     from adaos.services.artifact_pipeline.candidates import CandidateStore
     candidates = CandidateStore(state / "artifact_pipeline" / "candidates")
-    coordinator = ApplicationDevelopmentCoordinator(state)
-    summaries = sorted((item for item in coordinator.summaries() if item["application_id"] == application_id),
+    coordinator = ApplicationDevelopmentCoordinator(state, require_addressed=require_addressed)
+    summaries = sorted(coordinator.summaries(application_id, actions=("publish_prerelease", "publish_to_registry")),
         key=lambda item: (item["created_at"], item["operation_id"]), reverse=True)
     for summary in summaries:
         action = summary["action"]
@@ -160,7 +160,16 @@ def _scope(event, owner):
 
 def _send(owner, scope, *, initial=False):
     state, webspace_id, application_id = scope
-    data = activity_snapshot(state, application_id, webspace_id)
+    from .registry_navigation import NavigationProjectionUnavailable
+    authority = getattr(owner, "authority_context", None) or owner
+    try:
+        data = activity_snapshot(state, application_id, webspace_id,
+                                 require_addressed=bool(getattr(authority, "application_registry_profile_required", False)))
+    except NavigationProjectionUnavailable as exc:
+        # Preserve the last observation; the next bounded worker tick will
+        # publish a fresh cut once the owner has settled its obligations.
+        _LOG.debug("Application activity observation deferred reason=%s", exc.reason_code)
+        return
     digest = canonical_payload_digest(data)
     with _LOCK:
         if not initial and (scope not in _SUBSCRIPTIONS or _LAST.get(scope) == digest):

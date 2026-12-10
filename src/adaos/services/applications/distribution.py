@@ -15,10 +15,10 @@ from adaos.services.artifact_pipeline.candidates import (
 from adaos.services.artifact_pipeline.channels import ChannelPointer, ReleaseRepository
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.releases import ReleasePlan
-from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from adaos.services.artifact_pipeline.storage import mutation_lock
 
 from .service import ApplicationService, ApplicationServiceError
-from .store import _read
+from .distribution_journal import DistributionOperationJournal
 
 
 class ApplicationDistributionError(ApplicationServiceError):
@@ -107,18 +107,16 @@ class ApplicationDistributionService:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def _operation_path(self, candidate_id: str) -> Path:
-        safe = "".join(char for char in candidate_id if char.isalnum() or char in {"-", "_"})
-        if not safe or safe != candidate_id:
-            raise ApplicationDistributionError("candidate_id contains unsafe characters")
-        return self.root / f"{safe}.json"
-
     def _load_operation(self, candidate_id: str) -> dict[str, Any] | None:
-        path = self._operation_path(candidate_id)
-        return _read(path) if path.is_file() else None
+        try:
+            return DistributionOperationJournal(self.applications.store.state_dir).get(candidate_id)
+        except FileNotFoundError:
+            return None
+        except ValueError as exc:
+            raise ApplicationDistributionError(str(exc)) from exc
 
     def _save_operation(self, operation: Mapping[str, Any]) -> None:
-        atomic_write_json(self._operation_path(str(operation["candidate_id"])), operation)
+        DistributionOperationJournal(self.applications.store.state_dir).save(operation)
 
     def _candidate_plan(
         self,

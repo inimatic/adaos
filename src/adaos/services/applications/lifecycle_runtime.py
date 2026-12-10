@@ -153,20 +153,46 @@ def reconcile_navigation_projection(owner, *, cancelled=lambda: False) -> dict:
         return {"status": "deferred"}
     state = Path(owner.paths.state_dir())
     projection = ApplicationRegistryProjection(state).navigation
+    store = ApplicationStore(state)
+
+    def prepare_owner_profiles() -> dict:
+        results = {}
+        for family in projection.unprepared_owner_operation_families():
+            if cancelled():
+                break
+            try:
+                results[family] = projection.rebuild_owner_operations(store, family, cancelled=cancelled)
+            except Exception as exc:
+                # One damaged native journal must not make the other owner
+                # unavailable or disable independent runtime recovery.
+                _LOG.warning("Application native operation projection deferred family=%s", family, exc_info=True)
+                results[family] = {"status": "deferred", "reason": type(exc).__name__}
+        return results
+
     work = projection.work_state()
     if work == "unprepared":
-        store = ApplicationStore(state)
         result = projection.rebuild(store, cancelled=cancelled)
         if result.get("status") == "ready" and not cancelled():
             # Complete the independent operation owner phase before
             # spending another reconciliation tick on unrelated work.
             # Each method retains its own authority lock/transaction.
             result = {**result, "operations": projection.rebuild_operations(store, cancelled=cancelled)}
+            result["owner_operations"] = prepare_owner_profiles()
         return result
     if work == "operations_unprepared":
-        return projection.rebuild_operations(ApplicationStore(state), cancelled=cancelled)
+        result = projection.rebuild_operations(store, cancelled=cancelled)
+        return {**result, "owner_operations": prepare_owner_profiles()}
+    if work == "owner_operations_unprepared":
+        # Still rotate any interrupted exact obligations even if another
+        # owner cannot yet prepare its historical source.
+        return {"status": "ready", "owner_operations": prepare_owner_profiles(),
+                **projection.recover_pending(store, cancelled=cancelled)}
     if work == "pending":
-        return {"status": "ready", **projection.recover_pending(ApplicationStore(state), cancelled=cancelled)}
+        result = {"status": "ready", **projection.recover_pending(store, cancelled=cancelled)}
+        profiles = prepare_owner_profiles()
+        if profiles:
+            result["owner_operations"] = profiles
+        return result
     return {"status": "ready"}
 
 

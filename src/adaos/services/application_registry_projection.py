@@ -122,6 +122,17 @@ def _application_registry_startup_status(
             return "degraded", "navigation_authority_obligations_pending"
         if navigation.get("operations_ready") is not True:
             return "degraded", "operation_projection_unprepared"
+        # Older diagnostic readers may not provide native owner profiles.
+        # In the current profile they are explicit, independent readiness
+        # observations; the aggregate startup status must not hide either.
+        if "owner_operations" in navigation:
+            from .applications.registry_owner_operations import OWNER_OPERATION_FAMILIES
+            owners = navigation["owner_operations"]
+            if not isinstance(owners, Mapping) or any(
+                not isinstance(owners.get(family), Mapping) or owners[family].get("ready") is not True
+                for family in OWNER_OPERATION_FAMILIES
+            ):
+                return "degraded", "native_operation_projection_unprepared"
         return "ready", None
 
     if navigation_status in {"unprepared", "rebuilding"}:

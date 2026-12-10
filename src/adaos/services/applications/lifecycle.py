@@ -212,8 +212,8 @@ class ApplicationLifecycleService:
         """Correlated, bounded, redacted history over existing journals."""
         self.store.get_application(application_id)
         records = []
-        for op in self.store.list_operations(application_id,
-                require_addressed=bool(getattr(self.owner, "application_registry_profile_required", False))):
+        require_addressed = bool(getattr(self.owner, "application_registry_profile_required", False))
+        for op in self.store.list_operations(application_id, require_addressed=require_addressed):
             records.append({"operation_id": op.operation_id, "source": "application", "action": op.plan.get("action", op.kind),
                 "status": op.status, "summary": op.plan.get("summary") or op.plan.get("review_summary") or op.kind,
                 "updated_at": op.updated_at, "recovery_reason": "ExactCoreRecoveryRequired" if op.recovery_reason else None,
@@ -222,7 +222,7 @@ class ApplicationLifecycleService:
                     op.plan.get("schema") == "adaos.application.lifecycle_plan.v1" or op.kind == "remove"),
                 "correlated_operation_id": op.result.get("runtime_transition_operation_id")})
         from .development import ApplicationDevelopmentCoordinator, RECOVERABLE_PUBLICATION_ACTIONS
-        for op in ApplicationDevelopmentCoordinator(self.state).list(application_id):
+        for op in ApplicationDevelopmentCoordinator(self.state, require_addressed=require_addressed).list(application_id):
             records.append({"operation_id": op["operation_id"], "source": "authoring", "action": op["action"],
                 "status": op["status"], "summary": "Authoring operation: " + op["action"], "updated_at": op["updated_at"],
                 "plan_digest": op["intent_digest"],
@@ -244,13 +244,12 @@ class ApplicationLifecycleService:
                             "recovery_reason": None if op.get("completed") or op.get("aborted") else "RuntimeFenced",
                             "correlated_operation_id": ((op.get("intent") or {}).get("publication_review") or {}).get("review_id"),
                             "recovered_from_operation_id": ((op.get("intent") or {}).get("publication_review") or {}).get("previous_operation_id")})
-        for path in (self.state / "applications/distribution").glob("*.json"):
-            op = json.loads(path.read_text(encoding="utf-8"))
-            if op.get("application_id") == application_id:
-                records.append({"operation_id": op.get("operation_id") or "distribution:" + path.stem,
-                    "source": "publication", "action": "publication", "status": op.get("status", "unknown"),
-                    "summary": "Immutable distribution journal", "updated_at": op.get("updated_at", ""),
-                    "recovery_reason": None if op.get("status") == "completed" else "ReviewDistributionJournal"})
+        from .distribution_journal import DistributionOperationJournal
+        for op in DistributionOperationJournal(self.state).summaries(application_id, require_addressed=require_addressed):
+            records.append({"operation_id": op["display_operation_id"],
+                "source": "publication", "action": "publication", "status": op["status"],
+                "summary": "Immutable distribution journal", "updated_at": op["updated_at"],
+                "recovery_reason": None if op["status"] == "completed" else "ReviewDistributionJournal"})
         records.sort(key=lambda r: (r.get("updated_at") or "", r["operation_id"]), reverse=True)
         return {"schema": "adaos.application.lifecycle_operation_page.v1", "application_id": application_id,
                 "operations": records[:max(1, min(int(limit), 200))], "total": len(records), "private_content_included": False}

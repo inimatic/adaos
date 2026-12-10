@@ -48,7 +48,7 @@ def test_subscription_recovers_snapshot_and_only_pushes_changed_facts(tmp_path, 
     scope = (Path(tmp_path), "desktop", "example")
     observed = {"items": [{"task": {"id": "test", "status": "queued"}}]}
     emissions = []
-    monkeypatch.setattr(operation_activity, "activity_snapshot", lambda *_args: observed)
+    monkeypatch.setattr(operation_activity, "activity_snapshot", lambda *_args, **_kwargs: observed)
     monkeypatch.setattr(operation_activity, "emit", lambda _bus, _name, payload, _source: emissions.append(payload))
     handlers = {}
     bus = SimpleNamespace(subscribe=handlers.__setitem__)

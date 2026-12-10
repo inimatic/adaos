@@ -4638,7 +4638,7 @@ def test_desktop_launcher_caches_admitted_trial_metadata_on_each_desktop(
         list_development_projects=lambda **_kwargs: [],
         navigation=SimpleNamespace(
             desktop_catalog_cut=lambda **_kwargs: None,
-            desktop_inventory=lambda: None,
+            desktop_inventory=lambda **_kwargs: None,
         ),
     )
     monkeypatch.setattr(

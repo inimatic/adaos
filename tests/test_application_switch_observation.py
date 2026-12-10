@@ -33,7 +33,7 @@ def observation_fixture(monkeypatch, tmp_path):
     names = ("active", "warm", "recent", "preparing", "background", "stale", "private", "foreign")
     rows = tuple((name, name.title(), "apps-outline", "", f"app-{name}") for name in names)
     basis = runtime.ScenarioSwitchIdentityBasis(webspace, "workspace", 7, "skills", rows, {})
-    def prepare(*_, workspace_row):
+    def prepare(*_, workspace_row, timing_sink=None):
         assert workspace_row is row
         return basis
     def overlay(_, *, workspace_row):
@@ -153,3 +153,53 @@ def test_unprepared_profile_does_not_load_resident_payload_or_service_owners(obs
                         lambda *_: pytest.fail("unprepared read must not enumerate service owners"))
     result = observe_application_switches(observation_fixture.webspace)
     assert result["state"] == "unavailable" and result["entries"] == []
+
+
+@pytest.mark.parametrize("cuts,state,service_reads", [
+    (("cut", "cut"), "ready", 1),
+    ((None,), "unavailable", 0),
+    (("cut", "changed"), "changing", 1),
+])
+def test_empty_switcher_qualifies_owner_cut_without_shared_content_expansion(
+    tmp_path, monkeypatch, cuts, state, service_reads,
+):
+    from adaos.services import application_registry_projection as registry_module
+    from adaos.services.workspaces import index
+
+    room = "empty-observation"
+    for name in ("_projections", "_navigations", "_navigation_requests", "_selector_commits", "_browser_navigation_sequences"):
+        monkeypatch.setattr(convergence, name, OrderedDict())
+    monkeypatch.setattr(runtime, "_RUNTIME", replace(runtime._RUNTIME, cache=WebspaceCacheState()))
+    monkeypatch.setattr(runtime, "get_ctx", lambda: SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path)))
+    row = SimpleNamespace(is_dev=False, effective_source_mode="workspace")
+    monkeypatch.setattr(index, "get_workspace", lambda _: row)
+    monkeypatch.setattr(runtime, "describe_webspace_rebuild_state", lambda _: {})
+    monkeypatch.setattr(runtime, "prepare_scenario_switch_identity_basis",
+                        lambda *a, **k: pytest.fail("empty candidate set expanded shared content"))
+    cut_iterator = iter(cuts)
+    monkeypatch.setattr(registry_module, "ApplicationRegistryProjection", lambda _:
+        SimpleNamespace(navigation=SimpleNamespace(desktop_catalog_cut=lambda **_: next(cut_iterator))))
+    observed = []
+    monkeypatch.setattr(service_supervisor, "observe_application_service_execution",
+                        lambda _: (observed.append(True) or (), False))
+    timings = {}
+    result = observe_application_switches(room, timing_sink=timings)
+    assert result["state"] == state and result["entries"] == []
+    assert len(observed) == service_reads
+    if state == "ready":
+        assert timings["shared_basis"] == 0.0 and result["truncated"] is False
+
+
+def test_running_service_without_resident_view_still_uses_exact_basis(observation_fixture, monkeypatch):
+    from adaos.services import application_registry_projection as registry_module
+    fixture = observation_fixture
+    for name in ("_projections", "_navigations", "_navigation_requests", "_selector_commits", "_browser_navigation_sequences"):
+        monkeypatch.setattr(convergence, name, OrderedDict())
+    fixture.cache.clear_materialized_webspaces()
+    monkeypatch.setattr(registry_module, "ApplicationRegistryProjection", lambda _:
+        SimpleNamespace(navigation=SimpleNamespace(desktop_catalog_cut=lambda **_: "current",
+            catalog_cut_current=lambda value: value == 7)))
+    result = observe_application_switches(fixture.webspace)
+    assert result["state"] == "ready"
+    assert any(item["scenario_id"] == "background" and item["view_state"] == "cold"
+               and item["execution_state"] == "listener_ready" for item in result["entries"])

@@ -3907,23 +3907,31 @@ def _materialization_content_stamp(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _skill_sources_fingerprint_for_materialization(source_mode: str) -> str:
+def _skill_sources_fingerprint_for_materialization(
+    source_mode: str, *, timing_sink: dict[str, float] | None = None,
+) -> str:
+    started = time.perf_counter()
     mode = _scenario_loader_space(source_mode)
     cache_key = mode
     now = time.monotonic()
     cached = _RUNTIME.cache.get_skill_source_fingerprint(cache_key)
     if cached is not None and now - float(cached[0]) <= _skill_source_fingerprint_cache_ttl_s():
+        if timing_sink is not None:
+            timing_sink["cache_hit"] = _elapsed_ms(started)
         return str(cached[1] or "")
     try:
         paths = get_ctx().paths
     except Exception:
         return ""
+    phase_started = time.perf_counter()
     try:
         skills = get_local_skill_capacity()
     except Exception:
         skills = []
     if not isinstance(skills, list):
         skills = []
+    if timing_sink is not None:
+        timing_sink["capacity"] = _elapsed_ms(phase_started)
 
     selected: list[dict[str, Any]] = []
     for rec in skills:
@@ -3956,6 +3964,7 @@ def _skill_sources_fingerprint_for_materialization(source_mode: str) -> str:
     except Exception:
         fallback_root = None
 
+    phase_started = time.perf_counter()
     stamps: list[dict[str, Any]] = []
     for item in selected:
         skill_name = item["name"]
@@ -3971,6 +3980,9 @@ def _skill_sources_fingerprint_for_materialization(source_mode: str) -> str:
                     stamp["skill"] = skill_name
                     stamp["space"] = space
                     stamps.append(stamp)
+    if timing_sink is not None:
+        timing_sink["source_content"] = _elapsed_ms(phase_started)
+    phase_started = time.perf_counter()
     fingerprint = _fingerprint_json_like(
         {
             "mode": mode,
@@ -3979,6 +3991,8 @@ def _skill_sources_fingerprint_for_materialization(source_mode: str) -> str:
         }
     )
     _RUNTIME.cache.put_skill_source_fingerprint(cache_key, now, fingerprint)
+    if timing_sink is not None:
+        timing_sink["fingerprint"] = _elapsed_ms(phase_started)
     return fingerprint
 
 
@@ -4055,25 +4069,43 @@ def _shared_render_cut(navigation: Any) -> str | None:
 
 def prepare_scenario_switch_identity_basis(
     webspace_id: str, source_mode: str, *, workspace_row: Any = None,
+    timing_sink: dict[str, float] | None = None,
 ) -> ScenarioSwitchIdentityBasis | None:
     if _scenario_loader_space(source_mode) == "dev":
         return None
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
+    timings = timing_sink if timing_sink is not None else {}
+    phase_started = time.perf_counter()
     ctx = get_ctx()
     navigation = ApplicationRegistryProjection(Path(ctx.paths.state_dir())).navigation
     generation = navigation.current_generation()
+    timings["shared_basis.registry_cut"] = _elapsed_ms(phase_started)
     if generation is None:
         return None
-    skill_fingerprint = _skill_sources_fingerprint_for_materialization(source_mode)
-    rows = WebspaceScenarioRuntime(ctx)._list_desktop_scenarios(
+    phase_started = time.perf_counter()
+    skill_timings: dict[str, float] = {}
+    skill_fingerprint = _skill_sources_fingerprint_for_materialization(source_mode, timing_sink=skill_timings)
+    timings["shared_basis.skill_sources"] = _elapsed_ms(phase_started)
+    timings.update({f"shared_basis.skill_sources.{key}": value for key, value in skill_timings.items()})
+    phase_started = time.perf_counter()
+    desktop_runtime = WebspaceScenarioRuntime(ctx)
+    rows = desktop_runtime._list_desktop_scenarios(
         space=source_mode, webspace_id=webspace_id, require_addressed=True,
     )
+    timings["shared_basis.desktop_catalog"] = _elapsed_ms(phase_started)
+    timings.update({f"shared_basis.desktop_catalog.{key}": value
+                    for key, value in desktop_runtime._last_desktop_catalog_timings_ms.items()})
+    phase_started = time.perf_counter()
     overlay = (
         _scenario_identity_desktop_overlay(webspace_id, workspace_row=workspace_row)
         if workspace_row is not None else _scenario_identity_desktop_overlay(webspace_id)
     )
-    if not navigation.catalog_cut_current(generation):
+    timings["shared_basis.overlay"] = _elapsed_ms(phase_started)
+    phase_started = time.perf_counter()
+    current = navigation.catalog_cut_current(generation)
+    timings["shared_basis.cut_recheck"] = _elapsed_ms(phase_started)
+    if not current:
         return None
     return ScenarioSwitchIdentityBasis(
         webspace_id, source_mode, generation, skill_fingerprint, tuple(rows), overlay,
@@ -5920,6 +5952,7 @@ class WebspaceScenarioRuntime:
         # Cached snapshot of desktop scenarios discovered on disk.
         self._desktop_scenarios: Optional[List[Tuple[str, ...]]] = None
         self._last_desktop_catalog_admission: tuple[str, float | None] | None = None
+        self._last_desktop_catalog_timings_ms: dict[str, float] = {}
         self._last_rebuild_timings_ms: Dict[str, float] | None = None
         self._last_rebuild_ydoc_timings_ms: Dict[str, float] | None = None
         self._last_resolver_debug: Dict[str, Any] | None = None
@@ -6044,6 +6077,9 @@ class WebspaceScenarioRuntime:
 
         entries: List[Tuple[str, ...]] = []
         self._last_desktop_catalog_admission = None
+        timings: dict[str, float] = {}
+        self._last_desktop_catalog_timings_ms = timings
+        phase_started = time.perf_counter()
         try:
             root = Path(self.ctx.paths.scenarios_dir())
             state_dir = Path(self.ctx.paths.state_dir())
@@ -6059,6 +6095,8 @@ class WebspaceScenarioRuntime:
             stamp = self._desktop_catalog_source_stamp(
                 root, state_dir, space=space, **({"require_addressed": True} if require_addressed else {}),
             )
+            timings["discovery_cut"] = _elapsed_ms(phase_started)
+            phase_started = time.perf_counter()
             current_cut = next((row[0] for row in stamp if row[0].startswith("apreg:desktop:")), None)
             if (
                 cached is not None
@@ -6068,11 +6106,14 @@ class WebspaceScenarioRuntime:
                         for row in cached.dependencies)
                 and catalog_generation == _RUNTIME.cache.desktop_scenarios_generation()
             ):
+                timings["cache_validation"] = _elapsed_ms(phase_started)
                 if cached.admission_fingerprint is not None:
                     self._last_desktop_catalog_admission = (
                         cached.admission_fingerprint, cached.admission_expires_at,
                     )
                 return list(cached.entries)
+            timings["cache_validation"] = _elapsed_ms(phase_started)
+            phase_started = time.perf_counter()
             children = (
                 [child for child in root.iterdir() if child.is_dir()]
                 if current_cut is None and root.is_dir() else []
@@ -6098,6 +6139,7 @@ class WebspaceScenarioRuntime:
             immutable_scenarios: set[str] = set()
             authoritative_applications: set[str] = set()
             application_records: dict[str, Any] = {}
+            indexed_inventory = None
             # Stable Applications and selected local Trials may live only in
             # immutable archives. Their ApplicationRelease is the launcher
             # authority; materializing Home must not require copying Beta code
@@ -6109,7 +6151,8 @@ class WebspaceScenarioRuntime:
                 )
 
                 application_store = ApplicationStore(state_dir)
-                indexed_inventory = ApplicationRegistryProjection(state_dir).navigation.desktop_inventory()
+                indexed_inventory = ApplicationRegistryProjection(state_dir).navigation.desktop_inventory(
+                    space=space, webspace_id=target_webspace)
                 if indexed_inventory is None:
                     if require_addressed:
                         raise NavigationProjectionUnavailable("desktop_inventory_unprepared")
@@ -6117,13 +6160,15 @@ class WebspaceScenarioRuntime:
                     runtime_selections = application_store.list_runtime_selections()
                     shared_admission_qualified = False
                 else:
+                    if current_cut != "apreg:desktop:" + indexed_inventory.cut:
+                        raise NavigationProjectionUnavailable("desktop_catalog_changed_during_read")
                     installations = indexed_inventory.installations
                     runtime_selections = indexed_inventory.selections
                     # Pending transition fences are still channel-authority
                     # facts, not selection revisions. Retain exact matching
                     # channel dependencies until their own projection lands.
                     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
-                    for application_id in {item.application_id for item in runtime_selections}:
+                    for application_id in indexed_inventory.channel_application_ids:
                         channel_path = ApplicationRuntimeChannel(state_dir, application_id).path
                         observe_dependency(channel_path)
                         observe_dependency(channel_path.with_name(channel_path.name + "-wal"))
@@ -6140,6 +6185,7 @@ class WebspaceScenarioRuntime:
                     "failed to list selected Application desktop metadata",
                     exc_info=True,
                 )
+            timings["inventory"] = _elapsed_ms(phase_started)
 
             def reserve_application(application_id: str) -> None:
                 nonlocal cacheable
@@ -6147,12 +6193,15 @@ class WebspaceScenarioRuntime:
                 if application_id in application_records or application_store is None:
                     return
                 try:
-                    # Definition and immutable release metadata participate
-                    # in the owner's committed desktop checkpoint. Keep the
-                    # construction witness, but do not re-stat every installed
-                    # definition/release on a prepared current read.
-                    observe_dependency(application_definition_record_path(state_dir, application_id), owner_prepared=True)
-                    application = application_store.get_application(application_id)
+                    application = indexed_inventory.definitions.get(application_id) if indexed_inventory else None
+                    if application is None:
+                        # An old/unresolved exact metadata projection may
+                        # still be observed from its single native address.
+                        # Unlike prepared facts, retain the actual source
+                        # witness for this explicit compatibility read.
+                        observe_dependency(application_definition_record_path(state_dir, application_id),
+                                           owner_prepared=indexed_inventory is None)
+                        application = application_store.get_application(application_id)
                     application_records[application_id] = application
                     authoritative_applications.add(str(getattr(application, "legacy_project_id", "")))
                 except (OSError, ValueError, RuntimeError):
@@ -6170,14 +6219,21 @@ class WebspaceScenarioRuntime:
                     return
                 try:
                     application = application_records.get(application_id)
-                    if application is None or application.lifecycle != "active":
+                    if application is None:
+                        if require_addressed and indexed_inventory is not None:
+                            raise NavigationProjectionUnavailable("desktop_definition_metadata_unavailable")
+                        return
+                    if application.lifecycle != "active":
                         return
                     from adaos.services.applications.presentation import effective_release_entrypoints, primary_scenario_entrypoint
 
-                    observe_dependency(application_release_record_path(state_dir, application_id, release_digest), owner_prepared=True)
-                    release = application_store.get_verified_release_projection(
-                        application_id, release_digest, include_components=True
-                    )
+                    release = indexed_inventory.releases.get((application_id, release_digest)) if indexed_inventory else None
+                    if release is None:
+                        observe_dependency(application_release_record_path(state_dir, application_id, release_digest),
+                                           owner_prepared=indexed_inventory is None)
+                        release = application_store.get_verified_release_projection(
+                            application_id, release_digest, include_components=True
+                        )
                     primary = primary_scenario_entrypoint(effective_release_entrypoints(
                         application.entrypoints, status=release.get("entrypoint_status", "legacy"),
                         release_entrypoints=release.get("entrypoints", ()),
@@ -6203,7 +6259,11 @@ class WebspaceScenarioRuntime:
                             },
                         )
                     )
-                except Exception:
+                except NavigationProjectionUnavailable:
+                    raise
+                except Exception as exc:
+                    if require_addressed and indexed_inventory is not None:
+                        raise NavigationProjectionUnavailable("desktop_release_metadata_unavailable") from exc
                     cacheable = False
                     _log.debug(
                         "failed to resolve Application release desktop metadata "
@@ -6217,6 +6277,7 @@ class WebspaceScenarioRuntime:
                 item.application_id: item for item in runtime_selections
                 if item.source == "local_trial"
             } if space != "dev" else {}
+            phase_started = time.perf_counter()
             for application_id, selection in trials_by_application.items():
                 reserve_application(application_id)
                 from adaos.services.applications.lifecycle import observe_runtime_admission, timestamp, trial_launcher_blocker
@@ -6265,7 +6326,9 @@ class WebspaceScenarioRuntime:
                                 )
                         except (TypeError, ValueError, OSError, OverflowError):
                             shared_admission_qualified = False
+            timings["trial_admission"] = _elapsed_ms(phase_started)
 
+            phase_started = time.perf_counter()
             for installation in installations:
                 reserve_application(installation.application_id)
                 if installation.status != "active":
@@ -6282,25 +6345,35 @@ class WebspaceScenarioRuntime:
                 reserve_application(selection.application_id)
                 selected_releases.append((selection.application_id, selection.release_digest,
                     3 if selection.source == "local_trial" else 2))
+            timings["installed_selection"] = _elapsed_ms(phase_started)
+            phase_started = time.perf_counter()
             try:
-                from adaos.services.application_registry_projection import ApplicationRegistryProjection
-
-                projection = ApplicationRegistryProjection(state_dir)
+                if indexed_inventory is not None:
+                    workspace_projects = indexed_inventory.workspace_projects
+                    development_projects = indexed_inventory.development_projects
+                else:
+                    projection = ApplicationRegistryProjection(state_dir)
+                    workspace_projects = projection.list_workspace_projects(include_hidden=False, limit=5000)
+                    development_projects = projection.list_development_projects(limit=5000) if space == "dev" else ()
                 project_rows.extend(
                     (0, project)
-                    for project in projection.list_workspace_projects(include_hidden=False, limit=5000)
+                    for project in workspace_projects
                     if str(project.get("id") or "") not in authoritative_applications
                 )
                 if space == "dev":
                     project_rows.extend(
                         (1, project)
-                        for project in projection.list_development_projects(limit=5000)
+                        for project in development_projects
                     )
             except Exception:
                 cacheable = False
                 _log.debug("failed to resolve desktop Application metadata", exc_info=True)
+            timings["compatibility_projects"] = _elapsed_ms(phase_started)
+            phase_started = time.perf_counter()
             for application_id, release_digest, priority in dict.fromkeys(selected_releases):
                 append_release(application_id, release_digest, source_priority=priority)
+            timings["release_metadata"] = _elapsed_ms(phase_started)
+            phase_started = time.perf_counter()
             application_by_scenario: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
             for source_priority, project in project_rows:
                 if project.get("visibility") == "hidden":
@@ -6377,6 +6450,8 @@ class WebspaceScenarioRuntime:
                     entries.append((scenario_id, title, icon, icon_fallback(title)["iconText"], str(project["id"])))
                 else:
                     entries.append((scenario_id, title, icon, "", str(project["id"])))
+            timings["launcher_merge"] = _elapsed_ms(phase_started)
+            phase_started = time.perf_counter()
             # A concurrent installation or Trial change invalidates the read as
             # a reusable snapshot even if this request completed successfully.
             final_stamp = self._desktop_catalog_source_stamp(
@@ -6407,6 +6482,7 @@ class WebspaceScenarioRuntime:
                 )
                 if stored and admission_fingerprint is not None:
                     self._last_desktop_catalog_admission = (admission_fingerprint, shared_admission_expiry)
+            timings["final_witness"] = _elapsed_ms(phase_started)
         except NavigationProjectionUnavailable:
             # A dirty current catalog is not an authoritative empty desktop.
             raise

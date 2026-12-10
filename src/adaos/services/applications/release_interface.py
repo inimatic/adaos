@@ -15,7 +15,7 @@ from adaos.domain.application_access import canonical_payload_digest
 from adaos.domain.artifact_release import ProjectRelease
 
 
-RELEASE_INTERFACE_COMPILER_VERSION = 4
+RELEASE_INTERFACE_COMPILER_VERSION = 5
 RELEASE_INTERFACE_SCHEMA = "adaos.application.prepared_release_interface.v1"
 _LAUNCHER_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 
@@ -139,6 +139,15 @@ def prepare_release_interface(release: ApplicationRelease) -> dict[str, Any]:
         "version": project.version,
         "source_record_digest": canonical_payload_digest(source_payload),
         "release_summary": release_summary_payload(source_payload),
+        # Static desktop presentation is a release declaration, not a
+        # per-Webspace manifest discovery or an admission result. Keep a
+        # compact fact so a cold shared Desktop need not decode the complete
+        # immutable release or its contract/component closure per launcher.
+        "desktop_launcher": {
+            "title": str((project.catalog or {}).get("title") or release.application_id),
+            "icon": str((project.catalog or {}).get("icon") or ""),
+            "scenario_components": sorted(item.key for item in project.components if item.kind == "scenario"),
+        },
         "composition_lock_digest": canonical_payload_digest(lock.to_dict()) if lock else None,
         "entrypoint_status": status,
         "entrypoints": list(entrypoints),
