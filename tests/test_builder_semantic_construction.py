@@ -177,7 +177,12 @@ def test_owner_local_mode_closes_the_raw_reference_escape_without_losing_owner_k
     with pytest.raises(ValidationError):
         validator.validate({'requirement_bindings': [{'requirement_ref': 'invented',
             'semantic_refs': [{'kind': 'view', 'id': 'content'}]}]})
-    for name in OWNER_SCHEMAS:
+    # An unselected functional family is intentionally absent from the wire
+    # grammar. Every owner kind *admitted by this schema* still exposes the
+    # exact local fulfillment slot; omission is not a raw-reference escape.
+    from adaos.services.builder.semantic_surfaces import SURFACE_DEFINITIONS
+    assert set(OWNER_SCHEMAS) - set(schema['$defs']) <= set(SURFACE_DEFINITIONS)
+    for name in set(OWNER_SCHEMAS) & set(schema['$defs']):
         branches = schema['$defs'][name].get('anyOf', [schema['$defs'][name]])
         assert all('fulfills' in row['required'] for row in branches)
     assert semantic_prototype_provider_contract(version='v2', brief=brief)['properties']['requirement_bindings'].get('maxItems') != 0

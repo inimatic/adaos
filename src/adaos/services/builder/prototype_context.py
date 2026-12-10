@@ -441,7 +441,11 @@ def compile_prototype_model_context(brief: Mapping[str, Any], *, compact: bool =
                 context["functional_only_policy"] = (
                     "This exact accepted profile consists of functional surfaces and local layout/state only. "
                     "Keep resources, views, commands, relationships and resource representative_states empty. "
-                    "Use the selected typed surface fixture/proof and group/mode references; "
+                "Use the selected typed surface fixture/proof and group/mode references. "
+                "For each representative_state requirement bind exactly one distinct selected surface "
+                "with a checked operation_observation, inspection_selection or preview_availability proof; "
+                "a Markdown summary or a history/metric alone is not a state proof. "
+                "If no admitted typed proof represents the state, report an explicit capability gap; "
                     "no fabricated CRUD entities or owner effects.")
     task_contract = value.get("task_contract")
     if isinstance(task_contract, Mapping):

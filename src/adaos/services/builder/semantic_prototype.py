@@ -1055,6 +1055,21 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
                     node.pop(keyword, None)
                 if set(node) != {"$ref"}:
                     _fail("provider schema reference has unsupported assertion siblings")
+            # A JSON Schema enum/const can imply its type, but the strict
+            # provider dialect requires an explicit type at each such leaf.
+            # Preserve the exact admitted values; do not widen a literal or
+            # remove its assertion to obtain a provider-compatible shape.
+            # Workspace layout and functional-surface proof discriminators
+            # deliberately use the more concise Core schema spelling.
+            if "type" not in node and ("const" in node or "enum" in node):
+                values = [node["const"]] if "const" in node else node["enum"]
+                scalar_types = {str: "string", bool: "boolean", int: "integer", float: "number", type(None): "null"}
+                if not values or any(type(value) not in scalar_types for value in values):
+                    _fail("provider enum/const needs an explicit scalar type")
+                types = {scalar_types[type(value)] for value in values}
+                if "number" in types:
+                    types.discard("integer")
+                node["type"] = next(iter(types)) if len(types) == 1 else sorted(types)
             for key, child in node.items():
                 if key in schema_map_keys and isinstance(child, dict):
                     for property_schema in child.values():

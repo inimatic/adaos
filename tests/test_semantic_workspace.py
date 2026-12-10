@@ -251,6 +251,72 @@ def test_exact_preview_fixture_surface_lowers_through_selected_family_without_ow
     assert not component_contract_findings(compiled["webui"])
 
 
+@pytest.mark.parametrize("name", ["builder", "pm"])
+@pytest.mark.parametrize("preview", [False, True])
+def test_workspace_derived_provider_schema_has_explicit_scalar_discriminator_types(name, preview):
+    # The strict provider rejected the formerly valid JSON Schema shorthand
+    # at /properties/kind on a real native schema request (HTTP 400).
+    from adaos.e2e.composable_workspace_conformance import native_reference_candidate, workspace_preview_reference
+    candidate, brief = reference(name)
+    if preview:
+        candidate, brief = workspace_preview_reference(candidate, brief, name)
+    provider = semantic_prototype_provider_contract(version="v2", brief=brief)
+
+    def visit(node):
+        if "enum" in node or "const" in node:
+            assert "type" in node
+        for key in ("$defs", "properties"):
+            for value in node.get(key, {}).values():
+                visit(value)
+        for key in ("anyOf", "oneOf", "allOf"):
+            for value in node.get(key, []):
+                visit(value)
+        if isinstance(node.get("items"), dict):
+            visit(node["items"])
+
+    visit(provider)
+    assert provider["$defs"]["workspaceConversationProof"]["properties"]["kind"] == {
+        "const": "conversation_history", "type": "string"}
+    assert provider["$defs"]["layout"]["properties"]["pattern"]["type"] == "string"
+    # No changes to canonical source or literal admissibility.
+    projected = native_reference_candidate(candidate, {"prototype_brief": brief,
+        "output_locales": ["en", "ru"], "provider_output_schema": provider})
+    projected["capability_surfaces"][0]["proof"]["kind"] = "invented"
+    assert not Draft202012Validator(provider).is_valid(projected)
+
+
+def test_functional_only_representative_state_has_a_distinct_checked_surface_not_fake_crud():
+    from adaos.services.builder.task_spec import seal
+    candidate, brief = reference("builder")
+    brief["representative_states"] = {"state": "known", "value": ["Verification running"],
+        "evidence": ["reviewed-interface-fixture"], "confidence": 1.0}
+    brief = seal(brief, id_key="brief_id", prefix="brief:")
+    candidate["requirement_bindings"].append({"requirement_ref": "representative_state:01",
+        "semantic_refs": [{"kind": "surface", "id": "builder-operation"}]})
+    compiled = compile_semantic_prototype_candidate(candidate, brief=brief, project_ref="fixture:cw-state")
+    assert compiled["semantic_document"]["representative_states"] == []
+    assert compiled["semantic_document"]["resources"] == []
+    assert any("builder-operation" in path for path in compiled["requirement_runtime_map"]["representative_state:01"])
+    # A summary can disclose unavailability, but it is not an independently
+    # checked state proof. No fallback to a convenient narrative or duplicate.
+    bad = copy.deepcopy(candidate)
+    bad["requirement_bindings"][-1]["semantic_refs"][0]["id"] = "builder-next"
+    with pytest.raises(BuilderWorkflowError, match="one explicit state proof"):
+        compile_semantic_prototype_candidate(bad, brief=brief)
+    duplicate_brief = copy.deepcopy(brief)
+    duplicate_brief["representative_states"]["value"].append("Independent approval waiting")
+    duplicate_brief = seal(duplicate_brief, id_key="brief_id", prefix="brief:")
+    duplicate = copy.deepcopy(candidate)
+    duplicate["requirement_bindings"].append({"requirement_ref": "representative_state:02",
+        "semantic_refs": [{"kind": "surface", "id": "builder-operation"}]})
+    with pytest.raises(BuilderWorkflowError, match="each accepted state needs independent proof"):
+        compile_semantic_prototype_candidate(duplicate, brief=duplicate_brief)
+    wrong = copy.deepcopy(candidate)
+    next(row for row in wrong["capability_surfaces"] if row["id"] == "builder-operation")["proof"]["status"] = "completed"
+    with pytest.raises(BuilderWorkflowError):
+        compile_semantic_prototype_candidate(wrong, brief=brief)
+
+
 @pytest.mark.parametrize("fault",["ready","address","proof","unadmitted"])
 def test_preview_fixture_cannot_claim_ready_owner_or_different_proof(fault):
     from adaos.e2e.composable_workspace_conformance import workspace_preview_reference

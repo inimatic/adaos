@@ -148,13 +148,29 @@ def binding_findings(document: Mapping, brief: Mapping | None) -> list[dict]:
             })
 
     used_state_refs: dict[str, tuple[str, str]] = {}
+    # A reviewed functional surface already has its own checked fixture
+    # proof. Requiring a CRUD representative_state even for such workspaces
+    # makes the admitted surface-only grammar incapable of expressing a
+    # genuine observed state. Only the explicitly selected typed state
+    # families qualify here; prose summaries, arbitrary surfaces and owner
+    # addresses cannot stand in for the state. The compiler independently
+    # verifies every fixture/proof pair before lowering.
+    from .semantic_surfaces import admitted_fixture_surface_refs
+    selected_surfaces = admitted_fixture_surface_refs(brief)
+    surface_state_refs = {
+        f"surface:{surface['id']}" for surface in document.get("capability_surfaces", [])
+        if surface.get("capability_ref") in selected_surfaces
+        and surface.get("binding_mode") == "fixture"
+        and (surface.get("proof") or {}).get("kind") in {
+            "operation_observation", "inspection_selection", "preview_availability"}
+    }
     for requirement in prototype_state_requirements(brief):
         ref = str(requirement.get("id") or "")
         requirement_key = _state_requirement_key(requirement.get("statement"))
         if not ref or ref in gaps or requirement_key is None:
             continue
         state_refs = sorted(
-            item for item in bindings.get(ref, set()) if item.startswith("state:")
+            item for item in bindings.get(ref, set()) if item.startswith("state:") or item in surface_state_refs
         )
         if len(state_refs) != 1:
             findings.append({
