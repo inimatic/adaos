@@ -103,6 +103,21 @@ class ComponentCandidates:
 
 
 @dataclass(frozen=True, slots=True)
+class MaterializationReadCut:
+    """One derived navigation/launcher observation, not an admission grant."""
+
+    generation: int
+    epoch_id: str | None
+    desktop_cut: str
+    shared_render_cut: str | None = None
+
+    def same_identity(self, other: MaterializationReadCut) -> bool:
+        return (self.generation, self.epoch_id, self.desktop_cut) == (
+            other.generation, other.epoch_id, other.desktop_cut,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class DeliveryAuthorityCandidate:
     """Both current edition witnesses for one matching delivery relation."""
 
@@ -1209,6 +1224,35 @@ class ApplicationNavigationProjection:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "desktop_cut", outcome)] += 1
 
+    def materialization_cut(self, *, space: str, include_shared: bool = False) -> MaterializationReadCut | None:
+        """Read the membership, launcher and optional retention cut together.
+
+        A caller can reuse the launcher cut within this bounded observation
+        and recheck it once before publication. A pending access obligation
+        merely disqualifies shared retention, not ordinary exact Open.
+        """
+        from .registry_catalog import desktop_catalog_cut, desktop_projection_pending
+
+        with self._read() as con:
+            state = self._current_state(con)
+            if state is None:
+                return None
+            if desktop_projection_pending(con):
+                raise NavigationProjectionUnavailable("desktop_catalog_projection_pending")
+            desktop = desktop_catalog_cut(state, space=space, profile_version=NAVIGATION_PROFILE_VERSION)
+            shared = None
+            if include_shared and space == "workspace":
+                try:
+                    shared = self._shared_render_cut_in_read(con, state, desktop)
+                except (sqlite3.DatabaseError, ValueError):
+                    # Optional shared retention is never an Open prerequisite.
+                    shared = None
+            return MaterializationReadCut(int(state["generation"]), state["epoch_id"], desktop, shared)
+
+    def materialization_cut_current(self, cut: MaterializationReadCut, *, space: str) -> bool:
+        current = self.materialization_cut(space=space)
+        return current is not None and cut.same_identity(current)
+
     @observe_read("application_registry.desktop_inventory")
     def desktop_inventory(self, *, space: str = "workspace", webspace_id: str = ""):
         from .registry_catalog import desktop_catalog_cut, desktop_inventory, desktop_projection_pending
@@ -1248,15 +1292,21 @@ class ApplicationNavigationProjection:
 
         with self._read() as con:
             state = self._current_state(con)
-            if state is None or desktop_projection_pending(con) or con.execute(
-                "SELECT 1 FROM application_navigation_intent WHERE fact LIKE 'grant:%' LIMIT 1"
-            ).fetchone():
+            if state is None or desktop_projection_pending(con):
                 return None
-            return canonical_payload_digest({
-                "schema": "adaos.shared_render_cut.v1",
-                "desktop": desktop_catalog_cut(state, space="workspace", profile_version=NAVIGATION_PROFILE_VERSION),
-                "access_generation": int(state["access_generation"]),
-            })
+            return self._shared_render_cut_in_read(
+                con, state, desktop_catalog_cut(state, space="workspace", profile_version=NAVIGATION_PROFILE_VERSION),
+            )
+
+    @staticmethod
+    def _shared_render_cut_in_read(con: sqlite3.Connection, state: sqlite3.Row, desktop: str) -> str | None:
+        if con.execute("SELECT 1 FROM application_navigation_intent WHERE fact LIKE 'grant:%' LIMIT 1").fetchone():
+            return None
+        return canonical_payload_digest({
+            "schema": "adaos.shared_render_cut.v1",
+            "desktop": desktop,
+            "access_generation": int(state["access_generation"]),
+        })
 
     def definition_ids(self, *, legacy_project_id: str | None = None,
                        owner_application_id: str | None = None) -> tuple[str, ...] | None:

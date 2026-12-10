@@ -251,6 +251,7 @@ def test_prepared_materialization_without_selection_reports_addressed_profile(
     tmp_path,
 ) -> None:
     from adaos.services import application_registry_projection
+    from adaos.services.applications.registry_navigation import MaterializationReadCut
 
     slow_logs = []
     ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
@@ -265,7 +266,7 @@ def test_prepared_materialization_without_selection_reports_addressed_profile(
         application_registry_projection,
         "ApplicationRegistryProjection",
         lambda _state: SimpleNamespace(
-            navigation=SimpleNamespace(current_generation=lambda: 1),
+            navigation=SimpleNamespace(materialization_cut=lambda **_: MaterializationReadCut(1, "epoch", "desktop-cut")),
         ),
     )
     monkeypatch.setattr(

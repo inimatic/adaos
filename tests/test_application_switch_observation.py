@@ -32,7 +32,10 @@ def observation_fixture(monkeypatch, tmp_path):
     monkeypatch.setattr(index, "ensure_workspace", lambda *_: pytest.fail("passive observation created a Workspace"))
     names = ("active", "warm", "recent", "preparing", "background", "stale", "private", "foreign")
     rows = tuple((name, name.title(), "apps-outline", "", f"app-{name}") for name in names)
-    basis = runtime.ScenarioSwitchIdentityBasis(webspace, "workspace", 7, "skills", rows, {})
+    from adaos.services.applications.registry_navigation import MaterializationReadCut
+    basis = runtime.ScenarioSwitchIdentityBasis(
+        webspace, "workspace", MaterializationReadCut(7, "epoch", "desktop-cut"), "skills", rows, {},
+    )
     def prepare(*_, workspace_row, timing_sink=None):
         assert workspace_row is row
         return basis
@@ -43,7 +46,8 @@ def observation_fixture(monkeypatch, tmp_path):
     monkeypatch.setattr(runtime, "_scenario_identity_desktop_overlay", overlay)
     cut = {"current": True}
     monkeypatch.setattr(registry_module, "ApplicationRegistryProjection", lambda _:
-                        SimpleNamespace(navigation=SimpleNamespace(catalog_cut_current=lambda gen: gen == 7 and cut["current"])))
+                        SimpleNamespace(navigation=SimpleNamespace(
+                            materialization_cut_current=lambda observed, **_: observed == basis.registry_cut and cut["current"])))
 
     def identity(name, *, release=None, user=None, room=None):
         return runtime.canonical_materialization_identity(
@@ -198,7 +202,7 @@ def test_running_service_without_resident_view_still_uses_exact_basis(observatio
     fixture.cache.clear_materialized_webspaces()
     monkeypatch.setattr(registry_module, "ApplicationRegistryProjection", lambda _:
         SimpleNamespace(navigation=SimpleNamespace(desktop_catalog_cut=lambda **_: "current",
-            catalog_cut_current=lambda value: value == 7)))
+            materialization_cut_current=lambda observed, **_: observed == fixture.basis.registry_cut)))
     result = observe_application_switches(fixture.webspace)
     assert result["state"] == "ready"
     assert any(item["scenario_id"] == "background" and item["view_state"] == "cold"

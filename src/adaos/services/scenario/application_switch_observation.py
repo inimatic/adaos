@@ -325,7 +325,7 @@ def observe_application_switches(
         current = (
             current_workspace is not None and not current_workspace.is_dev
             and current_workspace.effective_source_mode == basis.source_mode
-            and registry.catalog_cut_current(basis.registry_generation)
+            and registry.materialization_cut_current(basis.registry_cut, space=basis.source_mode)
             and runtime._scenario_identity_desktop_overlay(webspace_id, workspace_row=current_workspace) == basis.desktop_overlay
             and convergence.current_navigation_fence(webspace_id) == fence
             and _projection_marker(convergence.snapshot(webspace_id)) == _projection_marker(projected)

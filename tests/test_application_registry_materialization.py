@@ -52,6 +52,104 @@ def test_desktop_cut_ignores_unpublished_definitions_and_unrelated_release_histo
     assert nav.desktop_catalog_cut(space="workspace") != cut
 
 
+def test_combined_materialization_cut_preserves_independent_access_and_epoch_fences(tmp_path):
+    store, nav, _, app, value = fixture_state(tmp_path)
+    initial = nav.materialization_cut(space="workspace", include_shared=True)
+    assert initial.generation == nav.current_generation()
+    assert initial.desktop_cut == nav.desktop_catalog_cut(space="workspace")
+    assert initial.shared_render_cut == nav.shared_render_cut()
+    assert nav.materialization_cut_current(initial, space="workspace")
+
+    from adaos.domain.application_access import ApplicationAccessGrant
+    from test_application_registry_navigation import digest
+    grant = ApplicationAccessGrant(
+        grant_id="appgrant.fixture", subject_ref="user:fixture", application_id=app.application_id,
+        application_roles=(), permission_ceiling=(), explicit_denies=(), constraints={},
+        issuer_ref="user:owner", reviewed_permission_profile_digest=digest("profile"),
+    )
+    nav.begin_access_grant(grant)
+    access_pending = nav.materialization_cut(space="workspace", include_shared=True)
+    assert initial.same_identity(access_pending)
+    assert access_pending.shared_render_cut is None
+    assert nav.recover_pending(store, older_than_seconds=0)["recovered"] == 1
+    access_settled = nav.materialization_cut(space="workspace", include_shared=True)
+    assert initial.same_identity(access_settled)
+    assert access_settled.shared_render_cut != initial.shared_render_cut
+
+    with nav._write() as con:
+        con.execute("UPDATE application_navigation_state SET epoch_id='other-epoch' WHERE singleton=1")
+    assert nav.current_generation() == initial.generation
+    assert not nav.materialization_cut_current(initial, space="workspace")
+
+
+def test_warm_exact_materialization_reuses_combined_registry_cut(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+    from adaos.services.scenario.webspace_components.cache import WebspaceCacheState
+
+    store, nav, ctx, app, release_value = fixture_state(tmp_path)
+    store.set_channel(app.application_id, "stable", release_value.release_digest, expected_release_digest=None)
+    store.save_runtime_selection(selection(release_value, trial=False), expected_revision=0)
+    monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(webspace_runtime, "describe_webspace_overlay_state", lambda *_: {})
+    monkeypatch.setattr(webspace_runtime, "_skill_sources_fingerprint_for_materialization", lambda *_: "skills")
+    monkeypatch.setattr(webspace_runtime, "_scenario_source_fingerprint_for_materialization", lambda *_, **__: "source")
+    monkeypatch.setattr(webspace_runtime, "_RUNTIME", replace(webspace_runtime._RUNTIME, cache=WebspaceCacheState()))
+    def identity(retention):
+        return webspace_runtime._scenario_switch_materialization_identity(
+            webspace_id="desktop", scenario_id="editor", source_mode="workspace",
+            require_addressed=True, retention_sink=retention)
+
+    retention = {}
+    first = identity(retention)
+    assert first is not None and first["runtime_authority_digest"] and retention["cut"]
+    original_read = ApplicationNavigationProjection._read
+    reads = []
+    @contextmanager
+    def counted(owner):
+        reads.append(True)
+        with original_read(owner) as con:
+            yield con
+
+    with monkeypatch.context() as guard:
+        guard.setattr(ApplicationNavigationProjection, "_read", counted)
+        guard.setattr(ApplicationNavigationProjection, "desktop_catalog_cut",
+                      lambda *_, **__: pytest.fail("warm identity reopened desktop cut"))
+        guard.setattr(ApplicationNavigationProjection, "shared_render_cut",
+                      lambda *_, **__: pytest.fail("warm identity reopened access cut"))
+        second_retention = {}
+        assert identity(second_retention) == first
+        assert second_retention == retention
+    # One initial owner cut, one exact component-candidate read, one final
+    # owner cut. Native source/authority witnesses are still independently read.
+    assert reads == [True, True, True]
+
+    from adaos.domain.application_access import ApplicationAccessGrant
+    from test_application_registry_navigation import digest
+    grant = ApplicationAccessGrant(
+        grant_id="appgrant.fixture", subject_ref="user:fixture", application_id=app.application_id,
+        application_roles=(), permission_ceiling=(), explicit_denies=(), constraints={},
+        issuer_ref="user:owner", reviewed_permission_profile_digest=digest("profile"),
+    )
+    with monkeypatch.context() as guard:
+        def change_access(*_, **__):
+            nav.begin_access_grant(grant)
+            return "source"
+        guard.setattr(webspace_runtime, "_scenario_source_fingerprint_for_materialization", change_access)
+        changed = {}
+        assert identity(changed) == first
+        assert changed == {}
+    assert nav.recover_pending(store, older_than_seconds=0)["recovered"] == 1
+
+    with monkeypatch.context() as guard:
+        def change_epoch(*_, **__):
+            with nav._write() as con:
+                con.execute("UPDATE application_navigation_state SET epoch_id='replaced' WHERE singleton=1")
+            return "source"
+        guard.setattr(webspace_runtime, "_scenario_source_fingerprint_for_materialization", change_epoch)
+        assert identity({}) is None
+
+
 def test_desktop_checkpoint_is_owner_maintained_and_separates_dev_and_operation_changes(tmp_path, monkeypatch):
     from adaos.sdk.developer import compositions
     from adaos.services.applications import registry_catalog
@@ -923,6 +1021,10 @@ def test_unbound_desktop_observes_the_beta_it_will_open_not_its_old_stable_view(
                       lambda *_: pytest.fail("candidate reopened the aggregate generation"))
         local.setattr(ApplicationNavigationProjection, "catalog_cut_current",
                       lambda *_: pytest.fail("candidate repeated the aggregate cut check"))
+        local.setattr(ApplicationNavigationProjection, "materialization_cut",
+                      lambda *_, **__: pytest.fail("candidate reopened the combined cut"))
+        local.setattr(ApplicationNavigationProjection, "materialization_cut_current",
+                      lambda *_, **__: pytest.fail("candidate repeated the combined cut check"))
         local.setattr(runtime_selection, "selected_application", selected_once)
         identity = webspace_runtime._scenario_switch_materialization_identity(
             webspace_id=room, scenario_id="editor", source_mode="workspace", basis=basis,
@@ -932,6 +1034,7 @@ def test_unbound_desktop_observes_the_beta_it_will_open_not_its_old_stable_view(
     assert authority["open_authority"] == intended
     assert selected_reads == ["editor"]
     assert nav.catalog_cut_current(basis.registry_generation)
+    assert nav.materialization_cut_current(basis.registry_cut, space="workspace")
     request = "nav:old-stable"
     assert convergence.claim_navigation(room, request, target=convergence.NavigationTarget("editor"))
     convergence.publish(room, {"generation": "old", "scenario_id": "editor", "payload_hash": "old-hash", "complete": True,

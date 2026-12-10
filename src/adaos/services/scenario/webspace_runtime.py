@@ -20,6 +20,7 @@ import time
 import y_py as Y
 
 if TYPE_CHECKING:
+    from adaos.services.applications.registry_navigation import MaterializationReadCut
     from adaos.services.applications.runtime_selection import RuntimeAuthorityObservation
 
 from adaos.domain.project_events import (
@@ -4032,10 +4033,14 @@ class ScenarioSwitchIdentityBasis:
 
     webspace_id: str
     source_mode: str
-    registry_generation: int
+    registry_cut: MaterializationReadCut
     skill_fingerprint: str
     desktop_scenarios: tuple[tuple[str, ...], ...]
     desktop_overlay: dict[str, Any]
+
+    @property
+    def registry_generation(self) -> int:
+        return self.registry_cut.generation
 
 
 def _scenario_identity_desktop_overlay(webspace_id: str, *, workspace_row: Any = None) -> dict[str, Any]:
@@ -4050,11 +4055,11 @@ def _scenario_identity_desktop_overlay(webspace_id: str, *, workspace_row: Any =
 
 
 def _shared_desktop_projection_context(
-    navigation: Any, initial_cut: str | None, runtime: Any,
+    initial_cut: str | None, runtime: Any,
     desktop_scenarios: Iterable[tuple[str, ...]], desktop_overlay: Mapping[str, Any],
 ) -> dict[str, Any] | None:
     admission = runtime._last_desktop_catalog_admission
-    if not initial_cut or admission is None or _shared_render_cut(navigation) != initial_cut:
+    if not initial_cut or admission is None:
         return None
     fingerprint, valid_until = admission
     if valid_until is not None and time.time() >= valid_until:
@@ -4070,16 +4075,6 @@ def _shared_desktop_projection_context(
     }
 
 
-def _shared_render_cut(navigation: Any) -> str | None:
-    # Optional retention qualification must never become a new requirement for
-    # an otherwise admitted target. The absence of proof uses the old exact
-    # per-target scope, not a shared context or a stale allow.
-    try:
-        return navigation.shared_render_cut()
-    except (OSError, RuntimeError, ValueError, AttributeError):
-        return None
-
-
 def prepare_scenario_switch_identity_basis(
     webspace_id: str, source_mode: str, *, workspace_row: Any = None,
     timing_sink: dict[str, float] | None = None,
@@ -4092,9 +4087,9 @@ def prepare_scenario_switch_identity_basis(
     phase_started = time.perf_counter()
     ctx = get_ctx()
     navigation = ApplicationRegistryProjection(Path(ctx.paths.state_dir())).navigation
-    generation = navigation.current_generation()
+    registry_cut = navigation.materialization_cut(space=source_mode)
     timings["shared_basis.registry_cut"] = _elapsed_ms(phase_started)
-    if generation is None:
+    if registry_cut is None:
         return None
     phase_started = time.perf_counter()
     skill_timings: dict[str, float] = {}
@@ -4105,6 +4100,7 @@ def prepare_scenario_switch_identity_basis(
     desktop_runtime = WebspaceScenarioRuntime(ctx)
     rows = desktop_runtime._list_desktop_scenarios(
         space=source_mode, webspace_id=webspace_id, require_addressed=True,
+        observed_cut=registry_cut.desktop_cut,
     )
     timings["shared_basis.desktop_catalog"] = _elapsed_ms(phase_started)
     timings.update({f"shared_basis.desktop_catalog.{key}": value
@@ -4116,12 +4112,12 @@ def prepare_scenario_switch_identity_basis(
     )
     timings["shared_basis.overlay"] = _elapsed_ms(phase_started)
     phase_started = time.perf_counter()
-    current = navigation.catalog_cut_current(generation)
+    current = navigation.materialization_cut_current(registry_cut, space=source_mode)
     timings["shared_basis.cut_recheck"] = _elapsed_ms(phase_started)
     if not current:
         return None
     return ScenarioSwitchIdentityBasis(
-        webspace_id, source_mode, generation, skill_fingerprint, tuple(rows), overlay,
+        webspace_id, source_mode, registry_cut, skill_fingerprint, tuple(rows), overlay,
     )
 
 
@@ -4188,16 +4184,17 @@ def _scenario_switch_materialization_identity(
         # Basis consumers share one relevant owner cut and recheck it before
         # returning the aggregate observation. Individual exact file reads
         # do not need their own redundant global generation snapshots.
-        current_generation = basis.registry_generation if basis is not None else navigation.current_generation()
-        addressed = current_generation is not None
+        phase_started = time.perf_counter()
+        want_shared = retention_sink is not None and basis is None and str(source_mode).lower() == "workspace"
+        registry_cut = (basis.registry_cut if basis is not None else
+                        navigation.materialization_cut(space=source_mode, include_shared=want_shared))
+        phases_ms["registry_cut"] = _elapsed_ms(phase_started) if basis is None else 0.0
+        addressed = registry_cut is not None
+        current_generation = registry_cut.generation if addressed else None
         if require_addressed and not addressed:
             return None
         phase_started = time.perf_counter()
-        shared_cut = (
-            _shared_render_cut(navigation)
-            if retention_sink is not None and addressed and basis is None and str(source_mode).lower() == "workspace"
-            else None
-        )
+        shared_cut = registry_cut.shared_render_cut if want_shared and addressed else None
         desktop_runtime = None
         if basis is not None:
             desktop_scenarios = list(basis.desktop_scenarios)
@@ -4206,6 +4203,7 @@ def _scenario_switch_materialization_identity(
             desktop_scenarios = desktop_runtime._list_desktop_scenarios(
                 space=source_mode, webspace_id=target_webspace,
                 **({"require_addressed": True} if require_addressed else {}),
+                **({"observed_cut": registry_cut.desktop_cut} if addressed else {}),
             )
         phases_ms["desktop_catalog"] = _elapsed_ms(phase_started)
         phase_started = time.perf_counter()
@@ -4222,7 +4220,8 @@ def _scenario_switch_materialization_identity(
             **({"component_observation": open_observations} if require_addressed and authority_sink is not None else {}),
             **({"authority_observation": owner_observations} if addressed else {}),
         )
-        if open_observations and open_observations[0].generation != current_generation:
+        if open_observations and (open_observations[0].generation, open_observations[0].epoch_id) != (
+                current_generation, registry_cut.epoch_id if addressed else None):
             return None
         phases_ms["selected_application"] = _elapsed_ms(phase_started)
         runtime_root_ref = str(
@@ -4258,7 +4257,7 @@ def _scenario_switch_materialization_identity(
         phase_started = time.perf_counter()
         runtime_authority = addressed_runtime_authority_fingerprint(
             state_dir, application, selected, trial_authority=trial_authority,
-            prepared_generation=current_generation if require_addressed else None,
+            prepared_generation=current_generation,
             observation=owner_observations[0] if owner_observations else None,
         ) if addressed else None
         if runtime_authority is None:
@@ -4292,7 +4291,7 @@ def _scenario_switch_materialization_identity(
                 if workspace_release_kind(ApplicationStore(state_dir), application.application_id,
                                           application.release_digest) == "stable":
                     shared_projection_context = _shared_desktop_projection_context(
-                        navigation, shared_cut, desktop_runtime, desktop_scenarios, desktop_overlay,
+                        shared_cut, desktop_runtime, desktop_scenarios, desktop_overlay,
                     )
             except (OSError, RuntimeError, ValueError):
                 # A release-stage observation is required only to qualify
@@ -4356,8 +4355,24 @@ def _scenario_switch_materialization_identity(
             authority_observation=intended_observations)
         phases_ms["open_authority"] = _elapsed_ms(open_started)
     cut_started = time.perf_counter()
-    if require_addressed and (is_dev_source or (basis is None and not navigation.catalog_cut_current(current_generation))):
+    if require_addressed and is_dev_source:
         return None
+    if not is_dev_source and basis is None and addressed and (require_addressed or shared_projection_context):
+        # The final membership/desktop/optional access observation is one
+        # read transaction. An access-cut change discards only shared
+        # retention; an identity-cut change cannot certify exact Open.
+        try:
+            current_cut = navigation.materialization_cut(
+                space=source_mode, include_shared=shared_projection_context is not None,
+            )
+        except (OSError, RuntimeError, ValueError):
+            current_cut = None
+        if current_cut is None or not registry_cut.same_identity(current_cut):
+            if require_addressed:
+                return None
+            shared_projection_context = None
+        elif shared_projection_context and current_cut.shared_render_cut != shared_cut:
+            shared_projection_context = None
     phases_ms["registry_cut_recheck"] = _elapsed_ms(cut_started)
     if retention_sink is not None and shared_projection_context:
         # This is a fresh, navigation-local retention witness, not semantic
@@ -6008,6 +6023,7 @@ class WebspaceScenarioRuntime:
 
     def _desktop_catalog_source_stamp(
         self, root: Path, state: Path, *, space: str, require_addressed: bool = False,
+        observed_cut: str | None = None,
     ) -> tuple[tuple[str, int, int], ...]:
         """Discovery inputs from which a new current launcher can appear.
 
@@ -6043,7 +6059,8 @@ class WebspaceScenarioRuntime:
         from adaos.services.workspace_registry import workspace_registry_path
         from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
-        catalog_cut = ApplicationRegistryProjection(state).navigation.desktop_catalog_cut(space=space)
+        catalog_cut = (observed_cut if observed_cut is not None else
+                       ApplicationRegistryProjection(state).navigation.desktop_catalog_cut(space=space))
         if require_addressed and catalog_cut is None:
             from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
             raise NavigationProjectionUnavailable("desktop_catalog_unprepared")
@@ -6098,6 +6115,7 @@ class WebspaceScenarioRuntime:
         *,
         webspace_id: str | None = None,
         require_addressed: bool = False,
+        observed_cut: str | None = None,
     ) -> List[Tuple[str, ...]]:
         """
         Publish only the primary scenario of a declared Application.
@@ -6132,6 +6150,7 @@ class WebspaceScenarioRuntime:
             cached = _RUNTIME.cache.get_desktop_scenarios(cache_key)
             stamp = self._desktop_catalog_source_stamp(
                 root, state_dir, space=space, **({"require_addressed": True} if require_addressed else {}),
+                **({"observed_cut": observed_cut} if observed_cut is not None else {}),
             )
             timings["discovery_cut"] = _elapsed_ms(phase_started)
             phase_started = time.perf_counter()
