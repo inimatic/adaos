@@ -33,6 +33,10 @@ from adaos.domain import (
     has_invocation_ref_claim,
 )
 from adaos.adapters.db import SqliteSkillRegistry
+from adaos.ports.resource_registry import (
+    DEFAULT_REGISTRY_PAGE_ITEMS, MAX_REGISTRY_PAGE_ITEMS, MAX_REGISTRY_CURSOR_LENGTH,
+    MAX_REGISTRY_RESOURCE_REF_LENGTH,
+)
 from adaos.apps.api.auth import ensure_token, require_token, resolve_presented_token
 from adaos.apps.api.desktop_access import current_desktop_principal, require_desktop_caller
 from adaos.apps.api.invocation_context import (
@@ -6205,60 +6209,63 @@ async def node_yjs_webspaces() -> dict[str, Any]:
             "accepted": False,
             "error": "hub_role_required",
         }
-    # Inventory must not verify every desktop's Application/Trial packages or
-    # open legacy YDocs. Admission validates the selected desktop separately.
-    def discoverable_workspaces():
-        from adaos.services.workspaces.relations import WebspaceRelationshipRegistry, preview_webspace_id
-
-        entries = WebspaceService().list(mode="mixed", validate=False)
-        previews = {
-            relation.target_webspace_id
-            for relation in WebspaceRelationshipRegistry().list()
-            if relation.target_webspace_id == preview_webspace_id(relation.source_webspace_id)
-        }
-        return [entry for entry in entries if entry.kind != "dev" or entry.id in previews]
-
-    catalog = await asyncio.to_thread(discoverable_workspaces)
-    items = [
-        {
-            "id": item.id,
-            "title": item.title,
-            "created_at": item.created_at,
-            "kind": item.kind,
-            "home_scenario": item.home_scenario,
-            "home_scenario_ref": getattr(item, "home_scenario_ref", None),
-            "source_mode": item.source_mode,
-            "node_id": getattr(item, "node_id", None) or _local_node_id(),
-            "node_label": getattr(item, "node_label", None) or _local_node_label(),
-            "node_compact_label": getattr(item, "node_compact_label", None),
-            "node_index": getattr(item, "node_index", None),
-            "node_color": getattr(item, "node_color", None),
-            "current_scenario": getattr(item, "current_scenario", None),
-            "stored_home_scenario_exists": getattr(item, "stored_home_scenario_exists", None),
-            "home_scenario_exists": getattr(item, "home_scenario_exists", True),
-            "current_scenario_exists": getattr(item, "current_scenario_exists", None),
-            "degraded": getattr(item, "degraded", False),
-            "validation_reason": getattr(item, "validation_reason", None),
-            "recommended_action": getattr(item, "recommended_action", None),
-        }
-        for item in catalog
-    ]
+    import sqlite3
     from adaos.services.desktop_access import DesktopAccessService
+
     principal = current_desktop_principal()
 
     def scoped_catalog():
         policy = DesktopAccessService()
-        # Apply visibility and system rights on one facts snapshot, off the
-        # event loop; a busy access store must not stall sibling HTTP/WS.
-        with policy.access.batch():
-            visible_items = policy.filter_catalog(principal, items)
-            can_create = policy.allowed(principal, None, administer=True)
-        visible_version = int(hashlib.sha256(json.dumps(visible_items, sort_keys=True, default=str).encode()).hexdigest()[:12], 16)
-        if can_create:
-            visible_version = workspace_index.workspace_catalog_version()
-        return visible_items, visible_version, can_create
+        # Authorize addresses before reading owner manifests/topology.
+        # Re-observe current policy before disclosing any hydrated row.
+        for _ in range(2):
+            initial = policy.observe_catalog_policy(principal)
+            scope = initial.addresses()
+            initial_admin = initial.permits(None, administer=True)
+            catalog, owner_version = WebspaceService().observe_desktop_catalog(
+                workspace_ids=scope, include_owner_version=initial_admin,
+            )
+            items = [
+                {
+                    "id": item.id,
+                    "title": item.title,
+                    "created_at": item.created_at,
+                    "kind": item.kind,
+                    "home_scenario": item.home_scenario,
+                    "home_scenario_ref": getattr(item, "home_scenario_ref", None),
+                    "source_mode": item.source_mode,
+                    "node_id": getattr(item, "node_id", None) or _local_node_id(),
+                    "node_label": getattr(item, "node_label", None) or _local_node_label(),
+                    "node_compact_label": getattr(item, "node_compact_label", None),
+                    "node_index": getattr(item, "node_index", None),
+                    "node_color": getattr(item, "node_color", None),
+                    "current_scenario": getattr(item, "current_scenario", None),
+                    "stored_home_scenario_exists": getattr(item, "stored_home_scenario_exists", None),
+                    "home_scenario_exists": getattr(item, "home_scenario_exists", True),
+                    "current_scenario_exists": getattr(item, "current_scenario_exists", None),
+                    "degraded": getattr(item, "degraded", False),
+                    "validation_reason": getattr(item, "validation_reason", None),
+                    "recommended_action": getattr(item, "recommended_action", None),
+                }
+                for item in catalog
+            ]
+            current = policy.observe_catalog_policy(principal)
+            can_create = current.permits(None, administer=True)
+            if current.addresses() != scope or can_create != initial_admin:
+                continue
+            visible_items = current.filter_items(items)
+            # A finite delegated read never includes global revisions.
+            visible_version = int(hashlib.sha256(json.dumps(
+                visible_items, sort_keys=True, default=str).encode()).hexdigest()[:12], 16)
+            if can_create and owner_version is not None:
+                visible_version = owner_version
+            return visible_items, visible_version, can_create
+        raise HTTPException(status_code=409, detail="desktop_catalog_visibility_changed")
 
-    items, visible_version, can_create = await asyncio.to_thread(scoped_catalog)
+    try:
+        items, visible_version, can_create = await asyncio.to_thread(scoped_catalog)
+    except sqlite3.DatabaseError as exc:
+        raise HTTPException(status_code=503, detail="workspace_catalog_unavailable") from exc
     return {
         "ok": True,
         "accepted": True,
@@ -6266,6 +6273,53 @@ async def node_yjs_webspaces() -> dict[str, Any]:
         "can_create": can_create,
         "items": items,
     }
+
+
+@router.get("/yjs/workspace-registry", dependencies=[Depends(require_desktop_caller)])
+async def node_yjs_workspace_registry(
+    resource_ref: str | None = Query(default=None, max_length=MAX_REGISTRY_RESOURCE_REF_LENGTH),
+    view: str = Query(default="summary", max_length=32),
+    limit: int = Query(default=DEFAULT_REGISTRY_PAGE_ITEMS, ge=1, le=MAX_REGISTRY_PAGE_ITEMS),
+    cursor: str | None = Query(default=None, max_length=MAX_REGISTRY_CURSOR_LENGTH),
+    read: str = Query(default="{}", max_length=5000),
+) -> JSONResponse:
+    """Stable, filtered current descriptors on the existing Desktop ingress."""
+    from dataclasses import asdict
+    from adaos.domain.personalization_access import ScopeRef
+    from adaos.ports.resource_registry import RegistryCursorCodec, RegistryReadConstraint
+    from adaos.services.desktop_access import DesktopAccessService
+    from adaos.services.personalization_runtime import current_subnet_id
+    from adaos.services.root_mcp.opaque_cursor import encode_opaque_cursor, decode_opaque_cursor
+    from adaos.services.workspaces.registry_read import WorkspaceRegistryReadProvider, workspace_registry_read_profile
+
+    if str(getattr(load_config(), "role", "") or "").strip().lower() != "hub":
+        raise HTTPException(status_code=409, detail="hub_role_required")
+    try:
+        constraint = RegistryReadConstraint.from_mapping(json.loads(read))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail="invalid_registry_read") from exc
+    if resource_ref is not None and cursor:
+        raise HTTPException(status_code=422, detail="registry_get_cursor_conflict")
+    principal = current_desktop_principal()
+
+    def observe():
+        # The HTTP dependency establishes the caller. No query/body argument
+        # can assert identity, another subnet, or an authorization profile.
+        scope = ScopeRef("subnet", current_subnet_id())
+        provider = WorkspaceRegistryReadProvider(
+            principal=principal, scope=scope, policy=DesktopAccessService(subnet_id=scope.id),
+            cursor_codec=RegistryCursorCodec(encode_opaque_cursor, decode_opaque_cursor),
+        )
+        kwargs = {"actor": provider.actor, "scope": scope, "read": constraint}
+        if resource_ref is not None:
+            result = provider.get(resource_ref, view=view, **kwargs)
+        else:
+            result = provider.query({"view": view, "limit": limit, "cursor": cursor}, **kwargs)
+        return {"schema": "adaos.workspace.registry.page.v1", "profile": workspace_registry_read_profile(),
+                **asdict(result)}
+
+    result = await asyncio.to_thread(observe)
+    return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
 
 
 @router.post("/yjs/webspaces/{webspace_id}/access", dependencies=[Depends(require_desktop_caller)])
@@ -6616,6 +6670,7 @@ async def node_yjs_webspace_rebuild_state(
 
 @router.get("/yjs/webspaces/{webspace_id}/application-switches", dependencies=[Depends(require_desktop_caller)])
 async def node_yjs_application_switches(webspace_id: str) -> dict[str, Any]:
+    from adaos.apps.api.desktop_access import current_switch_ingress_timing
     from adaos.services.desktop_access import DesktopAccessService
     from adaos.services.runtime_executor import run_runtime_interactive
     from adaos.services.scenario.application_switch_observation import (
@@ -6629,6 +6684,11 @@ async def node_yjs_application_switches(webspace_id: str) -> dict[str, Any]:
 
     submitted = time.perf_counter()
     timings: dict[str, float] = {}
+    ingress = current_switch_ingress_timing()
+    if ingress is not None:
+        timings.update({f"ingress.{phase}": duration for phase, duration in ingress.phases_ms.items()})
+        timings["ingress.total"] = round((ingress.finished - ingress.started) * 1000, 3)
+        timings["ingress.to_handler"] = round((submitted - ingress.finished) * 1000, 3)
 
     def read():
         timings["interactive_queue"] = round((time.perf_counter() - submitted) * 1000, 3)
@@ -6653,7 +6713,11 @@ async def node_yjs_application_switches(webspace_id: str) -> dict[str, Any]:
 
     result = await run_runtime_interactive(read)
     elapsed = (time.perf_counter() - submitted) * 1000
-    if elapsed >= 250:
+    if ingress is not None:
+        # Includes dependency authentication, attachment and handler work.
+        # Does not include HTTP carrier/server scheduling before ingress.
+        timings["authenticated_core_total"] = round((time.perf_counter() - ingress.started) * 1000, 3)
+    if max(elapsed, timings.get("authenticated_core_total", 0.0)) >= 250:
         _log.info(
             "application switch observation slow webspace=%s state=%s entries=%d total_ms=%.3f phases_ms=%s",
             target, result.get("state"), len(result.get("entries", ())), elapsed, timings,

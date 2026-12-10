@@ -1530,38 +1530,21 @@ def test_node_yjs_webspaces_endpoint_returns_manifest_listing(monkeypatch) -> No
 
     index.ensure_workspace("desktop")
     WebspaceRelationshipRegistry().ensure("desktop", purpose=BUILDER_PROJECT_PREVIEW)
+    index.set_workspace_manifest("desktop", display_name="Desktop", kind="workspace",
+                                 home_scenario="web_desktop", source_mode="workspace")
+    index.ensure_workspace("desktop-dev")
+    index.set_workspace_manifest("desktop-dev", display_name="Prompt IDE", kind="dev",
+                                 home_scenario="prompt_engineer_scenario", source_mode="dev")
     monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
-    monkeypatch.setattr(
-        node_api_module,
-        "WebspaceService",
-        lambda: SimpleNamespace(
-            list=lambda mode="mixed", validate=True: [
-                SimpleNamespace(
-                    id="desktop",
-                    title="Desktop",
-                    created_at=123.0,
-                    kind="workspace",
-                    home_scenario="web_desktop",
-                    source_mode="workspace",
-                ),
-                SimpleNamespace(
-                    id="desktop-dev",
-                    title="Prompt IDE",
-                    created_at=456.0,
-                    kind="dev",
-                    home_scenario="prompt_engineer_scenario",
-                    source_mode="dev",
-                ),
-            ]
-        ),
-    )
 
     result = asyncio.run(node_api_module.node_yjs_webspaces())
 
     assert result["ok"] is True
     assert result["accepted"] is True
-    assert result["items"][0]["id"] == "desktop"
-    assert result["items"][1]["kind"] == "dev"
+    items = {item["id"]: item for item in result["items"]}
+    assert items["desktop"]["title"] == "Desktop"
+    assert items["desktop-dev"]["kind"] == "dev"
+    assert items["desktop-dev"]["home_scenario"] == "prompt_engineer_scenario"
 
 
 def test_node_yjs_create_webspace_endpoint_uses_service(monkeypatch) -> None:

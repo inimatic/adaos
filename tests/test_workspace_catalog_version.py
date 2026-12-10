@@ -17,8 +17,8 @@ class _Sql:
     def __init__(self, path: Path) -> None:
         self.path = path
 
-    def connect(self):
-        return sqlite3.connect(self.path)
+    def connect(self, *, read_only=False):
+        return sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True) if read_only else sqlite3.connect(self.path)
 
 
 def test_workspace_catalog_version_changes_only_with_catalog_content(monkeypatch, tmp_path: Path) -> None:
@@ -53,6 +53,59 @@ def test_workspace_catalog_version_changes_only_with_catalog_content(monkeypatch
 
     workspace_index.reset_webspaces([])
     assert workspace_index.workspace_catalog_version() == 4
+
+
+def test_workspace_classification_is_a_read_only_owner_observation(monkeypatch, tmp_path):
+    from adaos.services.applications.runtime_selection import application_workspace_is_dev
+
+    sql = _Sql(tmp_path / "classification.db")
+    ctx = SimpleNamespace(sql=sql)
+    monkeypatch.setattr(workspace_index, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(workspace_index, "ystore_path_for_webspace", lambda target: tmp_path / f"{target}.yjs")
+    # An absent or pre-schema classification is not an admitted Workspace.
+    with sql.connect() as con:
+        con.execute("CREATE TABLE y_workspaces(workspace_id TEXT PRIMARY KEY, path TEXT, created_at INTEGER)")
+    assert workspace_index.get_workspace_kind("missing") is None
+    assert application_workspace_is_dev(ctx, "missing") is None
+    with sql.connect() as con:
+        assert {row[1] for row in con.execute("PRAGMA table_info(y_workspaces)")} == {
+            "workspace_id", "path", "created_at",
+        }
+    # The ordinary owner prepares and writes the manifest.
+    workspace_index.ensure_workspace("known")
+    version = workspace_index.workspace_catalog_version()
+    def no_schema(*_):
+        raise AssertionError("classification reentered Workspace schema owner")
+    with monkeypatch.context() as guard:
+        guard.setattr(workspace_index, "_ensure_schema", no_schema)
+        with sql.connect() as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            assert workspace_index.get_workspace_kind("known") == "workspace"
+            assert application_workspace_is_dev(ctx, "known") is False
+            assert workspace_index.get_workspace_kind("missing") is None
+    assert workspace_index.workspace_catalog_version() == version
+
+
+def test_workspace_schema_identity_detects_database_replacement_without_realpath(monkeypatch, tmp_path):
+    from contextlib import closing
+    path = tmp_path / "owner.db"
+    with closing(sqlite3.connect(path)) as con:
+        first = workspace_index._workspace_schema_identity(con)
+        workspace_index._ensure_schema(con)
+    # Keep the original inode alive while a different database occupies its
+    # address; a process schema witness cannot authorize the replacement.
+    path.rename(tmp_path / "old-owner.db")
+    with closing(sqlite3.connect(path)) as con:
+        original_resolve = Path.resolve
+        def no_realpath(value, *args, **kwargs):
+            if value == path:
+                raise AssertionError("schema identity repeated realpath")
+            return original_resolve(value, *args, **kwargs)
+        monkeypatch.setattr(Path, "resolve", no_realpath)
+        second = workspace_index._workspace_schema_identity(con)
+        assert first != second
+        workspace_index._ensure_schema(con)
+        assert con.execute("SELECT count(*) FROM y_workspaces").fetchone()[0] == 0
 
 
 def test_explicit_workspace_kind_is_not_overridden_by_legacy_suffix(monkeypatch, tmp_path: Path) -> None:

@@ -170,6 +170,30 @@ class WebspaceRelationshipRegistry:
                 ).fetchall()
         return [relation for row in rows if (relation := _row_to_relation(row)) is not None]
 
+    @staticmethod
+    def preview_targets_in_cut(con: sqlite3.Connection, target_ids: tuple[str, ...]) -> frozenset[str]:
+        """Observe only addressed preview topology inside an owner's read cut.
+
+        No unrelated relation, metadata, or schema-repair obligation is
+        needed to decide whether a known DEV Workspace is discoverable.
+        """
+        ids = tuple(dict.fromkeys(target_ids))
+        if not ids or not con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='webspace_relations'"
+        ).fetchone():
+            return frozenset()
+        result = set()
+        for offset in range(0, len(ids), 128):
+            chunk = ids[offset:offset + 128]
+            placeholders = ",".join("?" for _ in chunk)
+            for source, target in con.execute(
+                f"""SELECT source_webspace_id,target_webspace_id FROM webspace_relations
+                    WHERE target_webspace_id IN ({placeholders})""", chunk,
+            ):
+                if target == preview_webspace_id(source):
+                    result.add(target)
+        return frozenset(result)
+
     def remove_outgoing(self, source_webspace_id: Any) -> WebspaceRelation | None:
         source = _workspace_id(source_webspace_id)
         existing = self.get_outgoing(source)

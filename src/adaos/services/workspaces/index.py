@@ -774,11 +774,14 @@ def _workspace_schema_identity(con: sqlite3.Connection) -> str:
         raw_path = str(row[2] or "").strip()
         if raw_path:
             try:
-                resolved = Path(raw_path).resolve()
-                stat = resolved.stat()
+                # SQLite reports the actual main database address. A lexical
+                # address plus its followed file identity detects replacement
+                # without a second expensive realpath walk on Windows.
+                address = os.path.normcase(os.path.abspath(raw_path))
+                stat = os.stat(raw_path)
                 inode = int(getattr(stat, "st_ino", 0) or 0)
                 device = int(getattr(stat, "st_dev", 0) or 0)
-                return f"{resolved}::{device}:{inode}" if inode else str(resolved)
+                return f"{address}::{device}:{inode}" if inode else address
             except OSError:
                 return raw_path
     return f"connection:{id(con)}"
@@ -983,14 +986,23 @@ def workspace_catalog_version() -> int:
 
 
 def get_workspace_kind(workspace_id: str) -> str | None:
-    """Classify the current row without loading or normalizing its UI overlay."""
+    """Observe the current classification; never initialize/mutate its owner.
+
+    A missing row or not-yet-prepared legacy schema has no classification.
+    Workspace startup/manifest commands own schema admission and repair.
+    """
     workspace_id = _normalize_workspace_id(workspace_id)
-    with get_ctx().sql.connect() as con:
-        _ensure_schema(con)
-        row = con.execute(
-            "SELECT display_name, kind FROM y_workspaces WHERE workspace_id=?",
-            (workspace_id,),
-        ).fetchone()
+    with get_ctx().sql.connect(read_only=True) as con:
+        try:
+            row = con.execute(
+                "SELECT display_name, kind FROM y_workspaces WHERE workspace_id=?",
+                (workspace_id,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if str(exc).lower() not in {"no such table: y_workspaces", "no such column: kind",
+                                       "no such column: display_name"}:
+                raise
+            return None
     return _infer_kind(workspace_id, row[0], row[1]) if row is not None else None
 
 
@@ -1078,6 +1090,128 @@ def list_workspaces() -> List[WebspaceManifest]:
     if not rows:
         rows = [ensure_workspace(default_webspace_id())]
     return _dedupe_manifest_rows(rows)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceCatalogObservation:
+    manifests: tuple[WebspaceManifest, ...]
+    # Only an unrestricted owner catalog reads its global legacy version.
+    owner_version: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceDescriptor:
+    """Stable public catalog fields, not a full manifest or runtime state."""
+
+    id: str
+    title: str
+    created_at: int
+    kind: str
+    home_scenario: str
+    source_mode: str
+
+
+class WorkspaceCatalogBoundExceeded(ValueError):
+    """A bounded descriptor observation cannot certify the full visible cut."""
+
+
+def _catalog_rows_in_cut(con, columns: str, workspace_ids: tuple[str, ...] | None,
+                         *, max_records: int | None = None):
+    """Addressed SQL owner rows; columns are chosen only by this module."""
+    base = f"SELECT {columns} FROM y_workspaces"
+    order = " ORDER BY created_at,workspace_id"
+    rows = []
+    if workspace_ids is None:
+        chunks = (None,)
+    else:
+        chunks = (workspace_ids[offset:offset + 128] for offset in range(0, len(workspace_ids), 128))
+    for chunk in chunks:
+        where = "" if chunk is None else " WHERE workspace_id IN (" + ",".join("?" for _ in chunk) + ")"
+        args = tuple(chunk or ())
+        bound = ""
+        if max_records is not None:
+            bound = " LIMIT ?"
+            args += (max_records - len(rows) + 1,)
+        rows.extend(con.execute(base + where + order + bound, args).fetchall())
+        if max_records is not None and len(rows) > max_records:
+            raise WorkspaceCatalogBoundExceeded("workspace_descriptor_scope_too_large")
+    if workspace_ids is not None:
+        rows.sort(key=lambda row: (row[2], row[0]))
+        # A scoped address is exact. Never hydrate a legacy alias merely
+        # because normalizing it could produce a different visible ID.
+        rows = [row for row in rows if _is_concrete_workspace_id(row[0])
+                and _normalize_workspace_id(row[0]) == row[0]]
+    return rows
+
+
+def _discoverable_catalog_rows(con, rows: Iterable[WebspaceManifest]) -> tuple[WebspaceManifest, ...]:
+    from adaos.services.workspaces.relations import WebspaceRelationshipRegistry
+
+    manifests = _dedupe_manifest_rows(rows)
+    previews = WebspaceRelationshipRegistry.preview_targets_in_cut(
+        con, tuple(row.workspace_id for row in manifests if row.is_dev),
+    )
+    return tuple(row for row in manifests if not row.is_dev or row.workspace_id in previews)
+
+
+def observe_catalog(workspace_ids: tuple[str, ...] | None = None, *, discoverable: bool = False,
+                    owner_version: bool = False) -> WorkspaceCatalogObservation:
+    """Passive current manifest catalog, scoped before SQL hydration.
+
+    None denotes unrestricted discovery and () no eligible addresses.
+    A read never initializes the default Workspace, repairs schema/defaults,
+    or opens YDocs. Discovery/preview topology and the optional legacy
+    version use the same native read transaction.
+    """
+    ids = tuple(dict.fromkeys(workspace_ids)) if workspace_ids is not None else None
+    if ids == ():
+        return WorkspaceCatalogObservation(())
+    with get_ctx().sql.connect(read_only=True) as con:
+        con.execute("BEGIN")
+        rows = _catalog_rows_in_cut(con, _ROW_SELECT, ids)
+        manifests = (_row_from_db(row, apply_defaults=False) for row in rows)
+        observed = (_discoverable_catalog_rows(con, manifests) if discoverable
+                    else tuple(_dedupe_manifest_rows(manifests)))
+        version = None
+        if owner_version and ids is None:
+            row = con.execute("SELECT version FROM workspace_catalog_state WHERE singleton=1").fetchone()
+            version = int(row[0] if row else 0)
+    return WorkspaceCatalogObservation(observed, version)
+
+
+def observe_catalog_manifests(workspace_ids: tuple[str, ...] | None = None) -> List[WebspaceManifest]:
+    return list(observe_catalog(workspace_ids).manifests)
+
+
+def observe_catalog_descriptors(workspace_ids: tuple[str, ...] | None, *,
+                                max_records: int) -> tuple[WorkspaceDescriptor, ...]:
+    """Bounded stable descriptor view of the same current Workspace owner.
+
+    The storage field mask excludes physical paths, profile/device bindings
+    and UI overlay bodies. Preview membership is observed in the same cut.
+    The consumer supplies current authorized addresses, then rechecks policy.
+    """
+    if type(max_records) is not int or max_records < 1:
+        raise ValueError("a positive descriptor observation bound is required")
+    ids = tuple(dict.fromkeys(workspace_ids)) if workspace_ids is not None else None
+    if ids == ():
+        return ()
+    if ids is not None and len(ids) > max_records:
+        raise WorkspaceCatalogBoundExceeded("workspace_descriptor_scope_too_large")
+    with get_ctx().sql.connect(read_only=True) as con:
+        con.execute("BEGIN")
+        # Compatible shape for the same manifest normalization/classification
+        # helpers, but none of the excluded owner fields are read from SQL.
+        rows = _catalog_rows_in_cut(
+            con, "workspace_id,'' AS path,created_at,display_name,kind,home_scenario,source_mode,"
+                 "NULL AS owner_scope,NULL AS profile_scope,NULL AS device_binding,NULL AS ui_overlay_json",
+            ids, max_records=max_records,
+        )
+        manifests = _discoverable_catalog_rows(con, (_row_from_db(row, apply_defaults=False) for row in rows))
+        descriptors = tuple(WorkspaceDescriptor(row.workspace_id, row.title, row.created_at,
+                            row.effective_kind, row.effective_home_scenario, row.effective_source_mode)
+                            for row in manifests)
+    return tuple(sorted(descriptors, key=lambda row: row.id))
 
 
 def normalize_workspaces() -> int:

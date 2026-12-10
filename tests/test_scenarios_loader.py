@@ -208,6 +208,37 @@ def test_scenario_fingerprint_reuses_unchanged_source_bytes(monkeypatch, tmp_pat
     assert reads == reads_after_first
 
 
+def test_scenario_source_stamp_detects_same_metadata_file_replacement(monkeypatch, tmp_path):
+    import os
+    from pathlib import Path
+
+    manifest = tmp_path / "scenario.yaml"
+    manifest.write_text("id: replaceable\nui:\n  manifest: webui.json\n", encoding="utf8")
+    ui = tmp_path / "webui.json"
+    ui.write_text('{"ui":{"application":{"desktop":{"id":"before"}}}}', encoding="utf8")
+    monkeypatch.setattr(scenarios_loader, "_candidate_roots", lambda *_args, **_kwargs: (tmp_path,))
+    scenarios_loader.invalidate_cache(scenario_id="replaceable", space="workspace")
+    first = scenarios_loader.scenario_source_fingerprint("replaceable")
+    original = ui.stat()
+    ui.rename(tmp_path / "old-webui.json")
+    ui.write_text('{"ui":{"application":{"desktop":{"id":"after!"}}}}', encoding="utf8")
+    os.utime(ui, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert ui.stat().st_size == original.st_size
+    assert scenarios_loader.scenario_source_fingerprint("replaceable") != first
+
+    # The manifest path and UI descriptor's parent validation retain their
+    # exact safe roots. On a platform with file identity, stat of the
+    # already addressed YAML does not repeat realpath.
+    if manifest.stat().st_ino:
+        resolve = Path.resolve
+        def checked(path, *args, **kwargs):
+            if path == manifest:
+                raise AssertionError("warm addressed source repeated realpath")
+            return resolve(path, *args, **kwargs)
+        monkeypatch.setattr(Path, "resolve", checked)
+        assert scenarios_loader.scenario_source_fingerprint("replaceable")
+
+
 def test_scenario_fingerprint_is_stable_across_package_relocation(
     monkeypatch, tmp_path
 ) -> None:

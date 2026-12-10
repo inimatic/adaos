@@ -61,7 +61,7 @@ from .registry_owner_operations import (
 
 
 _log = logging.getLogger("adaos.applications.registry_navigation")
-NAVIGATION_PROFILE_VERSION = 18
+NAVIGATION_PROFILE_VERSION = 19
 _WRITE_TIMEOUT_SEC = 1.0
 _READ_TIMEOUT_SEC = 0.25
 _LOOKUP_COUNTS: Counter[tuple[str, str, str]] = Counter()
@@ -100,6 +100,32 @@ class ComponentCandidates:
     # empty means the same owner cut contained no global selected channel.
     runtime_entrypoint_ids: tuple[str, ...] | None = None
     selected_editions: tuple[SelectedRuntimeEdition, ...] = ()
+    component_ref: str = ""
+    webspace_id: str = ""
+    installed_compatibility: bool = True
+    trial_only: bool = False
+    include_placements: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class MaterializationReadCut:
+    """One derived navigation/launcher observation, not an admission grant."""
+
+    generation: int
+    epoch_id: str | None
+    desktop_cut: str
+    shared_render_cut: str | None = None
+
+    def same_identity(self, other: MaterializationReadCut) -> bool:
+        return (self.generation, self.epoch_id, self.desktop_cut) == (
+            other.generation, other.epoch_id, other.desktop_cut,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ScenarioOpenCandidateBatch:
+    records: tuple[ComponentCandidates, ...]
+    unavailable_refs: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,7 +216,8 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
             application_id TEXT PRIMARY KEY,
             edition_revision INTEGER NOT NULL,
             placements_revision INTEGER NOT NULL,
-            payload_json TEXT
+            payload_json TEXT,
+            transition_pending INTEGER NOT NULL DEFAULT 0 CHECK(transition_pending IN (0,1))
         );
         CREATE TABLE IF NOT EXISTS application_selected_entrypoint_index(
             presentation_ref TEXT NOT NULL,
@@ -245,6 +272,9 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
         # Old rows are not publication-ready. The profile migration below
         # invalidates them until the ordinary native-owner rebuild finishes.
         ("application_selected_placement_index", (("payload_json", "TEXT"),)),
+        ("application_selected_edition_index", (
+            ("transition_pending", "INTEGER NOT NULL DEFAULT 0 CHECK(transition_pending IN (0,1))"),
+        )),
     ):
         existing = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
         for name, declaration in columns:
@@ -824,7 +854,8 @@ class ApplicationNavigationProjection:
         )
 
     def _apply_selection(self, con: sqlite3.Connection, snapshot: RuntimeChannelSnapshot,
-                         descriptor: Mapping[str, Any] | None, *, update_catalog: bool = True) -> None:
+                         descriptor: Mapping[str, Any] | None, *, transition_pending: bool,
+                         update_catalog: bool = True) -> None:
         application_id = snapshot.application_id
         edition = snapshot.selected_edition
         con.execute("DELETE FROM application_selected_entrypoint_index WHERE application_id=?",
@@ -833,11 +864,13 @@ class ApplicationNavigationProjection:
                     (application_id,))
         self._replace_delivery_edges(con, "selected", application_id, None)
         self._reconcile_placement_rows(con, snapshot)
-        con.execute("""INSERT INTO application_selected_edition_index VALUES(?,?,?,?)
+        con.execute("""INSERT INTO application_selected_edition_index(
+            application_id,edition_revision,placements_revision,payload_json,transition_pending) VALUES(?,?,?,?,?)
             ON CONFLICT(application_id) DO UPDATE SET edition_revision=excluded.edition_revision,
-            placements_revision=excluded.placements_revision,payload_json=excluded.payload_json""",
+            placements_revision=excluded.placements_revision,payload_json=excluded.payload_json,
+            transition_pending=excluded.transition_pending""",
             (application_id, snapshot.edition_revision, snapshot.placements_revision,
-             _json(edition.to_dict()) if edition is not None else None))
+             _json(edition.to_dict()) if edition is not None else None, int(transition_pending)))
         if update_catalog:
             from .registry_catalog import update_catalog_selection
 
@@ -863,10 +896,12 @@ class ApplicationNavigationProjection:
         self._replace_selected_edges(con, application_id, digest, current)
 
     def finish_selection(self, intent: NavigationIntent, snapshot: RuntimeChannelSnapshot,
-                         descriptor: Mapping[str, Any] | None) -> None:
+                         descriptor: Mapping[str, Any] | None, *, transition_pending: bool) -> None:
         if snapshot.application_id != intent.application_id:
             raise NavigationProjectionUnavailable("selection_authority_identity_mismatch")
-        self._finish(intent, lambda con: self._apply_selection(con, snapshot, descriptor))
+        self._finish(intent, lambda con: self._apply_selection(
+            con, snapshot, descriptor, transition_pending=transition_pending,
+        ))
 
     def begin_installation(self, value: ApplicationInstallation,
                             descriptor: Mapping[str, Any] | None = None) -> NavigationIntent:
@@ -1200,6 +1235,35 @@ class ApplicationNavigationProjection:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "desktop_cut", outcome)] += 1
 
+    def materialization_cut(self, *, space: str, include_shared: bool = False) -> MaterializationReadCut | None:
+        """Read the membership, launcher and optional retention cut together.
+
+        A caller can reuse the launcher cut within this bounded observation
+        and recheck it once before publication. A pending access obligation
+        merely disqualifies shared retention, not ordinary exact Open.
+        """
+        from .registry_catalog import desktop_catalog_cut, desktop_projection_pending
+
+        with self._read() as con:
+            state = self._current_state(con)
+            if state is None:
+                return None
+            if desktop_projection_pending(con):
+                raise NavigationProjectionUnavailable("desktop_catalog_projection_pending")
+            desktop = desktop_catalog_cut(state, space=space, profile_version=NAVIGATION_PROFILE_VERSION)
+            shared = None
+            if include_shared and space == "workspace":
+                try:
+                    shared = self._shared_render_cut_in_read(con, state, desktop)
+                except (sqlite3.DatabaseError, ValueError):
+                    # Optional shared retention is never an Open prerequisite.
+                    shared = None
+            return MaterializationReadCut(int(state["generation"]), state["epoch_id"], desktop, shared)
+
+    def materialization_cut_current(self, cut: MaterializationReadCut, *, space: str) -> bool:
+        current = self.materialization_cut(space=space)
+        return current is not None and cut.same_identity(current)
+
     @observe_read("application_registry.desktop_inventory")
     def desktop_inventory(self, *, space: str = "workspace", webspace_id: str = ""):
         from .registry_catalog import desktop_catalog_cut, desktop_inventory, desktop_projection_pending
@@ -1239,15 +1303,21 @@ class ApplicationNavigationProjection:
 
         with self._read() as con:
             state = self._current_state(con)
-            if state is None or desktop_projection_pending(con) or con.execute(
-                "SELECT 1 FROM application_navigation_intent WHERE fact LIKE 'grant:%' LIMIT 1"
-            ).fetchone():
+            if state is None or desktop_projection_pending(con):
                 return None
-            return canonical_payload_digest({
-                "schema": "adaos.shared_render_cut.v1",
-                "desktop": desktop_catalog_cut(state, space="workspace", profile_version=NAVIGATION_PROFILE_VERSION),
-                "access_generation": int(state["access_generation"]),
-            })
+            return self._shared_render_cut_in_read(
+                con, state, desktop_catalog_cut(state, space="workspace", profile_version=NAVIGATION_PROFILE_VERSION),
+            )
+
+    @staticmethod
+    def _shared_render_cut_in_read(con: sqlite3.Connection, state: sqlite3.Row, desktop: str) -> str | None:
+        if con.execute("SELECT 1 FROM application_navigation_intent WHERE fact LIKE 'grant:%' LIMIT 1").fetchone():
+            return None
+        return canonical_payload_digest({
+            "schema": "adaos.shared_render_cut.v1",
+            "desktop": desktop,
+            "access_generation": int(state["access_generation"]),
+        })
 
     def definition_ids(self, *, legacy_project_id: str | None = None,
                        owner_application_id: str | None = None) -> tuple[str, ...] | None:
@@ -1450,116 +1520,172 @@ class ApplicationNavigationProjection:
         outcome = "unavailable"
         try:
             with self._read() as con:
-                if con is None:
+                state = self._current_state(con)
+                if state is None:
                     outcome = "unprepared_fallback"
                     return None
-                state = self._state(con)
-                if state["ready"] == 0 or state["profile_version"] != NAVIGATION_PROFILE_VERSION:
-                    outcome = "unprepared_fallback"
-                    return None
-                if state["ready"] != 1:
-                    raise NavigationProjectionUnavailable("registry_rebuilding")
-                if con.execute(
-                    """SELECT 1 FROM application_navigation_dirty_ref
-                       WHERE view='selected_component' AND presentation_ref IN (?, '*') LIMIT 1""",
-                    (component_ref,),
-                ).fetchone():
-                    raise NavigationProjectionUnavailable("addressed_projection_pending")
-                scope = (
-                    """ AND EXISTS(SELECT 1 FROM application_selected_placement_index p
-                                    WHERE p.application_id=s.application_id AND p.webspace_id=?)"""
-                    if webspace_id else ""
+                result = self._component_candidates_in_cut(
+                    con, state, component_ref, webspace_id=webspace_id,
+                    installed_compatibility=installed_compatibility, trial_only=trial_only,
+                    include_runtime_entrypoints=include_runtime_entrypoints, include_placements=include_placements,
                 )
-                scope_args = (webspace_id,) if webspace_id else ()
-                from .registry_catalog import selected_edition_from_row, selected_placement_from_row
-                edition_columns = "s.application_id,s.release_digest,e.edition_revision,e.payload_json AS edition_json"
-                edition_join = " LEFT JOIN application_selected_edition_index e ON e.application_id=s.application_id"
-                unresolved = con.execute(
-                    "SELECT " + edition_columns + " FROM application_selected_release_index s"
-                    + edition_join + " WHERE s.entrypoint_status='unresolved'" +
-                    scope + ("" if trial_only else " LIMIT 1"), scope_args,
-                ).fetchall()
-                if any(
-                    not trial_only or selected_edition_from_row(row).runtime_root_ref != "workspace"
-                    for row in unresolved
-                ):
-                    raise NavigationProjectionUnavailable("selected_release_unresolved")
-                placement_columns = """,p.webspace_id AS placement_webspace_id,
-                    p.revision AS placement_revision,p.payload_json AS placement_json"""
-                # Scoped discovery joins the exact room row. Do not fetch or
-                # decode an application-wide placement array on this path.
-                placement_join = (
-                    " JOIN application_selected_placement_index p ON p.application_id=s.application_id AND p.webspace_id=?"
-                    if webspace_id else ""
-                )
-                rows = con.execute(
-                    "SELECT " + edition_columns + (placement_columns if webspace_id else "")
-                    + """ FROM application_active_delivery_index c
-                       JOIN application_selected_release_index s ON s.application_id=c.application_id"""
-                    + edition_join + placement_join + """
-                       WHERE c.source='selected' AND c.relation='component' AND c.component_ref=?""" +
-                    " ORDER BY s.application_id",
-                    (*scope_args, component_ref),
-                ).fetchall()
-                editions = []
-                placement_values = []
-                for row in rows:
-                    edition = selected_edition_from_row(row)
-                    if trial_only and edition.runtime_root_ref == "workspace":
-                        continue
-                    editions.append(edition)
-                    if webspace_id:
-                        placement_values.append(selected_placement_from_row(row, edition))
-                if include_placements and not webspace_id and editions:
-                    # A caller explicitly requesting all actual placements
-                    # hydrates one header per logical owner and one payload
-                    # per room in this same cut. Logical-only reads never
-                    # open the placement relation.
-                    by_id = {edition.application_id: edition for edition in editions}
-                    for row in con.execute(
-                        "SELECT p.application_id" + placement_columns + """
-                           FROM application_active_delivery_index c
-                           JOIN application_selected_release_index s ON s.application_id=c.application_id
-                           JOIN application_selected_placement_index p ON p.application_id=s.application_id
-                           WHERE c.source='selected' AND c.relation='component' AND c.component_ref=?
-                           ORDER BY p.application_id,p.webspace_id""", (component_ref,),
-                    ):
-                        edition = by_id.get(row["application_id"])
-                        if edition is not None:  # trial_only may exclude a Workspace edition
-                            placement_values.append(selected_placement_from_row(row, edition))
-                selections = tuple(placement_values)
-                installations: tuple[InstallationCandidate, ...] = ()
-                if not editions and installed_compatibility and not trial_only:
-                    if con.execute(
-                        """SELECT 1 FROM application_navigation_dirty_ref
-                           WHERE view='installed_component' AND presentation_ref=? LIMIT 1""",
-                        (component_ref,),
-                    ).fetchone():
-                        raise NavigationProjectionUnavailable("addressed_projection_pending")
-                    installations = tuple(InstallationCandidate(
-                        row["application_id"], row["release_digest"], row["revision"],
-                    ) for row in con.execute(
-                        """SELECT i.application_id,i.release_digest,i.revision
-                           FROM application_component_index c
-                           JOIN application_installation_index i ON i.application_id=c.application_id
-                           WHERE c.source_kind=? AND c.component_ref=? AND i.status='active'
-                           ORDER BY i.application_id""",
-                        (APPLICATION_STORE_SOURCE_KIND, component_ref),
-                    ))
-                runtime_ids = None
-                if include_runtime_entrypoints:
-                    # Open consults the existing global channel only when
-                    # there is no explicit placement in this room. Discover
-                    # both relevant relations in the same transaction.
-                    runtime_ids = () if editions else self._runtime_entrypoint_ids(con, component_ref)
                 outcome = "indexed"
-                return ComponentCandidates(selections, installations, int(state["generation"]),
-                                           state["epoch_id"], runtime_ids, tuple(editions))
+                return result
         except (sqlite3.DatabaseError, ValueError, KeyError) as exc:
             raise NavigationProjectionUnavailable("registry_read_failed") from exc
         finally:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "component", outcome)] += 1
+
+    @observe_read("application_registry.component_candidates_batch")
+    def scenario_open_candidates(
+        self, component_refs: Sequence[str], *, webspace_id: str, expected_cut: MaterializationReadCut,
+    ) -> ScenarioOpenCandidateBatch:
+        """Observe bounded menu candidates under one exact Workspace owner cut.
+
+        Each returned item has the same scoped discovery law as the ordinary
+        exact Open. An unreadable candidate is not an empty result or a
+        permission. A changed shared cut invalidates the entire observation.
+        """
+        from .registry_catalog import desktop_catalog_cut, desktop_projection_pending
+
+        refs = tuple(component_refs)
+        if (not webspace_id or not refs or len(refs) > 16
+                or any(not isinstance(ref, str) or not ref.startswith("scenario:") or not ref[9:] for ref in refs)
+                or len(set(refs)) != len(refs)):
+            raise ValueError("bounded addressed scenario candidates are required")
+        outcome = "unavailable"
+        try:
+            with self._read() as con:
+                state = self._current_state(con)
+                if state is None or desktop_projection_pending(con):
+                    raise NavigationProjectionUnavailable("component_projection_changed")
+                current = MaterializationReadCut(int(state["generation"]), state["epoch_id"],
+                    desktop_catalog_cut(state, space="workspace", profile_version=NAVIGATION_PROFILE_VERSION))
+                if not expected_cut.same_identity(current):
+                    raise NavigationProjectionUnavailable("component_projection_changed")
+                records = []
+                unavailable = []
+                for ref in refs:
+                    try:
+                        records.append(self._component_candidates_in_cut(
+                            con, state, ref, webspace_id=webspace_id, installed_compatibility=True,
+                            trial_only=False, include_runtime_entrypoints=True, include_placements=True,
+                        ))
+                    except (NavigationProjectionUnavailable, ValueError, KeyError, TypeError, AttributeError):
+                        unavailable.append(ref)
+                outcome = "indexed" if not unavailable else "indexed_with_unavailable"
+                return ScenarioOpenCandidateBatch(tuple(records), tuple(unavailable))
+        except sqlite3.DatabaseError as exc:
+            raise NavigationProjectionUnavailable("registry_read_failed") from exc
+        finally:
+            with _LOOKUP_LOCK:
+                _LOOKUP_COUNTS[(str(self.registry.db_path), "scenario_open_batch", outcome)] += 1
+
+    def _component_candidates_in_cut(
+        self, con: sqlite3.Connection, state: sqlite3.Row, component_ref: str, *,
+        webspace_id: str, installed_compatibility: bool, trial_only: bool,
+        include_runtime_entrypoints: bool, include_placements: bool,
+    ) -> ComponentCandidates:
+        """The single addressed discovery implementation, including dirty fences."""
+        if con.execute(
+            """SELECT 1 FROM application_navigation_dirty_ref
+               WHERE view='selected_component' AND presentation_ref IN (?, '*') LIMIT 1""",
+            (component_ref,),
+        ).fetchone():
+            raise NavigationProjectionUnavailable("addressed_projection_pending")
+        scope = (
+            """ AND EXISTS(SELECT 1 FROM application_selected_placement_index p
+                            WHERE p.application_id=s.application_id AND p.webspace_id=?)"""
+            if webspace_id else ""
+        )
+        scope_args = (webspace_id,) if webspace_id else ()
+        from .registry_catalog import selected_edition_from_row, selected_placement_from_row
+        edition_columns = "s.application_id,s.release_digest,e.edition_revision,e.payload_json AS edition_json"
+        edition_join = " LEFT JOIN application_selected_edition_index e ON e.application_id=s.application_id"
+        unresolved = con.execute(
+            "SELECT " + edition_columns + " FROM application_selected_release_index s"
+            + edition_join + " WHERE s.entrypoint_status='unresolved'" +
+            scope + ("" if trial_only else " LIMIT 1"), scope_args,
+        ).fetchall()
+        if any(
+            not trial_only or selected_edition_from_row(row).runtime_root_ref != "workspace"
+            for row in unresolved
+        ):
+            raise NavigationProjectionUnavailable("selected_release_unresolved")
+        placement_columns = """,p.webspace_id AS placement_webspace_id,
+            p.revision AS placement_revision,p.payload_json AS placement_json"""
+        # Scoped discovery joins the exact room row. Do not fetch or
+        # decode an application-wide placement array on this path.
+        placement_join = (
+            " JOIN application_selected_placement_index p ON p.application_id=s.application_id AND p.webspace_id=?"
+            if webspace_id else ""
+        )
+        rows = con.execute(
+            "SELECT " + edition_columns + (placement_columns if webspace_id else "")
+            + """ FROM application_active_delivery_index c
+               JOIN application_selected_release_index s ON s.application_id=c.application_id"""
+            + edition_join + placement_join + """
+               WHERE c.source='selected' AND c.relation='component' AND c.component_ref=?""" +
+            " ORDER BY s.application_id",
+            (*scope_args, component_ref),
+        ).fetchall()
+        editions = []
+        placement_values = []
+        for row in rows:
+            edition = selected_edition_from_row(row)
+            if trial_only and edition.runtime_root_ref == "workspace":
+                continue
+            editions.append(edition)
+            if webspace_id:
+                placement_values.append(selected_placement_from_row(row, edition))
+        if include_placements and not webspace_id and editions:
+            # A caller explicitly requesting all actual placements
+            # hydrates one header per logical owner and one payload
+            # per room in this same cut. Logical-only reads never
+            # open the placement relation.
+            by_id = {edition.application_id: edition for edition in editions}
+            for row in con.execute(
+                "SELECT p.application_id" + placement_columns + """
+                   FROM application_active_delivery_index c
+                   JOIN application_selected_release_index s ON s.application_id=c.application_id
+                   JOIN application_selected_placement_index p ON p.application_id=s.application_id
+                   WHERE c.source='selected' AND c.relation='component' AND c.component_ref=?
+                   ORDER BY p.application_id,p.webspace_id""", (component_ref,),
+            ):
+                edition = by_id.get(row["application_id"])
+                if edition is not None:  # trial_only may exclude a Workspace edition
+                    placement_values.append(selected_placement_from_row(row, edition))
+        selections = tuple(placement_values)
+        installations: tuple[InstallationCandidate, ...] = ()
+        if not editions and installed_compatibility and not trial_only:
+            if con.execute(
+                """SELECT 1 FROM application_navigation_dirty_ref
+                   WHERE view='installed_component' AND presentation_ref=? LIMIT 1""",
+                (component_ref,),
+            ).fetchone():
+                raise NavigationProjectionUnavailable("addressed_projection_pending")
+            installations = tuple(InstallationCandidate(
+                row["application_id"], row["release_digest"], row["revision"],
+            ) for row in con.execute(
+                """SELECT i.application_id,i.release_digest,i.revision
+                   FROM application_component_index c
+                   JOIN application_installation_index i ON i.application_id=c.application_id
+                   WHERE c.source_kind=? AND c.component_ref=? AND i.status='active'
+                   ORDER BY i.application_id""",
+                (APPLICATION_STORE_SOURCE_KIND, component_ref),
+            ))
+        runtime_ids = None
+        if include_runtime_entrypoints:
+            # Open consults the existing global channel only when
+            # there is no explicit placement in this room. Discover
+            # both relevant relations in the same transaction.
+            runtime_ids = () if editions else self._runtime_entrypoint_ids(con, component_ref)
+        return ComponentCandidates(
+            selections, installations, int(state["generation"]), state["epoch_id"],
+            runtime_ids, tuple(editions), component_ref, webspace_id,
+            installed_compatibility, trial_only, include_placements,
+        )
 
     @observe_read("application_registry.lookup")
     def lookup(self, presentation_ref: str, *, runtime: bool) -> tuple[str, ...] | None:
@@ -1674,7 +1800,10 @@ class ApplicationNavigationProjection:
             check_cancelled()
             by_id = {item.application_id: item for item in definitions}
             try:
-                snapshots, _ = store.runtime_channel_catalog_snapshot(include_pending=False)
+                pending_runtime_fences: set[str] = set()
+                snapshots, _ = store.runtime_channel_catalog_snapshot(
+                    include_pending=False, pending_application_ids=pending_runtime_fences,
+                )
             except RuntimeChannelConflict as exc:
                 raise NavigationProjectionUnavailable("selection_authority_unavailable") from exc
             grouped = {snapshot.application_id: snapshot for snapshot in snapshots}
@@ -1749,7 +1878,8 @@ class ApplicationNavigationProjection:
                     apply_grant_reference(con, grant)
                 for snapshot in snapshots:
                     check_cancelled()
-                    self._apply_selection(con, snapshot, None, update_catalog=False)
+                    self._apply_selection(con, snapshot, None, update_catalog=False,
+                                          transition_pending=snapshot.application_id in pending_runtime_fences)
                 installation_by_id = {item.application_id: item for item in installations}
                 for application in definitions:
                     check_cancelled()
@@ -1787,6 +1917,7 @@ class ApplicationNavigationProjection:
             return {
                 "status": "ready", "generation": cut, "definitions": len(definitions),
                 "selected_applications": len(selected),
+                "pending_runtime_fences": len(pending_runtime_fences),
                 "installations": len(installations),
                 "access_grants": len(grants),
                 "prepared_selected_releases": sum(
@@ -1881,7 +2012,8 @@ class ApplicationNavigationProjection:
                         # For a channel, its exclusive commit has settled
                         # before this read. The legacy lookup is a bounded
                         # recovery-only compatibility path.
-                        snapshot = store.read_application_runtime_channel(app_id, authority_only=True)
+                        observed = store.observe_application_runtime_channel(app_id, authority_only=True)
+                        snapshot = observed.snapshot
                         edition = snapshot.selected_edition
                         descriptor = None
                         if edition is not None:
@@ -1898,7 +2030,8 @@ class ApplicationNavigationProjection:
                                        WHERE application_id=? AND release_digest=? AND compiler_version=?""",
                                     (app_id, edition.release_digest, RELEASE_INTERFACE_COMPILER_VERSION),
                                 )
-                            self._apply_selection(con, snapshot, descriptor)
+                            self._apply_selection(con, snapshot, descriptor,
+                                                  transition_pending=observed.transition_pending)
                     elif intent.fact == "channels":
                         from .registry_catalog import update_catalog_fact
                         try:
@@ -2121,6 +2254,9 @@ class ApplicationNavigationProjection:
                 "oldest_pending_at": min((row["oldest"] for row in pending), default=None),
                 "prepared_release_interfaces": con.execute("SELECT count(*) FROM application_release_interface").fetchone()[0],
                 "selected_entrypoint_edges": con.execute("SELECT count(*) FROM application_selected_entrypoint_index").fetchone()[0],
+                "pending_runtime_fences": con.execute(
+                    "SELECT count(*) FROM application_selected_edition_index WHERE transition_pending=1"
+                ).fetchone()[0],
                 "active_delivery_edges": con.execute("SELECT count(*) FROM application_active_delivery_index").fetchone()[0],
                 "operations_ready": bool(state["operations_ready"]),
                 "latest_operations": con.execute("SELECT count(*) FROM application_latest_operation_index").fetchone()[0],

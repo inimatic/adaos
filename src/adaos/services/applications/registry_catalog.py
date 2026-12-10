@@ -63,6 +63,7 @@ class DesktopInventory:
     selections: tuple[RuntimeSelection, ...]
     selected_editions: tuple[SelectedRuntimeEdition, ...]
     channel_application_ids: tuple[str, ...]
+    pending_application_ids: frozenset[str]
     definitions: dict[str, DesktopDefinitionFact]
     releases: dict[tuple[str, str], dict[str, Any]]
     workspace_projects: tuple[dict[str, Any], ...]
@@ -616,7 +617,10 @@ def desktop_inventory(con: sqlite3.Connection, *, space: str, webspace_id: str, 
            WHERE ai.source_kind=? AND ai.validation_status='valid'
            ORDER BY COALESCE(ps.mtime_ns,0) DESC,ai.application_id COLLATE NOCASE LIMIT 5000""",
         (DEVELOPMENT_PROJECT_SOURCE_KIND,))) if space == "dev" else ()
-    return DesktopInventory(installations, selections, visible_editions, channel_ids,
+    pending = frozenset(row[0] for row in con.execute(
+        "SELECT application_id FROM application_selected_edition_index WHERE transition_pending=1"
+    ))
+    return DesktopInventory(installations, selections, visible_editions, channel_ids, pending,
                             _desktop_definitions(con, application_ids), _desktop_releases(con, refs),
                             workspace_projects, development_projects, cut)
 
@@ -635,6 +639,10 @@ def application_launcher_witness(con: sqlite3.Connection, application_id: str) -
     ).fetchone()
     if installation is None and selection is None:
         return None
+    transition = con.execute(
+        "SELECT transition_pending FROM application_selected_edition_index WHERE application_id=?",
+        (application_id,),
+    ).fetchone()
     header = con.execute(
         "SELECT payload_digest FROM application_index WHERE source_kind=? AND application_id=?",
         (APPLICATION_STORE_SOURCE_KIND, application_id),
@@ -651,7 +659,7 @@ def application_launcher_witness(con: sqlite3.Connection, application_id: str) -
         ).fetchone()
         descriptors.append((ref, descriptor[0] if descriptor else None))
     return (tuple(installation) if installation else None, tuple(selection) if selection else None,
-            header[0] if header else None, tuple(descriptors))
+            header[0] if header else None, tuple(descriptors), bool(transition and transition[0]))
 
 
 def advance_desktop_cut(con: sqlite3.Connection, *, development: bool = False) -> None:

@@ -35,6 +35,83 @@ def credential(policy, actor):
     return policy.issue_credential(DesktopPrincipal(SubjectRef('session', session_id), session_id))['access_token']
 
 
+def test_catalog_scope_preserves_desktop_policy_semantics(authority):
+    from adaos.domain.personalization_access import Grant, GrantConstraint
+
+    policy = authority
+    owner = DesktopPrincipal(policy.access.owner)
+    user = SubjectRef("user", "catalog-visible")
+    session = SubjectRef("session", "catalog-visible-session")
+    policy.access.put_session(SessionKey(session_id=session.id, key_id="scope", subject=user,
+                                        expires_at=time.time() + 3600))
+    caller = DesktopPrincipal(session, session.id)
+    candidates = {"a", "b", "c", "d", "other"}
+    def parity(expected):
+        result = policy.catalog_scope(caller)
+        observed = {desktop for desktop in candidates if policy.allowed(caller, desktop)}
+        assert observed == expected
+        assert (candidates if result is None else set(result) & candidates) == expected
+        observation = policy.observe_catalog_policy(caller)
+        for target in (*candidates, None):
+            assert observation.permits(target, administer=True) == policy.allowed(caller, target, administer=True)
+            for capability in ("desktop.rename", "desktop.widgets.pin", "workspace.read"):
+                assert observation.permits(target, capability=capability) == policy.allowed(caller, target, capability=capability)
+
+    parity(set())
+    policy.share(owner, "a", user)
+    parity({"a"})
+    policy.access.put_grant(Grant(grant_id="catalog-scoped-subnet", subject=user,
+        scope=ScopeRef("subnet", "subnet"), capabilities=("workspace.read",),
+        constraints=GrantConstraint(allowed_scopes=(ScopeRef("webspace", "b"), ScopeRef("webspace", "c"))),
+        issued_by=policy.access.owner))
+    policy.access.put_grant(Grant(grant_id="catalog-foreign-subnet", subject=user,
+        scope=ScopeRef("subnet", "foreign"), capabilities=("workspace.read",), issued_by=policy.access.owner))
+    policy.share(owner, "d", user, expires_at=time.time() - 1)
+    parity({"a", "b", "c"})
+    policy.set_allowed_desktops(owner, user, ["a", "c", "d"])
+    policy.set_allowed_desktops(owner, session, ["b", "c", "d"])
+    parity({"c"})
+    policy.set_allowed_desktops(owner, user, None)
+    policy.set_allowed_desktops(owner, session, None)
+    policy.access.put_membership(Membership(subject=user, scope=ScopeRef("subnet", "subnet"), role="member"))
+    parity(candidates)
+    assert policy.catalog_scope(caller) is None and policy.catalog_scope(owner) is None
+
+
+def test_switch_observation_records_actual_ingress_and_handler_phases(authority, monkeypatch):
+    from adaos.apps.api import node_api
+    from adaos.apps.api.desktop_access import current_switch_ingress_timing
+    from adaos.services.scenario import application_switch_observation
+
+    seen = []
+    def observe(webspace_id, *, timing_sink):
+        seen.append(timing_sink)
+        return {"state": "ready", "entries": []}
+    monkeypatch.setattr(application_switch_observation, "observe_application_switches", observe)
+    monkeypatch.setattr(node_api, "load_config", lambda: SimpleNamespace(role="hub"))
+    app = FastAPI()
+    app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/application-switches",
+                      node_api.node_yjs_application_switches, dependencies=[Depends(require_desktop_caller)])
+
+    async def unrelated():
+        return {"timing_present": current_switch_ingress_timing() is not None}
+    app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/unrelated", unrelated,
+                      dependencies=[Depends(require_desktop_caller)])
+    headers = {"X-AdaOS-Token": "owner-node-secret"}
+    with TestClient(app) as client:
+        response = client.get("/api/node/yjs/webspaces/a/application-switches", headers=headers)
+        assert response.status_code == 200 and response.json() == {"state": "ready", "entries": []}
+        assert client.get("/api/node/yjs/webspaces/a/unrelated", headers=headers).json() == {"timing_present": False}
+    assert len(seen) == 1
+    phases = seen[0]
+    assert {"ingress.authentication.queue", "ingress.authentication.run",
+            "ingress.attachment.queue", "ingress.attachment.run", "ingress.total",
+            "ingress.to_handler", "interactive_queue", "access_before", "access_after",
+            "authenticated_core_total"} <= phases.keys()
+    assert all(value >= 0 for value in phases.values())
+    assert phases["authenticated_core_total"] >= phases["ingress.total"]
+
+
 @pytest.fixture
 def client(authority):
     app = FastAPI()

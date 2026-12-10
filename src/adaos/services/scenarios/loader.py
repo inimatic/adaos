@@ -14,7 +14,7 @@ from adaos.services.agent_context import get_ctx
 from adaos.services.workspace_registry import resolve_workspace_registry_install_name
 
 _log = logging.getLogger("adaos.scenarios.loader")
-FileStamp = Tuple[str, int, int, int]
+FileStamp = Tuple[str, int, int, int, int, int]
 _CONTENT_CACHE: Dict[Tuple[str, str], Tuple[FileStamp, Dict[str, Any]]] = {}
 _MANIFEST_CACHE: Dict[Tuple[str, str], Tuple[FileStamp, Dict[str, Any]]] = {}
 _SOURCE_FINGERPRINT_CACHE: Dict[
@@ -23,9 +23,20 @@ _SOURCE_FINGERPRINT_CACHE: Dict[
 ] = {}
 
 
+def _observed_file_stamp(path: Path, observed, *, resolved: bool = False) -> FileStamp:
+    # stat follows the actual source. Preserve its file identity as well as
+    # times and size so a replacement or symlink retarget cannot reuse the
+    # old mapping. A known inode does not require another realpath on every
+    # warm source observation; filesystems without it retain that fallback.
+    inode = int(getattr(observed, "st_ino", 0) or 0)
+    device = int(getattr(observed, "st_dev", 0) or 0)
+    address = path if resolved else path.absolute() if inode else path.resolve()
+    return (str(address), device, inode, int(observed.st_mtime_ns),
+            int(observed.st_ctime_ns), int(observed.st_size))
+
+
 def _file_stamp(path: Path) -> FileStamp:
-    stat = path.stat()
-    return (str(path.resolve()), int(stat.st_mtime_ns), int(stat.st_ctime_ns), int(stat.st_size))
+    return _observed_file_stamp(path, path.stat())
 
 
 def _safe_file_stamp(path: Path, *, resolved: bool = False) -> FileStamp | None:
@@ -33,8 +44,7 @@ def _safe_file_stamp(path: Path, *, resolved: bool = False) -> FileStamp | None:
         observed = path.stat()
         if not stat_module.S_ISREG(observed.st_mode):
             return None
-        return (str(path if resolved else path.resolve()), int(observed.st_mtime_ns),
-                int(observed.st_ctime_ns), int(observed.st_size))
+        return _observed_file_stamp(path, observed, resolved=resolved)
     except Exception:
         return None
 
@@ -52,8 +62,8 @@ def _safe_file_content_fingerprint(path: Path) -> Tuple[str, int] | None:
     try:
         if not path.is_file():
             return None
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        return (digest, int(path.stat().st_size))
+        content = path.read_bytes()
+        return (hashlib.sha256(content).hexdigest(), len(content))
     except Exception:
         return None
 
