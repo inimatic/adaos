@@ -498,26 +498,31 @@ def test_api_runtime_routes_cyclic_gc_to_yjs_owner_thread(monkeypatch) -> None:
     assert app.state.yjs_owner_gc["active"] is False
 
 
-def test_yjs_owner_gc_uses_bounded_generational_schedule() -> None:
-    assert [server._yjs_owner_gc_generation(index) for index in range(1, 21)] == [
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        0,
-        2,
-    ]
+def test_yjs_owner_gc_uses_allocation_threshold_and_age_bounded_old_generations() -> None:
+    from adaos.services.yjs.owner_gc import OwnerGcSchedule
+
+    schedule = OwnerGcSchedule.start(now=0, base_interval=30)
+    def choose(now, count=700, busy=True):
+        return schedule.choose(now=now, young_count=count, young_threshold=700, control_busy=busy)
+
+    assert choose(0.1, 200) is None
+    # Young cycles cannot accumulate for a full 30 seconds under load, but
+    # frequent young scans never accelerate the older generation cadence.
+    for index in range(1, 240):
+        now = index * 0.5
+        assert choose(now) == (0, "allocation_pressure")
+        schedule.collected(0, now=now)
+    assert choose(120) == (0, "allocation_pressure")
+    assert choose(121, 0, False) is None
+    assert choose(122, 0, False) == (1, "quiet_aged")
+    schedule.collected(1, now=122)
+    assert choose(242, 0) == (0, "idle_age")
+    assert choose(272, 0) == (1, "age_bound")
+    schedule.collected(1, now=272)
+    assert choose(600, 0) == (0, "idle_age")
+    assert choose(601, 0, False) == (0, "idle_age")
+    assert choose(602, 0, False) == (2, "quiet_aged")
+    schedule.collected(2, now=602)
+    # Continuous traffic cannot indefinitely suppress old-cycle collection.
+    assert choose(1261, 0, True) == (0, "idle_age")
+    assert choose(1262, 0, True) == (2, "age_bound")

@@ -125,6 +125,14 @@ def runtime_default_executor_snapshot() -> dict[str, Any]:
     return snapshot
 
 
+def runtime_control_work_pending() -> bool:
+    """Cheap scheduling signal; no diagnostic rendering or executor traversal."""
+    with _LOCK:
+        return bool(_STATE.get("interactive_inflight")) or any(
+            bool(_STATE.get(f"{lane}_pending")) for lane in _CONTROL_LANES
+        )
+
+
 async def install_runtime_default_executor() -> dict[str, Any]:
     """Install a fully started executor before runtime readiness is advertised."""
 

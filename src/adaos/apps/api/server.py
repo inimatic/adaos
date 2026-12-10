@@ -672,23 +672,6 @@ def _yjs_owner_gc_interval_sec() -> float:
     return max(5.0, min(value, 300.0))
 
 
-def _yjs_owner_gc_generation(collection_number: int) -> int:
-    """Choose a bounded collection generation for the owner-thread worker.
-
-    A full collection can block the API event loop for more than a second on
-    long-lived nodes.  Newly unreachable Yjs wrapper cycles begin in the young
-    generation, so collect that generation on every pass while still giving
-    older generations deterministic, substantially less frequent service.
-    """
-
-    number = max(1, int(collection_number))
-    if number % 20 == 0:
-        return 2
-    if number % 4 == 0:
-        return 1
-    return 0
-
-
 def _y_py_loaded() -> bool:
     return any(name == "y_py" or name.startswith("y_py.") for name in sys.modules)
 
@@ -696,40 +679,64 @@ def _y_py_loaded() -> bool:
 async def _yjs_owner_gc_worker(app: FastAPI) -> None:
     """Collect cyclic Yjs wrappers only from the API event-loop owner thread."""
 
+    from adaos.services.runtime_executor import runtime_control_work_pending
+    from adaos.services.yjs.owner_gc import OwnerGcSchedule
+
     owner_thread_id = threading.get_ident()
     interval_sec = _yjs_owner_gc_interval_sec()
+    poll_sec = min(0.1, interval_sec)
+    young_threshold = max(128, min(1024, int(gc.get_threshold()[0] or 700)))
+    schedule = OwnerGcSchedule.start(now=time.monotonic(), base_interval=interval_sec)
     app.state.yjs_owner_gc = {
         "active": True,
         "owner_thread_id": owner_thread_id,
         "interval_sec": interval_sec,
+        "poll_sec": poll_sec,
+        "young_threshold": young_threshold,
         "collections": 0,
         "collected": 0,
     }
     while True:
-        await asyncio.sleep(interval_sec)
-        collection_number = int(app.state.yjs_owner_gc.get("collections") or 0) + 1
-        generation = _yjs_owner_gc_generation(collection_number)
+        await asyncio.sleep(poll_sec)
+        if threading.get_ident() != owner_thread_id:
+            raise RuntimeError("Yjs cyclic collection left its owner thread")
+        counts = gc.get_count()
+        now = time.monotonic()
+        control_busy = runtime_control_work_pending()
+        decision = schedule.choose(
+            now=now, young_count=counts[0], young_threshold=young_threshold,
+            control_busy=control_busy,
+        )
+        if decision is None:
+            continue
+        generation, reason = decision
         started = time.perf_counter()
         collected = int(gc.collect(generation) or 0)
         duration_ms = round((time.perf_counter() - started) * 1000.0, 3)
+        schedule.collected(generation, now=time.monotonic())
         state = app.state.yjs_owner_gc
-        state["collections"] = collection_number
+        state["collections"] = int(state.get("collections") or 0) + 1
         state["collected"] = int(state.get("collected") or 0) + collected
         state[f"generation_{generation}_collections"] = (
             int(state.get(f"generation_{generation}_collections") or 0) + 1
         )
         state["last_generation"] = generation
+        state["last_reason"] = reason
+        state["last_counts_before"] = tuple(counts)
+        state["last_control_busy"] = control_busy
         state["last_collected"] = collected
         state["last_duration_ms"] = duration_ms
+        state["max_duration_ms"] = max(float(state.get("max_duration_ms") or 0.0), duration_ms)
         state["last_completed_at"] = time.time()
-        if threading.get_ident() != owner_thread_id:
-            raise RuntimeError("Yjs cyclic collection left its owner thread")
         if duration_ms >= 250.0:
             logging.getLogger("adaos.yjs.owner_gc").warning(
-                "Yjs owner-thread cyclic collection slow generation=%d duration_ms=%.1f collected=%d",
+                "Yjs owner-thread cyclic collection slow generation=%d duration_ms=%.1f collected=%d reason=%s young_count=%d control_busy=%s",
                 generation,
                 duration_ms,
                 collected,
+                reason,
+                counts[0],
+                control_busy,
             )
 
 
