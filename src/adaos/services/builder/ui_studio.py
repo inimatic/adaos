@@ -30,13 +30,14 @@ from adaos.services.runtime_paths import current_state_dir
 from adaos.services.ui_component_contracts import semantic_realization_choices
 
 from .semantic_presentations import apply_list_presentation, apply_table_presentation
-from .workflow import BuilderWorkflowError
+from .workflow import BuilderWorkflowError, BuilderWorkflowService
 
 
 INTENT_SCHEMA = "adaos.builder.ui_studio_intent.v1"
 EXPERIMENT_SCHEMA = "adaos.builder.ui_studio_experiment.v1"
 PROFILE_REF = "geo_explorer.v1"
 WORKBENCH_PROFILE_REF = "workbench_review.v1"
+CONVERSATION_WORKBENCH_PROFILE_REF = "conversation_workbench.v1"
 CONTEXT_LIMIT_BYTES = 64 * 1024
 EVALUATION_THRESHOLD = 80.0
 COLLECTION_REVIEW_WIDGET = "ui-studio-collection-review"
@@ -196,6 +197,22 @@ def ui_studio_profiles() -> list[dict[str, Any]]:
                     "label": "Подробности",
                     "description": "Больше места для карточек и сведений о результатах.",
                 },
+            ],
+            "context_limit_bytes": CONTEXT_LIMIT_BYTES,
+        },
+        {
+            "profile_ref": CONVERSATION_WORKBENCH_PROFILE_REF,
+            "title": "Conversation and result workbench",
+            "status": "experimental",
+            "description": (
+                "Compare the existing result and dialogue pane proportions without "
+                "changing authored modes, compact peer access, widgets or owner semantics."
+            ),
+            "required_roles": ["primary", "support"],
+            "supported_relations": ["co_visible"],
+            "options": [
+                {"option_id": "result", "label": "Результат", "description": "Больше места для результата."},
+                {"option_id": "dialogue", "label": "Диалог", "description": "Больше места для разговора."},
             ],
             "context_limit_bytes": CONTEXT_LIMIT_BYTES,
         },
@@ -1391,6 +1408,98 @@ def _workbench_evaluation(
     return _score_evaluation(dimensions, findings)
 
 
+def _conversation_workbench_regions(page: Mapping[str, Any], intent: Mapping[str, Any]):
+    layout = page.get("layout") or {}
+    roles = _role_views(intent)
+    primary, support = roles.get("primary", []), roles.get("support", [])
+    index = _widget_index(page)
+    if (layout.get("pattern") != "workbench" or len(intent["views"]) != 2 or len(primary) != 1 or len(support) != 1
+            or index[support[0]["widget_id"]].get("type") != "ui.chat"
+            or primary[0]["ref"] != intent["goal"]["primary_ref"]
+            or any(row["kind"] != "co_visible" for row in intent["relations"])):
+        raise BuilderUIStudioError("conversation_workbench.v1 requires an existing result and one dialogue view")
+    result_area = _widget_area(page, primary[0]["widget_id"])
+    conversation_area = _widget_area(page, support[0]["widget_id"])
+    available = []
+    actual_modes = 0
+    # Every pre-existing view whose two panes are co-visible retains exactly
+    # that membership and the same compact switch. Modes which omit dialogue
+    # intentionally (for example a presentation) are not reinterpreted.
+    for shape in (layout, *(layout.get("variants") or [])):
+        regions = {region["id"]: region for region in shape.get("regions") or []}
+        result, dialogue = regions.get(result_area), regions.get(conversation_area)
+        if not (result and dialogue):
+            continue
+        peers = (shape.get("compactPeers") or {}).get("regionIds") or []
+        size = dialogue.get("size") or {}
+        preferred, minimum = size.get("preferredPx"), size.get("minPx")
+        maximum = size.get("maxPx", 1600)
+        if (result_area == conversation_area or result.get("role") != "main"
+                or dialogue.get("role") not in {"detail", "inspector"}
+                or any(region.get("presentation", {}).get("wide") != "pane"
+                       or region.get("presentation", {}).get("compact") != "stack" for region in (result, dialogue))
+                or not {result_area, conversation_area} <= set(peers)
+                or any(type(value) is not int for value in (preferred, minimum, maximum))
+                or not minimum <= preferred <= maximum or maximum <= minimum):
+            raise BuilderUIStudioError("conversation workbench panes must retain their admitted wide and compact access")
+        available.append(size)
+        if shape is not layout or not layout.get("variants"):
+            actual_modes += 1
+    if not available or not actual_modes:
+        raise BuilderUIStudioError("no existing co-visible result and dialogue layout")
+    return available
+
+
+def _compile_conversation_workbench_option(
+    base_webui: Mapping[str, Any], intent: Mapping[str, Any], *,
+    option_id: str, experiment_id: str, option_ids: tuple[str, ...],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    candidate = copy.deepcopy(dict(base_webui))
+    for size in _conversation_workbench_regions(_page(candidate), intent):
+        preferred = size["preferredPx"]
+        size["preferredPx"] = (
+            max(size["minPx"], preferred - 60) if option_id == "result"
+            else min(size.get("maxPx", 1600), preferred + 120)
+        )
+    label = "Result focus" if option_id == "result" else "Dialogue focus"
+    return candidate, {"option_id": option_id, "label": label,
+        "profile_ref": CONVERSATION_WORKBENCH_PROFILE_REF,
+        "primary_ref": intent["goal"]["primary_ref"], "layout_pattern": "workbench"}
+
+
+def _conversation_workbench_evaluation(
+    base: Mapping[str, Any], candidate: Mapping[str, Any],
+    intent: Mapping[str, Any], plan: Mapping[str, Any],
+) -> dict[str, Any]:
+    schema_ok, schema_errors = _webui_schema_findings(candidate)
+    # Erase only the bounded pane preference from each detached copy and
+    # compare the complete WebUI, including state/actions/modals/resources.
+    original, revised = copy.deepcopy(dict(base)), copy.deepcopy(dict(candidate))
+    original_sizes = _conversation_workbench_regions(_page(original), intent)
+    revised_sizes = _conversation_workbench_regions(_page(revised), intent)
+    direction = -1 if plan["option_id"] == "result" else 1
+    widths_ok = len(original_sizes) == len(revised_sizes)
+    changed = False
+    for a, b in zip(original_sizes, revised_sizes):
+        delta = (b.pop("preferredPx") - a.pop("preferredPx")) * direction
+        widths_ok = widths_ok and 0 <= delta <= (60 if direction < 0 else 120)
+        changed = changed or delta > 0
+    unchanged = original == revised
+    checks = [
+        ("schema.valid", schema_ok, "Valid WebUI.", schema_errors),
+        ("contract.exact", unchanged, "All owner contracts, widgets, and layout membership preserved.", []),
+        ("composition.bounded_proportion", widths_ok and changed, "Only the bounded dialogue preferred size changes.", []),
+        ("responsive.reachable", True, "Each existing co-visible mode retains both compact peers.", []),
+    ]
+    findings = [{"id": key, "severity": "hard", "passed": passed, "message": message, "evidence": evidence}
+        for key, passed, message, evidence in checks]
+    dimensions = [{"id": key, "score": 100.0 if passed else 0.0, "weight": weight}
+        for key, passed, weight in (("task_fit", widths_ok and changed, 3.0),
+            ("contract_preservation", unchanged and schema_ok, 3.0),
+            ("responsive_reachability", unchanged, 2.0))]
+    return _score_evaluation(dimensions, findings)
+
+
 def ui_studio_model_contract(widget_ids: list[str], *, profile_ref: str = PROFILE_REF) -> dict[str, Any]:
     """Strict provider output: classification only, never WebUI or code."""
 
@@ -1586,6 +1695,7 @@ class BuilderUIStudioService:
     dev_projects_root: Path | None = None
     submit: Callable[..., Mapping[str, Any]] | None = None
     wait: Callable[..., Mapping[str, Any]] | None = None
+    workflow: BuilderWorkflowService | None = None
 
     @classmethod
     def from_context(cls) -> "BuilderUIStudioService":
@@ -1596,6 +1706,7 @@ class BuilderUIStudioService:
             state_dir=current_state_dir(),
             dev_scenarios_root=Path(workflow.dev_scenarios_root),
             dev_projects_root=Path(workflow.dev_projects_root),
+            workflow=workflow,
         )
 
     @property
@@ -1642,6 +1753,10 @@ class BuilderUIStudioService:
 
     def _base(self, project_ref: str) -> tuple[str, Path, dict[str, Any], str | None]:
         scenario_id, project_root = self._project(project_ref)
+        if self.workflow is not None:
+            committed = self.workflow._committed_prototype_publication("scenario", scenario_id)
+            if committed is not None:
+                return scenario_id, project_root, copy.deepcopy(committed["compiled"]["webui"]), committed["seed"]["revision"]
         try:
             webui = json.loads((project_root / "webui.json").read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as exc:
@@ -1703,10 +1818,11 @@ class BuilderUIStudioService:
             option_ids = available
         elif not option_ids or len(set(option_ids)) != len(option_ids) or not set(option_ids) <= set(available):
             raise BuilderUIStudioError("unsupported or repeated UI Studio option")
-        compile_option, evaluate = (
-            (_compile_workbench_option, _workbench_evaluation)
-            if profile_ref == WORKBENCH_PROFILE_REF else (_compile_geo_option, _candidate_evaluation)
-        )
+        compile_option, evaluate = {
+            PROFILE_REF: (_compile_geo_option, _candidate_evaluation),
+            WORKBENCH_PROFILE_REF: (_compile_workbench_option, _workbench_evaluation),
+            CONVERSATION_WORKBENCH_PROFILE_REF: (_compile_conversation_workbench_option, _conversation_workbench_evaluation),
+        }[profile_ref]
         project_ref = self.canonical_project_ref(str(intent["project_ref"]))
         if project_ref != intent["project_ref"]:
             intent = validate_ui_studio_intent({**intent, "project_ref": project_ref})
@@ -1863,6 +1979,11 @@ class BuilderUIStudioService:
         location = self._location(experiment_id)
         with mutation_lock(location / ".lock"):
             experiment = self.inspect(experiment_id)
+            if experiment["intent"]["profile_ref"] == CONVERSATION_WORKBENCH_PROFILE_REF:
+                # Exploration renders a separate EXP revision. Adopting a
+                # semantic layout requires the normal reviewed semantic edit,
+                # not changing the generated ABI behind its source authority.
+                raise BuilderUIStudioError("Review the semantic layout change before adopting this workspace experiment")
             scenario_id, _ = self._project(str(experiment["project_ref"]))
             staged_revision = str(experiment.get("staged_revision") or "")
             if source_revision is not None and source_revision != staged_revision:
@@ -2159,7 +2280,15 @@ class BuilderUIStudioService:
             or _digest(candidate) != option["candidate_digest"]
         ):
             raise BuilderUIStudioError("UI Studio staged revision authority mismatch")
-        return copy.deepcopy(dict(value))
+        result = copy.deepcopy(dict(value))
+        if self.workflow is not None:
+            committed = self.workflow._committed_prototype_publication("scenario", scenario_token)
+            if committed is not None:
+                if (committed["seed"]["revision"] != current_revision
+                        or _digest(committed["compiled"]["webui"]) != experiment["base_digest"]):
+                    raise BuilderUIStudioError("UI Studio locale authority no longer matches its base")
+                result["locale_dictionaries"] = copy.deepcopy(committed["compiled"].get("locale_dictionaries") or {})
+        return result
 
     def propose(
         self,
@@ -2197,7 +2326,24 @@ class BuilderUIStudioService:
             "cannot satisfy geo_explorer.v1, return unsupported."
         )
         layout = _page(webui).get("layout") or {}
-        if layout.get("pattern") == "workbench" and not layout.get("variants"):
+        root_page = _page(webui)
+        main_regions = {row["id"] for row in layout.get("regions") or [] if row.get("role") == "main"}
+        compact_peers = set((layout.get("compactPeers") or {}).get("regionIds") or [])
+        chat_areas = {_widget_area(root_page, widget_id)
+            for widget_id, widget in _widget_index(root_page).items() if widget.get("type") == "ui.chat"} if compact_peers else set()
+        if (layout.get("pattern") == "workbench" and main_regions & compact_peers
+                and chat_areas & (compact_peers - main_regions)):
+            profile = next(item for item in ui_studio_profiles() if item["profile_ref"] == CONVERSATION_WORKBENCH_PROFILE_REF)
+            contract = ui_studio_model_contract(widget_ids, profile_ref=CONVERSATION_WORKBENCH_PROFILE_REF)
+            rules = (
+                "Classify the existing workbench for conversation_workbench.v1. Return exactly two views: one existing main "
+                "result widget as primary and one existing ui.chat in its co-visible compact peer region "
+                "as support. Preserve all existing view modes, group membership, owner bindings, actions "
+                "and data. Core explores only bounded dialogue pane proportions in modes where both panes "
+                "already exist. Return unsupported if the views are absent. Return only roles and relations, "
+                "never implementation, layout configuration or invented widgets."
+            )
+        elif layout.get("pattern") == "workbench" and not layout.get("variants"):
             profile = next(item for item in ui_studio_profiles() if item["profile_ref"] == WORKBENCH_PROFILE_REF)
             contract = ui_studio_model_contract(widget_ids, profile_ref=WORKBENCH_PROFILE_REF)
             rules = (
