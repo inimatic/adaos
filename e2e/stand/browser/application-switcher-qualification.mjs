@@ -19,6 +19,7 @@ const cases = JSON.parse(process.env.ADAOS_E2E_PROJECTION_CASES || '[]')
 const pairs = Number(process.env.ADAOS_E2E_MEASURED_PAIRS || 20)
 const warmupPairs = Number(process.env.ADAOS_E2E_WARMUP_PAIRS || 2)
 const compact = process.env.ADAOS_E2E_COMPACT === '1'
+const requireBoundRuntime = process.env.ADAOS_E2E_REQUIRE_BOUND_RUNTIME === '1'
 const transportRepublishProbe = process.env.ADAOS_E2E_TRANSPORT_REPUBLISH_PROBE === '1'
 const viewport = compact ? {width:390,height:844} : {width:1440,height:900}
 const localHost = value => ['localhost','127.0.0.1','[::1]'].includes(new URL(value).hostname)
@@ -55,6 +56,7 @@ const report = {
   room, cases, viewport, pairs, warmupPairs, samples:[], errors:[],
   clientCommit:process.env.ADAOS_E2E_CLIENT_SHA || null,
   buildDigest:process.env.ADAOS_E2E_CLIENT_BUILD_DIGEST || null,
+  requireBoundRuntime,
 }
 const checkpoint = () => fs.writeFile(path.join(output,'results.json'), JSON.stringify(report,null,2)+'\n')
 const core = async suffix => {
@@ -99,9 +101,29 @@ page.on('pageerror', error => report.errors.push({kind:'pageerror',type:error.na
 // Keep the observation request distinct from the navigation/paint budget.
 // Only record the contract state and HTTP outcome, never headers or cookies.
 const switchReads = new Map()
+const openIntents = new Map()
+const recordOpenIntent = (payload, transport) => {
+  if (!requireBoundRuntime || !payload || typeof payload !== 'object' ||
+      typeof payload.navigation_id !== 'string') return
+  const rows = openIntents.get(payload.navigation_id) || []
+  rows.push({transport, scenario_id:payload.scenario_id, expected_application_id:payload.expected_application_id,
+    expected_release_digest:payload.expected_release_digest, expected_runtime_authority_digest:payload.expected_runtime_authority_digest})
+  openIntents.set(payload.navigation_id, rows)
+}
+page.on('websocket', ws => ws.on('framesent', frame => {
+  try {
+    if (typeof frame.payload !== 'string') return
+    const envelope=JSON.parse(frame.payload)
+    if (envelope.ch==='events' && envelope.t==='cmd' && envelope.kind==='desktop.scenario.set') recordOpenIntent(envelope.payload,'ws')
+  } catch { /* Non-control frames are not part of this witness. */ }
+}))
 report.switchReads = []
 const isSwitchRead = request => new URL(request.url()).pathname.endsWith('/application-switches')
 page.on('request', request => {
+  if (requireBoundRuntime && request.method()==='POST' &&
+      new URL(request.url()).pathname==='/api/node/yjs/webspaces/'+encodeURIComponent(room)+'/scenario') {
+    try { recordOpenIntent(request.postDataJSON(),'http') } catch {}
+  }
   if (isSwitchRead(request)) {
     const row = {startedAt:new Date().toISOString(), started:performance.now()}
     switchReads.set(request,row)
@@ -158,10 +180,24 @@ async function switchTo(target, warmup, index) {
     assert.notEqual(oldScenario,target.scenario_id,'no-op is not a switch')
     await menu.waitFor({state:'hidden',timeout:10000})
     const menuStarted=performance.now()
+    const menuResponse = requireBoundRuntime ? page.waitForResponse(response=>isSwitchRead(response.request()),{timeout:20000}) : null
+    // Observe the same request as the Client, without an additional Core read.
+    menuResponse?.catch(()=>{})
     await badge.click()
     const entry=menu.locator('.switch-entry[data-scenario-id='+cssId(target.scenario_id)+']')
     await entry.waitFor({state:'visible',timeout:20000})
     row.menuReadyMs=performance.now()-menuStarted
+    if (menuResponse) {
+      const response = await menuResponse
+      assert.ok(response.ok(),'menu observation HTTP '+response.status())
+      const observed = await response.json()
+      assert.equal(observed.runtime_authority_precondition,'application_runtime_authority.v1')
+      const exact = observed.entries?.find(entry=>entry.scenario_id===target.scenario_id)
+      assert.equal(exact?.application_id,target.application_id)
+      assert.equal(exact?.release_digest,target.release_digest)
+      assert.equal(exact?.runtime_authority_digest,target.runtime_authority_digest)
+      row.menuRuntimeAuthorityDigest=exact.runtime_authority_digest
+    }
     row.viewState=await entry.getAttribute('data-view-state')
     row.executionState=await entry.getAttribute('data-execution-state')
     const bounds=await menu.boundingBox()
@@ -198,6 +234,17 @@ async function switchTo(target, warmup, index) {
     row.navigationId=convergence.navigation_id
     row.releaseDigest=identity.application_release_digest
     row.runtimeAuthorityDigest=identity.runtime_authority_digest || null
+    if (requireBoundRuntime) {
+      const intents = openIntents.get(convergence.navigation_id) || []
+      assert.ok(intents.length,'actual exact Open wire not observed')
+      assert.ok(intents.every(intent=>intent.scenario_id===target.scenario_id &&
+        intent.expected_application_id===target.application_id && intent.expected_release_digest===target.release_digest &&
+        intent.expected_runtime_authority_digest===target.runtime_authority_digest),'actual Open intent changed')
+      assert.equal(observation.rebuild?.runtime_authority_digest,target.runtime_authority_digest,'bound owner receipt missing')
+      row.openIntents=intents
+      row.boundRuntimeAuthorityDigest=observation.rebuild.runtime_authority_digest
+      openIntents.delete(convergence.navigation_id)
+    }
     row.resolver=observation.rebuild?.resolver
       ? Object.fromEntries(['source','cache_hit','core_cache_hit','materialization_cache_source']
           .filter(key=>key in observation.rebuild.resolver).map(key=>[key,observation.rebuild.resolver[key]])) : {}
