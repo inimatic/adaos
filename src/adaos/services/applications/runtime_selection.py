@@ -1051,7 +1051,10 @@ def application_execution(ctx: AgentContext, skill_name: str, *, timings: dict[s
 
     envelope = current_envelope()
     if envelope is not None:
-        from adaos.domain.invocation import ApplicationExecutionIdentity, InvocationAdmissionError, RuntimeClosureProviderIdentity
+        from adaos.domain.invocation import (
+            ApplicationEditionExecutionIdentity, ApplicationExecutionIdentity,
+            InvocationAdmissionError, RuntimeClosureProviderIdentity,
+        )
         from .invocation_authority import ApplicationInvocationAuthority
         from adaos.services.mutation_lock import MutationLockTimeout, mutation_lock
         from adaos.services.skill.runtime_env import runtime_mutation_lock_path
@@ -1063,11 +1066,11 @@ def application_execution(ctx: AgentContext, skill_name: str, *, timings: dict[s
         ):
             raise InvocationAdmissionError("binding_mismatch", "executor_identity_mismatch")
         # Acquire the actual host and provider read leases, in stable order.
-        # Provider placement is only an address for its selection fence; the
-        # caller's scoped Application authority is never reassigned to it.
+        # The caller retains its exact scoped placement; a logical provider
+        # carries the selected-edition revision, no synthetic room.
         identities = {envelope.application.application_id: envelope.application}
         provider = binding.provider
-        if isinstance(provider, ApplicationExecutionIdentity):
+        if isinstance(provider, (ApplicationExecutionIdentity, ApplicationEditionExecutionIdentity)):
             other = identities.get(provider.application_id)
             if other is not None and other != provider:
                 raise InvocationAdmissionError("binding_mismatch", "provider_selection_conflicts_with_host")
@@ -1077,11 +1080,21 @@ def application_execution(ctx: AgentContext, skill_name: str, *, timings: dict[s
         try:
             with ExitStack() as stack:
                 for application_id, identity in sorted(identities.items()):
+                    fence = (
+                        {"expected_edition": (identity.edition_revision, identity.runtime_source)}
+                        if isinstance(identity, ApplicationEditionExecutionIdentity)
+                        else {"expected_selection": (identity.webspace_id, identity.selection_revision, identity.runtime_source)}
+                    )
                     stack.enter_context(ApplicationRuntimeChannel(state_dir, application_id).execution(
                         identity.runtime_root_ref, identity.release_digest,
-                        expected_selection=(identity.webspace_id, identity.selection_revision, identity.runtime_source),
+                        **fence,
                     ))
-                current = {identity.application_id: authority.recheck(identity) for identity in identities.values()}
+                current = {
+                    identity.application_id: (
+                        authority.recheck_edition(identity) if isinstance(identity, ApplicationEditionExecutionIdentity)
+                        else authority.recheck(identity)
+                    ) for identity in identities.values()
+                }
                 mark_phase("application_channel_fence_ms")
                 if isinstance(provider, RuntimeClosureProviderIdentity):
                     # This dependency belongs to the committed physical

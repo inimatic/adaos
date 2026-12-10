@@ -100,6 +100,20 @@ def test_private_and_public_invocation_contracts_are_not_interchangeable():
         validate("launch_profile", receipt)
 
 
+def test_logical_provider_schema_does_not_accept_a_fabricated_room():
+    example = next(item for item in EXAMPLES["envelopes"] if item["name"] == "logical_selected_edition_provider")
+    record = deepcopy(example["record"])
+    validate("envelope", record)
+    provider = record["binding"]["provider"]
+    assert provider["kind"] == "selected_application_edition"
+    assert "webspace_id" not in provider and "selection_revision" not in provider
+    provider["webspace_id"] = "fictional-room"
+    with pytest.raises(jsonschema.ValidationError):
+        validate("envelope", record)
+    with pytest.raises(InvocationContractError):
+        InvocationEnvelope.from_mapping(record)
+
+
 @pytest.mark.parametrize("field,value", [
     ("input_size_bytes", 33 * 1024 * 1024),
     ("invocation_context_ref", "invalid-ref"),
