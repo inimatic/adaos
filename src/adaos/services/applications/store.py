@@ -1046,6 +1046,28 @@ class ApplicationStore:
     def list_runtime_selections(self) -> tuple[RuntimeSelection, ...]:
         return self.runtime_selection_snapshot(include_pending=False)[0]
 
+    def list_webspace_runtime_selections(self, webspace_id: str) -> tuple[RuntimeSelection, ...]:
+        """Read and verify only the placements belonging to one Webspace."""
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        navigation = self._navigation_projection()
+        candidates = navigation.selections_for_webspace(webspace_id)
+        if candidates is None:
+            # Compatibility for bootstrap/standalone stores with no prepared
+            # profile. A dirty current scope raises rather than using it.
+            started = time.perf_counter()
+            all_values = self.list_runtime_selections()
+            _log.info("workspace selection compatibility scan webspace=%s records=%s elapsed_ms=%.3f",
+                      webspace_id, len(all_values), (time.perf_counter() - started) * 1000)
+            return tuple(item for item in all_values if item.webspace_id == webspace_id)
+        try:
+            values = tuple(self.get_runtime_selection(webspace_id, item.application_id) for item in candidates)
+        except FileNotFoundError as exc:
+            raise NavigationProjectionUnavailable("workspace_selection_authority_changed") from exc
+        if values != candidates or navigation.selections_for_webspace(webspace_id) != candidates:
+            raise NavigationProjectionUnavailable("workspace_selection_authority_changed")
+        return values
+
     def list_application_runtime_selections(
         self, application_id: str, *, authority_only: bool = False,
     ) -> tuple[RuntimeSelection, ...]:

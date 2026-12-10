@@ -275,7 +275,7 @@ def presentation_metadata(ctx: AgentContext, webspace_id: str, kind: str,
 
 def selection_snapshot(ctx: AgentContext, webspace_id: str) -> list[dict]:
     store = ApplicationStore(Path(ctx.paths.state_dir()))
-    return [item.to_dict() for item in store.list_runtime_selections() if item.webspace_id == webspace_id]
+    return [item.to_dict() for item in store.list_webspace_runtime_selections(webspace_id)]
 
 
 def application_workspace_is_dev(ctx: AgentContext, webspace_id: str) -> bool | None:
@@ -1220,7 +1220,6 @@ def application_execution(ctx: AgentContext, skill_name: str, *, timings: dict[s
 def _trial_launcher_availability(ctx, store, selection, kind: str, component: str) -> dict:
     """Observe metadata and lease only; never enter the execution resolver."""
     from .lifecycle import observe_runtime_admission
-    from .runtime_channel import ApplicationRuntimeChannel
 
     state = Path(ctx.paths.state_dir())
     try:
@@ -1230,9 +1229,6 @@ def _trial_launcher_availability(ctx, store, selection, kind: str, component: st
         admission = observe_runtime_admission(state, selection, store=store)
         if admission["admission"] not in {"admitted", "expiring"}:
             return {"status": "unavailable", "reason": admission["reason"]}
-        channel = ApplicationRuntimeChannel(state, selection.application_id)
-        if channel.path.is_file() and channel.pending_transitions():
-            return {"status": "unavailable", "reason": "RuntimeTransitionPending"}
     except (OSError, ValueError, RuntimeError):
         return {"status": "unavailable", "reason": "TrialAdmissionUnavailable"}
     return {"status": "ready", "source_verification": "on_open"}
@@ -1312,8 +1308,8 @@ def _service_launcher_availability(
 def trial_launcher_entries(ctx: AgentContext, webspace_id: str) -> list[dict]:
     store = ApplicationStore(Path(ctx.paths.state_dir()))
     entries = []
-    for selection in store.list_runtime_selections():
-        if selection.webspace_id != webspace_id or selection.runtime_root_ref == "workspace":
+    for selection in store.list_webspace_runtime_selections(webspace_id):
+        if selection.runtime_root_ref == "workspace":
             continue
         application = store.get_application(selection.application_id)
         if application.lifecycle != "active":

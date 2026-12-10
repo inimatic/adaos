@@ -365,6 +365,69 @@ def test_unsealed_epoch_requires_authority_rebuild(registry):
     assert r.nav.lookup("scenario:editor", runtime=True) == ("sample",)
 
 
+def test_workspace_selection_read_does_not_open_unrelated_channels(registry, monkeypatch):
+    import sqlite3
+
+    r = registry
+    other = application("other", "other_editor")
+    other_release = release(other, "other_editor")
+    r.store.save_application(other, expected_revision=0)
+    r.store.put_release(other_release)
+    r.store.save_runtime_selection(selection(other_release, room="other-room"), expected_revision=0)
+    expected = r.store.get_runtime_selection("desktop", r.app.application_id)
+    monkeypatch.setattr(ApplicationStore, "list_runtime_selections", lambda *_: pytest.fail("global selection enumeration"))
+    original = ApplicationStore.get_runtime_selection
+    reads = []
+    def addressed(store, room, application_id):
+        reads.append((room, application_id))
+        return original(store, room, application_id)
+    monkeypatch.setattr(ApplicationStore, "get_runtime_selection", addressed)
+    with sqlite3.connect(ApplicationRuntimeChannel(r.state, other.application_id).path) as busy:
+        busy.execute("BEGIN EXCLUSIVE")
+        assert r.store.list_webspace_runtime_selections("desktop") == (expected,)
+        assert r.store.list_webspace_runtime_selections("empty-room") == ()
+    assert reads == [("desktop", r.app.application_id)]
+    assert r.nav.diagnostics()["process_lookup_counts"]["workspace_selections.indexed"] >= 4
+
+
+def test_workspace_selection_intent_covers_old_and_proposed_placements_without_blocking_others(registry):
+    r = registry
+    old = r.store.get_runtime_selection("desktop", r.app.application_id)
+    proposed = replace(old, webspace_id="new-room")
+    descriptor = r.nav.prepare_selection_interface(r.app.application_id, (proposed,))
+    r.nav.begin_selection(r.app.application_id, descriptor, selections=(proposed,))
+    for room in ("desktop", "new-room"):
+        with pytest.raises(NavigationProjectionUnavailable, match="workspace_selection_projection_pending"):
+            r.store.list_webspace_runtime_selections(room)
+    assert r.store.list_webspace_runtime_selections("unrelated-room") == ()
+    assert r.nav.recover_pending(r.store, older_than_seconds=0)["recovered"] == 1
+    assert r.store.list_webspace_runtime_selections("desktop") == (old,)
+    assert r.store.list_webspace_runtime_selections("new-room") == ()
+
+
+def test_workspace_selection_rechecks_actual_authority_and_legacy_unscoped_intents(registry, monkeypatch):
+    r = registry
+    original = r.store.get_runtime_selection
+    old = original("desktop", r.app.application_id)
+    def changing(room, application_id):
+        value = original(room, application_id)
+        # The read crossed a pending owner obligation. Returning the old
+        # placement as current (or scanning all channels) would be incorrect.
+        r.nav.begin_selection(application_id, r.nav.prepare_selection_interface(application_id, (old,)), selections=(old,))
+        return value
+    monkeypatch.setattr(r.store, "get_runtime_selection", changing)
+    with pytest.raises(NavigationProjectionUnavailable, match="workspace_selection_projection_pending"):
+        r.store.list_webspace_runtime_selections("desktop")
+    monkeypatch.setattr(r.store, "get_runtime_selection", original)
+    assert r.nav.recover_pending(r.store, older_than_seconds=0)["recovered"] == 1
+    # An interrupted pre-upgrade writer did not record placement refs.
+    r.nav._begin(r.app.application_id, "selection")
+    with pytest.raises(NavigationProjectionUnavailable, match="workspace_selection_projection_pending"):
+        r.store.list_webspace_runtime_selections("unrelated-room")
+    assert r.nav.recover_pending(r.store, older_than_seconds=0)["recovered"] == 1
+    assert r.store.list_webspace_runtime_selections("desktop") == (old,)
+
+
 def test_cutover_final_commit_updates_index_without_releasing_pending_fence(registry):
     r = registry
     target_release = release(r.app, "promoted", version="1.1.0")

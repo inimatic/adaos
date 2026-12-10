@@ -382,6 +382,7 @@ class ApplicationNavigationProjection:
         definition_relations: tuple[str | None, str | None] | None = None,
         delivery_refs: set[str] | None = None,
         access_subject_ref: str | None = None,
+        placement_refs: set[str] | None = None,
     ) -> NavigationIntent:
         intent = NavigationIntent(application_id, fact, uuid.uuid4().hex)
         with self._write() as con:
@@ -392,6 +393,12 @@ class ApplicationNavigationProjection:
             affected: list[tuple[str, str]] = []
             if access_subject_ref is not None:
                 affected.append(("access_grant_subject", access_subject_ref))
+            if placement_refs is not None:
+                old_placements = {row[0] for row in con.execute(
+                    "SELECT webspace_id FROM application_selected_placement_index WHERE application_id=?",
+                    (application_id,),
+                )}
+                affected.extend(("placement", room) for room in old_placements | placement_refs)
             if definition_refs is not None:
                 affected.extend(("definition", ref) for ref in current | definition_refs)
             if definition_relations is not None:
@@ -720,7 +727,8 @@ class ApplicationNavigationProjection:
             delivery.add("*")
             presentations.add("*")
         return self._begin(application_id, "selection", runtime_refs=presentations,
-                           selected_components=components, delivery_refs=delivery)
+                           selected_components=components, delivery_refs=delivery,
+                           placement_refs={item.webspace_id for item in selections})
 
     def _apply_selection(self, con: sqlite3.Connection, application_id: str,
                          selections: Sequence[RuntimeSelection],
@@ -1058,6 +1066,52 @@ class ApplicationNavigationProjection:
                 (application_id,),
             ).fetchone()
             return tuple(RuntimeSelection.from_mapping(item) for item in json.loads(row[0])) if row else ()
+
+    @observe_read("application_registry.workspace_selections")
+    def selections_for_webspace(self, webspace_id: str) -> tuple[RuntimeSelection, ...] | None:
+        """One addressed placement read; no unrelated channel or history scan.
+
+        A pending selection dirties both old and proposed placement scopes.
+        Older writers without scoped obligations remain fail-closed, because
+        their unfinished mutation could add a previously absent placement.
+        """
+        outcome = "unavailable"
+        try:
+            with self._read() as con:
+                if self._current_state(con) is None:
+                    outcome = "unprepared_fallback"
+                    return None
+                if con.execute(
+                    """SELECT 1 FROM application_navigation_dirty_ref
+                       WHERE view='placement' AND presentation_ref IN (?, '*') LIMIT 1""", (webspace_id,),
+                ).fetchone() or con.execute(
+                    """SELECT 1 FROM application_navigation_intent i WHERE i.fact='selection'
+                       AND NOT EXISTS(SELECT 1 FROM application_navigation_dirty_ref d
+                           WHERE d.application_id=i.application_id AND d.fact=i.fact AND d.view='placement') LIMIT 1""",
+                ).fetchone():
+                    raise NavigationProjectionUnavailable("workspace_selection_projection_pending")
+                result = []
+                for row in con.execute(
+                    """SELECT p.application_id,p.revision,s.release_digest,s.selections_json
+                       FROM application_selected_placement_index p
+                       LEFT JOIN application_selected_release_index s ON s.application_id=p.application_id
+                       WHERE p.webspace_id=? ORDER BY p.application_id""", (webspace_id,),
+                ):
+                    if row["selections_json"] is None:
+                        raise NavigationProjectionUnavailable("workspace_selection_projection_incomplete")
+                    values = [RuntimeSelection.from_mapping(item) for item in json.loads(row["selections_json"])
+                              if item.get("webspace_id") == webspace_id]
+                    if (len(values) != 1 or values[0].application_id != row["application_id"]
+                            or values[0].revision != row["revision"] or values[0].release_digest != row["release_digest"]):
+                        raise NavigationProjectionUnavailable("workspace_selection_projection_inconsistent")
+                    result.append(values[0])
+                outcome = "indexed"
+                return tuple(result)
+        except (sqlite3.DatabaseError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise NavigationProjectionUnavailable("workspace_selection_read_failed") from exc
+        finally:
+            with _LOOKUP_LOCK:
+                _LOOKUP_COUNTS[(str(self.registry.db_path), "workspace_selections", outcome)] += 1
 
     def delivery_candidates(
         self, component_ref: str, *, webspace_id: str = "", application_id: str = "",

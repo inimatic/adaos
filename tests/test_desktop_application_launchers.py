@@ -299,7 +299,7 @@ def test_trial_launcher_publishes_one_primary_and_omits_missing_release_member(d
     catalog.applications["builder"].application_id = "builder"
     catalog.releases["trial"].update(version="1.0.0", accepted_candidate_id="candidate")
     monkeypatch.setattr(runtime_selection, "ApplicationStore", lambda _: SimpleNamespace(
-        list_runtime_selections=lambda: catalog.selections,
+        list_webspace_runtime_selections=lambda room: tuple(item for item in catalog.selections if item.webspace_id == room),
         get_application=lambda _: catalog.applications["builder"],
         get_verified_release_projection=lambda *_: catalog.releases["trial"],
         release_has_component=lambda *_, **component: component["artifact_id"] in catalog.releases["trial"]["scenarios"],

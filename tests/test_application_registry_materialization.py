@@ -347,3 +347,20 @@ def test_release_precondition_observes_only_addressed_authority_without_warming(
     assert authority.application_id == app.application_id
     assert authority.release_digest == value.release_digest
     assert runtime_selection.addressed_scenario_release_authority(ctx, room, "missing") is None
+
+
+def test_trial_launcher_materialization_uses_the_current_webspace_placement_cut(tmp_path, monkeypatch):
+    store, nav, ctx, app, value = fixture_state(tmp_path, trial=True)
+    other = application("other_app", "other_editor")
+    other_release = release(other, "other_editor")
+    store.save_application(other, expected_revision=0)
+    store.put_release(other_release)
+    store.save_runtime_selection(selection(other_release, room="other-room"), expected_revision=0)
+    monkeypatch.setattr(ApplicationStore, "list_runtime_selections", lambda *_: pytest.fail("semantic launcher scan of unrelated selections"))
+    monkeypatch.setattr(runtime_selection, "_trial_launcher_availability", lambda *_: {"status": "ready"})
+    monkeypatch.setattr(runtime_selection.NativeTrialRuntime, "resolve", lambda *_: pytest.fail("launcher warming"))
+    entries = runtime_selection.trial_launcher_entries(ctx, "desktop")
+    assert [(item["application_id"], item["scenario_id"], item["runtime_selection"]["release_digest"]) for item in entries] == [
+        (app.application_id, "editor", value.release_digest),
+    ]
+    assert runtime_selection.trial_launcher_entries(ctx, "empty-room") == []

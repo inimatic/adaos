@@ -114,7 +114,7 @@ def test_trial_launcher_uses_signed_release_icon(monkeypatch) -> None:
         ),
     )
     store = SimpleNamespace(
-        list_runtime_selections=lambda: [selection],
+        list_webspace_runtime_selections=lambda room: [selection] if room == selection.webspace_id else [],
         get_application=lambda _application_id: application,
         get_release=lambda _application_id, _release_digest: release,
         release_has_component=lambda *args, **kwargs: True,
@@ -154,16 +154,20 @@ def test_launcher_metadata_keeps_live_admission_without_an_execution_runtime(tmp
 
 
 def test_launcher_metadata_does_not_admit_a_pending_channel(tmp_path, monkeypatch):
-    from adaos.services.applications import lifecycle, runtime_channel
+    from adaos.services.applications import lifecycle
     ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
     selected = SimpleNamespace(application_id='sample', release_digest='exact')
     store = SimpleNamespace(release_has_component=lambda *args, **kwargs: True)
-    monkeypatch.setattr(lifecycle, 'observe_runtime_admission', lambda *args, **kwargs:
+    monkeypatch.setattr(lifecycle, '_observe_selected_runtime_admission', lambda *args, **kwargs:
         {'admission':'admitted', 'reason':'InstalledLocalBeta'})
-    monkeypatch.setattr(runtime_channel, 'ApplicationRuntimeChannel', lambda *args:
-        SimpleNamespace(path=SimpleNamespace(is_file=lambda:True), pending_transitions=lambda:({'pending':True},)))
+    calls = []
+    def pending():
+        calls.append(True)
+        return ({'pending':True},)
+    monkeypatch.setattr(lifecycle, 'ApplicationRuntimeChannel', lambda *args: SimpleNamespace(pending_transitions=pending))
     assert runtime_selection._trial_launcher_availability(ctx, store, selected, 'scenario', 'screen') == {
         'status':'unavailable', 'reason':'RuntimeTransitionPending'}
+    assert calls == [True]
 
 
 @pytest.mark.parametrize(
@@ -579,7 +583,7 @@ def test_trial_launcher_distinguishes_missing_artwork_without_replacing_declared
     from adaos.services.applications import runtime_selection as module
     selection = SimpleNamespace(webspace_id="desktop", application_id="sample", runtime_root_ref="trial:sample", release_digest="release", to_dict=lambda: {})
     app = SimpleNamespace(application_id="sample", lifecycle="active", display={"title": "Sample App"}, entrypoints=({"presentation_ref": "scenario:sample"},))
-    store = SimpleNamespace(list_runtime_selections=lambda: (selection,), get_application=lambda _: app,
+    store = SimpleNamespace(list_webspace_runtime_selections=lambda room: (selection,) if room == selection.webspace_id else (), get_application=lambda _: app,
         get_verified_release_projection=lambda *a: {"catalog": {"icon": declared_icon}, "version": "1.0.0", "accepted_candidate_id": "sample"})
     monkeypatch.setattr(module, "ApplicationStore", lambda _: store)
     monkeypatch.setattr(module, "_trial_launcher_availability", lambda *a: {"status": "ready"})
