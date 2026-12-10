@@ -895,6 +895,7 @@ class ApplicationService:
         actor_ref: str,
         subnet_ref: str,
         allow_exact_trial_transition: bool = False,
+        expected_channel: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Adopt an already installed exact native release without overriding Trial."""
 
@@ -906,6 +907,8 @@ class ApplicationService:
             return {"status": "not_current", "changed": False}
         cut = self.store.read_application_runtime_channel(application_id)
         current = cut.selected_edition
+        if expected_channel is not None and cut.review_payload() != dict(expected_channel):
+            raise ApplicationServiceError("Application channel changed before native reconciliation")
         if current is not None and current.source != "stable_installation":
             if not (
                 allow_exact_trial_transition

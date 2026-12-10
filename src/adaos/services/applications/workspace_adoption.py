@@ -50,7 +50,7 @@ def adopt_published_workspace(owner, application_id: str, *, candidate_id: str, 
             selection = operations.service.select_runtime(webspace_id=webspace_id, application_id=application_id,
                 source="stable_installation", release_digest=release_digest, runtime_root_ref="workspace",
                 expected_revision=selection.revision if selection else 0, actor_ref=actor_ref,
-                subnet_ref=subnet_ref, capability="applications.apply")
+                subnet_ref=subnet_ref, capability="applications.apply", expected_channel=cut.review_payload())
             cut = operations.store.read_application_runtime_channel(application_id)
             edition = cut.selected_edition
     return {"ok": True, "installation": installation.to_dict(),

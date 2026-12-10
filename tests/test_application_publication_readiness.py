@@ -236,15 +236,17 @@ def test_common_recovery_resumes_reviewed_beta_publication_but_cannot_start_one(
 
 def test_private_finalize_recovers_after_project_commit_before_runtime_selection(tmp_path, monkeypatch):
     from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
+    from adaos.domain.application import SelectedRuntimeEdition
+    from adaos.services.applications.runtime_channel import RuntimeChannelSnapshot
     candidate = SimpleNamespace(release_digest="sha256:" + "c" * 64, package_digest="sha256:" + "d" * 64)
     application = SimpleNamespace(publisher_ref="subnet:home", visibility="private")
-    selections = []
+    current = [RuntimeChannelSnapshot.from_legacy("desktop", ())]
     store = SimpleNamespace(get_channels=lambda _: {"channels": {"stable": "sha256:" + "a" * 64}},
-        list_runtime_selections=lambda: selections)
+        read_application_runtime_channel=lambda _: current[0])
     def publish_trial(application_id, _candidate_id, **kwargs):
         assert kwargs["mode"] == "link_only"
-        selections.append(SimpleNamespace(application_id=application_id, release_digest=candidate.release_digest,
-            source="stable_installation", webspace_id="desktop"))
+        edition = SelectedRuntimeEdition(application_id, "stable_installation", candidate.release_digest, "workspace", 1)
+        current[0] = current[0].with_edition(edition, (edition.place("desktop"),))
         return {"mode": kwargs["mode"]}
     distribution = SimpleNamespace(applications=SimpleNamespace(store=store),
         candidates=SimpleNamespace(load=lambda _: candidate), project_release_is_current=lambda _: True,

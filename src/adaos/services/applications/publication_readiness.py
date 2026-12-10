@@ -16,6 +16,7 @@ class PublicationPreconditionFailed(ValueError):
         "TrialIdentityMismatch": "The Trial does not match the reviewed Candidate and release.",
         "TrialHealthUnverified": "The exact Trial has no successful health verification.",
         "TrialRuntimeNotSelected": "The reviewed release is not selected in this Webspace.",
+        "ReviewedApplicationChannelChanged": "The reviewed selected edition or its placement cut changed. Review the current Application before publishing.",
         "TrialWorkspaceLockUnavailable": "The Trial has no immutable WorkspaceLock evidence.",
         "TrialPackageUnavailable": "An exact package required by this Beta is missing from the local archive. Restore the package before renewing or accepting the Beta.",
         "CandidateSourceUnavailable": "The reviewed source snapshot is unavailable.",

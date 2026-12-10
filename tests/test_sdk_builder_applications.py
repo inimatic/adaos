@@ -11,7 +11,7 @@ from adaos.sdk.builder import applications
 from adaos.sdk.builder import automation
 from adaos.sdk.core.exporter import export
 from adaos.sdk.developer import compositions, projects
-from adaos.domain.application import Application
+from adaos.domain.application import Application, SelectedRuntimeEdition
 from adaos.domain.artifact_release import WorkspaceLock, WorkspaceSlot
 from adaos.services.applications import (
     ApplicationDevelopmentCoordinator,
@@ -19,6 +19,14 @@ from adaos.services.applications import (
     ApplicationServiceError,
     ApplicationStore,
 )
+from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot
+
+
+def _edition_cut(application_id, digest, *, revision=1, rooms=("desktop",),
+                 source="stable_installation", root="workspace"):
+    edition = SelectedRuntimeEdition(application_id, source, digest, root, revision)
+    return RuntimeChannelSnapshot(application_id, revision, edition,
+        tuple(edition.place(room, revision=revision) for room in rooms), max(1, revision))
 
 
 def test_desktop_refresh_keeps_the_owner_retry_receipt(monkeypatch):
@@ -182,8 +190,9 @@ def test_legacy_workspace_adoption_skips_stale_preaggregate_closure(
     assert applications._adopt_legacy_workspace_installation(application) is application
 
 
+@pytest.mark.parametrize("unplaced", [False, True])
 def test_legacy_workspace_adoption_reuses_matching_active_installation(
-    monkeypatch, tmp_path: Path
+    monkeypatch, tmp_path: Path, unplaced: bool,
 ) -> None:
     digest = "sha256:" + "b" * 64
     application = SimpleNamespace(
@@ -217,12 +226,8 @@ def test_legacy_workspace_adoption_reuses_matching_active_installation(
                 AssertionError("established adoption must not be repeated")
             ),
             get_channels=lambda *_args: {"channels": {"stable": digest}},
-            get_runtime_selection=lambda *_args: SimpleNamespace(
-                source="stable_installation",
-                runtime_root_ref="workspace",
-                release_digest=digest,
-                revision=3,
-            ),
+            read_application_runtime_channel=lambda identity: _edition_cut(identity, digest,
+                revision=3, rooms=() if unplaced else ("desktop",)),
         ),
         select_runtime=lambda **_kwargs: (_ for _ in ()).throw(
             AssertionError("matching runtime selection must not be rewritten")
@@ -268,20 +273,17 @@ def test_legacy_workspace_adoption_recovers_stale_stable_selection(
         __import__("json").dumps(lock.to_dict()), encoding="utf-8"
     )
     selected = []
+    cut = _edition_cut(application.application_id, old_digest, revision=4)
     service = SimpleNamespace(
         store=SimpleNamespace(
             get_installation=lambda _application_id: SimpleNamespace(
                 status="active", installed_release_digest=digest
             ),
             get_channels=lambda *_args: {"channels": {"stable": old_digest}},
-            get_runtime_selection=lambda *_args: SimpleNamespace(
-                source="stable_installation",
-                runtime_root_ref="workspace",
-                release_digest=old_digest,
-                revision=4,
-            ),
+            read_application_runtime_channel=lambda _: cut,
         ),
-        select_runtime=lambda **kwargs: selected.append(kwargs),
+        reconcile_installed_runtime_edition=lambda app, release, **kwargs:
+            selected.append({"application_id": app, "release_digest": release, **kwargs}),
     )
     monkeypatch.setattr(applications, "_application_service", lambda: service)
     monkeypatch.setattr(
@@ -295,15 +297,11 @@ def test_legacy_workspace_adoption_recovers_stale_stable_selection(
     assert applications._adopt_legacy_workspace_installation(application) is application
     assert selected == [
         {
-            "webspace_id": "desktop",
             "application_id": "adaos_builder",
-            "source": "stable_installation",
             "release_digest": digest,
-            "runtime_root_ref": "workspace",
-            "expected_revision": 4,
+            "expected_channel": cut.review_payload(),
             "actor_ref": "system:legacy-workspace-adoption",
             "subnet_ref": "subnet:home",
-            "capability": "applications.apply",
         }
     ]
 
@@ -429,14 +427,26 @@ def test_create_trial_derives_and_persists_sealed_automation_evidence(
 
 
 @pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("unplaced", [False, True])
 def test_promote_stable_publishes_attested_project_and_link_trial_first(
-    monkeypatch, tmp_path: Path, recovery: bool,
+    monkeypatch, tmp_path: Path, recovery: bool, unplaced: bool,
 ) -> None:
     from adaos.services.artifact_pipeline import trial_activation
 
     application = SimpleNamespace(publisher_ref="subnet:home", visibility="private")
     calls: list[tuple[str, object]] = []
-    verification_webspaces: list[str] = []
+    verification_webspaces: list[str | None] = []
+    candidate_id = "mail-reader-0-1-0-candidate"
+    channel = ApplicationRuntimeChannel(tmp_path, "mail_reader")
+    cut_fixture = _edition_cut("mail_reader", "sha256:" + "c" * 64, rooms=("desktop", "desktop-dev"),
+        source="local_trial", root="trial:" + candidate_id)
+    for placement in cut_fixture.placements:
+        channel.select(placement, expected_revision=0)
+    if unplaced:
+        cut = channel.read_snapshot()
+        with channel._connection() as db:
+            db.execute("BEGIN EXCLUSIVE")
+            channel._commit_snapshot(db, cut.with_edition(cut.selected_edition, ()))
 
     class _Store:
         @staticmethod
@@ -444,21 +454,8 @@ def test_promote_stable_publishes_attested_project_and_link_trial_first(
             return {"channels": {}}
 
         @staticmethod
-        def list_runtime_selections():
-            return (
-                SimpleNamespace(
-                    application_id="mail_reader",
-                    release_digest="sha256:" + "c" * 64,
-                    source="local_trial",
-                    webspace_id="desktop",
-                ),
-                SimpleNamespace(
-                    application_id="mail_reader",
-                    release_digest="sha256:" + "c" * 64,
-                    source="local_trial",
-                    webspace_id="desktop-dev",
-                ),
-            )
+        def read_application_runtime_channel(_):
+            return channel.read_snapshot()
 
     class _Distribution:
         applications = SimpleNamespace(store=_Store())
@@ -520,7 +517,13 @@ def test_promote_stable_publishes_attested_project_and_link_trial_first(
     )
 
     def execute(_action, _application_id, **arguments):
-        return arguments["callback"]()
+        from adaos.services.applications.publication_attempts import reviewed_publication
+        cut = channel.read_snapshot()
+        reviewed = {"action": _action, "operation_id": "test-promotion", "application_id": _application_id,
+            "actor_ref": arguments["actor_ref"], "intent": {**arguments["intent"],
+                "expected_channel": cut.review_payload(), "expected_selections": [x.to_dict() for x in cut.placements]}}
+        with reviewed_publication(reviewed):
+            return arguments["callback"]()
 
     monkeypatch.setattr(applications, "_execute_development", execute)
 
@@ -565,11 +568,12 @@ def test_promote_stable_publishes_attested_project_and_link_trial_first(
     assert result["project_publication"]["status"] == "promoted"
     assert result["trial_publication"]["mode"] == "link_only"
     assert result["publication_verification"]["publication_allowed"] is True
-    assert verification_webspaces == ["desktop-dev"]
+    assert verification_webspaces == [None]
 
 
+@pytest.mark.parametrize("unplaced", [False, True])
 def test_promote_reconciles_exact_completed_project_activation(
-    monkeypatch, tmp_path: Path
+    monkeypatch, tmp_path: Path, unplaced: bool,
 ) -> None:
     from adaos.services.artifact_pipeline import trial_activation
 
@@ -618,18 +622,9 @@ def test_promote_reconciles_exact_completed_project_activation(
             }
         ),
     )
-    selected = SimpleNamespace(
-        revision=4,
-        release_digest="sha256:" + "a" * 64,
-        source="stable_installation",
-        runtime_root_ref="workspace",
-    )
-    saved = SimpleNamespace(
-        revision=5,
-        release_digest=digest,
-        source="stable_installation",
-        runtime_root_ref="workspace",
-    )
+    selected = _edition_cut("mail_reader", "sha256:" + "a" * 64, revision=4,
+                            rooms=() if unplaced else ("desktop",))
+    current = [selected]
     calls = []
 
     class _Applications:
@@ -638,7 +633,7 @@ def test_promote_reconciles_exact_completed_project_activation(
                 accepted_candidate_id=candidate_id,
                 publisher_ref="subnet:home",
             ),
-            get_runtime_selection=lambda _webspace_id, _application_id: selected,
+            read_application_runtime_channel=lambda _: current[0],
         )
 
         @staticmethod
@@ -647,9 +642,13 @@ def test_promote_reconciles_exact_completed_project_activation(
             return SimpleNamespace(revision=8)
 
         @staticmethod
-        def select_runtime(**kwargs):
-            calls.append(("selection", kwargs))
-            return saved
+        def reconcile_installed_runtime_edition(application_id, release_digest, **kwargs):
+            calls.append(("edition", {"application_id": application_id, "release_digest": release_digest, **kwargs}))
+            target = SelectedRuntimeEdition(application_id, "stable_installation", release_digest, "workspace",
+                                            selected.edition_revision + 1)
+            current[0] = selected.with_edition(target, tuple(target.place(item.webspace_id,
+                revision=item.revision + 1) for item in selected.placements))
+            return current[0].selected_edition
 
     distribution = SimpleNamespace(
         applications=_Applications(),
@@ -674,12 +673,14 @@ def test_promote_reconciles_exact_completed_project_activation(
         "release_digest": digest,
         "workspace_lock_digest": lock_digest,
         "installation_revision": 8,
-        "runtime_selection_revision": 5,
-        "webspace_id": "desktop",
+        "runtime_selection_revision": None if unplaced else 5,
+        "webspace_id": None if unplaced else "desktop",
+        "selected_edition": current[0].selected_edition.to_dict(),
+        "runtime_channel_cut": current[0].review_payload(),
         "native_cbs_activation": None,
         "admission_digest": None,
     }
-    assert calls[1][1]["expected_revision"] == 4
+    assert calls[1][1]["expected_channel"] == selected.review_payload()
     assert calls[1][1]["release_digest"] == digest
 
 
@@ -1005,7 +1006,7 @@ def test_verify_candidate_access_promotes_exact_trial_for_publication(
 
     assert result["status"] == "passed"
     assert captured["application_id"] == "media_center"
-    assert captured["webspace_id"] == "desktop"
+    assert captured["webspace_id"] is None
     assert captured["candidate_digest"] == package_digest
     assert captured["release_digest"] == release_digest
     assert captured["allow_completed"] is True
@@ -1045,14 +1046,7 @@ def test_promote_existing_private_stable_preserves_visibility(
             get_channels=lambda _application_id: {
                 "channels": {"stable": "sha256:" + "a" * 64}
             },
-            list_runtime_selections=lambda: (
-                SimpleNamespace(
-                    application_id="mail_reader",
-                    release_digest="sha256:" + "c" * 64,
-                    source="stable_installation",
-                    webspace_id="desktop",
-                ),
-            ),
+            read_application_runtime_channel=lambda identity: _edition_cut(identity, "sha256:" + "c" * 64),
         )
 
         @staticmethod

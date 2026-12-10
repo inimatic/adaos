@@ -1,25 +1,34 @@
 from types import SimpleNamespace
+from dataclasses import replace
 import json
 
 import pytest
 
 from adaos.services.builder import release_basis
+from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition
+from adaos.services.applications.runtime_channel import RuntimeChannelSnapshot
+
+STABLE_DIGEST = "sha256:" + "a" * 64
+BETA_DIGEST = "sha256:" + "b" * 64
+OTHER_DIGEST = "sha256:" + "c" * 64
 
 
 @pytest.fixture
 def installed(monkeypatch):
     app = SimpleNamespace(application_id="management", legacy_project_id="desktop")
-    installation = SimpleNamespace(installed_release_digest="sha256:current", status="active", revision=4)
-    channels = {"stable": "sha256:current"}
+    installation = SimpleNamespace(installed_release_digest=STABLE_DIGEST, status="active", revision=4)
+    channels = {"stable": STABLE_DIGEST}
     store = SimpleNamespace(list_applications=lambda: [app], get_installation=lambda _id: installation,
-        get_channels=lambda _id: {"channels": channels.copy()}, list_runtime_selections=lambda: [])
+        get_channels=lambda _id: {"channels": channels.copy()},
+        list_source_applications=lambda kind, identity: [app] if (kind, identity) == ("project", "desktop") else [],
+        read_application_runtime_channel=lambda identity: RuntimeChannelSnapshot.from_legacy(identity, ()))
     monkeypatch.setattr(release_basis, "get_application_service", lambda _: SimpleNamespace(store=store))
     return installation, channels
 
 
 def test_actual_application_basis_is_independent_of_older_workflow_delivery(tmp_path, installed):
     captured = release_basis.capture(tmp_path, "desktop")
-    assert captured["basis"]["installation"]["release_digest"] == "sha256:current"
+    assert captured["basis"]["installation"]["release_digest"] == STABLE_DIGEST
     change = {"delivery": {"release_digest": "sha256:old"}, "runs": [
         {"activity": "plan_change_set", "input_refs": [captured["ref"]]}]}
     release_basis.require_change_basis(tmp_path, change)
@@ -49,7 +58,7 @@ def test_installation_or_channel_change_invalidates_retained_basis(tmp_path, ins
     channels["stable"] = "sha256:successor"
     with pytest.raises(ValueError, match="rebase"):
         release_basis.require_current(tmp_path, before["ref"])
-    channels["stable"] = "sha256:current"
+    channels["stable"] = STABLE_DIGEST
     installation.revision += 1
     with pytest.raises(ValueError, match="rebase"):
         release_basis.require_current(tmp_path, before["ref"])
@@ -73,33 +82,31 @@ def test_legacy_workflow_does_not_acquire_an_invented_basis(tmp_path):
 
 
 @pytest.mark.parametrize("drift", [None, "other_desktop", "second_revision", "different_stable",
-                                   "removed_desktop", "changed_channel", "other_candidate", "wrong_package"])
+                                   "removed_desktop", "changed_channel", "other_candidate", "wrong_package",
+                                   "edition_aba", "placement_aba"])
 def test_reviewed_trial_only_carries_its_own_selection_rollback_into_the_successor(tmp_path, installed, monkeypatch, drift):
     from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
 
     _, channels = installed
     store = release_basis.get_application_service(tmp_path).store
-    first = {"application_id": "management", "webspace_id": "desktop", "revision": 7, "updated_at": "t1",
-             "source": "local_trial", "release_digest": "beta", "runtime_root_ref": "trial:candidate17"}
-    other = {**first, "webspace_id": "dev1", "source": "stable_installation",
-             "release_digest": "sha256:current", "runtime_root_ref": "workspace"}
-    rows = [first, other]
-    monkeypatch.setattr(store, "list_runtime_selections", lambda: [
-        SimpleNamespace(application_id=r["application_id"], to_dict=r.copy) for r in rows
-    ])
+    edition = SelectedRuntimeEdition("management", "local_trial", BETA_DIGEST, "trial:candidate17", 3)
+    first = edition.place("desktop", revision=7)
+    other = edition.place("dev1", revision=5)
+    source = RuntimeChannelSnapshot("management", 3, edition, (first, other), 8)
+    current = [source]
+    monkeypatch.setattr(store, "read_application_runtime_channel", lambda _: current[0])
     before = release_basis.capture(tmp_path, "desktop")
     subject = {"candidate_id": "candidate17", "package_digest": "pkg"}
-    ref = {**subject, "release_digest": "beta"}
+    ref = {**subject, "release_digest": BETA_DIGEST}
     monkeypatch.setattr(TrialActivationStore, "load", lambda *_: {"status": "detached", "rollback": {"status": "rolled_back"},
                         "candidate_ref": ref, "release_ref": {"project_id": "desktop"}})
-    rows[0] = {**first, "source": "stable_installation", "runtime_root_ref": "workspace", "release_digest": "sha256:current",
-               "revision": 8, "updated_at": "t2"}
+    target = SelectedRuntimeEdition("management", "stable_installation",
+        OTHER_DIGEST if drift == "different_stable" else STABLE_DIGEST, "workspace", 4)
+    rows = [target.place(item.webspace_id, revision=item.revision + 1) for item in source.placements]
     if drift == "other_desktop":
-        rows[1] = {**other, "revision": 8}
+        rows[1] = replace(rows[1], revision=rows[1].revision + 1)
     elif drift == "second_revision":
-        rows[0]["revision"] += 1
-    elif drift == "different_stable":
-        rows[0]["release_digest"] = "elsewhere"
+        rows[0] = replace(rows[0], revision=rows[0].revision + 1)
     elif drift == "removed_desktop":
         rows.pop()
     elif drift == "changed_channel":
@@ -108,6 +115,13 @@ def test_reviewed_trial_only_carries_its_own_selection_rollback_into_the_success
         ref["candidate_id"] = "candidate18"
     elif drift == "wrong_package":
         ref["package_digest"] = "other"
+    target_cut = source.with_edition(target, rows)
+    if drift == "edition_aba":
+        target_cut = replace(target_cut, edition_revision=target_cut.edition_revision + 1,
+                             selected_edition=replace(target_cut.selected_edition, revision=target_cut.edition_revision + 1))
+    elif drift == "placement_aba":
+        target_cut = replace(target_cut, placements_revision=target_cut.placements_revision + 2)
+    current[0] = target_cut
     successor = release_basis.reviewed_trial_successor(tmp_path, before["ref"], subject)
     if drift is None:
         expected = release_basis.capture(tmp_path, "desktop")
@@ -115,6 +129,33 @@ def test_reviewed_trial_only_carries_its_own_selection_rollback_into_the_success
         assert successor["ref"] != before["ref"]
     else:
         assert successor is None
+
+
+def test_reviewed_unplaced_trial_successor_and_stale_empty_basis(tmp_path, installed, monkeypatch):
+    from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
+    store = release_basis.get_application_service(tmp_path).store
+    edition = SelectedRuntimeEdition("management", "local_trial", BETA_DIGEST, "trial:candidate17", 6)
+    before_cut = RuntimeChannelSnapshot("management", 6, edition, (), 11)
+    current = [before_cut]
+    monkeypatch.setattr(store, "read_application_runtime_channel", lambda _: current[0])
+    before = release_basis.capture(tmp_path, "desktop")
+    assert before["basis"]["selections"] == []
+    subject = {"candidate_id": "candidate17", "package_digest": "pkg"}
+    monkeypatch.setattr(TrialActivationStore, "load", lambda *_: {"status": "detached",
+        "rollback": {"status": "rolled_back"}, "candidate_ref": {**subject, "release_digest": BETA_DIGEST},
+        "release_ref": {"project_id": "desktop"}})
+    current[0] = before_cut.with_edition(
+        SelectedRuntimeEdition("management", "stable_installation", STABLE_DIGEST, "workspace", 7), ())
+    successor = release_basis.reviewed_trial_successor(tmp_path, before["ref"], subject)
+    assert successor is not None
+    observed = release_basis.capture(tmp_path, "desktop")
+    assert successor["digest"] == observed["digest"]
+    with pytest.raises(ValueError, match="rebase"):
+        release_basis.require_current(tmp_path, before["ref"])
+    current[0] = current[0].with_edition(edition, ())
+    assert current[0].placements == before_cut.placements
+    with pytest.raises(ValueError, match="rebase"):
+        release_basis.require_current(tmp_path, before["ref"])
 
 
 @pytest.mark.parametrize("has_beta", [False, True])
