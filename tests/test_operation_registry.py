@@ -141,7 +141,7 @@ def test_frozen_trials_catch_up_after_upgrade_and_share_only_operation_metadata(
 def test_existing_revision_replays_when_the_release_projection_gains_fields(tmp_path):
     from adaos.services.applications.store import ApplicationStore
     from adaos.services.applications.development_journal import development_progress
-    from adaos.services.applications.operation_metadata import application_metadata
+    from adaos.services.application_operation_projection import application_metadata
     owner = {"schema": "adaos.application.development_operation.v1", "operation_id": "pub.1",
              "revision": 1, "application_id": "applications", "subnet_ref": "subnet:tenant",
              "action": "publish_prerelease", "status": "succeeded", "updated_at": "2026-01-02T03:04:05Z",

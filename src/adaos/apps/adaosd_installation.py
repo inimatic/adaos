@@ -227,6 +227,12 @@ def generate_configuration(
     validate_realtime_profile(sidecar_implementation, base_dir=base, env=os.environ)
 
     node_config = load_config()
+    from adaos.services.storage.owner_protocol import enabled as storage_enabled, selected as storage_selected
+    subnet_id = str(getattr(node_config, "subnet_id", "") or "")
+    if storage_enabled() or (subnet_id and storage_selected(base / "state", subnet_id)):
+        # The initial storage profile is qualified with the Python checkout
+        # Supervisor only, not an older slot/root worker contract.
+        raise ValueError("storage_owner_requires_checkout_profile")
     role = str(getattr(node_config, "role", "") or "").strip().lower()
     node_id = str(getattr(node_config, "node_id", "") or "").strip() or "unknown"
     token = _runtime_token(base, node_config)

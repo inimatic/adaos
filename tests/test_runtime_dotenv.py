@@ -17,6 +17,11 @@ def test_runtime_dotenv_allows_core_owned_automation_transport_keys() -> None:
     assert runtime_dotenv._is_runtime_key("ADAOS_AUTOMATION_BUILDER_TOKEN_FILE")
 
 
+def test_storage_profile_selection_but_not_scope_may_come_from_shared_dotenv():
+    assert runtime_dotenv._is_runtime_key("ADAOS_STORAGE_OWNER_ENABLED")
+    assert not runtime_dotenv._is_runtime_key("ADAOS_STORAGE_OWNER_STATE_DIR")
+
+
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
 @pytest.mark.parametrize("final_newline", [True, False])
 def test_cli_dotenv_writer_separates_appended_settings(tmp_path, newline, final_newline) -> None:
