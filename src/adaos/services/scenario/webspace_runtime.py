@@ -4001,7 +4001,7 @@ def _scenario_source_fingerprint_for_materialization(scenario_id: str, *, source
 
 @dataclass(frozen=True, slots=True)
 class ScenarioSwitchIdentityBasis:
-    """One addressed shared input cut for a bounded set of switch observations."""
+    """One addressed shared input cut; aggregate consumer rechecks before disclosure."""
 
     webspace_id: str
     source_mode: str
@@ -4011,8 +4011,11 @@ class ScenarioSwitchIdentityBasis:
     desktop_overlay: dict[str, Any]
 
 
-def _scenario_identity_desktop_overlay(webspace_id: str) -> dict[str, Any]:
-    overlay = describe_webspace_overlay_state(webspace_id)
+def _scenario_identity_desktop_overlay(webspace_id: str, *, workspace_row: Any = None) -> dict[str, Any]:
+    overlay = (
+        _workspace_overlay_observation(webspace_id, workspace_row)
+        if workspace_row is not None else describe_webspace_overlay_state(webspace_id)
+    )
     # currentScenario/Home are Workspace selection facts, not desktop
     # declarative content. A first selector commit must not invalidate an
     # otherwise identical resident payload.
@@ -4051,7 +4054,7 @@ def _shared_render_cut(navigation: Any) -> str | None:
 
 
 def prepare_scenario_switch_identity_basis(
-    webspace_id: str, source_mode: str,
+    webspace_id: str, source_mode: str, *, workspace_row: Any = None,
 ) -> ScenarioSwitchIdentityBasis | None:
     if _scenario_loader_space(source_mode) == "dev":
         return None
@@ -4066,7 +4069,10 @@ def prepare_scenario_switch_identity_basis(
     rows = WebspaceScenarioRuntime(ctx)._list_desktop_scenarios(
         space=source_mode, webspace_id=webspace_id, require_addressed=True,
     )
-    overlay = _scenario_identity_desktop_overlay(webspace_id)
+    overlay = (
+        _scenario_identity_desktop_overlay(webspace_id, workspace_row=workspace_row)
+        if workspace_row is not None else _scenario_identity_desktop_overlay(webspace_id)
+    )
     if not navigation.catalog_cut_current(generation):
         return None
     return ScenarioSwitchIdentityBasis(
@@ -4102,6 +4108,7 @@ def _scenario_switch_materialization_identity(
     from adaos.services.applications.runtime_selection import (
         addressed_runtime_authority_fingerprint,
         indexed_trial_resolution,
+        observed_scenario_open_authority,
         selected_application,
         selected_trial,
         selected_trial_exact,
@@ -4131,10 +4138,11 @@ def _scenario_switch_materialization_identity(
 
         state_dir = Path(ctx.paths.state_dir())
         navigation = ApplicationRegistryProjection(state_dir).navigation
-        current_generation = navigation.current_generation()
+        # Basis consumers share one relevant owner cut and recheck it before
+        # returning the aggregate observation. Individual exact file reads
+        # do not need their own redundant global generation snapshots.
+        current_generation = basis.registry_generation if basis is not None else navigation.current_generation()
         addressed = current_generation is not None
-        if basis is not None and current_generation != basis.registry_generation:
-            return None
         if require_addressed and not addressed:
             return None
         phase_started = time.perf_counter()
@@ -4198,6 +4206,7 @@ def _scenario_switch_materialization_identity(
         phase_started = time.perf_counter()
         runtime_authority = addressed_runtime_authority_fingerprint(
             state_dir, application, selected, trial_authority=trial_authority,
+            prepared_generation=current_generation if require_addressed else None,
         ) if addressed else None
         if runtime_authority is None:
             if require_addressed:
@@ -4276,8 +4285,23 @@ def _scenario_switch_materialization_identity(
         application_id=application_id,
         application_release_digest=application_release_digest,
     )
-    if require_addressed and (is_dev_source or not navigation.catalog_cut_current(current_generation)):
+    phases_ms["canonical_identity"] = _elapsed_ms(phase_started)
+    effective_authority = trial_authority or application
+    selected_placement = (
+        isinstance(effective_authority, RuntimeSelection) and effective_authority.webspace_id == target_webspace
+    )
+    intended_authority = None
+    if authority_sink is not None and require_addressed and not is_dev_source and not selected_placement:
+        open_started = time.perf_counter()
+        # The explicit Open owner starts with the selected application, not
+        # a global Trial inferred from a component dependency. Keep the same
+        # destination resolution as addressed_scenario_release_authority.
+        intended_authority = observed_scenario_open_authority(ctx, target_webspace, target_scenario, application)
+        phases_ms["open_authority"] = _elapsed_ms(open_started)
+    cut_started = time.perf_counter()
+    if require_addressed and (is_dev_source or (basis is None and not navigation.catalog_cut_current(current_generation))):
         return None
+    phases_ms["registry_cut_recheck"] = _elapsed_ms(cut_started)
     if retention_sink is not None and shared_projection_context:
         # This is a fresh, navigation-local retention witness, not semantic
         # materialization identity. Epoch/access changes must prune retained
@@ -4287,16 +4311,14 @@ def _scenario_switch_materialization_identity(
             webspace_id=identity["webspace_id"], scenario_id=identity["scenario_id"],
             application_id=identity["application_id"], release_digest=identity["application_release_digest"])
     if authority_sink is not None:
-        effective_authority = trial_authority or application
         authority_sink.update(
             application_id=application_id,
             release_digest=application_release_digest,
             runtime_root_ref=getattr(effective_authority, "runtime_root_ref", None),
-            selected_placement=(isinstance(effective_authority, RuntimeSelection)
-                                and effective_authority.webspace_id == target_webspace),
+            selected_placement=selected_placement,
+            open_authority=intended_authority,
             runtime_authority_source=runtime_authority_source,
         )
-    phases_ms["canonical_identity"] = _elapsed_ms(phase_started)
     total_ms = _elapsed_ms(started)
     if total_ms >= 250.0:
         _log.warning(
@@ -7760,9 +7782,8 @@ async def describe_webspace_validation_state(webspace_id: str) -> dict[str, Any]
     }
 
 
-def describe_webspace_overlay_state(webspace_id: str) -> dict[str, Any]:
-    target_webspace_id = str(webspace_id or "").strip() or default_webspace_id()
-    row = workspace_index.get_workspace(target_webspace_id) or workspace_index.ensure_workspace(target_webspace_id)
+def _workspace_overlay_observation(target_webspace_id: str, row: Any) -> dict[str, Any]:
+    """Pure projection of the already observed Workspace authority row."""
     return {
         "webspace_id": target_webspace_id,
         "source": "workspace_manifest_overlay",
@@ -7781,6 +7802,12 @@ def describe_webspace_overlay_state(webspace_id: str) -> dict[str, Any]:
         "icon_order": list(getattr(row, "icon_order_overlay", []) or []),
         "widget_order": list(getattr(row, "widget_order_overlay", []) or []),
     }
+
+
+def describe_webspace_overlay_state(webspace_id: str) -> dict[str, Any]:
+    target_webspace_id = str(webspace_id or "").strip() or default_webspace_id()
+    row = workspace_index.get_workspace(target_webspace_id) or workspace_index.ensure_workspace(target_webspace_id)
+    return _workspace_overlay_observation(target_webspace_id, row)
 
 
 async def describe_webspace_projection_state(

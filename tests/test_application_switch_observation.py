@@ -22,12 +22,25 @@ def observation_fixture(monkeypatch, tmp_path):
     cache = WebspaceCacheState()
     monkeypatch.setattr(runtime, "_RUNTIME", replace(runtime._RUNTIME, cache=cache))
     monkeypatch.setattr(runtime, "get_ctx", lambda: SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path)))
-    monkeypatch.setattr(index, "get_workspace", lambda _: SimpleNamespace(is_dev=False, effective_source_mode="workspace"))
+    row = SimpleNamespace(is_dev=False, effective_source_mode="workspace")
+    workspace_reads = []
+    def get_workspace(target):
+        assert target == webspace
+        workspace_reads.append(target)
+        return row
+    monkeypatch.setattr(index, "get_workspace", get_workspace)
+    monkeypatch.setattr(index, "ensure_workspace", lambda *_: pytest.fail("passive observation created a Workspace"))
     names = ("active", "warm", "recent", "preparing", "background", "stale", "private", "foreign")
     rows = tuple((name, name.title(), "apps-outline", "", f"app-{name}") for name in names)
     basis = runtime.ScenarioSwitchIdentityBasis(webspace, "workspace", 7, "skills", rows, {})
-    monkeypatch.setattr(runtime, "prepare_scenario_switch_identity_basis", lambda *_: basis)
-    monkeypatch.setattr(runtime, "_scenario_identity_desktop_overlay", lambda _: {})
+    def prepare(*_, workspace_row):
+        assert workspace_row is row
+        return basis
+    def overlay(_, *, workspace_row):
+        assert workspace_row is row
+        return {}
+    monkeypatch.setattr(runtime, "prepare_scenario_switch_identity_basis", prepare)
+    monkeypatch.setattr(runtime, "_scenario_identity_desktop_overlay", overlay)
     cut = {"current": True}
     monkeypatch.setattr(registry_module, "ApplicationRegistryProjection", lambda _:
                         SimpleNamespace(navigation=SimpleNamespace(catalog_cut_current=lambda gen: gen == 7 and cut["current"])))
@@ -78,7 +91,8 @@ def observation_fixture(monkeypatch, tmp_path):
             },
             "_cache_size_bytes": 100, "created_at": 1.0,
         }, max_entries=16, max_bytes=10240)
-    return SimpleNamespace(webspace=webspace, cache=cache, basis=basis, identity=identity, status=status, cut=cut)
+    return SimpleNamespace(webspace=webspace, cache=cache, basis=basis, identity=identity, status=status, cut=cut,
+                           workspace_reads=workspace_reads)
 
 
 def test_switch_observation_distinguishes_residency_history_execution_and_preparation(observation_fixture):
@@ -86,6 +100,7 @@ def test_switch_observation_distinguishes_residency_history_execution_and_prepar
     lru = tuple(fixture.cache._materialized_webspaces)
     result = observe_application_switches(fixture.webspace)
     assert result["state"] == "ready"
+    assert fixture.workspace_reads == [fixture.webspace, fixture.webspace]
     assert result["open_precondition"] == "application_release.v1"
     entries = {item["scenario_id"]: item for item in result["entries"]}
     assert set(entries) == {"active", "warm", "recent", "background"}
@@ -133,7 +148,7 @@ def test_current_cache_envelope_cannot_certify_a_different_release_payload(obser
 
 
 def test_unprepared_profile_does_not_load_resident_payload_or_service_owners(observation_fixture, monkeypatch):
-    monkeypatch.setattr(runtime, "prepare_scenario_switch_identity_basis", lambda *_: None)
+    monkeypatch.setattr(runtime, "prepare_scenario_switch_identity_basis", lambda *_, **__: None)
     monkeypatch.setattr(service_supervisor, "observe_application_service_execution",
                         lambda *_: pytest.fail("unprepared read must not enumerate service owners"))
     result = observe_application_switches(observation_fixture.webspace)

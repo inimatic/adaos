@@ -1,0 +1,274 @@
+/**
+ * Observe the production shell switcher against an explicitly admitted local
+ * qualification Webspace. No source debug globals, placement mirroring, or
+ * business action replay. The driver prepares the same exact releases once.
+ */
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { performance } from 'node:perf_hooks'
+import { chromium } from './node_modules/playwright/index.mjs'
+
+const api = process.env.ADAOS_E2E_API || 'http://127.0.0.1:8777'
+const client = process.env.ADAOS_E2E_CLIENT || 'http://127.0.0.1:8100'
+const token = process.env.ADAOS_E2E_HUB_TOKEN
+const room = process.env.ADAOS_E2E_WEBSPACE
+const subnet = process.env.ADAOS_E2E_SUBNET_ID
+const outputPath = path.resolve(process.env.ADAOS_E2E_ARTIFACT_DIR || 'e2e/artifacts/rcp-application-switcher')
+const cases = JSON.parse(process.env.ADAOS_E2E_PROJECTION_CASES || '[]')
+const pairs = Number(process.env.ADAOS_E2E_MEASURED_PAIRS || 20)
+const warmupPairs = Number(process.env.ADAOS_E2E_WARMUP_PAIRS || 2)
+const compact = process.env.ADAOS_E2E_COMPACT === '1'
+const viewport = compact ? {width:390,height:844} : {width:1440,height:900}
+const localHost = value => ['localhost','127.0.0.1','[::1]'].includes(new URL(value).hostname)
+assert.ok(localHost(api) && localHost(client), 'this profile is local-only')
+assert.ok(token && subnet && room?.startsWith('desktop-codex-'), 'explicit authorized test room required')
+assert.equal(cases.length, 2, 'two exact release cases are required')
+for (const entry of cases) {
+  assert.match(entry.application_id, /^[a-z0-9][a-z0-9_.-]{0,127}$/)
+  assert.match(entry.release_digest, /^sha256:[0-9a-f]{64}$/)
+  assert.ok(entry.scenario_id)
+}
+assert.notEqual(cases[0].scenario_id, cases[1].scenario_id)
+assert.ok(Number.isInteger(pairs) && pairs > 0 && pairs <= 100)
+assert.ok(Number.isInteger(warmupPairs) && warmupPairs >= 1 && warmupPairs <= 10)
+// The workstation moves artifacts onto its scratch volume using a junction.
+// Compare real paths; the Python driver has already created the distinct run.
+const artifacts = await fs.realpath('e2e/artifacts')
+const output = await fs.realpath(outputPath)
+const relativeOutput = path.relative(artifacts, output)
+assert.ok(relativeOutput && relativeOutput !== '..' &&
+  !relativeOutput.startsWith('..'+path.sep) && !path.isAbsolute(relativeOutput),
+  'use a distinct E2E artifact directory')
+try {
+  await fs.access(path.join(output,'results.json'))
+  throw new Error('preserve the previous qualification receipt')
+} catch(error) {
+  if(error.code !== 'ENOENT') throw error
+}
+
+const report = {
+  schema:'adaos.rcp.live_application_switcher.v1', startedAt:new Date().toISOString(),
+  room, cases, viewport, pairs, warmupPairs, samples:[], errors:[],
+  clientCommit:process.env.ADAOS_E2E_CLIENT_SHA || null,
+  buildDigest:process.env.ADAOS_E2E_CLIENT_BUILD_DIGEST || null,
+}
+const checkpoint = () => fs.writeFile(path.join(output,'results.json'), JSON.stringify(report,null,2)+'\n')
+const core = async suffix => {
+  const response = await fetch(api+suffix,{headers:{'X-AdaOS-Token':token},signal:AbortSignal.timeout(20000)})
+  assert.ok(response.ok, 'Core observation HTTP '+response.status)
+  return response.json()
+}
+const materialization = () => core('/api/node/yjs/webspaces/'+encodeURIComponent(room)+'/materialization?include_runtime=0')
+const startup = await core('/api/ping')
+report.runtime = startup.runtime?.source
+report.runtimeInstanceId = startup.runtime?.runtime_instance_id
+if (process.env.ADAOS_E2E_CORE_SHA) assert.equal(report.runtime?.commit,process.env.ADAOS_E2E_CORE_SHA)
+const initial = await materialization()
+const initialScenario = initial.materialization?.current_scenario
+assert.ok(cases.some(entry => entry.scenario_id === initialScenario), 'prepare the two cases before browser measurement')
+assert.equal(initial.materialization?.ready,true)
+
+const browser = await chromium.launch({
+  headless:true,
+  ...(process.env.CHROME_BIN ? {executablePath:process.env.CHROME_BIN} : {}),
+})
+const context = await browser.newContext({viewport,serviceWorkers:'block'})
+await context.addInitScript(({api,token,room,subnet})=>{
+  window.__ADAOS_BASE__=api; window.__ADAOS_TOKEN__=token
+  window.__ADAOS_FIXED_RUNTIME_BASE__=api
+  for (const [key,value] of Object.entries({
+    adaos_device_id:'e2e-rcp-'+room,adaos_webspace_id:room,
+    adaos_hub_base:api,adaos_local_hub_base:api,adaos_try_local_hub:'1',adaos_hub_token:token,
+    adaos_local_subnet_id:subnet,adaos_selected_zone:'lo',adaos_last_used_zone:'lo',adaos_lang:'en',
+  })) localStorage.setItem(key,value)
+},{api,token,room,subnet})
+const page = await context.newPage()
+// This qualification measures local browser/Core only. Do not route the
+// test-room credential to another subnet or depend on external UI assets.
+await page.route('**/*', route => {
+  const url=route.request().url()
+  return /^(data|blob|about):/.test(url) || localHost(url) ? route.continue() : route.abort()
+})
+await page.routeWebSocket(url=>!localHost(url.href),
+  route=>route.close({code:1008,reason:'outside local qualification'}))
+page.on('pageerror', error => report.errors.push({kind:'pageerror',type:error.name||'Error'}))
+// Keep the observation request distinct from the navigation/paint budget.
+// Only record the contract state and HTTP outcome, never headers or cookies.
+const switchReads = new Map()
+report.switchReads = []
+const isSwitchRead = request => new URL(request.url()).pathname.endsWith('/application-switches')
+page.on('request', request => {
+  if (isSwitchRead(request)) {
+    const row = {startedAt:new Date().toISOString(), started:performance.now()}
+    switchReads.set(request,row)
+    report.switchReads.push(row)
+  }
+})
+page.on('requestfailed', request => {
+  const row=switchReads.get(request)
+  if (!row) return
+  row.durationMs=performance.now()-row.started
+  row.outcome='request_failed'
+  switchReads.delete(request)
+})
+page.on('requestfinished', async request => {
+  const row=switchReads.get(request)
+  if (!row) return
+  row.durationMs=performance.now()-row.started
+  switchReads.delete(request)
+  try {
+    const response=await request.response()
+    row.status=response?.status()
+    const body=await response?.json()
+    row.state=body?.state
+    row.reason=body?.reason
+    row.entryCount=Array.isArray(body?.entries) ? body.entries.length : null
+  } catch { row.outcome='response_unavailable' }
+})
+const cssId = value => JSON.stringify(value)
+const badge = page.locator('ada-application-switcher .scenario-badge')
+const menu = page.locator('.application-switch-menu:visible')
+const visibleWidgetIds = () => page.locator('ada-desktop [data-webui-widget-id]:visible')
+  .evaluateAll(elements=>[...new Set(elements.map(el=>el.getAttribute('data-webui-widget-id')).filter(Boolean))].slice(0,64))
+const ids = new Map()
+
+async function visibleTarget(scenario, wantedIds) {
+  await page.waitForFunction(({scenario,wantedIds})=>{
+    const button=document.querySelector('ada-application-switcher .scenario-badge')
+    if(button?.getAttribute('data-scenario-id')!==scenario ||
+       new URL(location.href).searchParams.get('scenario_id')!==scenario) return false
+    const visible=Array.from(document.querySelectorAll('ada-desktop [data-webui-widget-id]')).filter(el=>{
+      const bounds=el.getBoundingClientRect(), style=getComputedStyle(el)
+      return bounds.width>0 && bounds.height>0 && style.visibility!=='hidden' && style.display!=='none'
+    })
+    return wantedIds.length ? visible.some(el=>wantedIds.includes(el.getAttribute('data-webui-widget-id'))) : visible.length>0
+  },{scenario,wantedIds},{timeout:60000})
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+}
+
+async function switchTo(target, warmup, index) {
+  const row = {index,warmup,target:target.scenario_id,startedAt:new Date().toISOString()}
+  report.samples.push(row)
+  try {
+    const oldScenario=await badge.getAttribute('data-scenario-id')
+    assert.notEqual(oldScenario,target.scenario_id,'no-op is not a switch')
+    await menu.waitFor({state:'hidden',timeout:10000})
+    const menuStarted=performance.now()
+    await badge.click()
+    const entry=menu.locator('.switch-entry[data-scenario-id='+cssId(target.scenario_id)+']')
+    await entry.waitFor({state:'visible',timeout:20000})
+    row.menuReadyMs=performance.now()-menuStarted
+    row.viewState=await entry.getAttribute('data-view-state')
+    row.executionState=await entry.getAttribute('data-execution-state')
+    const bounds=await menu.boundingBox()
+    row.menuBounds=bounds
+    assert.ok(bounds && bounds.x>=-1 && bounds.y>=-1 &&
+      bounds.x+bounds.width<=viewport.width+1 && bounds.y+bounds.height<=viewport.height+1,
+      'switch affordance is outside the actual viewport')
+    assert.ok(await entry.isEnabled(),'target is not selectable')
+    const wanted=(ids.get(target.scenario_id)||[]).filter(id=>!(ids.get(oldScenario)||[]).includes(id))
+    if (!warmup) assert.ok(wanted.length,'no target-specific visible widget witness')
+    const started=performance.now()
+    await entry.click()
+    await visibleTarget(target.scenario_id,wanted)
+    row.visibleTargetMs=performance.now()-started
+    // The URL/paint can settle just before the user's command promise
+    // closes its dropdown. Do not toggle that still-open dropdown again.
+    await menu.waitFor({state:'hidden',timeout:10000})
+    row.selectionSettledMs=performance.now()-started
+    row.widgetIds=await visibleWidgetIds()
+    if (warmup) ids.set(target.scenario_id,row.widgetIds)
+    const observation=await materialization()
+    const convergence=observation.convergence||{}
+    const identity=convergence.identity||{}
+    assert.equal(observation.materialization?.ready,true)
+    assert.equal(observation.materialization?.current_scenario,target.scenario_id)
+    assert.equal(observation.rebuild?.status,'ready')
+    assert.equal(convergence.navigation_id,observation.rebuild?.request_id)
+    assert.ok(convergence.navigation_id,'exact owner navigation receipt missing')
+    assert.equal(identity.application_id,target.application_id)
+    assert.equal(identity.application_release_digest,target.release_digest)
+    row.navigationId=convergence.navigation_id
+    row.releaseDigest=identity.application_release_digest
+    row.resolver=observation.rebuild?.resolver
+      ? Object.fromEntries(['source','cache_hit','core_cache_hit','materialization_cache_source']
+          .filter(key=>key in observation.rebuild.resolver).map(key=>[key,observation.rebuild.resolver[key]])) : {}
+    row.coreTimings=observation.rebuild?.timings_ms
+    row.liveRoomTimings=observation.rebuild?.live_room_refresh?.phase_timings_ms
+    row.liveUpdateBytes=observation.rebuild?.live_room_refresh?.materialized_payload_update_bytes ??
+      observation.rebuild?.live_room_refresh?.materialized_payload?.broadcast_update_bytes ??
+      observation.rebuild?.live_room_refresh?.materialized_payload?.update_bytes
+    row.branchApplyModes=observation.rebuild?.live_room_refresh?.materialized_payload?.apply_summary?.branch_apply_modes ||
+      observation.rebuild?.apply_summary?.branch_apply_modes
+    row.projectionRetentionScope=observation.rebuild?.live_room_refresh?.materialized_payload?.apply_summary?.projection_retention_scope ||
+      observation.rebuild?.apply_summary?.projection_retention_scope || null
+    row.ready=true
+    console.log(JSON.stringify({index,warmup,target:row.target,view:row.viewState,
+      menuMs:Math.round(row.menuReadyMs),visibleTargetMs:Math.round(row.visibleTargetMs),
+      payloadSource:row.resolver.materialization_cache_source||null}))
+  } catch(error) {
+    row.ready=false
+    row.errorType=error?.name||'Error'
+    row.error=String(error?.message||'').slice(0,300)
+    try {
+      row.menuEvidence={
+        expanded:await badge.getAttribute('aria-expanded',{timeout:2000}),
+        visible:await menu.isVisible(),
+        entries:await menu.locator('.switch-entry').count(),
+        // These are fixed switcher status/error strings, not Application data.
+        status:(await menu.locator('.switch-status,.switch-error').allTextContents()).slice(0,4),
+      }
+    } catch { row.menuEvidence={unavailable:true} }
+    throw error
+  } finally {
+    await checkpoint()
+  }
+}
+
+try {
+  await page.goto(client+'/?webspace_id='+encodeURIComponent(room)+'&scenario_id='+encodeURIComponent(initialScenario),
+    {waitUntil:'domcontentloaded',timeout:60000})
+  await visibleTarget(initialScenario,[])
+  ids.set(initialScenario,await visibleWidgetIds())
+  const first=cases.find(entry=>entry.scenario_id!==initialScenario)
+  const second=cases.find(entry=>entry.scenario_id===initialScenario)
+  let index=0
+  for(let i=0;i<warmupPairs+pairs;i++) {
+    await switchTo(first,i<warmupPairs,index++)
+    await switchTo(second,i<warmupPairs,index++)
+  }
+  const final=await core('/api/ping')
+  assert.equal(final.runtime?.runtime_instance_id,report.runtimeInstanceId,'Core restarted during the cohort')
+  assert.equal(final.runtime?.source?.commit,report.runtime?.commit,'Core source changed during the cohort')
+  report.ok=true
+} catch(error) {
+  report.ok=false
+  report.failure={type:error?.name||'Error',message:String(error?.message||'').slice(0,300)}
+  console.error(report.failure.type, report.failure.message)
+} finally {
+  const groups={}
+  for(const sample of report.samples.filter(row=>row.ready && !row.warmup)) {
+    const key=[sample.target,sample.viewState,sample.resolver?.materialization_cache_source||'unobserved',
+      sample.projectionRetentionScope||'unobserved'].join(':')
+    ;(groups[key]??=[]).push(sample)
+  }
+  const distribution=values=>{
+    values=values.filter(Number.isFinite)
+    if (!values.length) return {n:0}
+    values.sort((a,b)=>a-b)
+    const at=q=>Math.round(values[Math.ceil(values.length*q)-1]*1000)/1000
+    return {n:values.length,p50:at(.5),p95:at(.95),p99:at(.99),max:at(1)}
+  }
+  report.cohorts=Object.entries(groups).map(([profile,rows])=>({
+    profile,n:rows.length,
+    visibleTargetMs:distribution(rows.map(row=>row.visibleTargetMs)),
+    menuReadyMs:distribution(rows.map(row=>row.menuReadyMs)),
+    selectionSettledMs:distribution(rows.map(row=>row.selectionSettledMs)),
+    liveUpdateBytes:distribution(rows.map(row=>row.liveUpdateBytes)),
+  }))
+  report.finishedAt=new Date().toISOString()
+  await checkpoint()
+  await browser.close()
+}
+process.exitCode=report.ok?0:1

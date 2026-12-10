@@ -57,7 +57,6 @@ def observe_application_switches(
     from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.applications.runtime_channel import RuntimeChannelConflict
     from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
-    from adaos.services.applications.runtime_selection import addressed_scenario_release_authority
     from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
     from adaos.domain.application import RuntimeSelection
     from adaos.services.skill.service_supervisor import observe_application_service_execution
@@ -79,7 +78,9 @@ def observe_application_switches(
     registry = ApplicationRegistryProjection(state_dir).navigation
     stage_started = time.perf_counter()
     try:
-        basis = runtime.prepare_scenario_switch_identity_basis(webspace_id, row.effective_source_mode)
+        basis = runtime.prepare_scenario_switch_identity_basis(
+            webspace_id, row.effective_source_mode, workspace_row=row,
+        )
     except (NavigationProjectionUnavailable, OSError, RuntimeError, ValueError):
         basis = None
     mark("shared_basis", stage_started)
@@ -137,17 +138,22 @@ def observe_application_switches(
     unqualified = 0
     for scenario in candidates:
         authority: dict[str, Any] = {}
+        identity_timings: dict[str, float] = {}
         stage_started = time.perf_counter()
         try:
             identity = runtime._scenario_switch_materialization_identity(
                 webspace_id=webspace_id, scenario_id=scenario,
                 source_mode=basis.source_mode, basis=basis, require_addressed=True,
-                authority_sink=authority,
+                authority_sink=authority, timing_sink=identity_timings,
             )
         except (NavigationProjectionUnavailable, TrialRuntimeUnavailable, RuntimeChannelConflict, OSError, RuntimeError, ValueError):
             identity = None
         finally:
             mark("candidate_identity", stage_started)
+            open_ms = identity_timings.get("open_authority", 0.0)
+            if open_ms:
+                timings["candidate_identity"] = round(max(0.0, timings["candidate_identity"] - open_ms), 3)
+                timings["candidate_open_authority"] = round(timings.get("candidate_open_authority", 0.0) + open_ms, 3)
         item = visible[scenario]
         if (not _guest_shared(identity, webspace_id) or identity["application_id"] != item[4]):
             unqualified += 1
@@ -162,7 +168,9 @@ def observe_application_switches(
             # Open uses supplies the intended release, without attaching it.
             stage_started = time.perf_counter()
             try:
-                intended = addressed_scenario_release_authority(ctx, webspace_id, scenario, workspace_is_dev=False)
+                # Identity resolution already verified the materialized
+                # owner and the explicit Open destination in this same cut.
+                intended = authority.get("open_authority")
                 if intended is None or intended.application_id != item[4]:
                     unqualified += 1
                     continue
@@ -224,7 +232,7 @@ def observe_application_switches(
             current_workspace is not None and not current_workspace.is_dev
             and current_workspace.effective_source_mode == basis.source_mode
             and registry.catalog_cut_current(basis.registry_generation)
-            and runtime._scenario_identity_desktop_overlay(webspace_id) == basis.desktop_overlay
+            and runtime._scenario_identity_desktop_overlay(webspace_id, workspace_row=current_workspace) == basis.desktop_overlay
             and convergence.current_navigation_fence(webspace_id) == fence
             and _projection_marker(convergence.snapshot(webspace_id)) == _projection_marker(projected)
             and _status_marker(runtime.describe_webspace_rebuild_state(webspace_id)) == _status_marker(status)

@@ -160,6 +160,7 @@ def runtime_authority_fingerprint(state_dir: Path) -> str:
 
 def addressed_runtime_authority_fingerprint(
     state_dir: Path, application, trial, *, trial_authority=None,
+    prepared_generation: int | None = None,
 ) -> str | None:
     """Current materialization authority, not a collection-wide TTL stamp.
 
@@ -175,7 +176,10 @@ def addressed_runtime_authority_fingerprint(
     from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
 
     state = Path(os.path.abspath(os.fspath(Path(state_dir).expanduser())))
-    if ApplicationRegistryProjection(state).navigation.current_generation() is None:
+    # A caller holding a current read basis rechecks that basis at the end of
+    # its observation. Do not open another registry snapshot for every exact
+    # file witness in that bounded read.
+    if prepared_generation is None and ApplicationRegistryProjection(state).navigation.current_generation() is None:
         return None
     authority = trial_authority or application
     facts: dict[str, Any] = {"profile": "addressed-runtime-authority.v1", "authority": None, "witnesses": {}}
@@ -600,6 +604,22 @@ def indexed_trial_resolution(ctx: AgentContext, webspace_id: str, kind: str, com
     return (NativeTrialRuntime.resolve(ctx, candidate, selection.release_digest), selection) if selection else (None, None)
 
 
+def observed_scenario_open_authority(ctx: AgentContext, webspace_id: str, scenario_id: str, authority):
+    """Resolve explicit Open from a materialized authority in one read cut.
+
+    The input must have been verified by the current owner lookup, and the
+    caller must recheck its cut. This does not attach a placement or grant
+    access. Both the admission and passive switch observation use it.
+    """
+    if authority is None or isinstance(authority, InstalledApplicationAuthority):
+        from .runtime_placement import scenario_runtime_channel
+
+        placements = scenario_runtime_channel(ApplicationStore(Path(ctx.paths.state_dir())), scenario_id, require_addressed=True)
+        if placements and placements[0].runtime_root_ref != "workspace":
+            return next((item for item in placements if item.webspace_id == webspace_id), placements[0])
+    return authority
+
+
 def addressed_scenario_release_authority(ctx: AgentContext, webspace_id: str, scenario_id: str,
                                          *, workspace_is_dev: bool | None = None):
     """Read the current selected release witness; do not warm or attach a runtime.
@@ -623,12 +643,7 @@ def addressed_scenario_release_authority(ctx: AgentContext, webspace_id: str, sc
         ctx, webspace_id, "scenario", scenario_id,
         workspace_is_dev=False, require_addressed=True,
     )
-    if authority is None or isinstance(authority, InstalledApplicationAuthority):
-        from .runtime_placement import scenario_runtime_channel
-
-        placements = scenario_runtime_channel(ApplicationStore(Path(ctx.paths.state_dir())), scenario_id, require_addressed=True)
-        if placements and placements[0].runtime_root_ref != "workspace":
-            authority = next((item for item in placements if item.webspace_id == webspace_id), placements[0])
+    authority = observed_scenario_open_authority(ctx, webspace_id, scenario_id, authority)
     if not navigation.catalog_cut_current(generation):
         raise TrialRuntimeUnavailable("Application component projection changed")
     return authority

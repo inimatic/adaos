@@ -295,11 +295,11 @@ def test_switch_observation_reuses_real_addressed_catalog_and_exact_payload_iden
     cache = WebspaceCacheState()
     monkeypatch.setattr(webspace_runtime, "_RUNTIME", replace(webspace_runtime._RUNTIME, cache=cache))
     monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
-    monkeypatch.setattr(index, "get_workspace", lambda _: SimpleNamespace(is_dev=False, effective_source_mode="workspace"))
+    row = SimpleNamespace(is_dev=False, effective_source_mode="workspace", desktop_overlay={})
+    monkeypatch.setattr(index, "get_workspace", lambda _: row)
+    monkeypatch.setattr(index, "ensure_workspace", lambda *_: pytest.fail("passive observation created a Workspace"))
     monkeypatch.setattr(webspace_runtime, "_skill_sources_fingerprint_for_materialization", lambda *_: "skills")
     monkeypatch.setattr(webspace_runtime, "_scenario_source_fingerprint_for_materialization", lambda *_, **__: "source")
-    overlay = {"has_overlay": False, "desktop": {}}
-    monkeypatch.setattr(webspace_runtime, "describe_webspace_overlay_state", lambda _: dict(overlay))
     monkeypatch.setattr(service_supervisor, "observe_application_service_execution", lambda _: ((), False))
     # A current observation may not reopen the old global collection paths.
     monkeypatch.setattr(ApplicationStore, "list_installations", lambda *_: pytest.fail("global installation scan"))
@@ -319,7 +319,7 @@ def test_switch_observation_reuses_real_addressed_catalog_and_exact_payload_iden
               "_cache_size_bytes": 100}, max_entries=4, max_bytes=1024,
     )
     # A current-selector-only overlay creation no longer changes a page key.
-    overlay["has_overlay"] = True
+    row.has_ui_overlay = True
     result = observe_application_switches("desktop")
     assert result["state"] == "ready"
     assert len(result["entries"]) == 1
@@ -328,7 +328,7 @@ def test_switch_observation_reuses_real_addressed_catalog_and_exact_payload_iden
     assert result["entries"][0]["view_state"] == "warm_view"
     assert result["entries"][0]["execution_state"] == "unknown"
     # An actual declarative overlay change invalidates the old cache identity.
-    overlay["desktop"] = {"pinnedApplications": ["changed"]}
+    row.desktop_overlay = {"pinnedApplications": ["changed"]}
     assert observe_application_switches("desktop")["entries"] == []
 
 
@@ -406,6 +406,31 @@ def test_unbound_desktop_observes_the_beta_it_will_open_not_its_old_stable_view(
     assert old["application_release_digest"] == stable.release_digest
     intended = runtime_selection.addressed_scenario_release_authority(ctx, room, "editor")
     assert intended == selected
+    basis = webspace_runtime.prepare_scenario_switch_identity_basis(room, "workspace", workspace_row=row)
+    assert basis is not None
+    authority = {}
+    # One shared initial/final cut. An exact candidate does not reopen a
+    # global generation snapshot or repeat its selected owner lookup.
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+    original_selected = runtime_selection.selected_application
+    selected_reads = []
+    def selected_once(*args, **kwargs):
+        selected_reads.append(args[3])
+        return original_selected(*args, **kwargs)
+    with monkeypatch.context() as local:
+        local.setattr(ApplicationNavigationProjection, "current_generation",
+                      lambda *_: pytest.fail("candidate reopened the aggregate generation"))
+        local.setattr(ApplicationNavigationProjection, "catalog_cut_current",
+                      lambda *_: pytest.fail("candidate repeated the aggregate cut check"))
+        local.setattr(runtime_selection, "selected_application", selected_once)
+        identity = webspace_runtime._scenario_switch_materialization_identity(
+            webspace_id=room, scenario_id="editor", source_mode="workspace", basis=basis,
+            require_addressed=True, authority_sink=authority,
+        )
+    assert identity["application_release_digest"] == stable.release_digest
+    assert authority["open_authority"] == intended
+    assert selected_reads == ["editor"]
+    assert nav.catalog_cut_current(basis.registry_generation)
     request = "nav:old-stable"
     assert convergence.claim_navigation(room, request, target=convergence.NavigationTarget("editor"))
     convergence.publish(room, {"generation": "old", "scenario_id": "editor", "payload_hash": "old-hash", "complete": True,
