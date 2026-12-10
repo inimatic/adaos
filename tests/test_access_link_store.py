@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-import json
+from pathlib import Path
 import threading
 
 import pytest
@@ -7,11 +7,16 @@ import pytest
 from adaos.adapters.db import sqlite as sqlite_db
 from adaos.adapters.db.access_link_store import (
     ACCESS_LINK_FORMAT_ENV,
-    AccessLinkTransaction,
+    ACCESS_LINK_FORMAT_MARKER,
     access_link_transaction,
     export_legacy_registry_for_offline_rollback,
     indexed_access_link_store_active,
     initialize_access_link_store,
+)
+from adaos.adapters.db.access_link_store_legacy_bridge import (
+    AccessLinkTransaction as LegacyTransaction,
+    access_link_transaction as legacy_transaction,
+    verify_legacy_access_link_storage,
 )
 from adaos.services import access_links
 from adaos.services.agent_context import get_ctx
@@ -43,8 +48,13 @@ def test_migration_is_atomic_indexed_and_preserves_facts_and_presence():
         assert tx.get("browser", "active") == payload["browsers"]["active"]
         assert tx.get("member", "member") == payload["members"]["member"]
         assert tx.get("redevice", "endpoint") == payload["redevices"]["endpoint"]
-    assert access_links.authorize_link("browser", "retired") == (False, "denied")
-    assert access_links.authorize_link("browser", "active") == (True, None)
+        assert tx.facts("browser", "retired")["admission_policy"] == "deny"
+        assert tx.facts("browser", "active")["admission_policy"] == "allow"
+    # A bridge must not become an alternate live writer against indexed data.
+    with pytest.raises(RuntimeError, match="legacy_bridge_requires_export"):
+        access_links.authorize_link("browser", "active")
+    with pytest.raises(RuntimeError, match="legacy_bridge_requires_export"):
+        verify_legacy_access_link_storage()
     with get_ctx().sql.connect(read_only=True) as con:
         plan = con.execute(
             "EXPLAIN QUERY PLAN SELECT facts_json FROM access_link_facts WHERE kind=? AND entry_id=?",
@@ -76,6 +86,7 @@ def test_passive_and_unqualified_supervisor_cannot_migrate_policy(monkeypatch):
     monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "1")
     monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED", "1")
     monkeypatch.delenv(ACCESS_LINK_FORMAT_ENV, raising=False)
+    verify_legacy_access_link_storage()
     with pytest.raises(RuntimeError, match="requires_qualified_supervisor"):
         initialize_access_link_store()
     assert sqlite_db.durable_state_get("access_links", "registry") is not None
@@ -84,27 +95,29 @@ def test_passive_and_unqualified_supervisor_cannot_migrate_policy(monkeypatch):
     assert indexed_access_link_store_active(get_ctx().sql)
 
 
-@pytest.mark.asyncio
-async def test_candidate_rejects_old_controller_before_runtime_prewarm(monkeypatch):
-    from adaos.apps.api.server import app, _runtime_context
-
+def test_bridge_candidate_can_observe_legacy_under_old_controller_without_migration(monkeypatch):
+    assert not (Path(__file__).resolve().parents[1] / ACCESS_LINK_FORMAT_MARKER).exists()
+    sqlite_db.durable_state_put("access_links", "registry", _legacy())
     monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED", "1")
     monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "candidate")
     monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "0")
     monkeypatch.delenv(ACCESS_LINK_FORMAT_ENV, raising=False)
-    with pytest.raises(RuntimeError, match="requires_qualified_supervisor"):
-        async with _runtime_context(app):
-            pytest.fail("unqualified candidate reached startup")
+    verify_legacy_access_link_storage()
+    assert access_links.authorize_link("browser", "retired") == (False, "denied")
+    assert access_links.authorize_link("browser", "active") == (True, None)
+    with pytest.raises(RuntimeError, match="write_not_authorized"):
+        access_links.touch_browser_session("active", online=False)
     assert not indexed_access_link_store_active(get_ctx().sql)
+    assert sqlite_db.durable_state_get("access_links", "registry")["browsers"] == _legacy()["browsers"]
 
 
-def test_admission_reads_only_one_facts_row(monkeypatch):
-    with access_link_transaction(write=True) as tx:
+def test_bridge_admission_normalizes_only_requested_policy_record(monkeypatch):
+    with legacy_transaction(write=True) as tx:
         for index in range(3000):
             tx.put("browser", f"historical-{index}", {"id": f"historical-{index}"})
         tx.put("browser", "current", {"id": "current", "admission_policy": "allow"})
-    monkeypatch.setattr(AccessLinkTransaction, "entries", lambda *args: pytest.fail("inventory traversal"))
-    monkeypatch.setattr(AccessLinkTransaction, "get", lambda *args: pytest.fail("presence read"))
+    monkeypatch.setattr(LegacyTransaction, "entries", lambda *args: pytest.fail("inventory traversal"))
+    monkeypatch.setattr(LegacyTransaction, "get", lambda *args: pytest.fail("presence read"))
     original = access_links._normalize_entry
     observed = []
     def normalized(kind, entry_id, raw):
@@ -115,19 +128,18 @@ def test_admission_reads_only_one_facts_row(monkeypatch):
     assert observed == ["current"]
 
 
-def test_presence_touches_do_not_rewrite_unchanged_facts(monkeypatch):
+def test_presence_touches_preserve_unchanged_policy_facts_in_legacy_record(monkeypatch):
     monkeypatch.setattr(access_links, "_emit_entity_registry_changed_if_needed", lambda *args, **kwargs: None)
     access_links.touch_browser_session("browser", online=True, browser_family="Chrome")
-    with get_ctx().sql.connect(read_only=True) as con:
-        before = con.execute("SELECT facts_json,presence_json FROM access_link_facts "
-                             "JOIN access_link_presence USING(kind,entry_id)").fetchone()
+    with legacy_transaction() as tx:
+        before = tx.facts("browser", "browser"), tx.get("browser", "browser")
     access_links.touch_browser_session("browser", online=False, browser_family="Chrome")
-    with get_ctx().sql.connect(read_only=True) as con:
-        after = con.execute("SELECT facts_json,presence_json FROM access_link_facts "
-                            "JOIN access_link_presence USING(kind,entry_id)").fetchone()
+    with legacy_transaction() as tx:
+        after = tx.facts("browser", "browser"), tx.get("browser", "browser")
     assert before[0] == after[0]
     assert before[1] != after[1]
-    assert json.loads(after[1])["online"] is False
+    assert after[1]["online"] is False
+    assert not indexed_access_link_store_active(get_ctx().sql)
 
 
 def test_concurrent_presence_and_policy_commit_keep_latest_denial(monkeypatch):
@@ -170,14 +182,37 @@ def test_offline_rollback_exports_current_facts_not_original_snapshot(monkeypatc
     sql = get_ctx().sql
     sqlite_db.durable_state_put("access_links", "registry", _legacy())
     initialize_access_link_store(sql)
-    access_links.deny_link("browser", "active")
-    access_links.touch_browser_session("new-browser", browser_family="Chrome", online=True)
+    with access_link_transaction(write=True, sql=sql) as tx:
+        active = tx.get("browser", "active")
+        active["admission_policy"] = "deny"
+        tx.put("browser", "active", active)
+        tx.put("browser", "new-browser", {"id": "new-browser", "browser_family": "Chrome", "online": True})
     assert export_legacy_registry_for_offline_rollback(sql)
     assert not indexed_access_link_store_active(sql)
     legacy = sqlite_db.durable_state_get("access_links", "registry")
     assert legacy["browsers"]["active"]["admission_policy"] == "deny"
     assert legacy["browsers"]["new-browser"]["online"] is True
     assert not export_legacy_registry_for_offline_rollback(sql)
-    initialize_access_link_store(sql)
     assert access_links.authorize_link("browser", "active") == (False, "denied")
     assert access_links.get_link("browser", "new-browser")["online"] is True
+    access_links.touch_browser_session("new-browser", online=False)
+    initialize_access_link_store(sql)
+    with access_link_transaction(sql=sql) as tx:
+        assert tx.facts("browser", "active")["admission_policy"] == "deny"
+        assert tx.get("browser", "new-browser")["online"] is False
+
+
+def test_bridge_invalid_legacy_facts_fail_closed_and_failed_write_is_atomic():
+    payload = _legacy()
+    payload["browsers"]["broken"] = "not a record"
+    sqlite_db.durable_state_put("access_links", "registry", payload)
+    with pytest.raises(ValueError, match="invalid_legacy_entry"):
+        access_links.authorize_link("browser", "broken")
+    with pytest.raises(RuntimeError, match="fixture abort"):
+        with legacy_transaction(write=True) as tx:
+            tx.delete("browser", "retired")
+            raise RuntimeError("fixture abort")
+    assert sqlite_db.durable_state_get("access_links", "registry")["browsers"] == payload["browsers"]
+    with legacy_transaction() as tx:
+        with pytest.raises(RuntimeError, match="write_not_authorized"):
+            tx.delete("browser", "retired")
