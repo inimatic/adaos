@@ -77,7 +77,7 @@ def test_deleted_member_cannot_be_reactivated_by_stale_registry_or_adoption():
     stale = access_links.get_link("member", "node-a")
     receipt = access_links.delete_member_link("node-a", operation_id="operation-a", subnet_id="subnet-a")
     assert receipt["lifecycle_state"] == "deleted"
-    from adaos.adapters.db.access_link_store_legacy_bridge import access_link_transaction
+    from adaos.adapters.db.access_link_store import access_link_transaction
     with access_link_transaction(write=True) as tx:
         tx.put("member", "node-a", stale)
     access_links.touch_member_link("node-a", online=True, connection_state="connected")
