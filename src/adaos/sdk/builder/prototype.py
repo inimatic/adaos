@@ -265,17 +265,33 @@ def candidate_status(
     *,
     webspace_id: str,
     timeout_seconds: float = 30.0,
+    execution_adapter: str | None = None,
 ) -> dict[str, Any]:
-    """Read one Prototype candidate through the public SDK contract."""
+    """Read a Prototype session using the adapter in its submission receipt.
+
+    Existing callers without a receipt retain their compatibility route.
+    Explicit installed observations never fall back to mutable DEV.
+    """
 
     from adaos.services.builder.prototype_requests import candidate_status as status
-
     from adaos.services.agent_context import get_ctx
-    # Trial sessions belong to the sealed runtime that admitted the request.
-    # Polling must not resolve a same-named mutable DEV skill instead.
-    if getattr(get_ctx(), "authority_context", None) is not None:
-        global _WORKSPACE_PORT
-        from adaos.adapters.builder.legacy_dev_skill import WorkspaceSkillPrototypeExecution
+    from adaos.adapters.builder.legacy_dev_skill import (
+        WorkspaceSkillPrototypeExecution, PersonalChatGPTPrototypeExecution,
+    )
+
+    global _WORKSPACE_PORT, _PERSONAL_PORT
+    sealed = getattr(get_ctx(), "authority_context", None) is not None
+    if execution_adapter not in {
+        None, "legacy_dev_skill.v1", "workspace_skill.v1", "personal_chatgpt_prototype.v1",
+    }:
+        raise ValueError("Unknown Prototype execution adapter")
+    if sealed and execution_adapter == "legacy_dev_skill.v1":
+        raise ValueError("Sealed Prototype sessions cannot be observed through mutable DEV")
+    if execution_adapter == "personal_chatgpt_prototype.v1":
+        if _PERSONAL_PORT is None:
+            _PERSONAL_PORT = PersonalChatGPTPrototypeExecution()
+        port = _PERSONAL_PORT
+    elif sealed or execution_adapter == "workspace_skill.v1":
         if _WORKSPACE_PORT is None:
             _WORKSPACE_PORT = WorkspaceSkillPrototypeExecution()
         port = _WORKSPACE_PORT

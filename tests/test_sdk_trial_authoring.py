@@ -196,6 +196,9 @@ def test_trial_candidate_observation_never_resolves_mutable_dev(tmp_path, monkey
                         lambda: pytest.fail("Trial observation must not fall back"))
     with use_ctx(trial):
         result = prototype.candidate_status("personal-session", webspace_id="host")
+        with pytest.raises(ValueError, match="cannot be observed through mutable DEV"):
+            prototype.candidate_status("personal-session", webspace_id="host",
+                                       execution_adapter="legacy_dev_skill.v1")
     assert result["status"] == "complete"
     assert result["sdk"]["execution_adapter"] == "workspace_skill.v1"
 

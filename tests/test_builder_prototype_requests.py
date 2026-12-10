@@ -46,6 +46,22 @@ def test_personal_resource_selects_the_dedicated_port_not_legacy_chat(monkeypatc
     assert len(personal.turns) == 1 and not legacy.turns
 
 
+@pytest.mark.parametrize("adapter", ["personal_chatgpt_prototype.v1", "workspace_skill.v1"])
+def test_candidate_status_uses_the_receipts_exact_installed_adapter(monkeypatch, adapter):
+    from types import SimpleNamespace
+    port = FakePrototypeExecution()
+    port.adapter_id = adapter
+    monkeypatch.setattr("adaos.services.agent_context.get_ctx", lambda: SimpleNamespace())
+    monkeypatch.setattr(prototype, "_PERSONAL_PORT" if adapter.startswith("personal") else "_WORKSPACE_PORT", port)
+    monkeypatch.setattr(prototype, "_compatibility_execution_port",
+                        lambda: pytest.fail("Installed session must not fall back to mutable DEV"))
+    result = prototype.candidate_status("session-1", webspace_id="host", execution_adapter=adapter)
+    assert result["sdk"]["execution_adapter"] == adapter
+    assert port.sessions == [("session-1", "host", 30.0)]
+    with pytest.raises(ValueError, match="Unknown Prototype execution adapter"):
+        prototype.candidate_status("session-1", webspace_id="host", execution_adapter="unknown")
+
+
 def test_selected_native_undo_receives_the_same_fenced_conversation_as_model_edits():
     from adaos.services.builder.prototype_requests import submit_request
     port = FakePrototypeExecution()
