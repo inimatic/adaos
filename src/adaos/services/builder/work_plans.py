@@ -512,6 +512,44 @@ class BuilderWorkPlans:
                     return True
         return False
 
+    def _approval_trial_predecessor(self, app, track, iterations):
+        """One queued repair may be prepared while its exact Trial is reviewed.
+
+        A conversational iteration remains the current writer until its owner
+        records a review verdict. It must not prevent reviewing the *next*
+        ticket plan. Bind that plan to the actual candidate; dispatch remains
+        serialized and cannot start it without the addressed handoff.
+        """
+        active = [item for item in iterations if self._active(item)]
+        if not active:
+            return None
+        if track == "development" and len(active) == 1 and active[0].get("conversation"):
+            previous = active[0]
+            observation = self._conversation_status(previous)
+            candidate_id = observation.get("candidate_id")
+            if observation.get("status") == "trial" and candidate_id:
+                from adaos.services.component_updates import ComponentUpdateService
+
+                review = ComponentUpdateService(self.state_dir).trial_review_for_candidate(candidate_id)
+                conversation = previous["conversation"]
+                ref = (review or {}).get("candidate_ref") or {}
+                if (
+                    review and review.get("application_id") == app.application_id
+                    and review.get("change_set_id") == conversation["change_id"]
+                    and ":".join(review.get("workflow_component") or ()) == conversation["target"]
+                    and ref.get("candidate_id") == candidate_id
+                    and ref.get("package_digest") and ref.get("release_digest")
+                    and review.get("notice_id")
+                ):
+                    return {
+                        "iteration_id": previous["iteration_id"],
+                        "change_id": conversation["change_id"],
+                        "subject": {"notice_id": review["notice_id"], "candidate_id": candidate_id,
+                                    "package_digest": ref["package_digest"]},
+                        "release_digest": ref["release_digest"],
+                    }
+        raise ValueError("this track already has an approved iteration. Edit the next draft or withdraw the unqueued approval")
+
     def _package_worker(self, package, item):
         from .automation import observe_planned_task
         return observe_planned_task(self.state_dir, package["target"], package["package_id"],
@@ -644,8 +682,7 @@ class BuilderWorkPlans:
                 item["state"] = data["state"]
                 state["draft"]["discussion"] = current
             elif action == "approve":
-                if any(self._active(item) for item in state["iterations"]):
-                    raise ValueError("this track already has an approved iteration. Edit the next draft or withdraw the unqueued approval")
+                trial_predecessor = self._approval_trial_predecessor(app, track, state["iterations"])
                 draft = state["draft"]
                 selected = data.get("ticket_ids")
                 if selected is None:
@@ -657,6 +694,8 @@ class BuilderWorkPlans:
                 if not chosen or len(approved_cards) != len(selected):
                     raise ValueError("select distinct tickets already in the reviewed draft")
                 iteration = self._approval(app, track, {**draft, "cards": approved_cards}, expected_revision, actor)
+                if trial_predecessor:
+                    iteration["review_predecessor"] = trial_predecessor
                 if track == "maintenance":
                     iteration["ticket_binding"] = "pending"
                 state["iterations"].append(iteration)
@@ -868,6 +907,13 @@ class BuilderWorkPlans:
                         raise ValueError("This Trial is no longer awaiting review")
                     if review.get("reviewer_ref") and review["reviewer_ref"] != actor:
                         raise TrialDecisionConflict("This Trial is addressed to its publisher")
+                    predecessor = iteration.get("review_predecessor") or {}
+                    if predecessor and (
+                        predecessor["subject"] != subject
+                        or predecessor["change_id"] != review["change_set_id"]
+                        or predecessor["release_digest"] != review["candidate_ref"]["release_digest"]
+                    ):
+                        raise PlanRevisionConflict("The reviewed predecessor Trial changed. Review the next plan again")
                     package = next((p for p in iteration["packages"] if
                         (p.get("dispatch") or {}).get("reason") == "review_current_trial"
                         and p["dispatch"].get("change_id") == review["change_set_id"]
@@ -983,6 +1029,22 @@ class BuilderWorkPlans:
         owns_plan = (head.get("change_set_id") == planned_id and head.get("state") == "automation_ready"
                      and pid in (head.get("source_message_ids") or ()))
         terminal = head.get("change_set_status") in {"published", "rejected", "superseded"}
+        reviewed_predecessor = iteration.get("review_predecessor") or {}
+        rework = iteration.get("trial_rework") or {}
+        if reviewed_predecessor and rework.get("status") != "recorded":
+            review = self._current_trial_review(app, head, session)
+            subject = reviewed_predecessor["subject"]
+            if (not review or head.get("change_set_id") != reviewed_predecessor["change_id"]
+                    or any(review.get(key) != value for key, value in subject.items())
+                    or review.get("release_digest") != reviewed_predecessor["release_digest"]):
+                return self._dispatch_status(
+                    path, pid, "input_required", reason="review_changed_iteration_inputs",
+                    next_action="return_to_draft",
+                )
+            return self._dispatch_status(
+                path, pid, "waiting", reason="review_current_trial",
+                change_id=head["change_set_id"], review=review,
+            )
         if head.get("change_set_id") and not terminal and not owns_plan:
             predecessor = self._failed_predecessor(item, session, head)
             if not predecessor:
@@ -990,7 +1052,6 @@ class BuilderWorkPlans:
                     return self._dispatch_status(path, pid, "waiting", reason="review_current_trial",
                                                  change_id=head["change_set_id"], review=review)
                 return self._dispatch_status(path, pid, "waiting", reason="current_builder_change", change_id=head["change_set_id"])
-        rework = iteration.get("trial_rework") or {}
         approved_basis = rework.get("successor_basis") if rework.get("status") == "recorded" else None
         if (self._basis(app, track) != (approved_basis or iteration["basis"]) or any(
             _digest(self._ticket(app, card["ticket_id"])) != card["scope_digest"] for card in package["cards"]

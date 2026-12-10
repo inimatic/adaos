@@ -551,6 +551,70 @@ def test_autostart_waits_for_existing_change_and_recovers_worker_acknowledgement
     assert row["allowed_destinations"] == []
 
 
+def test_conversational_trial_allows_one_addressed_successor_plan_without_starting_it(planning, monkeypatch):
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+    from adaos.services.component_updates import ComponentUpdateService
+
+    plans, ids = planning
+    _, path = plans._scope("app_recipes", "development")
+    state = plans._read(path)
+    ref = {"candidate_id": "candidate-17", "release_digest": DIGEST_A, "package_digest": DIGEST_B}
+    review = {"notice_id": "cupdate.17", "application_id": "app_recipes", "change_set_id": "ch-17",
+              "candidate_ref": ref, "reviewer_ref": "publisher",
+              "workflow_component": ["skill", "demo_metrics_skill"],
+              "source_component": ["skill", "demo_metrics_skill"],
+              "target": {"webspace_id": "desk"}, "version": "0.12.3"}
+    previous = {"iteration_id": "iteration.predecessor", "state": "queued", "goal": "Original plan",
+                "approved_revision": 0, "approved_by": "publisher", "approved_at": "2026-12-10T00:00:00Z",
+                "max_tokens": 10000, "packages": [], "basis": {},
+                "conversation": {"target": "skill:demo_metrics_skill", "change_id": "ch-17",
+                                 "dispatch": {"status": "dispatched"}}}
+    state["iterations"] = [previous]
+    atomic_write_json(path, state)
+    observed = {"status": "trial", "candidate_id": ref["candidate_id"]}
+    monkeypatch.setattr(plans, "_conversation_status", lambda _: observed)
+    monkeypatch.setattr(ComponentUpdateService, "trial_review_for_candidate", lambda *_: review)
+    monkeypatch.setattr(ComponentUpdateService, "trial_review", lambda *_: review)
+    command(plans, "configure", 0, {"max_tokens": 35000, "goal": "Correct Trial defects"})
+    command(plans, "add", 1, {"ticket_id": ids[0], "outcome": "Check submitted values"})
+    approval = command(plans, "approve", 2, {})
+    iteration = approval["iteration_id"]
+    draft = plans._read(path)["iterations"][-1]
+    assert draft["review_predecessor"]["iteration_id"] == previous["iteration_id"]
+    assert draft["review_predecessor"]["subject"] == {
+        "notice_id": review["notice_id"], "candidate_id": ref["candidate_id"], "package_digest": DIGEST_B,
+    }
+    command(plans, "enqueue", 3, {"iteration_id": iteration, "autostart": True})
+    automation = _FakeBuilderAutomation()
+    automation.current_workflow_head = lambda **_: {"change_set_id": "ch-17", "change_set_status": "trial"}
+    monkeypatch.setattr(plans, "_current_trial_review", lambda *_: {**ref, "notice_id": review["notice_id"],
+                                                                  "version": review["version"], "webspace_id": "desk"})
+    waiting = plans.dispatch_next("app_recipes", "development", automation)
+    assert waiting["status"] == "waiting" and waiting["reason"] == "review_current_trial"
+    assert automation.calls == []
+    # Another iteration cannot be approved while the one exact successor is queued.
+    command(plans, "configure", 4, {"max_tokens": 35000, "goal": "Another plan"})
+    command(plans, "add", 5, {"ticket_id": ids[1], "outcome": "Check another issue"})
+    with pytest.raises(ValueError, match="already has an approved iteration"):
+        command(plans, "approve", 6, {})
+    replacement = {**review, "notice_id": "cupdate.18",
+                   "candidate_ref": {**ref, "candidate_id": "candidate-18"}}
+    monkeypatch.setattr(ComponentUpdateService, "trial_review", lambda *_: replacement)
+    with pytest.raises(PlanRevisionConflict, match="predecessor Trial changed"):
+        plans.request_trial_changes(
+            "app_recipes", "development", iteration_id=iteration,
+            notice_id=replacement["notice_id"], candidate_id="candidate-18",
+            package_digest=DIGEST_B, expected_revision=6, actor="publisher",
+        )
+    # If the first Trial was disposed by a different path, do not dispatch this
+    # candidate-bound plan against a silently changed basis.
+    automation.current_workflow_head = lambda **_: {"change_set_id": "new-change", "change_set_status": "published"}
+    monkeypatch.setattr(plans, "_current_trial_review", lambda *_: None)
+    blocked = plans.dispatch_next("app_recipes", "development", automation)
+    assert blocked["status"] == "input_required" and blocked["reason"] == "review_changed_iteration_inputs"
+    assert automation.calls == []
+
+
 def test_trial_rework_freezes_the_owner_plan_and_recovers_lost_ack(planning, monkeypatch):
     from adaos.services.component_updates import ComponentUpdateService
     plans, ids = planning
