@@ -196,6 +196,16 @@ async function switchTo(target, warmup, index) {
           .filter(key=>key in observation.rebuild.resolver).map(key=>[key,observation.rebuild.resolver[key]])) : {}
     row.coreTimings=observation.rebuild?.timings_ms
     row.liveRoomTimings=observation.rebuild?.live_room_refresh?.phase_timings_ms
+    const live=observation.rebuild?.live_room_refresh
+    const ownerApply=live?.materialized_payload
+    row.liveOwnerApply={
+      mode:live?.mode||null,roomPresent:live?.room_present??null,
+      phaseTimings:ownerApply?.phase_timings_ms,
+      semanticTimings:ownerApply?.semantic_timings_ms,
+      replayTimings:ownerApply?.ydoc_timings_ms,
+      updateLogCommitted:ownerApply?.update_log_committed??null,
+      overlayState:ownerApply?.overlay_persistence?.state||null,
+    }
     row.liveUpdateBytes=observation.rebuild?.live_room_refresh?.materialized_payload_update_bytes ??
       observation.rebuild?.live_room_refresh?.materialized_payload?.broadcast_update_bytes ??
       observation.rebuild?.live_room_refresh?.materialized_payload?.update_bytes
