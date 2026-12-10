@@ -5605,19 +5605,38 @@ async def persist_confirmed_navigation_selector(
 async def commit_materialization_publication(
     webspace_id: str, publication: MaterializationPublication | None, *,
     request_id: str, scenario_id: str,
+    phase_timings_ms: dict[str, float] | None = None,
 ) -> dict[str, Any] | None:
     """Establish the exact resolver receipt only after owner write confirmation."""
+    def observed(name: str, started: float) -> None:
+        if phase_timings_ms is not None:
+            phase_timings_ms[name] = round((time.perf_counter() - started) * 1000, 3)
+
+    started = time.perf_counter()
     publication = validate_materialization_publication(
         publication, request_id=request_id, scenario_id=scenario_id,
     )
-    await require_current_navigation_release(webspace_id, request_id, scenario_id, publication.contract.get("identity"))
-    overlay = await persist_confirmed_navigation_selector(webspace_id, request_id, scenario_id)
+    observed("publication_validate", started)
+    started = time.perf_counter()
+    try:
+        await require_current_navigation_release(webspace_id, request_id, scenario_id, publication.contract.get("identity"))
+    finally:
+        observed("post_append_release_check", started)
+    started = time.perf_counter()
+    try:
+        overlay = await persist_confirmed_navigation_selector(webspace_id, request_id, scenario_id)
+    finally:
+        observed("navigation_selector_receipt", started)
     if overlay is not None and overlay.get("state") == "failed":
         raise RuntimeError("navigation_selector_persistence_failed")
     from adaos.services.yjs.projection_convergence import navigation_commit
 
-    with navigation_commit(webspace_id, request_id):
-        publish_materialization_observation(_resolution_operations(), webspace_id, publication)
+    started = time.perf_counter()
+    try:
+        with navigation_commit(webspace_id, request_id):
+            publish_materialization_observation(_resolution_operations(), webspace_id, publication)
+    finally:
+        observed("publication_observation", started)
     return overlay
 
 

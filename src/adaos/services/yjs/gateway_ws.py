@@ -8287,7 +8287,11 @@ async def _apply_room_materialized_payload(
             _raise_if_rebuild_request_superseded(webspace_id, navigation_id)
             if not persist_repair or ystore is None:
                 return b"", {"ok": False, "ready": False, "error": "navigation_store_unavailable"}
-            await require_current_navigation_release(webspace_id, navigation_id, payload_scenario, materialization_identity)
+            stage_started = time.perf_counter()
+            try:
+                await require_current_navigation_release(webspace_id, navigation_id, payload_scenario, materialization_identity)
+            finally:
+                phase_timings_ms["pre_effect_release_check"] = _elapsed_ms_since(stage_started)
         stage_started = time.perf_counter()
         before = Y.encode_state_vector(ydoc)
         phase_timings_ms["encode_state_vector"] = _elapsed_ms_since(stage_started)
@@ -8498,6 +8502,7 @@ async def _apply_room_materialized_payload(
             selector_started = time.perf_counter()
             overlay_persistence = await commit_materialization_publication(
                 webspace_id, publication, request_id=navigation_id, scenario_id=payload_scenario,
+                phase_timings_ms=phase_timings_ms,
             )
             phase_timings_ms["selector_persistence"] = _elapsed_ms_since(selector_started)
         broadcast_marker: dict[str, Any] = {}
@@ -8808,10 +8813,15 @@ async def _commit_detached_navigation_update(
         publication = validate_materialization_publication(
             publication, request_id=navigation_id, scenario_id=scenario_id,
         )
-        await require_current_navigation_release(webspace_id, navigation_id, scenario_id, publication.contract.get("identity"))
+        check_started = time.perf_counter()
+        try:
+            await require_current_navigation_release(webspace_id, navigation_id, scenario_id, publication.contract.get("identity"))
+        finally:
+            phase_timings_ms["pre_effect_release_check"] = _elapsed_ms_since(check_started)
         if not update:
             raise RuntimeError("detached_navigation_update_missing")
         ystore = get_ystore_for_webspace(webspace_id)
+        append_started = time.perf_counter()
         async with ystore_write_metadata(
             root_names=["ui", "data", "registry", "runtime"],
             source=f"yjs.gateway_ws.{reason}.detached_navigation_update",
@@ -8824,6 +8834,7 @@ async def _commit_detached_navigation_update(
             ):
                 raise RuntimeError("detached_navigation_update_not_committed")
         result["update_log_committed"] = True
+        phase_timings_ms["detached_owner_append"] = _elapsed_ms_since(append_started)
         phase_timings_ms["persist_detached_update"] = _elapsed_ms_since(stage_started)
         # Appending the causal update is the local owner commit. If a newer
         # navigation arrived since that append, it may consume the log but
@@ -8831,6 +8842,7 @@ async def _commit_detached_navigation_update(
         selector_started = time.perf_counter()
         overlay_persistence = await commit_materialization_publication(
             webspace_id, publication, request_id=navigation_id, scenario_id=scenario_id,
+            phase_timings_ms=phase_timings_ms,
         )
         phase_timings_ms["selector_persistence"] = _elapsed_ms_since(selector_started)
         if overlay_persistence is not None:
