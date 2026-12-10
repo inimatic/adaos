@@ -340,6 +340,32 @@ def test_workspace_current_scenario_overlay_honors_fast_busy_timeout() -> None:
     assert snapshot["last_overlay_fast_write_ms"] < 1_000
 
 
+def test_workspace_selector_observation_separates_writer_and_event_phases(monkeypatch) -> None:
+    webspace_id = "selector-phase-observation"
+    ensure_workspace(webspace_id)
+    workspace_index_module.set_workspace_pinned_applications_overlay(webspace_id, ["preserved"])
+    messages = []
+    log = lambda message, *args: messages.append(message % args)
+    monkeypatch.setattr(workspace_index_module._log, "info", log)
+    monkeypatch.setattr(workspace_index_module._log, "debug", log)
+    from adaos.services.yjs import projection_convergence as convergence
+
+    request_id = "nav:selector-phase-observation"
+    assert convergence.claim_navigation(webspace_id, request_id, target=convergence.NavigationTarget("editor"))
+    receipt = convergence.confirm_navigation_selection(webspace_id, request_id, "editor")
+    result = workspace_index_module.apply_navigation_selector_receipt(receipt)
+    assert result["state"] == "ready"
+    assert get_workspace_current_scenario_overlay(webspace_id) == "editor"
+    assert get_workspace(webspace_id).pinned_applications_overlay == ["preserved"]
+    observation = next(item for item in messages if "workspace navigation selector observation" in item)
+    assert request_id in observation and "failed=False" in observation
+    for phase in ("navigation_fence", "sqlite_connect", "schema", "writer_admission",
+                  "manifest_row_read", "overlay_merge", "manifest_update", "catalog_version",
+                  "commit", "connection_exit", "event_emit", "receipt_mark"):
+        assert phase in observation
+    assert "preserved" not in observation
+
+
 def test_workspace_schema_is_applied_once_per_database_under_concurrency(tmp_path, monkeypatch) -> None:
     db_path = tmp_path / "workspace-schema.db"
     original_apply = workspace_index_module._apply_workspace_schema
