@@ -18261,6 +18261,25 @@ class BuilderAutomationService:
         token = str(session_id or "").strip()
         if not token:
             return None
+        prefix, _, address = token.partition(".")
+        kind, _, identity = address.partition(".")
+        if (
+            prefix == "automation"
+            and kind in {"skill", "scenario"}
+            and identity
+            and identity == _safe_token(identity, fallback="")
+        ):
+            # Session identities and storage addresses are established together
+            # at creation. Poll only this worker's current record, not every
+            # historical Automation session on each resource-admission wait.
+            try:
+                raw = read_atomic_json(self._session_path(kind, identity))
+            except (OSError, json.JSONDecodeError):
+                return None
+            if isinstance(raw, Mapping) and raw.get("session_id") == token:
+                return self._hydrate_session_compatibility(raw)
+            return None
+        # Retain lookup compatibility for pre-canonical session identities.
         for path in self.root.glob("*.json"):
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))

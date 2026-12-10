@@ -7445,6 +7445,37 @@ def test_background_automation_launches_durable_worker_process(
             assert launch["resource_policy"]["job_breakaway"] is True
 
 
+def test_canonical_worker_session_lookup_reads_only_its_record(tmp_path: Path, monkeypatch):
+    service = _service(tmp_path)
+    identity = "automation.scenario.recipes.edition"
+    path = service._session_path("scenario", "recipes.edition")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"session_id": identity, "object_type": "scenario", "object_id": "recipes.edition"}
+    path.write_text(json.dumps(record), encoding="utf-8")
+    monkeypatch.setattr(BuilderAutomationService, "_hydrate_session_compatibility", lambda self, value: dict(value))
+
+    def reject_scan(*args, **kwargs):
+        pytest.fail("The addressed worker must not scan other sessions")
+
+    with monkeypatch.context() as addressed:
+        addressed.setattr(Path, "glob", reject_scan)
+        assert service._find_session_by_id(identity) == record
+        assert service._find_session_by_id("automation.scenario.unknown") is None
+        path.write_text(json.dumps({**record, "session_id": "automation.scenario.other"}), encoding="utf-8")
+        assert service._find_session_by_id(identity) is None
+
+
+def test_legacy_worker_session_identity_retains_lookup_compatibility(tmp_path: Path, monkeypatch):
+    service = _service(tmp_path)
+    path = service._session_path("skill", "demo")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"session_id": "legacy-session", "object_type": "skill", "object_id": "demo"}
+    path.write_text(json.dumps(record), encoding="utf-8")
+    monkeypatch.setattr(BuilderAutomationService, "_hydrate_session_compatibility", lambda self, value: dict(value))
+
+    assert service._find_session_by_id("legacy-session") == record
+
+
 def test_background_automation_accepts_booting_handshake(
     tmp_path: Path, monkeypatch
 ) -> None:
