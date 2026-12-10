@@ -15,6 +15,7 @@ from typing import Any, Final
 
 from adaos.ports import KV, SQL
 from adaos.ports.paths import PathProvider
+from . import sqlite_metrology as metrology
 
 _DB_FILE = "adaos.db"
 _log = logging.getLogger("adaos.sqlite")
@@ -49,6 +50,40 @@ def _connection_caller(depth: int = 2) -> str:
         return "unknown"
 
 
+def _callsite_chain(depth: int = 2) -> tuple[str, ...]:
+    """Bounded, source-only context: don't retain frames, arguments or locals."""
+    chain = []
+    try:
+        frame = sys._getframe(depth)
+        for _ in range(12):
+            if frame is None or len(chain) >= 4:
+                break
+            module = str(frame.f_globals.get("__name__") or "")
+            if module != "contextlib":
+                chain.append(f"{module}.{frame.f_code.co_qualname}:{frame.f_lineno}"[:256])
+            frame = frame.f_back
+    except (AttributeError, ValueError):
+        pass
+    return tuple(chain)
+
+
+def _measurement_caller(depth: int = 2) -> str:
+    try:
+        frame = sys._getframe(depth)
+        return f"{frame.f_globals.get('__name__', '')}.{frame.f_code.co_qualname}:{frame.f_lineno}"[:256]
+    except (ValueError, AttributeError):
+        return "unknown"
+
+
+def _sqlite_busy_or_locked(error: BaseException | None) -> bool:
+    if not isinstance(error, sqlite3.Error):
+        return False
+    code = getattr(error, "sqlite_errorcode", None)
+    return isinstance(code, int) and (code & 0xff) in (
+        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+    )
+
+
 def _sqlite_connection_warn_s() -> float:
     try:
         return max(0.0, float(os.getenv("ADAOS_SQLITE_CONNECTION_WARN_S", "2.0") or "2.0"))
@@ -79,6 +114,7 @@ def _register_connection(con: sqlite3.Connection, *, caller: str) -> None:
             "write_transaction_started_at": None,
             "write_gate_wait_started_at": None,
             "write_gate_acquired_at": None,
+            "measurement": getattr(con, "_adaos_measurement", None),
         }
         _SQLITE_DIAGNOSTICS["connections_opened_total"] = int(
             _SQLITE_DIAGNOSTICS.get("connections_opened_total") or 0
@@ -155,6 +191,13 @@ class _WriteGate:
         self._owner_thread_id: int | None = None
         self._depth = 0
         self._handle: Any | None = None
+        self._measured_span: metrology.GateSpan | None = None
+
+    def measured_span_for_current_thread(self) -> metrology.GateSpan | None:
+        span = self._measured_span
+        if span is not None and self._owner_thread_id == threading.get_ident() and span.pid == os.getpid():
+            return span
+        return None
 
     @staticmethod
     def _process_is_alive(pid: int) -> bool:
@@ -207,21 +250,41 @@ class _WriteGate:
                 pass
         return None
 
-    def acquire(self, *, timeout_s: float | None = None) -> None:
+    def acquire(self, *, timeout_s: float | None = None,
+                attempt: metrology.GateAttempt | None = None) -> None:
         # A navigation's bounded SQLite busy_timeout must also bound the
         # application's own writer gate, including the in-process FIFO wait.
         # Other durability paths retain their existing wait/serialization rules.
         deadline = None if timeout_s is None else time.monotonic() + max(0.0, timeout_s)
+        if attempt is not None:
+            holder = self._measured_span
+            if holder is not None and holder.pid == os.getpid() and holder.thread_id != threading.get_ident():
+                attempt.observed_local_holder = holder.observation()
+            thread_started_ns = time.perf_counter_ns()
         if deadline is None:
             self._thread_lock.acquire()
         elif not self._thread_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            if attempt is not None:
+                attempt.finished_ns = time.perf_counter_ns()
+                attempt.thread_wait_ns = attempt.finished_ns - thread_started_ns
+                attempt.outcome = "thread_timeout"
             raise sqlite3.OperationalError("database is locked: timed out waiting for the AdaOS thread write gate")
+        if attempt is not None:
+            attempt.thread_wait_ns = time.perf_counter_ns() - thread_started_ns
+            attempt.phase = "gate_process_admission"
+            process_started_ns = time.perf_counter_ns()
         handle = None
         waiter_path = None
         try:
             thread_id = threading.get_ident()
             if self._owner_thread_id == thread_id:
                 self._depth += 1
+                if attempt is not None:
+                    attempt.reentrant = True
+                    attempt.finished_ns = time.perf_counter_ns()
+                    attempt.span = self._measured_span
+                    if attempt.span is not None:
+                        attempt.span.add_attempt(attempt)
                 return
 
             self._lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -251,6 +314,9 @@ class _WriteGate:
                     except (BlockingIOError, OSError):
                         pass
                     else:
+                        if attempt is not None:
+                            acquired_ns = time.perf_counter_ns()
+                            acquired_at_ns = time.time_ns()
                         try:
                             waiter_path.unlink()
                         except OSError:
@@ -259,6 +325,13 @@ class _WriteGate:
                         self._owner_thread_id = thread_id
                         self._depth = 1
                         self._handle = handle
+                        if attempt is not None:
+                            attempt.finished_ns = acquired_ns
+                            attempt.process_wait_ns = acquired_ns - process_started_ns
+                            span = metrology.GateSpan(attempt, acquired_ns, acquired_at_ns)
+                            attempt.span = span
+                            self._measured_span = span
+                            span.add_attempt(attempt)
                         return
                 if time.monotonic() >= process_deadline:
                     raise sqlite3.OperationalError(
@@ -266,7 +339,14 @@ class _WriteGate:
                         f"after {process_timeout_s:.1f} seconds"
                     )
                 time.sleep(0.025)
-        except BaseException:
+        except BaseException as exc:
+            if attempt is not None:
+                attempt.finished_ns = time.perf_counter_ns()
+                attempt.process_wait_ns = attempt.finished_ns - process_started_ns
+                attempt.outcome = (
+                    "process_timeout" if isinstance(exc, sqlite3.OperationalError)
+                    else "process_error"
+                )
             if waiter_path is not None:
                 try:
                     waiter_path.unlink()
@@ -278,11 +358,15 @@ class _WriteGate:
             raise
 
     def release(self) -> None:
+        span = None
+        released = False
         try:
             if self._owner_thread_id != threading.get_ident() or self._depth <= 0:
                 raise RuntimeError("SQLite write gate released by a non-owner thread")
             self._depth -= 1
             if self._depth == 0:
+                span = self._measured_span
+                self._measured_span = None
                 handle = self._handle
                 self._handle = None
                 self._owner_thread_id = None
@@ -291,8 +375,13 @@ class _WriteGate:
                         _unlock_file(handle)
                     finally:
                         handle.close()
+            released = True
         finally:
+            released_ns = time.perf_counter_ns() if span is not None else 0
             self._thread_lock.release()
+            # Nothing is published under either writer lock.
+            if span is not None:
+                span.complete(released_ns, released=released)
 
 
 def _write_gate_for_path(path: Path) -> _WriteGate:
@@ -503,37 +592,102 @@ def sqlite_connection_diagnostics_snapshot() -> dict[str, Any]:
                     ),
                 }
             )
-        return {
+        result = {
             "schema": "adaos.sqlite.connection_diagnostics.v1",
             **dict(_SQLITE_DIAGNOSTICS),
             "active_connection_total": len(_ACTIVE_CONNECTIONS),
             "active_connections": active,
         }
+    result["metrology"] = (metrology.get_metrology().summary() if metrology.enabled()
+                           else {"schema": metrology.SCHEMA, "enabled": False})
+    return result
+
+
+def sqlite_metrology_snapshot(*, quantiles=True) -> dict[str, Any]:
+    """Detailed local receipt. Never enter a SQLite connection or writer gate."""
+    with _SQLITE_DIAGNOSTICS_LOCK:
+        pid = os.getpid()
+        active = [(row["caller"], row["thread_name"], row["thread_id"], row["measurement"])
+                  for row in _ACTIVE_CONNECTIONS.values()
+                  if row.get("measurement") is not None and row["measurement"].pid == pid]
+    with _SQLITE_WRITE_GATES_LOCK:
+        holders = []
+        for gate in _SQLITE_WRITE_GATES.values():
+            span = gate._measured_span
+            if span is not None and span.pid == pid:
+                observation = span.observation()
+                if gate._measured_span is span:
+                    holders.append(observation)
+    result = metrology.get_metrology().snapshot(quantiles=quantiles)
+    result["active_connection_count"] = len(active)
+    result["active_connections"] = [
+        {"connection_origin": caller, "thread_name": name, "thread_id": thread_id,
+         **measurement.active_snapshot()}
+        for caller, name, thread_id, measurement in sorted(active, key=lambda row: row[3].opened_ns)[:64]
+    ]
+    result["active_gate_count"] = len(holders)
+    result["active_gate_holders"] = sorted(holders, key=lambda item: item["held_ns"], reverse=True)[:64]
+    result["active_sampled_at_ns"] = time.time_ns()
+    return result
+
+
+def _total_changes(con: sqlite3.Connection) -> int | None:
+    try:
+        return con.total_changes
+    except sqlite3.Error:
+        return None
 
 
 class _ClosingConnection(sqlite3.Connection):
     _adaos_write_gate: _WriteGate | None = None
     _adaos_write_gate_acquired = False
     _adaos_write_gate_timeout_s: float | None = None
+    _adaos_measurement: metrology.ConnectionMeasurement | None = None
+    _adaos_cursor_factory = None
 
     def set_write_gate_timeout(self, timeout_s: float) -> None:
         """Opt one secondary-persistence connection into bounded admission."""
         self._adaos_write_gate_timeout_s = max(0.0, float(timeout_s))
 
-    def _acquire_write_gate(self, statement: Any) -> None:
+    def _acquire_write_gate(self, statement: Any, caller: str | None = None) -> None:
         kind = _statement_kind(statement)
         gate = self._adaos_write_gate
         if not _is_write_statement(kind) or gate is None or self._adaos_write_gate_acquired:
             return
         _record_write_gate_wait_start(self, kind=kind)
         started_at = time.monotonic()
+        measurement = self._adaos_measurement
+        attempt = None
+        if measurement is not None and not measurement.closed:
+            attempt = metrology.GateAttempt(
+                measurement.database_id, caller or measurement.origin,
+                measurement.origin, measurement.origin_chain,
+                metrology.statement_kind(kind), measurement.connection_id,
+                measurement.on_event_loop,
+            )
+            measurement.gate_attempt = attempt
         try:
-            gate.acquire(timeout_s=self._adaos_write_gate_timeout_s)
+            gate.acquire(timeout_s=self._adaos_write_gate_timeout_s, attempt=attempt)
         except BaseException as exc:
+            if attempt is not None:
+                if not attempt.finished_ns:
+                    attempt.finished_ns = time.perf_counter_ns()
+                    attempt.outcome = "admission_error"
+                measurement.gate_wait_ns += attempt.record(measurement.local)
+                measurement.standalone_gate_attempts += 1
+                measurement.gate_failures += 1
             _record_statement_finish(self, statement, error=exc)
             raise
+        finally:
+            if attempt is not None:
+                measurement.gate_attempt = None
         waited_s = max(0.0, time.monotonic() - started_at)
         self._adaos_write_gate_acquired = True
+        if attempt is not None:
+            measurement.gate_wait_ns += max(0, attempt.finished_ns - attempt.started_ns)
+            if attempt.span is None:
+                attempt.record(measurement.local)
+                measurement.standalone_gate_attempts += 1
         _record_write_gate_acquired(self, kind=kind, waited_s=waited_s)
 
     def _release_write_gate(self) -> None:
@@ -545,6 +699,9 @@ class _ClosingConnection(sqlite3.Connection):
         gate.release()
 
     def execute(self, sql: Any, parameters: Any = (), /) -> sqlite3.Cursor:
+        if self._adaos_measurement is not None:
+            return self._measured_statement(None, sqlite3.Cursor.execute, "sql_execute", sql,
+                                            (parameters,), _measurement_caller(2), admit=True)
         self._acquire_write_gate(sql)
         _record_statement_start(self, sql)
         try:
@@ -556,6 +713,9 @@ class _ClosingConnection(sqlite3.Connection):
         return cursor
 
     def executemany(self, sql: Any, seq_of_parameters: Any, /) -> sqlite3.Cursor:
+        if self._adaos_measurement is not None:
+            return self._measured_statement(None, sqlite3.Cursor.executemany, "sql_executemany", sql,
+                                            (seq_of_parameters,), _measurement_caller(2), admit=True)
         self._acquire_write_gate(sql)
         _record_statement_start(self, sql)
         try:
@@ -567,6 +727,9 @@ class _ClosingConnection(sqlite3.Connection):
         return cursor
 
     def executescript(self, sql_script: str, /) -> sqlite3.Cursor:
+        if self._adaos_measurement is not None:
+            return self._measured_statement(None, sqlite3.Cursor.executescript, "sql_executescript",
+                                            sql_script, (), _measurement_caller(2), admit=True)
         self._acquire_write_gate(sql_script)
         _record_statement_start(self, sql_script)
         try:
@@ -577,9 +740,90 @@ class _ClosingConnection(sqlite3.Connection):
         _record_statement_finish(self, sql_script)
         return cursor
 
+    def cursor(self, *args, **kwargs) -> sqlite3.Cursor:
+        measurement = self._adaos_measurement
+        if measurement is None or measurement.closed:
+            return super().cursor(*args, **kwargs)
+        if args or kwargs:
+            # Preserve caller-defined cursor factories exactly. Their own API
+            # timings are outside this metrology's coverage.
+            measurement.custom_cursors += 1
+            return super().cursor(*args, **kwargs)
+        return super().cursor(self._adaos_cursor_factory)
+
+    def _measured_statement(self, cursor, native, phase, sql, args, caller, *, admit):
+        measurement = self._adaos_measurement
+        if measurement is None or measurement.closed:
+            if cursor is None:
+                cursor = sqlite3.Connection.cursor(self)
+            return native(cursor, sql, *args)
+        if admit:
+            self._acquire_write_gate(sql, caller=caller)
+        raw_kind = _statement_kind(sql)
+        kind = metrology.statement_kind(raw_kind)
+        if (not measurement.read_only and _is_write_statement(raw_kind)
+                and self._adaos_write_gate is not None
+                and self._adaos_write_gate.measured_span_for_current_thread() is None):
+            measurement.unguarded_writes += 1
+        _record_statement_start(self, sql)
+        before = _total_changes(self)
+        started = measurement.start(phase, caller, kind)
+        error = None
+        try:
+            if cursor is None:
+                cursor = sqlite3.Connection.cursor(self, self._adaos_cursor_factory)
+            cursor._statement_caller = caller
+            cursor._statement_kind = kind
+            cursor._iteration_distribution = None
+            result = native(cursor, sql, *args)
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            ended = time.perf_counter_ns(), time.thread_time_ns()
+            after = _total_changes(self)
+            changed = max(0, after - before) if before is not None and after is not None else None
+            measurement.finish(
+                phase, caller, kind, started, ended=ended,
+                failed=error is not None, busy=_sqlite_busy_or_locked(error),
+                changed=changed, statement=True,
+                dml_completed=(error is None and cursor is not None and cursor.description is None
+                               and phase != "sql_executescript"),
+            )
+            _record_statement_finish(self, sql, error=error)
+            try:
+                measurement.observe_transaction(self.in_transaction, now=ended[0])
+            except sqlite3.Error:
+                pass
+        return result
+
+    def _measured_api(self, phase, native, caller, *args):
+        measurement = self._adaos_measurement
+        if measurement is None or measurement.closed:
+            return native(*args)
+        started = measurement.start(phase, caller)
+        error = None
+        try:
+            return native(*args)
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            ended = time.perf_counter_ns(), time.thread_time_ns()
+            measurement.finish(phase, caller, "", started, ended=ended,
+                               failed=error is not None, busy=_sqlite_busy_or_locked(error))
+            if phase != "sql_close":
+                try:
+                    measurement.observe_transaction(self.in_transaction, now=ended[0])
+                except sqlite3.Error:
+                    pass
+
     def commit(self) -> None:
         try:
-            super().commit()
+            if self._adaos_measurement is None:
+                super().commit()
+            else:
+                self._measured_api("sql_commit", super().commit, _measurement_caller(2))
         except BaseException:
             raise
         else:
@@ -588,7 +832,10 @@ class _ClosingConnection(sqlite3.Connection):
 
     def rollback(self) -> None:
         try:
-            super().rollback()
+            if self._adaos_measurement is None:
+                super().rollback()
+            else:
+                self._measured_api("sql_rollback", super().rollback, _measurement_caller(2))
         except BaseException:
             raise
         else:
@@ -600,6 +847,9 @@ class _ClosingConnection(sqlite3.Connection):
             in_transaction = bool(self.in_transaction)
         except Exception:
             in_transaction = False
+        if self._adaos_measurement is not None:
+            self._close_measured(_measurement_caller(2), in_transaction)
+            return
         try:
             _record_connection_close(self, in_transaction_before_close=in_transaction)
             super().close()
@@ -611,6 +861,13 @@ class _ClosingConnection(sqlite3.Connection):
             in_transaction = bool(self.in_transaction)
         except Exception:
             in_transaction = False
+        if self._adaos_measurement is not None:
+            caller = _measurement_caller(2)
+            try:
+                return bool(self._measured_api("sql_context_exit", super().__exit__, caller,
+                                               exc_type, exc, tb))
+            finally:
+                self._close_measured(caller, in_transaction)
         try:
             return bool(super().__exit__(exc_type, exc, tb))
         finally:
@@ -619,6 +876,113 @@ class _ClosingConnection(sqlite3.Connection):
                 sqlite3.Connection.close(self)
             finally:
                 self._release_write_gate()
+
+    def _close_measured(self, caller: str, in_transaction: bool) -> None:
+        measurement = self._adaos_measurement
+        failed = True
+        try:
+            self._measured_api("sql_close", super().close, caller)
+            failed = False
+        finally:
+            closed_ns = time.perf_counter_ns()
+            try:
+                _record_connection_close(self, in_transaction_before_close=in_transaction)
+            finally:
+                try:
+                    self._release_write_gate()
+                finally:
+                    measurement.complete(closed_ns, close_failed=failed)
+
+
+class _MeasuredCursor(sqlite3.Cursor):
+    """Native cursor semantics with opt-in, local timing of execute and step APIs."""
+    def __init__(self, connection):
+        super().__init__(connection)
+        self._measurement = connection._adaos_measurement
+        self._statement_caller = self._measurement.origin
+        self._statement_kind = ""
+        self._iteration_distribution = None
+
+    def execute(self, sql, parameters=(), /):
+        return self.connection._measured_statement(
+            self, sqlite3.Cursor.execute, "sql_execute", sql, (parameters,),
+            _measurement_caller(2), admit=False,
+        )
+
+    def executemany(self, sql, seq_of_parameters, /):
+        return self.connection._measured_statement(
+            self, sqlite3.Cursor.executemany, "sql_executemany", sql, (seq_of_parameters,),
+            _measurement_caller(2), admit=False,
+        )
+
+    def executescript(self, sql_script, /):
+        return self.connection._measured_statement(
+            self, sqlite3.Cursor.executescript, "sql_executescript", sql_script, (),
+            _measurement_caller(2), admit=False,
+        )
+
+    def _fetch(self, native, single, *args, **kwargs):
+        measurement = self._measurement
+        if measurement.closed:
+            return native(*args, **kwargs)
+        caller, kind = self._statement_caller, self._statement_kind
+        started = measurement.start("sql_fetch", caller, kind)
+        try:
+            result = native(*args, **kwargs)
+        except BaseException as exc:
+            measurement.finish("sql_fetch", caller, kind, started, failed=True,
+                               busy=_sqlite_busy_or_locked(exc))
+            raise
+        ended = time.perf_counter_ns(), time.thread_time_ns()
+        measurement.finish("sql_fetch", caller, kind, started, ended=ended,
+                           rows=int(result is not None) if single else len(result))
+        return result
+
+    def fetchone(self):
+        return self._fetch(super().fetchone, True)
+
+    def fetchmany(self, *args, **kwargs):
+        return self._fetch(super().fetchmany, False, *args, **kwargs)
+
+    def fetchall(self):
+        return self._fetch(super().fetchall, False)
+
+    def close(self):
+        return self.connection._measured_api("sql_cursor_close", super().close, _measurement_caller(2))
+
+    def __iter__(self):
+        # Native __next__ is deliberately not wrapped in the normal profile.
+        # Mark this coverage gap once per iteration, without per-row work.
+        if not self._measurement.closed:
+            self._measurement.note_native_iteration(self._statement_caller, self._statement_kind)
+        return super().__iter__()
+
+
+class _IterationMeasuredCursor(_MeasuredCursor):
+    """Separate high-detail profile for an explicitly qualified drill-down."""
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        measurement = self._measurement
+        if measurement.closed:
+            return super().__next__()
+        caller, kind = self._statement_caller, self._statement_kind
+        if self._iteration_distribution is None:
+            self._iteration_distribution = measurement.local.distribution(caller, "sql_iterate", kind)
+        started = time.perf_counter_ns()
+        measurement.active = ("sql_iterate", caller, kind, started)
+        try:
+            row = super().__next__()
+        except StopIteration:
+            measurement.observe_iteration(self._iteration_distribution, caller, kind, started, rows=0)
+            raise
+        except BaseException as exc:
+            measurement.observe_iteration(self._iteration_distribution, caller, kind, started,
+                                          rows=0, failed=True, busy=_sqlite_busy_or_locked(exc))
+            raise
+        measurement.observe_iteration(self._iteration_distribution, caller, kind, started, rows=1)
+        return row
 
 
 def _sqlite_timeout_s() -> float:
@@ -647,9 +1011,17 @@ class SQLite(SQL):
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         # ленивое создание файла
         self._write_gate = _write_gate_for_path(self._db_path)
-        with self._connect_raw() as con:
-            _configure_connection(con, foreign_keys=False)
-            _register_connection(con, caller="adaos.sqlite.bootstrap")
+        self._metrology_enabled = metrology.enabled()
+        self._metrology_iteration = self._metrology_enabled and metrology.iteration_enabled()
+        self._database_id = metrology.database_identity(self._db_path) if self._metrology_enabled else ""
+        if self._metrology_enabled:
+            # The interval reader computes quantiles from bucket deltas.
+            # Don't calculate/sort cumulative quantiles on the node.
+            metrology.start_reporter(self._db_path.parent,
+                                    lambda: sqlite_metrology_snapshot(quantiles=False))
+        with self._connect_configured(read_only=False, foreign_keys=False,
+                                      caller="adaos.sqlite.bootstrap",
+                                      chain=("adaos.sqlite.bootstrap",)) as con:
             try:
                 con.execute("PRAGMA journal_mode=WAL")
             except sqlite3.OperationalError as exc:
@@ -663,9 +1035,55 @@ class SQLite(SQL):
         runtime writer gate. SQLite mode=ro also prevents writes via raw cursors
         or after disabling query_only; this is not merely an advisory flag.
         """
-        con = self._connect_raw(read_only=read_only)
-        _configure_connection(con, foreign_keys=True)
-        _register_connection(con, caller=_connection_caller(2))
+        caller = _connection_caller(2)
+        chain = _callsite_chain(2) if self._metrology_enabled else ()
+        return self._connect_configured(read_only=read_only, foreign_keys=True,
+                                        caller=caller, chain=chain)
+
+    def _connect_configured(self, *, read_only: bool, foreign_keys: bool, caller: str,
+                            chain: tuple[str, ...]) -> _ClosingConnection:
+        if not self._metrology_enabled:
+            con = self._connect_raw(read_only=read_only)
+            _configure_connection(con, foreign_keys=foreign_keys)
+            _register_connection(con, caller=caller)
+            return con
+        opened_ns, opened_at_ns = time.perf_counter_ns(), time.time_ns()
+        enclosing_span = self._write_gate.measured_span_for_current_thread()
+        connected_ns = None
+        con = None
+        try:
+            con = self._connect_raw(read_only=read_only)
+            connected_ns = time.perf_counter_ns()
+            _configure_connection(con, foreign_keys=foreign_keys)
+            configured_ns = time.perf_counter_ns()
+        except BaseException as exc:
+            ended_ns = time.perf_counter_ns()
+            if enclosing_span is not None:
+                enclosing_span.setup_ns += ended_ns - opened_ns
+            local = metrology.LocalMeasurements(self._database_id, metrology.on_event_loop_thread())
+            if connected_ns is not None:
+                local.observe(caller, "connection_open", connected_ns - opened_ns, synchronous=True)
+            local.observe(caller, "connection_open" if connected_ns is None else "connection_configure",
+                          ended_ns - (connected_ns if connected_ns is not None else opened_ns),
+                          failed=True, busy=_sqlite_busy_or_locked(exc), synchronous=True)
+            span = self._write_gate.measured_span_for_current_thread()
+            if span is not None:
+                span.defer(local, connection_setup_failures=1)
+            else:
+                metrology.get_metrology().publish(local, connection_setup_failures=1)
+            if con is not None:
+                con.close()
+            raise
+        if enclosing_span is not None:
+            enclosing_span.setup_ns += configured_ns - opened_ns
+        con._adaos_cursor_factory = _IterationMeasuredCursor if self._metrology_iteration else _MeasuredCursor
+        con._adaos_measurement = metrology.ConnectionMeasurement(
+            database_id=self._database_id, origin=caller, origin_chain=chain,
+            connection_id=metrology.get_metrology().next_id(), read_only=read_only,
+            opened_ns=opened_ns, opened_at_ns=opened_at_ns, connect_ns=connected_ns - opened_ns,
+            configuration_ns=configured_ns - connected_ns, gate=self._write_gate,
+        )
+        _register_connection(con, caller=caller)
         return con
 
     def _connect_raw(self, *, read_only: bool = False) -> _ClosingConnection:

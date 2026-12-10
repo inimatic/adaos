@@ -22,6 +22,13 @@ def test_storage_profile_selection_but_not_scope_may_come_from_shared_dotenv():
     assert not runtime_dotenv._is_runtime_key("ADAOS_STORAGE_OWNER_STATE_DIR")
 
 
+def test_sqlite_metrology_profile_is_explicitly_allowed():
+    assert runtime_dotenv._is_runtime_key("ADAOS_SQLITE_METROLOGY_ENABLED")
+    assert runtime_dotenv._is_runtime_key("ADAOS_SQLITE_METROLOGY_ITERATION_ENABLED")
+    assert runtime_dotenv._is_runtime_key("ADAOS_SQLITE_METROLOGY_EXPORT_INTERVAL_S")
+    assert not runtime_dotenv._is_runtime_key("ADAOS_SQLITE_METROLOGY_OUTPUT_DIRECTORY")
+
+
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
 @pytest.mark.parametrize("final_newline", [True, False])
 def test_cli_dotenv_writer_separates_appended_settings(tmp_path, newline, final_newline) -> None:
