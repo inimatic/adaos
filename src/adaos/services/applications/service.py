@@ -377,11 +377,14 @@ class ApplicationService:
             value, expected_revision=current.revision if current else 0
         )
 
-    def list_releases(self, application_id: str) -> list[dict[str, Any]]:
+    def list_releases(self, application_id: str, *, require_addressed: bool = False) -> list[dict[str, Any]]:
         from .development import ApplicationDevelopmentCoordinator
         from .release_notes import publication_notes
         application = self.store.get_application(application_id)
-        notes = publication_notes(ApplicationDevelopmentCoordinator(self.store.state_dir).list(application_id),
+        notes = publication_notes(ApplicationDevelopmentCoordinator(
+            self.store.state_dir, require_addressed=require_addressed).list(
+            application_id, actions=("publish_to_registry", "publish_stable_source", "publish_prerelease"),
+            statuses=("succeeded",)),
             application_id=application_id, publisher_ref=application.publisher_ref)
         channels = self.store.get_channels(application_id).get("channels") or {}
         return [

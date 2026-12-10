@@ -3556,6 +3556,10 @@ def _read_application_registry(read: Callable[[], Any]) -> Any:
                     "addressed_projection_pending", "catalog_projection_pending",
                     "catalog_changed_during_read", "registry_rebuilding",
                     "registry_read_failed", "desktop_catalog_projection_pending",
+                    "operation_profile_unprepared", "operation_membership_changed",
+                    "authoring_operation_profile_unprepared", "authoring_operation_membership_changed",
+                    "distribution_operation_profile_unprepared", "distribution_operation_membership_changed",
+                    "authoring_operation_projection_read_failed", "distribution_operation_projection_read_failed",
                 },
             },
         ) from exc
@@ -4258,9 +4262,10 @@ def _handle_releases(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, A
     application_id = _application_id(arguments)
     sdk = _sdk()
     light = arguments.get("view") == "summary"
-    model = sdk.get_application(application_id, webspace_id=_webspace_id(arguments),
-                                **({"view": "dashboard"} if light else {}))
-    releases = sdk.list_releases(application_id, **({"view": "summary"} if light else {}))
+    model = _read_application_registry(lambda: sdk.get_application(application_id,
+        webspace_id=_webspace_id(arguments), **({"view": "dashboard"} if light else {})))
+    releases = _read_application_registry(lambda: sdk.list_releases(application_id,
+        **({"view": "summary"} if light else {})))
     return {"releases": with_public_release_options(releases, model)}
 
 
@@ -4546,7 +4551,8 @@ def _handle_development_list_operations(
     arguments: dict[str, Any], *, dry_run: bool
 ) -> dict[str, Any]:
     application_id = str(arguments.get("application_id") or "").strip() or None
-    return {"operations": _builder_sdk().list_development_operations(application_id)}
+    return {"operations": _read_application_registry(
+        lambda: _builder_sdk().list_development_operations(application_id))}
 
 
 def _handle_development_get_operation(
@@ -5144,7 +5150,8 @@ def _handle_lifecycle_source(arguments: dict[str, Any], *, dry_run: bool) -> dic
 
 
 def _handle_lifecycle_operations(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
-    return _sdk().list_lifecycle_operations(_application_id(arguments), limit=int(arguments.get("limit") or 50))
+    return _read_application_registry(lambda: _sdk().list_lifecycle_operations(
+        _application_id(arguments), limit=int(arguments.get("limit") or 50)))
 
 
 def _handle_lifecycle_trials(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:

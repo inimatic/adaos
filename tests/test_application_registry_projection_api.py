@@ -136,6 +136,11 @@ def test_application_registry_diagnostics_require_prepared_operations(tmp_path: 
     assert rebuilding["startup_status_reason"] == "operation_projection_unprepared"
 
     service.navigation.rebuild_operations(ApplicationStore(state_dir))
+    native_unprepared = service.diagnostics()
+    assert native_unprepared["startup_status"] == "degraded"
+    assert native_unprepared["startup_status_reason"] == "native_operation_projection_unprepared"
+    for family in ("authoring", "distribution"):
+        service.navigation.rebuild_owner_operations(ApplicationStore(state_dir), family)
     ready = service.diagnostics()
 
     assert ready["trusted_snapshot"]["projection_status"] == "untrusted_rebuild"

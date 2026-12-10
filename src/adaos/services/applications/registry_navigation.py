@@ -44,10 +44,23 @@ from .release_interface import (
 )
 from .read_observation import observe_read, read_phase
 from .registry_grants import AccessGrantReference, apply_grant_reference, ensure_grant_schema, grant_references
+from .registry_owner_operations import (
+    OWNER_OPERATION_FAMILIES,
+    OwnerOperationQuery,
+    advance_owner_operation,
+    apply_owner_operation,
+    ensure_owner_operations_schema,
+    owner_for_family,
+    owner_operation_candidates,
+    owner_operation_family,
+    owner_operation_ready,
+    owner_operation_summary,
+    reset_owner_operation_epoch,
+)
 
 
 _log = logging.getLogger("adaos.applications.registry_navigation")
-NAVIGATION_PROFILE_VERSION = 15
+NAVIGATION_PROFILE_VERSION = 16
 _WRITE_TIMEOUT_SEC = 1.0
 _READ_TIMEOUT_SEC = 0.25
 _LOOKUP_COUNTS: Counter[tuple[str, str, str]] = Counter()
@@ -235,6 +248,7 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
 
     ensure_catalog_schema(con)
     ensure_operations_schema(con)
+    ensure_owner_operations_schema(con)
     ensure_change_schema(con)
     ensure_grant_schema(con)
     if not con.execute("SELECT 1 FROM application_navigation_state WHERE singleton=1").fetchone():
@@ -245,7 +259,7 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
             (NAVIGATION_PROFILE_VERSION,),
         )
     else:
-        con.execute(
+        migrated = con.execute(
             """UPDATE application_navigation_state
                SET profile_version=?,ready=0,generation=generation+1,
                    operations_ready=0,operation_generation=operation_generation+1,
@@ -253,6 +267,8 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
                WHERE singleton=1 AND profile_version!=?""",
             (NAVIGATION_PROFILE_VERSION, NAVIGATION_PROFILE_VERSION),
         )
+        if migrated.rowcount:
+            reset_owner_operation_epoch(con)
 
 
 def reset_navigation_epoch(con: sqlite3.Connection, epoch_id: str) -> None:
@@ -265,6 +281,7 @@ def reset_navigation_epoch(con: sqlite3.Connection, epoch_id: str) -> None:
                access_generation=access_generation+1 WHERE singleton=1""",
         (epoch_id,),
     )
+    reset_owner_operation_epoch(con)
 
 
 def navigation_schema_current(con: sqlite3.Connection) -> bool:
@@ -373,6 +390,10 @@ class ApplicationNavigationProjection:
     def _advance(con: sqlite3.Connection, fact: str) -> None:
         # Operation status ticks change an operation observation cut, not
         # the membership/ordering of the Application catalog.
+        family = owner_operation_family(fact)
+        if family is not None:
+            advance_owner_operation(con, family)
+            return
         column = (
             "operation_generation" if fact.startswith("operation:")
             else "access_generation" if fact.startswith("grant:")
@@ -406,6 +427,13 @@ class ApplicationNavigationProjection:
     ) -> NavigationIntent:
         intent = NavigationIntent(application_id, fact, uuid.uuid4().hex)
         with self._write() as con:
+            native_family = owner_operation_family(fact)
+            if native_family:
+                native_id = fact.split(":", 1)[1]
+                previous = con.execute("""SELECT application_id FROM application_owner_operation_index
+                    WHERE family=? AND operation_id=?""", (native_family, native_id)).fetchone()
+                if previous is not None and previous[0] != application_id:
+                    raise NavigationProjectionUnavailable("owner_operation_identity_mismatch")
             current = self._entrypoint_refs(con, application_id) if (
                 definition_refs is not None or runtime_refs is not None) else set()
             # The old and proposed relevant reverse edges are dirty. A
@@ -489,7 +517,8 @@ class ApplicationNavigationProjection:
                 from .registry_catalog import advance_desktop_cut, application_launcher_witness
                 from .registry_changes import append_catalog_change, catalog_header_witness
 
-                launcher_fact = not intent.fact.startswith(("operation:", "grant:"))
+                launcher_fact = (not intent.fact.startswith(("operation:", "grant:"))
+                                 and owner_operation_family(intent.fact) is None)
                 launcher_before = application_launcher_witness(con, intent.application_id) if launcher_fact else None
                 catalog_before = catalog_header_witness(con, intent.application_id) if launcher_fact else None
                 apply(con)
@@ -852,6 +881,39 @@ class ApplicationNavigationProjection:
 
     def begin_operation(self, value: ApplicationOperation) -> NavigationIntent:
         return self._begin(value.application_id, "operation:" + value.operation_id)
+
+    def begin_owner_operation(self, family: str, value: Mapping[str, Any]) -> NavigationIntent:
+        summary = owner_operation_summary(family, value)
+        return self._begin(summary["application_id"], family + ":" + summary["operation_id"])
+
+    def finish_owner_operation(self, intent: NavigationIntent, family: str, value: Mapping[str, Any]) -> None:
+        def apply(con):
+            summary = owner_operation_summary(family, value)
+            if (intent.application_id != summary["application_id"]
+                    or intent.fact != family + ":" + summary["operation_id"]):
+                raise NavigationProjectionUnavailable("owner_operation_identity_mismatch")
+            apply_owner_operation(con, family, summary)
+        self._finish(intent, apply)
+
+    @observe_read("application_registry.owner_operation_candidates")
+    def owner_operation_candidates(self, family: str, query: OwnerOperationQuery):
+        if family not in OWNER_OPERATION_FAMILIES:
+            raise ValueError("unknown Application operation owner family")
+        outcome = "unavailable"
+        try:
+            with self._read() as con:
+                if (con is None or self._state(con)["profile_version"] != NAVIGATION_PROFILE_VERSION
+                        or not owner_operation_ready(con, family)):
+                    outcome = "unprepared_fallback"
+                    return None
+                result = owner_operation_candidates(con, family, query)
+                outcome = "indexed_with_pending" if result.pending else "indexed"
+                return result
+        except (sqlite3.DatabaseError, ValueError, KeyError, TypeError) as exc:
+            raise NavigationProjectionUnavailable(family + "_operation_projection_read_failed") from exc
+        finally:
+            with _LOOKUP_LOCK:
+                _LOOKUP_COUNTS[(str(self.registry.db_path), family + "_operation", outcome)] += 1
 
     def begin_access_grant(self, value: ApplicationAccessGrant) -> NavigationIntent:
         return self._begin(
@@ -1591,7 +1653,9 @@ class ApplicationNavigationProjection:
                 # Every definition and selection witness has now been read
                 # under its authority barrier, including every pending
                 # release's exact immutable witness (not its history).
-                con.execute("DELETE FROM application_navigation_intent WHERE fact NOT LIKE 'operation:%'")
+                con.execute("""DELETE FROM application_navigation_intent
+                    WHERE fact NOT LIKE 'operation:%' AND fact NOT LIKE 'authoring:%'
+                    AND fact NOT LIKE 'distribution:%'""")
                 from .registry_changes import reset_change_epoch
 
                 reset_change_epoch(con)
@@ -1642,11 +1706,33 @@ class ApplicationNavigationProjection:
             examined += 1
             finished = False
             try:
-                with mutation_lock(store.lock_path, timeout_s=0.25):
+                family = owner_operation_family(intent.fact)
+                # Authoring writes append progress through the Application
+                # owner. Never invert its owner -> Application lock order.
+                native_owner = owner_for_family(store.state_dir, family) if family else None
+                lock_path = native_owner.lock_path if native_owner is not None else store.lock_path
+                with mutation_lock(lock_path, timeout_s=0.25):
                     if cancelled():
                         break
                     app_id = intent.application_id
-                    if intent.fact == "definition":
+                    if native_owner is not None:
+                        operation_id = intent.fact.split(":", 1)[1]
+                        try:
+                            operation = native_owner.get(operation_id)
+                        except FileNotFoundError:
+                            operation = None
+                        def apply(con):
+                            if operation is None:
+                                existing = con.execute("""SELECT 1 FROM application_owner_operation_index
+                                    WHERE family=? AND operation_id=?""", (family, operation_id)).fetchone()
+                                if existing is not None:
+                                    raise NavigationProjectionUnavailable("owner_operation_source_missing")
+                            else:
+                                summary = owner_operation_summary(family, operation)
+                                if summary["application_id"] != app_id:
+                                    raise NavigationProjectionUnavailable("owner_operation_identity_mismatch")
+                                apply_owner_operation(con, family, summary)
+                    elif intent.fact == "definition":
                         try:
                             definition = store.get_application(app_id)
                         except FileNotFoundError:
@@ -1796,11 +1882,14 @@ class ApplicationNavigationProjection:
             if state["ready"] != 1 or state["profile_version"] != NAVIGATION_PROFILE_VERSION:
                 return "unprepared"
             if con.execute(
-                "SELECT 1 FROM application_navigation_intent WHERE fact NOT LIKE 'operation:%' LIMIT 1"
+                """SELECT 1 FROM application_navigation_intent WHERE fact NOT LIKE 'operation:%'
+                   AND fact NOT LIKE 'authoring:%' AND fact NOT LIKE 'distribution:%' LIMIT 1"""
             ).fetchone():
                 return "pending"
             if state["operations_ready"] != 1:
                 return "operations_unprepared"
+            if any(not owner_operation_ready(con, family) for family in OWNER_OPERATION_FAMILIES):
+                return "owner_operations_unprepared"
             if con.execute("SELECT 1 FROM application_navigation_intent LIMIT 1").fetchone():
                 return "pending"
             return "ready"
@@ -1838,6 +1927,41 @@ class ApplicationNavigationProjection:
                        operation_generation=operation_generation+1 WHERE singleton=1"""
                 )
             return {"status": "ready", "operations_examined": examined, "latest_operations": len(latest)}
+
+    def unprepared_owner_operation_families(self) -> tuple[str, ...]:
+        with self._read() as con:
+            if con is None or self._state(con)["profile_version"] != NAVIGATION_PROFILE_VERSION:
+                return OWNER_OPERATION_FAMILIES
+            return tuple(family for family in OWNER_OPERATION_FAMILIES if not owner_operation_ready(con, family))
+
+    def rebuild_owner_operations(self, store, family: str, *,
+                                 cancelled: Callable[[], bool] = lambda: False) -> dict[str, Any]:
+        """Explicit preparation under the native owner barrier, not a read miss."""
+        owner = owner_for_family(store.state_dir, family)
+        with mutation_lock(owner.lock_path, timeout_s=30.0):
+            def check_cancelled():
+                if cancelled():
+                    raise NavigationProjectionUnavailable("rebuild_cancelled")
+            check_cancelled()
+            # An explicit repair of a formerly prepared family fences its
+            # reads until the replacement is committed. Other cuts stay ready.
+            with self._write() as con:
+                con.execute("UPDATE application_owner_operation_state SET ready=0 WHERE family=?", (family,))
+                advance_owner_operation(con, family)
+            records = []
+            for summary in owner.authoritative_operation_summaries():
+                check_cancelled()
+                records.append(summary)
+            with self._write() as con:
+                check_cancelled()
+                con.execute("DELETE FROM application_owner_operation_index WHERE family=?", (family,))
+                for summary in records:
+                    check_cancelled()
+                    apply_owner_operation(con, family, summary)
+                con.execute("DELETE FROM application_navigation_intent WHERE fact LIKE ?", (family + ":%",))
+                con.execute("UPDATE application_owner_operation_state SET ready=1 WHERE family=?", (family,))
+                advance_owner_operation(con, family)
+            return {"status": "ready", "operations_examined": len(records)}
 
     def invalidate_for_repair(self) -> bool:
         """Fence current reads while an explicit legacy repair rewrites rows."""
@@ -1884,6 +2008,14 @@ class ApplicationNavigationProjection:
                 "latest_operations": con.execute("SELECT count(*) FROM application_latest_operation_index").fetchone()[0],
                 "current_operation_records": con.execute("SELECT count(*) FROM application_operation_index").fetchone()[0],
                 "operation_generation": state["operation_generation"],
+                "owner_operations": {
+                    row["family"]: {"ready": row["ready"] == 1, "generation": row["generation"],
+                                    "current_records": row["current_records"]}
+                    for row in con.execute("""SELECT s.family,s.ready,s.generation,
+                        (SELECT count(*) FROM application_owner_operation_index o
+                         WHERE o.family=s.family) AS current_records
+                        FROM application_owner_operation_state s ORDER BY s.family""")
+                },
                 "access_generation": state["access_generation"],
                 "access_grant_references": con.execute("SELECT count(*) FROM application_access_grant_ref").fetchone()[0],
                 "desktop_generation": state["desktop_generation"],

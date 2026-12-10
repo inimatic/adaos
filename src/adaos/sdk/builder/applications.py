@@ -594,7 +594,14 @@ def verify_candidate_access(
 
 
 def _coordinator() -> ApplicationDevelopmentCoordinator:
-    return ApplicationDevelopmentCoordinator(_state_dir())
+    from adaos.sdk.core.errors import SdkRuntimeNotInitialized
+    try:
+        ctx = _ctx()
+        owner = getattr(ctx, "authority_context", None) or ctx
+    except SdkRuntimeNotInitialized:
+        owner = None
+    return ApplicationDevelopmentCoordinator(_state_dir(),
+        require_addressed=bool(getattr(owner, "application_registry_profile_required", False)))
 
 
 def _local_subnet_ref() -> str:
