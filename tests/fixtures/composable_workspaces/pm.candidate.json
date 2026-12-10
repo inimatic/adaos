@@ -3,7 +3,7 @@
   "document_id": "cw-pm-semantic-reference",
   "title": {
     "en": "PM reference",
-    "ru": "?????? PM"
+    "ru": "Образец PM"
   },
   "layout": {
     "pattern": "workbench",
@@ -81,7 +81,7 @@
             "id": "work",
             "label": {
               "en": "Work",
-              "ru": "??????"
+              "ru": "Работа"
             },
             "region_refs": [
               "toolbar",
@@ -94,7 +94,7 @@
             "id": "presentation",
             "label": {
               "en": "Presentation",
-              "ru": "???????????"
+              "ru": "Презентация"
             },
             "region_refs": [
               "toolbar",
@@ -111,7 +111,7 @@
           "region_ref": "result",
           "title": {
             "en": "Result review",
-            "ru": "???????? ??????????"
+            "ru": "Проверка результата"
           },
           "layout": "section",
           "gap": "sm",
@@ -145,21 +145,21 @@
             "region_ref": "result",
             "label": {
               "en": "Result",
-              "ru": "?????????"
+              "ru": "Результат"
             }
           },
           {
             "region_ref": "dialogue",
             "label": {
               "en": "Dialogue",
-              "ru": "??????"
+              "ru": "Диалог"
             }
           },
           {
             "region_ref": "goal",
             "label": {
               "en": "Goal",
-              "ru": "????"
+              "ru": "Цель"
             }
           }
         ]
@@ -176,7 +176,7 @@
       "region_role": "dialogue",
       "title": {
         "en": "Dialogue",
-        "ru": "??????"
+        "ru": "Диалог"
       },
       "binding_mode": "fixture",
       "binding_contract": "adaos.ui.workspace_conversation_fixture.v1",
@@ -184,7 +184,7 @@
         "conversation_id": "pm-dialogue-thread",
         "agent_label": {
           "en": "Fixture agent",
-          "ru": "????? ????????????"
+          "ru": "Агент демонстрации"
         },
         "messages": [
           {
@@ -192,7 +192,7 @@
             "sender": "user",
             "text": {
               "en": "Launch a first-customer demonstration",
-              "ru": "?????? ???????????? ??????? ???????"
+              "ru": "Запустить демонстрацию для первого пользователя"
             },
             "timestamp_ms": 1000
           },
@@ -201,7 +201,7 @@
             "sender": "assistant",
             "text": {
               "en": "Builder and Site Studio can run independently. Marketing is optional.",
-              "ru": "Builder ? Site Studio ??????????. ????????? ????????????."
+              "ru": "Builder и Site Studio работают независимо. Маркетинг необязателен."
             },
             "timestamp_ms": 2000
           }
@@ -218,14 +218,14 @@
       "region_role": "goal",
       "title": {
         "en": "Launch goal",
-        "ru": "???? ???????"
+        "ru": "Цель запуска"
       },
       "binding_mode": "fixture",
       "binding_contract": "adaos.ui.workspace_summary_fixture.v1",
       "fixture": {
         "text": {
           "en": "First qualified user. Demonstration only, not commercial revenue.",
-          "ru": "?????? ????????????????? ????????????. ????????????, ?? ???????."
+          "ru": "Первый привлечённый пользователь. Это демонстрация, а не коммерческая выручка."
         }
       },
       "proof": {
@@ -238,7 +238,7 @@
       "region_role": "result",
       "title": {
         "en": "Parallel executors",
-        "ru": "???????????? ???????????"
+        "ru": "Параллельные исполнители"
       },
       "binding_mode": "fixture",
       "binding_contract": "adaos.ui.workspace_inspection_fixture.v1",
@@ -253,18 +253,18 @@
             },
             "subtitle": {
               "en": "Landing page result",
-              "ru": "????????? ?????"
+              "ru": "Результат сайта"
             },
             "status": {
               "en": "Ready for review",
-              "ru": "?????? ? ????????"
+              "ru": "Готов к проверке"
             },
             "current": false,
             "eligible": true,
             "reference": "site:landing/rev-12",
             "evidence": {
               "en": "Criterion: offer and contact",
-              "ru": "????????: ??????????? ? ???????"
+              "ru": "Критерий: предложение и контакт"
             }
           },
           {
@@ -275,33 +275,33 @@
             },
             "subtitle": {
               "en": "Application result",
-              "ru": "????????? ??????????"
+              "ru": "Результат приложения"
             },
             "status": {
               "en": "Running",
-              "ru": "???????????"
+              "ru": "В работе"
             },
             "current": true,
             "eligible": true,
             "reference": "application:demo/rev-9",
             "evidence": {
               "en": "Criterion: multilingual workflow",
-              "ru": "????????: ???????????? ???????"
+              "ru": "Критерий: многоязычный процесс"
             }
           },
           {
             "id": "executor-video",
             "title": {
               "en": "Video marketing",
-              "ru": "?????-?????????"
+              "ru": "Видеомаркетинг"
             },
             "subtitle": {
               "en": "Optional launch asset",
-              "ru": "?????????????? ????????"
+              "ru": "Необязательный материал запуска"
             },
             "status": {
               "en": "Input required",
-              "ru": "????? ??????"
+              "ru": "Требуется решение"
             },
             "current": false,
             "eligible": false,
@@ -318,7 +318,7 @@
       "presentation": "cards",
       "details_title": {
         "en": "Inspected result",
-        "ru": "??????????????? ?????????"
+        "ru": "Просматриваемый результат"
       }
     },
     {
@@ -327,7 +327,7 @@
       "region_role": "result",
       "title": {
         "en": "Operation observation",
-        "ru": "?????????? ????????"
+        "ru": "Наблюдение за операцией"
       },
       "binding_mode": "fixture",
       "binding_contract": "adaos.ui.task_progress.v1",
@@ -337,7 +337,7 @@
         "status": "running",
         "label": {
           "en": "Observe Builder result",
-          "ru": "????????? ????????? Builder"
+          "ru": "Наблюдать за результатом Builder"
         },
         "message": null,
         "progress": null,
@@ -354,7 +354,7 @@
       "region_role": "result",
       "title": {
         "en": "Operation observation",
-        "ru": "?????????? ????????"
+        "ru": "Наблюдение за операцией"
       },
       "binding_mode": "fixture",
       "binding_contract": "adaos.ui.task_progress.v1",
@@ -364,7 +364,7 @@
         "status": "completed",
         "label": {
           "en": "Observe Site result",
-          "ru": "????????? ????????? Site Studio"
+          "ru": "Наблюдать за результатом сайта"
         },
         "message": null,
         "progress": null,
@@ -381,7 +381,7 @@
       "region_role": "result",
       "title": {
         "en": "Observed executors",
-        "ru": "??????????? ???????????"
+        "ru": "Исполнители под наблюдением"
       },
       "binding_mode": "fixture",
       "binding_contract": "adaos.ui.workspace_metric_fixture.v1",
@@ -389,7 +389,7 @@
         "value": 3,
         "label": {
           "en": "Observed executors",
-          "ru": "??????????? ???????????"
+          "ru": "Исполнители под наблюдением"
         },
         "unit": null
       },
@@ -404,14 +404,14 @@
       "region_role": "commands",
       "title": {
         "en": "Review result",
-        "ru": "???????? ??????????"
+        "ru": "Проверка результата"
       },
       "binding_mode": "fixture",
       "binding_contract": "adaos.ui.workspace_summary_fixture.v1",
       "fixture": {
         "text": {
           "en": "Review exact result evidence; external acceptance, payment and publication are not bound.",
-          "ru": "???????? ??????? ??????????; ??????? ???????, ?????? ? ?????????? ?? ??????????."
+          "ru": "Проверьте свидетельства точного результата; внешнее согласование, оплата и публикация не подключены."
         }
       },
       "proof": {

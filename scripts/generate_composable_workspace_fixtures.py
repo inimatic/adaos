@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -49,7 +50,12 @@ def main() -> int:
     for name in ("builder", "pm"):
         result, measurement = compile_reference(name)
         measurements.append(measurement)
-        outputs = {SOURCE / f"{name}.semantic.webui.json": result["semantic_document"], CLIENT / f"{name}.compiled.webui.json": result["webui"]}
+        locales = result["locale_dictionaries"]
+        if not locales.get("ru") or any(re.search(r"\?{3,}", text) for text in locales["ru"].values()):
+            raise RuntimeError("Corrupt reference localization; do not qualify placeholder text as Russian")
+        outputs = {SOURCE / f"{name}.semantic.webui.json": result["semantic_document"],
+                   CLIENT / f"{name}.compiled.webui.json": result["webui"],
+                   CLIENT / f"{name}.compiled.locales.json": locales}
         for path, value in outputs.items():
             text = encoded(value)
             if args.check:

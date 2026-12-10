@@ -224,4 +224,4 @@ def test_reviewed_workspace_labels_keep_exact_language_slots_independently_of_pr
     assert not validator.is_valid({"ru": "Unsupported shape in the reviewed labels"})
     # New owner text is still restricted to the requested output locale.
     surface = Draft202012Validator({"$ref": "#/$defs/surfaceText", "$defs": schema["$defs"]})
-    assert surface.is_valid({"ru": "??????"}) and not surface.is_valid({"en": "Example"})
+    assert surface.is_valid({"ru": "Пример"}) and not surface.is_valid({"en": "Example"})

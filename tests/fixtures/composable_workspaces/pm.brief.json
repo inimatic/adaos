@@ -203,7 +203,7 @@
               "id": "work",
               "label": {
                 "en": "Work",
-                "ru": "??????"
+                "ru": "Работа"
               },
               "region_refs": [
                 "toolbar",
@@ -216,7 +216,7 @@
               "id": "presentation",
               "label": {
                 "en": "Presentation",
-                "ru": "???????????"
+                "ru": "Презентация"
               },
               "region_refs": [
                 "toolbar",
@@ -233,7 +233,7 @@
             "region_ref": "result",
             "title": {
               "en": "Result review",
-              "ru": "???????? ??????????"
+              "ru": "Проверка результата"
             },
             "layout": "section",
             "gap": "sm",
@@ -267,21 +267,21 @@
               "region_ref": "result",
               "label": {
                 "en": "Result",
-                "ru": "?????????"
+                "ru": "Результат"
               }
             },
             {
               "region_ref": "dialogue",
               "label": {
                 "en": "Dialogue",
-                "ru": "??????"
+                "ru": "Диалог"
               }
             },
             {
               "region_ref": "goal",
               "label": {
                 "en": "Goal",
-                "ru": "????"
+                "ru": "Цель"
               }
             }
           ]
@@ -312,6 +312,6 @@
     ],
     "functional_only": true
   },
-  "brief_id": "brief:fe4cb722e91446c2d410f4e1",
-  "digest": "sha256:fe4cb722e91446c2d410f4e1495d4b0dc80e502f3d97ece98a1df47899d48f04"
+  "brief_id": "brief:15fe7530ce3f56a8a8c1d707",
+  "digest": "sha256:15fe7530ce3f56a8a8c1d7077535dc69c8bcd79c3f7445218c80d71f1f36ddda"
 }

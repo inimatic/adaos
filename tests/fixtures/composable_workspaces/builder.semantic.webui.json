@@ -1,7 +1,7 @@
 {
   "automation_requirements": [],
-  "brief_digest": "sha256:9715753a9b5dbd4d77a4aef9b4a96eeb5ba506ad157cd0fc7b0e4553bd57aa2d",
-  "brief_ref": "brief:9715753a9b5dbd4d77a4aef9",
+  "brief_digest": "sha256:19be7a46b844b71ab0a53bd4bcbf001a324031052bb7a55581afe337f74ac851",
+  "brief_ref": "brief:19be7a46b844b71ab0a53bd4",
   "capability_gaps": [],
   "capability_surfaces": [
     {
@@ -11,7 +11,7 @@
       "fixture": {
         "agent_label": {
           "en": "Fixture agent",
-          "ru": "????? ????????????"
+          "ru": "Агент демонстрации"
         },
         "conversation_id": "builder-dialogue-thread",
         "messages": [
@@ -20,7 +20,7 @@
             "sender": "user",
             "text": {
               "en": "Build a conference interpretation prototype",
-              "ru": "??????? ???????? ??????????? ????????"
+              "ru": "Соберите прототип синхронного перевода конференции"
             },
             "timestamp_ms": 1000
           },
@@ -29,7 +29,7 @@
             "sender": "assistant",
             "text": {
               "en": "The private Alpha is being checked. No release has been made.",
-              "ru": "??????????? ????????? alpha. ?????????? ?? ????."
+              "ru": "Проверяется приватная Alpha. Релиз ещё не выполнен."
             },
             "timestamp_ms": 2000
           }
@@ -44,7 +44,7 @@
       "title": {
         "en": "Dialogue",
         "key": "surface.builder-dialogue.title",
-        "ru": "??????"
+        "ru": "Диалог"
       }
     },
     {
@@ -54,7 +54,7 @@
       "fixture": {
         "text": {
           "en": "Working: revision:work-r2. Desktop: revision:old-r1. Public Beta v0.1.0; Public Stable v0.1.1.",
-          "ru": "???????: revision:work-r2. ??????? ????: revision:old-r1. ????????? beta v0.1.0; ????????? stable v0.1.1."
+          "ru": "Рабочая редакция: revision:work-r2. Рабочий стол: revision:old-r1. Публичная Beta v0.1.0; публичная Stable v0.1.1."
         }
       },
       "id": "builder-authority",
@@ -65,7 +65,7 @@
       "title": {
         "en": "Independent edition facts",
         "key": "surface.builder-authority.title",
-        "ru": "??????????? ????? ? ???????"
+        "ru": "Независимые факты о редакциях"
       }
     },
     {
@@ -74,7 +74,7 @@
       "capability_ref": "ui.list",
       "details_title": {
         "en": "Inspected result",
-        "ru": "??????????????? ?????????"
+        "ru": "Просматриваемый результат"
       },
       "fixture": {
         "initial_selection_ref": "artifact-work-r2",
@@ -84,21 +84,21 @@
             "eligible": true,
             "evidence": {
               "en": "Trial verdict for old-r1",
-              "ru": "??????? ??? old-r1"
+              "ru": "Решение по пробной версии old-r1"
             },
             "id": "artifact-old-r1",
             "reference": "revision:old-r1",
             "status": {
               "en": "Trial completed",
-              "ru": "??????? ???????? ?????????"
+              "ru": "Пробная версия проверена"
             },
             "subtitle": {
               "en": "On your Desktop",
-              "ru": "?? ??????? ?????"
+              "ru": "На вашем рабочем столе"
             },
             "title": {
               "en": "Private Beta v0.1.0",
-              "ru": "????????? beta v0.1.0"
+              "ru": "Приватная Beta v0.1.0"
             }
           },
           {
@@ -106,21 +106,21 @@
             "eligible": true,
             "evidence": {
               "en": "Check receipt for work-r2",
-              "ru": "???????? ??? work-r2"
+              "ru": "Отчёт проверки work-r2"
             },
             "id": "artifact-work-r2",
             "reference": "revision:work-r2",
             "status": {
               "en": "Verification in progress",
-              "ru": "???? ????????"
+              "ru": "Идёт проверка"
             },
             "subtitle": {
               "en": "Current working artifact",
-              "ru": "??????? ??????? ?????????"
+              "ru": "Текущая рабочая редакция"
             },
             "title": {
               "en": "Private Alpha v0.2.0",
-              "ru": "????????? alpha v0.2.0"
+              "ru": "Приватная Alpha v0.2.0"
             }
           },
           {
@@ -131,15 +131,15 @@
             "reference": "revision:future-r3",
             "status": {
               "en": "Not available",
-              "ru": "??????????"
+              "ru": "Недоступно"
             },
             "subtitle": {
               "en": "No decision made",
-              "ru": "??? ???????"
+              "ru": "Решение не принято"
             },
             "title": {
               "en": "Private Stable (unavailable)",
-              "ru": "????????? stable ??????????"
+              "ru": "Приватная Stable (недоступна)"
             }
           }
         ]
@@ -155,7 +155,7 @@
       "title": {
         "en": "Editions",
         "key": "surface.editions.title",
-        "ru": "??????"
+        "ru": "Редакции"
       }
     },
     {
@@ -166,7 +166,7 @@
         "id": "operation-work-r2",
         "label": {
           "en": "Validate work-r2",
-          "ru": "????????? work-r2"
+          "ru": "Проверить work-r2"
         },
         "message": null,
         "progress": {
@@ -180,7 +180,7 @@
             "id": "compile",
             "label": {
               "en": "Compile",
-              "ru": "??????????"
+              "ru": "Сборка"
             },
             "status": "completed"
           },
@@ -188,7 +188,7 @@
             "id": "verify",
             "label": {
               "en": "Verify",
-              "ru": "????????"
+              "ru": "Проверка"
             },
             "status": "running"
           },
@@ -196,7 +196,7 @@
             "id": "review",
             "label": {
               "en": "Review",
-              "ru": "???????"
+              "ru": "Согласование"
             },
             "status": "pending"
           }
@@ -212,7 +212,7 @@
       "title": {
         "en": "Operation observation",
         "key": "surface.builder-operation.title",
-        "ru": "?????????? ????????"
+        "ru": "Наблюдение за операцией"
       }
     },
     {
@@ -222,11 +222,11 @@
       "fixture": {
         "label": {
           "en": "Checks completed",
-          "ru": "??????????? ????????"
+          "ru": "Проверок завершено"
         },
         "unit": {
           "en": "of 3",
-          "ru": "?? 3"
+          "ru": "из 3"
         },
         "value": 1
       },
@@ -239,7 +239,7 @@
       "title": {
         "en": "Checks completed",
         "key": "surface.builder-metric.title",
-        "ru": "??????????? ????????"
+        "ru": "Проверок завершено"
       }
     },
     {
@@ -249,7 +249,7 @@
       "fixture": {
         "text": {
           "en": "Source and permission evidence. Actual Preview and Trial are not bound.",
-          "ru": "???????? ??? ? ??????????. ???????? Preview ? ??????? ????? ?? ??????????."
+          "ru": "Исходник и сведения о разрешениях. Реальные Preview и пробная версия не подключены."
         }
       },
       "id": "builder-pro",
@@ -260,7 +260,7 @@
       "title": {
         "en": "Pro inspector",
         "key": "surface.builder-pro.title",
-        "ru": "???????????????? ?????????"
+        "ru": "Профессиональный инспектор"
       }
     },
     {
@@ -270,7 +270,7 @@
       "fixture": {
         "text": {
           "en": "Pending acceptance is unavailable: no real owner decision or invitation is bound.",
-          "ru": "??????? ??????????: ??? ????????? ??????? ????????? ??? ???????????."
+          "ru": "Согласование недоступно: реальное решение владельца или приглашение не подключено."
         }
       },
       "id": "builder-next",
@@ -281,7 +281,7 @@
       "title": {
         "en": "Next decision",
         "key": "surface.builder-next.title",
-        "ru": "????????? ???????"
+        "ru": "Следующее решение"
       }
     }
   ],
@@ -362,14 +362,14 @@
           {
             "label": {
               "en": "Result",
-              "ru": "?????????"
+              "ru": "Результат"
             },
             "region_ref": "result"
           },
           {
             "label": {
               "en": "Dialogue",
-              "ru": "??????"
+              "ru": "Диалог"
             },
             "region_ref": "dialogue"
           }
@@ -403,7 +403,7 @@
           "region_ref": "result",
           "title": {
             "en": "Result review",
-            "ru": "???????? ??????????"
+            "ru": "Проверка результата"
           }
         }
       ],
@@ -414,7 +414,7 @@
             "id": "basic",
             "label": {
               "en": "Basic",
-              "ru": "????????"
+              "ru": "Основной"
             },
             "region_refs": [
               "toolbar",
@@ -427,7 +427,7 @@
             "id": "pro",
             "label": {
               "en": "Pro",
-              "ru": "????????????????"
+              "ru": "Профессиональный"
             },
             "region_refs": [
               "toolbar",
@@ -463,7 +463,7 @@
   "title": {
     "en": "Builder reference",
     "key": "prototype.cw-builder-semantic-reference.title",
-    "ru": "?????? Builder"
+    "ru": "Образец Builder"
   },
   "views": []
 }

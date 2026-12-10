@@ -1,7 +1,7 @@
 {
   "automation_requirements": [],
-  "brief_digest": "sha256:fe4cb722e91446c2d410f4e1495d4b0dc80e502f3d97ece98a1df47899d48f04",
-  "brief_ref": "brief:fe4cb722e91446c2d410f4e1",
+  "brief_digest": "sha256:15fe7530ce3f56a8a8c1d7077535dc69c8bcd79c3f7445218c80d71f1f36ddda",
+  "brief_ref": "brief:15fe7530ce3f56a8a8c1d707",
   "capability_gaps": [],
   "capability_surfaces": [
     {
@@ -11,7 +11,7 @@
       "fixture": {
         "agent_label": {
           "en": "Fixture agent",
-          "ru": "????? ????????????"
+          "ru": "Агент демонстрации"
         },
         "conversation_id": "pm-dialogue-thread",
         "messages": [
@@ -20,7 +20,7 @@
             "sender": "user",
             "text": {
               "en": "Launch a first-customer demonstration",
-              "ru": "?????? ???????????? ??????? ???????"
+              "ru": "Запустить демонстрацию для первого пользователя"
             },
             "timestamp_ms": 1000
           },
@@ -29,7 +29,7 @@
             "sender": "assistant",
             "text": {
               "en": "Builder and Site Studio can run independently. Marketing is optional.",
-              "ru": "Builder ? Site Studio ??????????. ????????? ????????????."
+              "ru": "Builder и Site Studio работают независимо. Маркетинг необязателен."
             },
             "timestamp_ms": 2000
           }
@@ -44,7 +44,7 @@
       "title": {
         "en": "Dialogue",
         "key": "surface.pm-dialogue.title",
-        "ru": "??????"
+        "ru": "Диалог"
       }
     },
     {
@@ -54,7 +54,7 @@
       "fixture": {
         "text": {
           "en": "First qualified user. Demonstration only, not commercial revenue.",
-          "ru": "?????? ????????????????? ????????????. ????????????, ?? ???????."
+          "ru": "Первый привлечённый пользователь. Это демонстрация, а не коммерческая выручка."
         }
       },
       "id": "pm-goal",
@@ -65,7 +65,7 @@
       "title": {
         "en": "Launch goal",
         "key": "surface.pm-goal.title",
-        "ru": "???? ???????"
+        "ru": "Цель запуска"
       }
     },
     {
@@ -74,7 +74,7 @@
       "capability_ref": "ui.list",
       "details_title": {
         "en": "Inspected result",
-        "ru": "??????????????? ?????????"
+        "ru": "Просматриваемый результат"
       },
       "fixture": {
         "initial_selection_ref": "executor-app",
@@ -84,17 +84,17 @@
             "eligible": true,
             "evidence": {
               "en": "Criterion: offer and contact",
-              "ru": "????????: ??????????? ? ???????"
+              "ru": "Критерий: предложение и контакт"
             },
             "id": "executor-site",
             "reference": "site:landing/rev-12",
             "status": {
               "en": "Ready for review",
-              "ru": "?????? ? ????????"
+              "ru": "Готов к проверке"
             },
             "subtitle": {
               "en": "Landing page result",
-              "ru": "????????? ?????"
+              "ru": "Результат сайта"
             },
             "title": {
               "en": "Site Studio",
@@ -106,17 +106,17 @@
             "eligible": true,
             "evidence": {
               "en": "Criterion: multilingual workflow",
-              "ru": "????????: ???????????? ???????"
+              "ru": "Критерий: многоязычный процесс"
             },
             "id": "executor-app",
             "reference": "application:demo/rev-9",
             "status": {
               "en": "Running",
-              "ru": "???????????"
+              "ru": "В работе"
             },
             "subtitle": {
               "en": "Application result",
-              "ru": "????????? ??????????"
+              "ru": "Результат приложения"
             },
             "title": {
               "en": "Builder",
@@ -131,15 +131,15 @@
             "reference": "video:not-bound",
             "status": {
               "en": "Input required",
-              "ru": "????? ??????"
+              "ru": "Требуется решение"
             },
             "subtitle": {
               "en": "Optional launch asset",
-              "ru": "?????????????? ????????"
+              "ru": "Необязательный материал запуска"
             },
             "title": {
               "en": "Video marketing",
-              "ru": "?????-?????????"
+              "ru": "Видеомаркетинг"
             }
           }
         ]
@@ -155,7 +155,7 @@
       "title": {
         "en": "Parallel executors",
         "key": "surface.executors.title",
-        "ru": "???????????? ???????????"
+        "ru": "Параллельные исполнители"
       }
     },
     {
@@ -166,7 +166,7 @@
         "id": "operation-build-9",
         "label": {
           "en": "Observe Builder result",
-          "ru": "????????? ????????? Builder"
+          "ru": "Наблюдать за результатом Builder"
         },
         "message": null,
         "progress": null,
@@ -183,7 +183,7 @@
       "title": {
         "en": "Operation observation",
         "key": "surface.pm-operation.title",
-        "ru": "?????????? ????????"
+        "ru": "Наблюдение за операцией"
       }
     },
     {
@@ -194,7 +194,7 @@
         "id": "operation-site-12",
         "label": {
           "en": "Observe Site result",
-          "ru": "????????? ????????? Site Studio"
+          "ru": "Наблюдать за результатом сайта"
         },
         "message": null,
         "progress": null,
@@ -211,7 +211,7 @@
       "title": {
         "en": "Operation observation",
         "key": "surface.pm-site-operation.title",
-        "ru": "?????????? ????????"
+        "ru": "Наблюдение за операцией"
       }
     },
     {
@@ -221,7 +221,7 @@
       "fixture": {
         "label": {
           "en": "Observed executors",
-          "ru": "??????????? ???????????"
+          "ru": "Исполнители под наблюдением"
         },
         "unit": null,
         "value": 3
@@ -235,7 +235,7 @@
       "title": {
         "en": "Observed executors",
         "key": "surface.pm-metric.title",
-        "ru": "??????????? ???????????"
+        "ru": "Исполнители под наблюдением"
       }
     },
     {
@@ -245,7 +245,7 @@
       "fixture": {
         "text": {
           "en": "Review exact result evidence; external acceptance, payment and publication are not bound.",
-          "ru": "???????? ??????? ??????????; ??????? ???????, ?????? ? ?????????? ?? ??????????."
+          "ru": "Проверьте свидетельства точного результата; внешнее согласование, оплата и публикация не подключены."
         }
       },
       "id": "pm-next",
@@ -256,7 +256,7 @@
       "title": {
         "en": "Review result",
         "key": "surface.pm-next.title",
-        "ru": "???????? ??????????"
+        "ru": "Проверка результата"
       }
     }
   ],
@@ -337,21 +337,21 @@
           {
             "label": {
               "en": "Result",
-              "ru": "?????????"
+              "ru": "Результат"
             },
             "region_ref": "result"
           },
           {
             "label": {
               "en": "Dialogue",
-              "ru": "??????"
+              "ru": "Диалог"
             },
             "region_ref": "dialogue"
           },
           {
             "label": {
               "en": "Goal",
-              "ru": "????"
+              "ru": "Цель"
             },
             "region_ref": "goal"
           }
@@ -385,7 +385,7 @@
           "region_ref": "result",
           "title": {
             "en": "Result review",
-            "ru": "???????? ??????????"
+            "ru": "Проверка результата"
           }
         }
       ],
@@ -396,7 +396,7 @@
             "id": "work",
             "label": {
               "en": "Work",
-              "ru": "??????"
+              "ru": "Работа"
             },
             "region_refs": [
               "toolbar",
@@ -409,7 +409,7 @@
             "id": "presentation",
             "label": {
               "en": "Presentation",
-              "ru": "???????????"
+              "ru": "Презентация"
             },
             "region_refs": [
               "toolbar",
@@ -444,7 +444,7 @@
   "title": {
     "en": "PM reference",
     "key": "prototype.cw-pm-semantic-reference.title",
-    "ru": "?????? PM"
+    "ru": "Образец PM"
   },
   "views": []
 }

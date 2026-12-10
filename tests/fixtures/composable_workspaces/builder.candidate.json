@@ -3,7 +3,7 @@
   "document_id": "cw-builder-semantic-reference",
   "title": {
     "en": "Builder reference",
-    "ru": "?????? Builder"
+    "ru": "Образец Builder"
   },
   "layout": {
     "pattern": "workbench",
@@ -81,7 +81,7 @@
             "id": "basic",
             "label": {
               "en": "Basic",
-              "ru": "????????"
+              "ru": "Основной"
             },
             "region_refs": [
               "toolbar",
@@ -94,7 +94,7 @@
             "id": "pro",
             "label": {
               "en": "Pro",
-              "ru": "????????????????"
+              "ru": "Профессиональный"
             },
             "region_refs": [
               "toolbar",
@@ -112,7 +112,7 @@
           "region_ref": "result",
           "title": {
             "en": "Result review",
-            "ru": "???????? ??????????"
+            "ru": "Проверка результата"
           },
           "layout": "section",
           "gap": "sm",
@@ -146,14 +146,14 @@
             "region_ref": "result",
             "label": {
               "en": "Result",
-              "ru": "?????????"
+              "ru": "Результат"
             }
           },
           {
             "region_ref": "dialogue",
             "label": {
               "en": "Dialogue",
-              "ru": "??????"
+              "ru": "Диалог"
             }
           }
         ]
@@ -170,7 +170,7 @@
       "region_role": "dialogue",
       "title": {
         "en": "Dialogue",
-        "ru": "??????"
+        "ru": "Диалог"
       },
       "binding_mode": "fixture",
       "binding_contract": "adaos.ui.workspace_conversation_fixture.v1",
@@ -178,7 +178,7 @@
         "conversation_id": "builder-dialogue-thread",
         "agent_label": {
           "en": "Fixture agent",
-          "ru": "????? ????????????"
+          "ru": "Агент демонстрации"
         },
         "messages": [
           {
@@ -186,7 +186,7 @@
             "sender": "user",
             "text": {
               "en": "Build a conference interpretation prototype",
-              "ru": "??????? ???????? ??????????? ????????"
+              "ru": "Соберите прототип синхронного перевода конференции"
             },
             "timestamp_ms": 1000
           },
@@ -195,7 +195,7 @@
             "sender": "assistant",
             "text": {
               "en": "The private Alpha is being checked. No release has been made.",
-              "ru": "??????????? ????????? alpha. ?????????? ?? ????."
+              "ru": "Проверяется приватная Alpha. Релиз ещё не выполнен."
             },
             "timestamp_ms": 2000
           }
@@ -212,14 +212,14 @@
       "region_role": "result",
       "title": {
         "en": "Independent edition facts",
-        "ru": "??????????? ????? ? ???????"
+        "ru": "Независимые факты о редакциях"
       },
       "binding_mode": "fixture",
       "binding_contract": "adaos.ui.workspace_summary_fixture.v1",
       "fixture": {
         "text": {
           "en": "Working: revision:work-r2. Desktop: revision:old-r1. Public Beta v0.1.0; Public Stable v0.1.1.",
-          "ru": "???????: revision:work-r2. ??????? ????: revision:old-r1. ????????? beta v0.1.0; ????????? stable v0.1.1."
+          "ru": "Рабочая редакция: revision:work-r2. Рабочий стол: revision:old-r1. Публичная Beta v0.1.0; публичная Stable v0.1.1."
         }
       },
       "proof": {
@@ -232,7 +232,7 @@
       "region_role": "result",
       "title": {
         "en": "Editions",
-        "ru": "??????"
+        "ru": "Редакции"
       },
       "binding_mode": "fixture",
       "binding_contract": "adaos.ui.workspace_inspection_fixture.v1",
@@ -243,59 +243,59 @@
             "id": "artifact-old-r1",
             "title": {
               "en": "Private Beta v0.1.0",
-              "ru": "????????? beta v0.1.0"
+              "ru": "Приватная Beta v0.1.0"
             },
             "subtitle": {
               "en": "On your Desktop",
-              "ru": "?? ??????? ?????"
+              "ru": "На вашем рабочем столе"
             },
             "status": {
               "en": "Trial completed",
-              "ru": "??????? ???????? ?????????"
+              "ru": "Пробная версия проверена"
             },
             "current": false,
             "eligible": true,
             "reference": "revision:old-r1",
             "evidence": {
               "en": "Trial verdict for old-r1",
-              "ru": "??????? ??? old-r1"
+              "ru": "Решение по пробной версии old-r1"
             }
           },
           {
             "id": "artifact-work-r2",
             "title": {
               "en": "Private Alpha v0.2.0",
-              "ru": "????????? alpha v0.2.0"
+              "ru": "Приватная Alpha v0.2.0"
             },
             "subtitle": {
               "en": "Current working artifact",
-              "ru": "??????? ??????? ?????????"
+              "ru": "Текущая рабочая редакция"
             },
             "status": {
               "en": "Verification in progress",
-              "ru": "???? ????????"
+              "ru": "Идёт проверка"
             },
             "current": true,
             "eligible": true,
             "reference": "revision:work-r2",
             "evidence": {
               "en": "Check receipt for work-r2",
-              "ru": "???????? ??? work-r2"
+              "ru": "Отчёт проверки work-r2"
             }
           },
           {
             "id": "artifact-future-r3",
             "title": {
               "en": "Private Stable (unavailable)",
-              "ru": "????????? stable ??????????"
+              "ru": "Приватная Stable (недоступна)"
             },
             "subtitle": {
               "en": "No decision made",
-              "ru": "??? ???????"
+              "ru": "Решение не принято"
             },
             "status": {
               "en": "Not available",
-              "ru": "??????????"
+              "ru": "Недоступно"
             },
             "current": false,
             "eligible": false,
@@ -312,7 +312,7 @@
       "presentation": "list",
       "details_title": {
         "en": "Inspected result",
-        "ru": "??????????????? ?????????"
+        "ru": "Просматриваемый результат"
       }
     },
     {
@@ -321,7 +321,7 @@
       "region_role": "result",
       "title": {
         "en": "Operation observation",
-        "ru": "?????????? ????????"
+        "ru": "Наблюдение за операцией"
       },
       "binding_mode": "fixture",
       "binding_contract": "adaos.ui.task_progress.v1",
@@ -331,7 +331,7 @@
         "status": "running",
         "label": {
           "en": "Validate work-r2",
-          "ru": "????????? work-r2"
+          "ru": "Проверить work-r2"
         },
         "message": null,
         "progress": {
@@ -344,7 +344,7 @@
             "id": "compile",
             "label": {
               "en": "Compile",
-              "ru": "??????????"
+              "ru": "Сборка"
             },
             "status": "completed"
           },
@@ -352,7 +352,7 @@
             "id": "verify",
             "label": {
               "en": "Verify",
-              "ru": "????????"
+              "ru": "Проверка"
             },
             "status": "running"
           },
@@ -360,7 +360,7 @@
             "id": "review",
             "label": {
               "en": "Review",
-              "ru": "???????"
+              "ru": "Согласование"
             },
             "status": "pending"
           }
@@ -377,7 +377,7 @@
       "region_role": "result",
       "title": {
         "en": "Checks completed",
-        "ru": "??????????? ????????"
+        "ru": "Проверок завершено"
       },
       "binding_mode": "fixture",
       "binding_contract": "adaos.ui.workspace_metric_fixture.v1",
@@ -385,11 +385,11 @@
         "value": 1,
         "label": {
           "en": "Checks completed",
-          "ru": "??????????? ????????"
+          "ru": "Проверок завершено"
         },
         "unit": {
           "en": "of 3",
-          "ru": "?? 3"
+          "ru": "из 3"
         }
       },
       "proof": {
@@ -403,14 +403,14 @@
       "region_role": "inspector",
       "title": {
         "en": "Pro inspector",
-        "ru": "???????????????? ?????????"
+        "ru": "Профессиональный инспектор"
       },
       "binding_mode": "fixture",
       "binding_contract": "adaos.ui.workspace_summary_fixture.v1",
       "fixture": {
         "text": {
           "en": "Source and permission evidence. Actual Preview and Trial are not bound.",
-          "ru": "???????? ??? ? ??????????. ???????? Preview ? ??????? ????? ?? ??????????."
+          "ru": "Исходник и сведения о разрешениях. Реальные Preview и пробная версия не подключены."
         }
       },
       "proof": {
@@ -423,14 +423,14 @@
       "region_role": "commands",
       "title": {
         "en": "Next decision",
-        "ru": "????????? ???????"
+        "ru": "Следующее решение"
       },
       "binding_mode": "fixture",
       "binding_contract": "adaos.ui.workspace_summary_fixture.v1",
       "fixture": {
         "text": {
           "en": "Pending acceptance is unavailable: no real owner decision or invitation is bound.",
-          "ru": "??????? ??????????: ??? ????????? ??????? ????????? ??? ???????????."
+          "ru": "Согласование недоступно: реальное решение владельца или приглашение не подключено."
         }
       },
       "proof": {

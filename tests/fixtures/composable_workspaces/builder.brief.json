@@ -203,7 +203,7 @@
               "id": "basic",
               "label": {
                 "en": "Basic",
-                "ru": "????????"
+                "ru": "Основной"
               },
               "region_refs": [
                 "toolbar",
@@ -216,7 +216,7 @@
               "id": "pro",
               "label": {
                 "en": "Pro",
-                "ru": "????????????????"
+                "ru": "Профессиональный"
               },
               "region_refs": [
                 "toolbar",
@@ -234,7 +234,7 @@
             "region_ref": "result",
             "title": {
               "en": "Result review",
-              "ru": "???????? ??????????"
+              "ru": "Проверка результата"
             },
             "layout": "section",
             "gap": "sm",
@@ -268,14 +268,14 @@
               "region_ref": "result",
               "label": {
                 "en": "Result",
-                "ru": "?????????"
+                "ru": "Результат"
               }
             },
             {
               "region_ref": "dialogue",
               "label": {
                 "en": "Dialogue",
-                "ru": "??????"
+                "ru": "Диалог"
               }
             }
           ]
@@ -306,6 +306,6 @@
     ],
     "functional_only": true
   },
-  "brief_id": "brief:9715753a9b5dbd4d77a4aef9",
-  "digest": "sha256:9715753a9b5dbd4d77a4aef9b4a96eeb5ba506ad157cd0fc7b0e4553bd57aa2d"
+  "brief_id": "brief:19be7a46b844b71ab0a53bd4",
+  "digest": "sha256:19be7a46b844b71ab0a53bd4bcbf001a324031052bb7a55581afe337f74ac851"
 }
