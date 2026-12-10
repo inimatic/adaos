@@ -77,6 +77,35 @@ def test_switching_editions_retains_beta_admission_data_and_configurations(editi
     assert all(item.release_digest==candidate.release_digest for item in ops.store.list_runtime_selections())
 
 
+def test_reviewed_retained_edition_change_does_not_attach_unplaced_host(editions):
+    ops, subnet, _, candidate, stable = editions
+    channel = ApplicationRuntimeChannel(ops.state, "example")
+    before = channel.read_snapshot()
+    before = before.with_edition(before.selected_edition, ())
+    with channel._connection() as db:
+        db.execute("BEGIN EXCLUSIVE")
+        channel._commit_snapshot(db, before)
+    reviewed = plan(ops, subnet, "select_runtime", target_position_id="private_stable",
+                    release_digest=stable.release_digest)
+    assert reviewed["plan"]["expected_channel"] == before.review_payload()
+    assert "target_selection" not in reviewed["plan"]
+    assert "webspace_id" not in reviewed["plan"]["target_edition"]
+    assert reviewed["plan"]["affected_webspace_ids"] == []
+    assert apply(ops, subnet, reviewed)["status"] == "succeeded"
+    after = channel.read_snapshot()
+    assert after.placements == () and after.selected_edition.release_digest == stable.release_digest
+    assert after.edition_revision == before.edition_revision + 1
+    assert after.placements_revision == before.placements_revision
+    back = plan(ops, subnet, "select_runtime", idempotency_key="select-unplaced-beta",
+                target_position_id="private_beta", candidate_id=candidate.candidate_id,
+                release_digest=candidate.release_digest)
+    assert apply(ops, subnet, back)["status"] == "succeeded"
+    observed = channel.read_snapshot()
+    assert observed.placements == () and observed.selected_edition.release_digest == candidate.release_digest
+    assert observed.edition_revision == before.edition_revision + 2
+    assert admission_path(ops.state, candidate.candidate_id).is_file()
+
+
 def test_completed_trial_can_be_installed_while_stable_remains_selected(verified_operations):
     ops, subnet, activations, candidate = verified_operations
     beta = ops.store.get_release("example", candidate.release_digest)

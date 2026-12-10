@@ -120,15 +120,22 @@ class StableAdoptionAttempts:
         receipts = recovery.get("receipts") or {}
         intent = (record or {}).get("intent") or {}
         target = intent.get("target") or {}
-        expected = intent.get("expected") or []
+        from .runtime_transition import reviewed_source_channel
+        try:
+            source = reviewed_source_channel(self.lifecycle.application_id, intent).selected_edition
+        except (KeyError, ValueError, RuntimeChannelConflict):
+            source = None
         if (not record or not record.get("aborted") or record.get("completed")
                 or recovery.get("running_step") or not steps
                 or any((receipts.get(step) or {}).get("ok") is not True for step in steps)
                 or intent.get("contract_digest") != self.lifecycle._contract()
                 or target.get("release_digest") != self.lifecycle.release_digest
-                or target.get("runtime_root_ref") != "workspace" or not expected
-                or any(item.get("runtime_root_ref") != f"trial:{self.lifecycle.candidate_id}"
-                       or item.get("release_digest") != self.lifecycle.release_digest for item in expected)):
+                or target.get("runtime_root_ref") != "workspace" or source is None
+                or source.source != "local_trial" or source.runtime_root_ref != f"trial:{self.lifecycle.candidate_id}"
+                or source.release_digest != self.lifecycle.release_digest
+                or (recovery.get("intent") or {}).get("source") != intent.get("expected")
+                or (recovery.get("intent") or {}).get("source_channel") != intent.get("expected_channel")
+                or record.get("fingerprint") != canonical_payload_digest(intent).removeprefix("sha256:")):
             raise RuntimeChannelConflict("Finish verification of the previous Stable recovery before a new Finalize")
 
     def _read(self, path: Path):

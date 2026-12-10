@@ -252,6 +252,18 @@ class ApplicationRuntimeChannel:
             connection.rollback()
             raise
 
+    def _initialize_reviewed(self, connection: sqlite3.Connection, expected: Sequence[RuntimeSelection],
+                             review: Mapping | None) -> None:
+        """Initialize only from actual compatibility authority, never a plan."""
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel'").fetchone():
+            return
+        from .store import ApplicationStore
+        legacy = ApplicationStore(self.state_dir)._legacy_application_runtime_selections(
+            self.application_id, authority_only=True, require_addressed=False)
+        if not RuntimeChannelSnapshot.from_legacy(self.application_id, legacy).matches_review(expected, review):
+            raise RuntimeChannelConflict("Channel changed before transition; review the current release")
+        self._initialize(connection, legacy)
+
     def _commit_selection(
         self, connection: sqlite3.Connection, values: Sequence[RuntimeSelection],
         *, write_document: bool = True,

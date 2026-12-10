@@ -2,18 +2,24 @@
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
-from adaos.domain.application import ApplicationOperation, RuntimeSelection, utc_now
+from adaos.domain.application import ApplicationOperation, RuntimeSelection, SelectedRuntimeEdition, utc_now
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.artifact_pipeline.storage import mutation_lock
 from .local_beta_admission import read_local_beta_admission
-from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
+from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, RuntimeChannelSnapshot, decode_runtime_target
 from .runtime_transition import ApplicationRuntimeTransition, TransitionStep
 
 
-def assert_selection_idle(ops, application_id, selections, target):
+def assert_selection_idle(ops, application_id, selections, target, expected_channel=None):
     from .lifecycle_operations import assert_idle_jobs
     from adaos.services.artifact_pipeline.trial_activation import trial_workspace_root
-    values = [*selections, target]
+    if expected_channel is not None:
+        cut = RuntimeChannelSnapshot.from_review(application_id,
+            tuple(RuntimeSelection.from_mapping(item) for item in selections), expected_channel)
+        values = [cut.selected_edition.to_dict()] if cut.selected_edition else []
+    else:
+        values = list(selections)
+    values.append(target)
     refs = {package.key for digest in {item["release_digest"] for item in values}
             for package in ops.store.get_release(application_id, digest).project_release.components
             if package.kind == "skill"}
@@ -114,18 +120,30 @@ def plan_selection(ops, snapshot, *, application_id, position, release_digest,
     if (selected.get("source"), selected.get("release_digest"), selected.get("runtime_root_ref")) == (source, target_digest, root_ref):
         raise RuntimeChannelConflict("RuntimeAlreadySelected")
     values = tuple(RuntimeSelection.from_mapping(item) for item in selected["selections"])
+    cut = RuntimeChannelSnapshot.from_review(application_id, values, selected["channel_cut"])
     current = next((item for item in values if item.webspace_id == webspace_id), None)
-    target = RuntimeSelection(webspace_id=webspace_id, application_id=application_id, source=source,
-        release_digest=target_digest, runtime_root_ref=root_ref, revision=(current.revision if current else 0) + 1,
-        updated_at=utc_now())
-    assert_selection_idle(ops, application_id, selected["selections"], target.to_dict())
+    if cut.selected_edition is not None and not values:
+        # A reviewed edition change does not reattach a deleted/unplaced
+        # host. The later exact Open can join the new edition independently.
+        target = SelectedRuntimeEdition(application_id, source, target_digest, root_ref,
+                                        cut.edition_revision + 1)
+        target_field = "target_edition"
+        affected = []
+    else:
+        target = RuntimeSelection(webspace_id=webspace_id, application_id=application_id, source=source,
+            release_digest=target_digest, runtime_root_ref=root_ref, revision=(current.revision if current else 0) + 1,
+            updated_at=utc_now())
+        target_field = "target_selection"
+        affected = sorted(set(selected["webspace_ids"]) | {webspace_id})
+    assert_selection_idle(ops, application_id, selected["selections"], target.to_dict(), cut.review_payload())
     plan = {"schema": PLAN_SCHEMA, "action": "select_runtime", "application_id": application_id,
         "source_version": selected.get('version'),
         "target_version": ops.store.get_release(application_id, target_digest).project_release.version,
         "target_position_id": position, "candidate_id": candidate_id, "release_digest": target_digest,
-        "target_selection": target.to_dict(), "target_evidence": evidence,
+        target_field: target.to_dict(), "target_evidence": evidence,
         "expected_lifecycle_revision": snapshot["revision"], "expected_selections": selected["selections"],
-        "webspace_id": webspace_id, "affected_webspace_ids": sorted(set(selected["webspace_ids"]) | {webspace_id}),
+        "expected_channel": cut.review_payload(),
+        "webspace_id": webspace_id, "affected_webspace_ids": affected,
         "actor_ref": actor_ref, "subnet_ref": subnet_ref, "required_apply_capability": "applications.apply",
         "data_policy": "retain", "data_disposition": "Use the target edition's retained data; other editions and Beta admission are retained.",
         "migration_required": False, "acknowledge_write_loss": False,
@@ -145,6 +163,7 @@ def select_reviewed_runtime(ops, operation):
     runner = ApplicationRuntimeTransition(ApplicationRuntimeChannel(ops.state, operation.application_id))
     transition_id = f"application-select:{operation.operation_id}"
     previous = runner.get(transition_id)
+    target = plan.get("target_edition") or plan["target_selection"]
     proof = {}
     from .configuration import ApplicationConfigurationStore, ConfigurationConflict
     configurations = [(ApplicationConfigurationStore(ops.state, operation.application_id, item["component_ref"]), item)
@@ -168,19 +187,22 @@ def select_reviewed_runtime(ops, operation):
                                    plan["release_digest"], plan.get("candidate_id"))
             if actual != plan["target_evidence"]:
                 raise RuntimeChannelConflict("ReviewedRuntimeAdmissionChanged")
-            assert_selection_idle(ops, operation.application_id, plan["expected_selections"], plan["target_selection"])
+            assert_selection_idle(ops, operation.application_id, plan["expected_selections"], target,
+                                  plan.get("expected_channel"))
             for store, item in configurations:
                 store.verify_retained_selection(operation_id=operation.operation_id, expected_digest=item["expected_digest"])
             proof.update(actual)
             yield
 
     if previous and previous.get("completed"):
+        if previous["intent"]["contract_digest"] != operation.plan_digest:
+            raise RuntimeChannelConflict("Retained runtime selection review changed")
         transition = previous
     else:
         try:
             transition = runner.run(transition_id, contract_digest=operation.plan_digest,
                 expected=tuple(RuntimeSelection.from_mapping(item) for item in plan["expected_selections"]),
-                target=RuntimeSelection.from_mapping(plan["target_selection"]),
+                expected_channel=plan.get("expected_channel"), target=decode_runtime_target(target),
                 steps=[TransitionStep("select_retained_configuration", select_configuration),
                        TransitionStep("verify_retained_runtime", lambda _key: proof)], source_guard=source_guard)
         except ConfigurationConflict:

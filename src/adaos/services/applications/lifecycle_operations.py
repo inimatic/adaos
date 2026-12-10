@@ -14,7 +14,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
-from adaos.domain.application import ApplicationOperation, RuntimeSelection, utc_now
+from adaos.domain.application import ApplicationOperation, RuntimeSelection, SelectedRuntimeEdition, utc_now
 from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest
 from adaos.services.artifact_pipeline.candidates import CandidateStore
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
@@ -26,7 +26,7 @@ from .local_beta_admission import admission_path
 from .publication_attempts import PublicationReviewRequired, observed_recovered_adoption, reviewed_publication
 from .publication_readiness import PublicationPreconditionFailed
 from .runtime import get_application_service
-from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, same_runtime_selections
+from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
 from .runtime_transition import ApplicationRuntimeTransition
 from .trial_runtime import NativeTrialRuntime
 
@@ -455,10 +455,13 @@ class ApplicationLifecycleOperations:
                 raise PermissionError("OnlyPublisherMayChangeLocalBeta")
             self._verify_reviewed_beta(candidate, activation)
             if action == "promote_stable":
-                # The lifecycle view can show the Application-wide Beta from an
-                # unplaced Webspace. Anchor the reviewed publication to that existing placement.
+                # Keep a real existing placement for the legacy placed path.
+                # At zero placements review the logical owner, not the
+                # requested management Webspace or the Trial's origin room.
                 placements = snapshot["runtime"]["webspace_ids"]
-                if placements and webspace_id not in placements:
+                if not placements:
+                    placement_webspace_id = None
+                elif webspace_id not in placements:
                     placement_webspace_id = placements[0]
                 self._verify_publication_placement(application_id, candidate, activation, placement_webspace_id)
         if action == "retain_local_beta" and self.store.get_application(application_id).publisher_ref != subnet_ref:
@@ -499,6 +502,7 @@ class ApplicationLifecycleOperations:
                 **({"requested_webspace_id": webspace_id} if placement_webspace_id != webspace_id else {}),
                 "affected_webspace_ids": snapshot["runtime"]["webspace_ids"],
                 "expected_selections": snapshot["runtime"]["selections"],
+                "expected_channel": snapshot["runtime"]["channel_cut"],
                 "expected_admission_receipt_digest": receipt.get("receipt_digest"),
                 "stable_release_digest": snapshot["installation"].get("stable_release_digest"),
                 "actor_ref": actor_ref, "subnet_ref": subnet_ref, "data_policy": "retain",
@@ -613,7 +617,8 @@ class ApplicationLifecycleOperations:
                 plan = operation.plan
                 if datetime.fromisoformat(plan["expires_at"]) <= datetime.now(timezone.utc):
                     raise RuntimeChannelConflict("ReviewedPlanExpired")
-                observed = self.observer.snapshot(operation.application_id, webspace_id=plan["webspace_id"])
+                observed = self.observer.snapshot(operation.application_id,
+                    webspace_id=plan.get("requested_webspace_id", plan["webspace_id"]))
                 if observed["revision"] != plan["expected_lifecycle_revision"]:
                     raise RuntimeChannelConflict("LifecycleRevisionChanged")
             result = dict(operation.result)
@@ -707,6 +712,13 @@ class ApplicationLifecycleOperations:
         from .publication_readiness import verify_candidate_publication_tests
         from .trial_runtime import reviewed_beta_runtime
 
+        expected = tuple(RuntimeSelection.from_mapping(value) for value in operation.plan["expected_selections"])
+        review = operation.plan.get("expected_channel")
+        def require_current_review():
+            actual = self.store.read_application_runtime_channel(operation.application_id)
+            if not actual.matches_review(expected, review):
+                raise RuntimeChannelConflict("SelectedTrialChanged")
+        require_current_review()
         candidate, activation = self._trial(operation.application_id, operation.plan["candidate_id"])
         if (candidate.digest != operation.plan["candidate_digest"]
                 or candidate.release_digest != operation.plan["release_digest"]
@@ -717,9 +729,7 @@ class ApplicationLifecycleOperations:
         self._verify_workspace_admission(candidate)
         with reviewed_beta_runtime(self.owner, candidate.candidate_id, candidate.release_digest):
             verify_candidate_publication_tests(self.owner, candidate)
-        expected = tuple(RuntimeSelection.from_mapping(value) for value in operation.plan["expected_selections"])
-        if not same_runtime_selections(self.store.list_application_runtime_selections(operation.application_id), expected):
-            raise RuntimeChannelConflict("SelectedTrialChanged")
+        require_current_review()
 
     def _verify_workspace_admission(self, candidate):
         from adaos.services.artifact_pipeline.activation import WorkspaceActivationManager
@@ -757,11 +767,15 @@ class ApplicationLifecycleOperations:
             channel = ApplicationRuntimeChannel(self.state, application_id)
             expected = tuple(RuntimeSelection.from_mapping(s) for s in plan["expected_selections"])
             with channel._connection() as db:
-                channel._initialize(db, expected)
+                channel._initialize_reviewed(db, expected, plan.get("expected_channel"))
                 db.execute("BEGIN IMMEDIATE")
                 channel._assert_available(db)
-                actual = channel._decode(db.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
-                if not same_runtime_selections(actual, expected):
+                actual = channel._decode_snapshot(db.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+                edition = actual.selected_edition
+                if (not actual.matches_review(expected, plan.get("expected_channel"))
+                        or edition is None or edition.source != "local_trial"
+                        or edition.runtime_root_ref != f"trial:{candidate_id}"
+                        or edition.release_digest != candidate.release_digest):
                     raise RuntimeChannelConflict("SelectedTrialChanged")
                 TrialActivationStore(self.state / "artifact_pipeline/trial-activations").update(candidate_id,
                     expires_at=plan["renewed_expires_at"], lifecycle_renewal={
@@ -784,8 +798,8 @@ class ApplicationLifecycleOperations:
                 result = accept_selected_candidate(self.owner, application_id, webspace_id=plan["webspace_id"],
                     candidate_id=candidate_id, candidate_digest=candidate.package_digest,
                     actor_ref=operation.actor_ref, subnet_ref=operation.subnet_ref)
-            selected = self.store.get_runtime_selection(plan["webspace_id"], application_id)
-            if (not result.get("ok", True) or selected.source != "stable_installation"
+            selected = self.store.read_application_runtime_channel(application_id).selected_edition
+            if (not result.get("ok", True) or selected is None or selected.source != "stable_installation"
                     or selected.runtime_root_ref != "workspace" or selected.release_digest != candidate.release_digest):
                 raise RuntimeChannelConflict("StableAcceptanceNotConfirmed")
             return result
@@ -815,26 +829,22 @@ class ApplicationLifecycleOperations:
             channel = ApplicationRuntimeChannel(self.state, application_id)
             expected = tuple(RuntimeSelection.from_mapping(s) for s in plan["expected_selections"])
             with channel._connection() as db:
-                channel._initialize(db, expected)
+                channel._initialize_reviewed(db, expected, plan.get("expected_channel"))
                 # Admission-only metadata neither changes executable code nor
                 # data. Reserve the channel against other writers while
                 # allowing the same immutable runtime's current readers/jobs.
                 # Destructive transitions still require an exclusive fence.
                 db.execute("BEGIN IMMEDIATE")
                 channel._assert_available(db)
-                actual = channel._decode(db.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
-                selected_trial = bool(actual) and all(
-                    s.runtime_root_ref == f"trial:{candidate_id}"
-                    and s.release_digest == candidate.release_digest
-                    for s in actual
-                )
-                inactive_stable = inactive and bool(actual) and all(
-                    s.runtime_root_ref == "workspace"
-                    and s.source == "stable_installation"
-                    and s.release_digest == plan.get("stable_release_digest")
-                    for s in actual
-                )
-                if not same_runtime_selections(actual, expected) or not (selected_trial or inactive_stable):
+                actual = channel._decode_snapshot(db.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+                edition = actual.selected_edition
+                selected_trial = bool(edition and edition.source == "local_trial"
+                    and edition.runtime_root_ref == f"trial:{candidate_id}"
+                    and edition.release_digest == candidate.release_digest)
+                inactive_stable = bool(inactive and edition and edition.runtime_root_ref == "workspace"
+                    and edition.source == "stable_installation"
+                    and edition.release_digest == plan.get("stable_release_digest"))
+                if not actual.matches_review(expected, plan.get("expected_channel")) or not (selected_trial or inactive_stable):
                     raise RuntimeChannelConflict("SelectedTrialChanged")
                 receipt = {"schema": "adaos.application.local_beta_admission.v1", "status": "active",
                     "application_id": application_id, "candidate_id": candidate_id,
@@ -910,14 +920,15 @@ class ApplicationLifecycleOperations:
         else:
             restored_source = None
             if plan["action"] == "restore_stable":
-                restored_source = RuntimeSelection(webspace_id=plan["webspace_id"], application_id=operation.application_id,
+                restored_source = SelectedRuntimeEdition(application_id=operation.application_id,
                     source="stable_installation", release_digest=plan["stable_release_digest"],
-                    runtime_root_ref="workspace", revision=1)
+                    runtime_root_ref="workspace", revision=(plan.get("expected_channel") or {}).get("edition_revision", 0) + 1)
             transition = lifecycle.reject_beta(webspace_id=plan["webspace_id"], verify_source=verify,
                 source_guard=lambda: mutation_lock(metadata / ".workspace-writer.lock", timeout_s=30),
                 verify_idle=lambda key: assert_idle_jobs(self.state, operation.application_id, runtime.root),
                 restore_source=plan["action"] != "uninstall_beta",
                 expected_current=tuple(RuntimeSelection.from_mapping(s) for s in plan["expected_selections"]),
+                expected_current_channel=plan.get("expected_channel"),
                 restored_source=restored_source)
         path = admission_path(self.state, candidate_id)
         if path.is_file():
@@ -966,7 +977,18 @@ class ApplicationLifecycleOperations:
             raise RuntimeChannelConflict("TrialDeletionArchiveHasNoExactIntent")
         else:
             atomic_write_json(intent_path, intent)
-        with mutation_lock(self.state / "artifact_pipeline/trial-activations" / f"{candidate_id}.lifecycle.lock"):
+        channel = ApplicationRuntimeChannel(self.state, operation.application_id)
+        expected = tuple(RuntimeSelection.from_mapping(item) for item in plan.get("expected_selections", ()))
+        with (mutation_lock(self.state / "artifact_pipeline/trial-activations" / f"{candidate_id}.lifecycle.lock"),
+              channel._connection() as db):
+            channel._initialize_reviewed(db, expected, plan.get("expected_channel"))
+            # Reserve the native owner against selecting this Trial after
+            # the reference check and before its exact archive move.
+            db.execute("BEGIN IMMEDIATE")
+            channel._assert_available(db)
+            actual = channel._decode_snapshot(db.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+            if not actual.matches_review(expected, plan.get("expected_channel")):
+                raise RuntimeChannelConflict("ReviewedTrialRetentionCutChanged")
             if self._references(operation.application_id, candidate_id, ignore_operation=operation.operation_id):
                 raise RuntimeChannelConflict("TrialBecameReferenced")
             if root.is_dir() and not archive.exists():
@@ -976,6 +998,7 @@ class ApplicationLifecycleOperations:
             TrialActivationStore(self.state / "artifact_pipeline/trial-activations").update(candidate_id,
                 status="detached", lifecycle_deletion={"operation_id": operation.operation_id,
                     "archive": str(archive), "data_policy": "retain", "deleted_at": utc_now()})
+            db.rollback()
         return {"ok": True, "status": "trial_deleted_recoverably", "data_policy": "retain"}
 
 

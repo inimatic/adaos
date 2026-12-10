@@ -107,6 +107,7 @@ def test_unplaced_selected_beta_observes_expiry_and_edition_review_revision(life
     model = service.snapshot("sample", now=observed)
     assert model["runtime"]["selected"] is True
     assert model["runtime"]["selected_edition"] == unplaced.selected_edition.to_dict()
+    assert model["runtime"]["channel_cut"] == unplaced.review_payload()
     assert model["runtime"]["webspace_ids"] == [] and model["runtime"]["selections"] == []
     assert model["runtime"]["placed_here"] is False
     assert model["runtime"]["admission"] == "expired" and not model["actions"]["open"]["eligible"]

@@ -699,7 +699,8 @@ def test_selected_trial_cannot_be_deleted_and_actor_cannot_be_substituted(operat
                   subnet_ref=subnet, capability="applications.apply")
 
 
-def test_deactivation_retains_candidate_decision_and_beta_data(operations, monkeypatch):
+@pytest.mark.parametrize("unplaced", [False, True])
+def test_deactivation_retains_candidate_decision_and_beta_data(operations, monkeypatch, unplaced):
     ops, subnet, _, candidate = operations
     from adaos.services.applications.data_lifecycle import LocalApplicationDataLifecycle
     from adaos.services.applications import local_release_transition
@@ -709,14 +710,23 @@ def test_deactivation_retains_candidate_decision_and_beta_data(operations, monke
         private_root=ops.workspace.parent, application_id="example", candidate_id=candidate.candidate_id,
         release_digest=candidate.release_digest, stable_digest=None, components=())
     data.prepare_beta(webspace_id="desktop", activate=lambda _: {"ok": True})
+    if unplaced:
+        current = channel.read_snapshot()
+        with channel._connection() as db:
+            db.execute("BEGIN EXCLUSIVE")
+            channel._commit_snapshot(db, current.with_edition(current.selected_edition, ()))
     monkeypatch.setattr(local_release_transition, "bind_local_data_lifecycle", lambda *_, **kw: data)
     root = trial_workspace_root(ops.workspace, candidate.candidate_id)
     (root / ".adaos/data-transition.json").write_text('{"stable_release_digest":null}', encoding="utf-8")
     payload = root / "retained-test-data.json"
     payload.write_text('{"synthetic":true}', encoding="utf-8")
     planned = plan(ops, subnet, "deactivate_beta", acknowledge_write_loss=True)
+    reviewed = channel.read_snapshot()
+    assert planned["plan"]["expected_channel"] == reviewed.review_payload()
     assert apply(ops, subnet, planned)["status"] == "succeeded"
-    assert channel.read() == () and payload.is_file()
+    retired = channel.read_snapshot()
+    assert retired.placements == () and retired.selected_edition is None and payload.is_file()
+    assert retired.edition_revision == reviewed.edition_revision + 1
     assert CandidateStore(ops.state / "artifact_pipeline/candidates").load(candidate.candidate_id).status == "accepted"
 
 
@@ -733,15 +743,38 @@ def test_unused_trial_deletion_is_recoverable_and_keeps_data(operations):
     assert (Path(deletion["archive"]) / "retained-test-data.json").is_file()
 
 
-def test_admission_only_preserves_live_execution_and_exact_channel(operations):
+@pytest.mark.parametrize("unplaced", [False, True])
+def test_admission_only_preserves_live_execution_and_exact_channel(operations, unplaced):
     ops, subnet, _, candidate = operations
-    planned = plan(ops, subnet, "retain_local_beta")
     channel = ApplicationRuntimeChannel(ops.state, "example")
-    before = channel.read()
+    before = channel.read_snapshot()
+    if unplaced:
+        before = before.with_edition(before.selected_edition, ())
+        with channel._connection() as db:
+            db.execute("BEGIN EXCLUSIVE")
+            channel._commit_snapshot(db, before)
+    planned = plan(ops, subnet, "retain_local_beta")
+    assert planned["plan"]["expected_channel"] == before.review_payload()
     with channel.execution("trial:candidate-example", candidate.release_digest):
         assert apply(ops, subnet, planned)["status"] == "succeeded"
         assert admission_path(ops.state, candidate.candidate_id).is_file()
-    assert channel.read() == before
+    assert channel.read_snapshot() == before
+
+
+def test_unplaced_selected_trial_renewal_changes_lease_not_placement(verified_operations):
+    ops, subnet, activations, candidate = verified_operations
+    channel = ApplicationRuntimeChannel(ops.state, "example")
+    before = channel.read_snapshot()
+    before = before.with_edition(before.selected_edition, ())
+    with channel._connection() as db:
+        db.execute("BEGIN EXCLUSIVE")
+        channel._commit_snapshot(db, before)
+    activations.update(candidate.candidate_id, expires_at="2000-01-01T00:00:00+00:00")
+    reviewed = plan(ops, subnet, "renew_beta")
+    assert reviewed["plan"]["expected_channel"] == before.review_payload()
+    assert apply(ops, subnet, reviewed)["status"] == "succeeded"
+    assert channel.read_snapshot() == before
+    assert activations.load(candidate.candidate_id)["expires_at"] == reviewed["plan"]["renewed_expires_at"]
 
 
 def test_unresolved_generation_jobs_block_trial_deletion(operations):

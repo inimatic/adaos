@@ -242,19 +242,23 @@ def retire_failed_local_publication_preflight(owner, candidate_id: str, *, relea
         verify_source=verify,
         source_guard=guard,
     )
-    selections = [
-        item
-        for item in lifecycle.channel.read() or ()
-        if item.application_id == application.application_id
-        and item.runtime_root_ref == f"trial:{candidate_id}"
-        and item.release_digest == release_digest
-    ]
-    if len(selections) != 1:
+    cut = lifecycle.channel.read_snapshot()
+    edition = cut.selected_edition if cut else None
+    if (edition is None or edition.source != "local_trial"
+            or edition.runtime_root_ref != f"trial:{candidate_id}" or edition.release_digest != release_digest):
         raise ValueError("Exact failed Trial selection is unavailable")
+    from .runtime_transition import ApplicationRuntimeTransition
+    runner = ApplicationRuntimeTransition(lifecycle.channel)
+    origin_id = f"application-beta:{application.application_id}:{candidate_id}"
+    retained = runner.get(origin_id + ":rejected")
+    legacy_retained = retained is not None and "expected_channel" not in retained["intent"]
+    origin = runner.get(origin_id)
     rejected = lifecycle.reject_beta(
-        webspace_id=selections[0].webspace_id,
+        webspace_id=origin["intent"]["target"].get("webspace_id") if origin else None,
         verify_source=verify,
         source_guard=guard,
+        **({} if legacy_retained else {"expected_current": cut.placements,
+                                      "expected_current_channel": cut.review_payload()}),
     )
     return {
         "ok": True,

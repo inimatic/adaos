@@ -535,6 +535,7 @@ class ApplicationLifecycleService:
                         "edition_revision": runtime_channel.edition_revision,
                         "placements_revision": runtime_channel.placements_revision,
                         "placed_here": runtime_channel.placement(webspace_id) is not None,
+                        "channel_cut": refs["runtime_channel_cut"],
                         "admission": admission, "reason": reason,
                         "admission_kind": admission_fact["admission_kind"],
                         "trial_expires_at": admission_fact["trial_expires_at"],

@@ -53,13 +53,14 @@ def missing_trial_package(state: Path, activation: dict) -> ArtifactPackageRef |
 
 
 def verify_trial_publication(store, activation: dict, *, application_id: str,
-                             webspace_id: str, candidate_id: str, package_digest: str,
+                             webspace_id: str | None, candidate_id: str, package_digest: str,
                              release_digest: str, allow_completed: bool = False) -> str:
     """Verify identity and placement separately from the Trial's origin Webspace.
 
-    A Trial may be placed in several Webspaces without being rebuilt. Its
-    activation target is provenance, while RuntimeSelection is current authority.
-    NativeTrialRuntime still verifies the immutable tree and data transition.
+    A Trial may have zero or more placements. Its activation target is
+    provenance. Owner-reviewed logical publication uses the edition (None
+    scope); an explicitly scoped compatibility caller must still name its
+    actual placement. Neither observation grants execution/access.
     """
     identity = activation.get("candidate_ref") or {}
     binding = activation.get("runtime_binding") or {}
@@ -71,14 +72,18 @@ def verify_trial_publication(store, activation: dict, *, application_id: str,
         raise PublicationPreconditionFailed("TrialIdentityMismatch")
     if (activation.get("health_evidence") or {}).get("status") != "passed":
         raise PublicationPreconditionFailed("TrialHealthUnverified")
-    try:
-        selected = store.get_runtime_selection(webspace_id, application_id)
-    except FileNotFoundError:
-        raise PublicationPreconditionFailed("TrialRuntimeNotSelected") from None
+    if webspace_id is None:
+        selected = store.read_application_runtime_channel(application_id).selected_edition
+    else:
+        try:
+            selected = store.get_runtime_selection(webspace_id, application_id)
+        except FileNotFoundError:
+            raise PublicationPreconditionFailed("TrialRuntimeNotSelected") from None
     allowed = {("local_trial", f"trial:{candidate_id}")}
     if allow_completed:
         allowed.add(("stable_installation", "workspace"))
-    if (selected.application_id != application_id or selected.webspace_id != webspace_id
+    if (selected is None or selected.application_id != application_id
+            or (webspace_id is not None and selected.webspace_id != webspace_id)
             or selected.release_digest != release_digest
             or (selected.source, selected.runtime_root_ref) not in allowed):
         raise PublicationPreconditionFailed("TrialRuntimeNotSelected")

@@ -99,7 +99,11 @@ def _reconcile_completed_workspace_promotions(owner, *, limit=2, application_id=
         if not lock_path.is_file():
             return results
         lock = WorkspaceLock.from_mapping(json.loads(lock_path.read_text(encoding='utf8')))
-        selections = store.list_runtime_selections()
+        if application_id is None:
+            editions = {item.application_id: item for item in store.list_selected_runtime_editions()}
+        else:
+            exact = store.read_application_runtime_channel(application_id).selected_edition
+            editions = {application_id: exact} if exact else {}
         for installed in store.list_installations():
             if application_id is not None and installed.application_id != application_id:
                 continue
@@ -108,8 +112,8 @@ def _reconcile_completed_workspace_promotions(owner, *, limit=2, application_id=
             channels = store.get_channels(app.application_id).get('channels') or {}
             if installed.status != 'active' or app.publisher_ref != publisher or channels.get('stable') == digest:
                 continue
-            current = [s for s in selections if s.application_id == app.application_id]
-            if not current or any((s.source, s.runtime_root_ref, s.release_digest) != ('stable_installation', 'workspace', digest) for s in current):
+            current = editions.get(app.application_id)
+            if current is None or (current.source, current.runtime_root_ref, current.release_digest) != ('stable_installation', 'workspace', digest):
                 continue
             if not any(s.project_id == app.legacy_project_id and s.release_digest == digest for s in lock.slots):
                 continue
@@ -141,7 +145,11 @@ def _reconcile_completed_workspace_promotions(owner, *, limit=2, application_id=
                     current_installation = store.get_installation(app.application_id)
                     if current_installation.status != 'active' or current_installation.installed_release_digest != digest:
                         continue
-                    store.set_channel(app.application_id, 'stable', digest, expected_release_digest=channels.get('stable'))
+                    from .runtime_channel import ApplicationRuntimeChannel
+                    channel = ApplicationRuntimeChannel(state, app.application_id)
+                    with channel.execution("workspace", digest,
+                                           expected_edition=(current.revision, current.source)):
+                        store.set_channel(app.application_id, 'stable', digest, expected_release_digest=channels.get('stable'))
                 # The existing lease observer emits channel-revision changes.
                 results.append({'application_id': app.application_id, 'candidate_id': candidate.candidate_id,
                                 'release_digest': digest, 'status': 'reconciled'})

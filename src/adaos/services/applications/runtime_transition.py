@@ -345,17 +345,7 @@ class ApplicationRuntimeTransition:
     def _begin(self, operation_id, intent, expected, *, schema="adaos.application.runtime_transition.v1",
                bind_restore=None):
         with self.channel._connection() as connection:
-            legacy = ()
-            if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel'").fetchone():
-                # A missing native channel can only be initialized from the
-                # actual compatibility authority, not a supplied plan.
-                from .store import ApplicationStore
-                legacy = ApplicationStore(self.channel.state_dir)._legacy_application_runtime_selections(
-                    self.channel.application_id, authority_only=True, require_addressed=False)
-                if not RuntimeChannelSnapshot.from_legacy(self.channel.application_id, legacy).matches_review(
-                        expected, intent.get("expected_channel")):
-                    raise RuntimeChannelConflict("Channel changed before transition; review the current release")
-            self.channel._initialize(connection, legacy)
+            self.channel._initialize_reviewed(connection, expected, intent.get("expected_channel"))
             connection.execute("BEGIN EXCLUSIVE")
             connection.execute("CREATE TABLE IF NOT EXISTS transitions (operation_id TEXT PRIMARY KEY, completed INTEGER NOT NULL, document TEXT NOT NULL)")
             row = connection.execute("SELECT document FROM transitions WHERE operation_id=?", (operation_id,)).fetchone()

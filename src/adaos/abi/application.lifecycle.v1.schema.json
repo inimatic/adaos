@@ -24,7 +24,19 @@
         "selected_edition": {"type": ["object", "null"], "required": ["schema", "application_id", "source", "release_digest", "runtime_root_ref", "revision", "updated_at"], "properties": {"schema": {"const": "adaos.application.selected_runtime_edition.v1"}}},
         "edition_revision": {"type": "integer", "minimum": 0},
         "placements_revision": {"type": "integer", "minimum": 0},
-        "placed_here": {"type": "boolean"}
+        "placed_here": {"type": "boolean"},
+        "channel_cut": {
+          "type": "object", "additionalProperties": false,
+          "required": ["schema", "application_id", "edition_revision", "selected_edition", "placements_revision", "observation_digest"],
+          "properties": {
+            "schema": {"const": "adaos.application.runtime_channel_cut.v1"},
+            "application_id": {"type": "string", "minLength": 1},
+            "edition_revision": {"type": "integer", "minimum": 0},
+            "selected_edition": {"$ref": "#/properties/runtime/properties/selected_edition"},
+            "placements_revision": {"type": "integer", "minimum": 0},
+            "observation_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+          }
+        }
       }
     },
     "candidate": {"type": "object", "required": ["candidate_id", "candidate_digest", "package_digest", "release_digest", "status", "accepted", "reason"]},
