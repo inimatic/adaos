@@ -117,6 +117,129 @@ def registry(tmp_path):
                            app=app, beta=beta, state=tmp_path)
 
 
+def test_shared_render_cut_tracks_launcher_and_access_owner_not_unpublished_history(registry):
+    from adaos.domain.application_access import ApplicationAccessGrant
+
+    r = registry
+    initial = r.nav.shared_render_cut()
+    assert initial
+    unrelated = application("unrelated", "unrelated")
+    r.store.save_application(unrelated, expected_revision=0)
+    r.store.put_release(release(unrelated, "unrelated"))
+    assert r.nav.shared_render_cut() == initial
+    r.nav.begin_operation(SimpleNamespace(application_id=r.app.application_id, operation_id="fixture"))
+    assert r.nav.shared_render_cut() == initial
+
+    grant = ApplicationAccessGrant(
+        grant_id="appgrant.fixture", subject_ref="user:fixture", application_id=r.app.application_id,
+        application_roles=(), permission_ceiling=(), explicit_denies=(), constraints={},
+        issuer_ref="user:owner", reviewed_permission_profile_digest=digest("profile"),
+    )
+    r.nav.begin_access_grant(grant)
+    assert r.nav.shared_render_cut() is None
+    r.store.save_application_access_grant(grant, expected_revision=0)
+    after_grant = r.nav.shared_render_cut()
+    assert after_grant and after_grant != initial
+    r.store.save_application(replace(r.app, display={"title": "Revised"}, revision=2), expected_revision=1)
+    assert r.nav.shared_render_cut() not in (None, after_grant)
+
+
+def test_addressed_identities_separate_target_from_shared_desktop_context(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    import time
+    from adaos.services.applications import lifecycle
+    from adaos.services.scenario import webspace_runtime as runtime
+    from adaos.services.scenario.webspace_components.container import WebspaceRuntimeContainer
+    from adaos.services.yjs.scenario_projection import projection_scope
+
+    store = ApplicationStore(tmp_path)
+    for name in ("first", "second"):
+        app = application(name, name)
+        item = release(app, name)
+        store.save_application(app, expected_revision=0)
+        store.put_release(item)
+        store.set_channel(name, "stable", item.release_digest, expected_release_digest=None)
+        store.save_installation(installation(item), expected_revision=0)
+    registry = ApplicationRegistryProjection(tmp_path)
+    registry.navigation.rebuild(store)
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path, scenarios_dir=lambda: tmp_path/"scenarios"))
+    monkeypatch.setattr(runtime, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(runtime, "_RUNTIME", WebspaceRuntimeContainer.create_default())
+    monkeypatch.setattr(runtime, "_skill_sources_fingerprint_for_materialization", lambda _: "shared-skills")
+    monkeypatch.setattr(runtime, "_scenario_source_fingerprint_for_materialization", lambda name, **_: "source:"+name)
+    monkeypatch.setattr(runtime, "_scenario_identity_desktop_overlay", lambda _: {})
+    contexts: list[dict] = [{}, {}]
+    identities = [
+        runtime._scenario_switch_materialization_identity(
+            webspace_id="desktop", scenario_id=name, source_mode="workspace",
+            retention_sink=context, require_addressed=True,
+        ) for name, context in zip(("first", "second"), contexts)
+    ]
+    assert all(identities) and all(contexts)
+    left, right = identities
+    assert left["application_id"] == "first" and right["application_id"] == "second"
+    assert left["dependencies_fingerprint"] != right["dependencies_fingerprint"]
+    assert left["key"] != right["key"]
+    assert "shared_projection_context" not in left and "shared_projection_context" not in right
+    assert contexts[0]["fingerprint"] == contexts[1]["fingerprint"]
+    assert contexts[0]["identity_key_hash"] == left["key_hash"]
+    assert contexts[1]["identity_key_hash"] == right["key_hash"]
+    cut = registry.navigation.shared_render_cut()
+    assert projection_scope(left, "workspace", shared_context=contexts[0], current_shared_cut=cut) == projection_scope(
+        right, "workspace", shared_context=contexts[1], current_shared_cut=cut,
+    )
+    assert projection_scope(left, "workspace") != projection_scope(right, "workspace")
+    assert projection_scope(left, "workspace", shared_context=contexts[1], current_shared_cut=cut) == projection_scope(left, "workspace")
+
+    # A new access observation cuts document retention but cannot evict an
+    # otherwise identical immutable memory/disk materialization identity.
+    from adaos.domain.application_access import ApplicationAccessGrant
+    grant = ApplicationAccessGrant(
+        grant_id="appgrant.fixture", subject_ref="user:fixture", application_id="first",
+        application_roles=(), permission_ceiling=(), explicit_denies=(), constraints={},
+        issuer_ref="user:owner", reviewed_permission_profile_digest=digest("profile"),
+    )
+    store.save_application_access_grant(grant, expected_revision=0)
+    fresh = {}
+    assert runtime._scenario_switch_materialization_identity(
+        webspace_id="desktop", scenario_id="first", source_mode="workspace",
+        retention_sink=fresh, require_addressed=True,
+    ) == left
+    assert fresh["cut"] != contexts[0]["cut"]
+
+    # A trial's wall-clock admission is a shared render dependency even if
+    # the registry owner does not change at its deadline.
+    trial = application("trial", "trial")
+    trial_release = release(trial, "trial")
+    store.save_application(trial, expected_revision=0)
+    store.put_release(trial_release)
+    store.save_runtime_selection(selection(trial_release), expected_revision=0)
+    now = time.time()
+    expiry = now + 60
+    admission = {
+        "admission": "admitted", "reason": "TrialActive", "admission_kind": "temporary_trial",
+        "expires_at": datetime.fromtimestamp(expiry, timezone.utc).isoformat(), "remaining_seconds": 60,
+    }
+    monkeypatch.setattr(lifecycle, "observe_runtime_admission", lambda *_a, **_kw: dict(admission))
+    with_trial = {}
+    assert runtime._scenario_switch_materialization_identity(
+        webspace_id="desktop", scenario_id="first", source_mode="workspace",
+        retention_sink=with_trial, require_addressed=True,
+    )
+    assert with_trial["valid_until"] == pytest.approx(expiry)
+    trial_cut = registry.navigation.shared_render_cut()
+    admission.update(admission="expired", reason="TrialExpired", remaining_seconds=0)
+    monkeypatch.setattr(time, "time", lambda: expiry + 2)
+    expired = {}
+    assert runtime._scenario_switch_materialization_identity(
+        webspace_id="desktop", scenario_id="first", source_mode="workspace",
+        retention_sink=expired, require_addressed=True,
+    )
+    assert registry.navigation.shared_render_cut() == trial_cut
+    assert expired["fingerprint"] != with_trial["fingerprint"]
+    assert expired["valid_until"] is None
+
+
 def test_prepared_release_identity_and_selected_entrypoints_are_not_dev(registry, monkeypatch):
     r = registry
     prepared = r.nav.release_interface(r.app.application_id, r.beta.release_digest)

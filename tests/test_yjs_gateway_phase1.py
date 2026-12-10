@@ -3628,6 +3628,61 @@ def test_live_room_refresh_waits_for_client_delivery_by_default() -> None:
     assert gateway_module._LIVE_ROOM_REFRESH_CLIENT_SYNC_WAIT_MS > 0.0
 
 
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_release_bound_owner_commit_does_not_wait_for_passive_broadcast_diagnostic(monkeypatch, confirmed):
+    from adaos.domain.application import ApplicationReleaseExpectation
+    from adaos.services.yjs import projection_convergence
+
+    key = "gateway-bound-owner-sync-fixture"
+    navigation_id = "nav:bound-owner-sync"
+    scenario = "first"
+    release = "sha256:" + "a" * 64
+    identity = {"webspace_id": key, "scenario_id": scenario, "application_id": scenario,
+                "application_release_digest": release}
+    monkeypatch.setitem(gateway_module.y_server.rooms, key, SimpleNamespace(ystore=None, clients=[object()]))
+    monkeypatch.setattr(projection_convergence, "navigation_target", lambda room, request:
+        projection_convergence.NavigationTarget(scenario, release_expectation=ApplicationReleaseExpectation(scenario, release))
+        if (room, request) == (key, navigation_id) else None)
+    monkeypatch.setattr(projection_convergence, "current_navigation_projection", lambda _:
+        {"ready": True, "reason": "projected_navigation", "request_id": navigation_id, "scenario_id": scenario})
+    gateway_module._LIVE_ROOM_REFRESH_PENDING.clear()
+    gateway_module._LIVE_ROOM_REFRESH_RECENT.clear()
+    update = b"bound-owner-update"
+    calls = []
+
+    async def apply(webspace_id, _ystore, _room, _payload, **_kwargs):
+        marker = gateway_module._register_live_refresh_update(
+            webspace_id, update, reason="test.bound_owner", phase_timings_ms={},
+        )
+        return update, "direct_owner_context", {
+            "ok": True, "ready": True, "broadcast_diagnostics": marker,
+            "overlay_persistence": {"request_id": navigation_id, "scenario_id": scenario,
+                                    "state": "ready" if confirmed else "awaiting_write"},
+        }
+
+    async def wait(marker, *, timeout_ms):
+        calls.append(timeout_ms)
+        return gateway_module._live_refresh_snapshot_by_key(marker)
+
+    monkeypatch.setattr(gateway_module, "_apply_room_materialized_payload_on_owner_loop", apply)
+    monkeypatch.setattr(gateway_module, "_wait_live_refresh_client_sync", wait)
+    monkeypatch.setattr(gateway_module, "_LIVE_ROOM_REFRESH_CLIENT_SYNC_WAIT_MS", 250.0)
+    try:
+        result = asyncio.run(gateway_module.apply_materialized_payload_to_live_room(
+            key, materialized_payload={"scenario_id": scenario, "navigation_id": navigation_id},
+            reason="semantic_rebuild:scenario_switch_rebuild", materialization_identity=identity,
+        ))
+        assert result["ok"] is True
+        assert calls == ([] if confirmed else [250.0])
+        if confirmed:
+            observed = result["broadcast_diagnostics"]
+            assert observed["client_sync_reason"] == "bound_owner_committed_client_confirms"
+            assert observed["client_sync_done"] is False and observed["timed_out"] is False
+    finally:
+        gateway_module._LIVE_ROOM_REFRESH_PENDING.clear()
+        gateway_module._LIVE_ROOM_REFRESH_RECENT.clear()
+
+
 @pytest.mark.parametrize("explicit", [True, False])
 def test_explicit_switch_failure_cannot_fall_back_to_semantic_repair(monkeypatch, explicit):
     key = "gateway-explicit-switch-failure"
@@ -3704,7 +3759,7 @@ def test_apply_materialized_payload_client_sync_wait_can_be_disabled(monkeypatch
     gateway_module._LIVE_ROOM_REFRESH_RECENT.clear()
 
 
-def test_materialized_payload_room_history_omits_skill_decls() -> None:
+def test_materialized_payload_room_history_omits_heavy_and_request_local_fields() -> None:
     payload = {
         "schema": "adaos.webspace.materialized_payload.v1",
         "webspace_id": "desktop-dev",
@@ -3719,11 +3774,13 @@ def test_materialized_payload_room_history_omits_skill_decls() -> None:
         "skill_decls": [{"skill": "heavy", "apps": [{"id": "app"} for _ in range(50)]}],
         "skill_decls_fingerprint": "skills-fp",
         "branch_fingerprints": {"data.webio": "webio-fp"},
+        "_shared_projection_context": {"navigation_id": "nav:one-shot"},
     }
 
     compact = gateway_module._compact_materialized_payload_for_room_history(payload)
 
     assert "skill_decls" not in compact
+    assert "_shared_projection_context" not in compact
     assert compact["skill_decls_fingerprint"] == "skills-fp"
     assert compact["webio"] == {"receivers": {}}
     assert compact["branch_fingerprints"] == {"data.webio": "webio-fp"}

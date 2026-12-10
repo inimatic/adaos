@@ -143,6 +143,7 @@ class WebspaceRebuildService:
 
         bound_target = navigation_target(webspace_id, request_id) if requested_action == "scenario_switch_rebuild" else None
         release_bound = bound_target is not None and bound_target.release_expectation is not None
+        shared_projection_context: dict[str, Any] = {}
         effective_materialization_identity = dict(materialization_identity) if isinstance(materialization_identity, Mapping) else None
         startup_materialization_hydration = requested_action == "startup_materialization_hydration"
         if (
@@ -176,7 +177,7 @@ class WebspaceRebuildService:
                         scenario_id=target_scenario,
                         source_mode=source_mode_for_identity,
                         timing_sink=identity_phases,
-                        **({"require_addressed": True} if release_bound else {}),
+                        **({"require_addressed": True, "retention_sink": shared_projection_context} if release_bound else {}),
                     )
                     identity_ms = (time.perf_counter() - identity_started) * 1000.0
                     if source_mode_ms >= 250.0 or identity_ms >= 250.0:
@@ -724,8 +725,15 @@ class WebspaceRebuildService:
                 return switch_superseded()
             if not materialized_payload or materialized_payload.get("scenario_id") != target_scenario:
                 return switch_commit_failed("scenario_materialization_target_unavailable")
+            materialized_payload.pop("_shared_projection_context", None)
             if request_id:
                 materialized_payload["navigation_id"] = request_id
+                if release_bound and shared_projection_context:
+                    # Attach the freshly observed owner context to this one
+                    # confirmed-target apply, never to the cached payload.
+                    materialized_payload["_shared_projection_context"] = {
+                        **shared_projection_context, "navigation_id": request_id,
+                    }
         live_room_refresh_result: dict[str, Any] | None = None
 
         should_refresh_live_room = (

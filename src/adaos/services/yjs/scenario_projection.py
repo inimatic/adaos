@@ -32,6 +32,7 @@ PROJECTED_BRANCHES = (
 _MAX_RETAINED_BYTES = 8 * 1024 * 1024
 _MAX_DECODED_BYTES = 16 * 1024 * 1024
 _COMPRESSED_PREFIX = "gzip:"
+_SHARED_SCOPE_PREFIX = "shared-workspace.v1:"
 
 
 def active_projection(ui: Any) -> tuple[bool, Y.YMap | None]:
@@ -105,7 +106,37 @@ def projection_can_be_retained(identity: Mapping[str, Any]) -> bool:
     return identity.get("user_id") in (None, "guest") and not (identity.get("roles") or identity.get("data_binding"))
 
 
-def projection_scope(identity: Mapping[str, Any], source_mode: str) -> str | None:
+def projection_scope(
+    identity: Mapping[str, Any], source_mode: str, *,
+    shared_context: Mapping[str, Any] | None = None, current_shared_cut: str | None = None,
+) -> str | None:
+    context = shared_context
+    # The common scope is separate from the target's exact identity. Sharing
+    # it never makes a different Application/release/payload reusable.
+    if (
+        current_shared_cut and isinstance(context, Mapping)
+        and context.get("schema") == "adaos.shared_projection_context.v1"
+        and context.get("cut") == current_shared_cut
+        and isinstance(context.get("fingerprint"), str) and context["fingerprint"]
+        and "valid_until" in context
+        and all(context.get(key) == identity.get(identity_key) for key, identity_key in (
+            ("identity_key_hash", "key_hash"), ("webspace_id", "webspace_id"),
+            ("scenario_id", "scenario_id"), ("application_id", "application_id"),
+            ("release_digest", "application_release_digest"),
+        ))
+        and str(source_mode).lower() == "workspace"
+        and identity.get("schema") == "adaos.materialization.identity.v1" and identity.get("key_hash")
+        and identity.get("user_id") == "guest" and projection_can_be_retained(identity)
+        and identity.get("application_id") and identity.get("application_release_digest")
+        and not identity.get("revision") and identity.get("policy_fingerprint")
+    ):
+        until = context.get("valid_until")
+        if until is None or (type(until) in (int, float) and math.isfinite(until) and time.time() < until):
+            payload = json.dumps([
+                identity.get("webspace_id"), source_mode,
+                identity["policy_fingerprint"], current_shared_cut, context["fingerprint"], until,
+            ], separators=(",", ":")).encode("utf-8")
+            return _SHARED_SCOPE_PREFIX + hashlib.sha256(payload).hexdigest()
     if not identity.get("policy_fingerprint") and not identity.get("dependencies_fingerprint"):
         # Room repair can supply the active payload without rediscovering the
         # whole dependency graph. Drop other nodes when a new scope is known.
@@ -113,6 +144,10 @@ def projection_scope(identity: Mapping[str, Any], source_mode: str) -> str | Non
     return json.dumps([
         source_mode, identity.get("policy_fingerprint"), identity.get("dependencies_fingerprint"),
     ], separators=(",", ":"))
+
+
+def is_shared_projection_scope(scope: Any) -> bool:
+    return isinstance(scope, str) and scope.startswith(_SHARED_SCOPE_PREFIX)
 
 
 def open_projection(
@@ -133,6 +168,9 @@ def open_projection(
             (key != scenario_id and (not retain or private or existing_scope is None))
             or (key == scenario_id and private == retain)
             or (scope is not None and existing_scope != scope)
+            # Repair with no shared owner witness must not preserve the
+            # formerly qualified cross-Application resident branches.
+            or (scope is None and is_shared_projection_scope(existing_scope))
         ):
             projections.pop(txn, key)
     node = projections.get(scenario_id)

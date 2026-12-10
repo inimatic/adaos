@@ -1051,6 +1051,28 @@ class ApplicationNavigationProjection:
                 raise NavigationProjectionUnavailable("desktop_catalog_projection_pending")
             return desktop_inventory(con)
 
+    def shared_render_cut(self) -> str | None:
+        """Current shared-desktop content/policy fence, not a navigation grant.
+
+        It excludes operation ticks and unpublished definition/release edits.
+        A pending launcher or access obligation cannot qualify retained views.
+        The caller still checks actual launcher/lease dependencies and exact
+        target identity/payload before selecting a retained scenario.
+        """
+        from .registry_catalog import desktop_catalog_cut, desktop_projection_pending
+
+        with self._read() as con:
+            state = self._current_state(con)
+            if state is None or desktop_projection_pending(con) or con.execute(
+                "SELECT 1 FROM application_navigation_intent WHERE fact LIKE 'grant:%' LIMIT 1"
+            ).fetchone():
+                return None
+            return canonical_payload_digest({
+                "schema": "adaos.shared_render_cut.v1",
+                "desktop": desktop_catalog_cut(state, space="workspace", profile_version=NAVIGATION_PROFILE_VERSION),
+                "access_generation": int(state["access_generation"]),
+            })
+
     def definition_ids(self, *, legacy_project_id: str | None = None,
                        owner_application_id: str | None = None) -> tuple[str, ...] | None:
         """Indexed identity/owner lookup; mutations may use authority scan if unprepared."""

@@ -100,7 +100,7 @@ def test_webspace_cache_owner_invalidates_materialized_entries_by_identity() -> 
     for key, webspace_id in (("one", "alpha"), ("two", "beta"), ("three", "alpha")):
         caches.put_materialized_webspace(
             key,
-            {"identity": {"webspace_id": webspace_id}, "_cache_size_bytes": 1},
+            {"identity": {"webspace_id": webspace_id}, "cache_mode": "payload_only", "_cache_size_bytes": 1},
             max_entries=4,
             max_bytes=100,
         )
@@ -110,9 +110,9 @@ def test_webspace_cache_owner_invalidates_materialized_entries_by_identity() -> 
     )
 
     assert removed == 2
-    assert caches.get_materialized_webspace("one") is None
-    assert caches.get_materialized_webspace("two") is not None
-    assert caches.get_materialized_webspace("three") is None
+    assert caches.get_materialized_webspace("one", identity={"webspace_id": "alpha"}, cache_mode="payload_only") is None
+    assert caches.get_materialized_webspace("two", identity={"webspace_id": "beta"}, cache_mode="payload_only") is not None
+    assert caches.get_materialized_webspace("three", identity={"webspace_id": "alpha"}, cache_mode="payload_only") is None
 
 
 def test_webspace_cache_owner_clears_desktop_scenario_discovery() -> None:

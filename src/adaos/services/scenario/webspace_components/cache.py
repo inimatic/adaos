@@ -26,6 +26,10 @@ class DesktopScenariosSnapshot:
     # Missing exact records are dependencies too: creating an admission receipt
     # or restoring a Candidate must invalidate a previously hidden launcher.
     dependencies: tuple[tuple[str, int, int, int], ...] = ()
+    # Current admission identity (including temporary Trial expiration), not a
+    # cached allow. Only populated after a coherent addressed catalog read.
+    admission_fingerprint: str | None = None
+    admission_expires_at: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,11 +375,14 @@ class WebspaceCacheState:
         *,
         dependencies: tuple[tuple[str, int, int, int], ...] = (),
         expected_generation: int | None = None,
+        admission_fingerprint: str | None = None,
+        admission_expires_at: float | None = None,
     ) -> bool:
         if expected_generation is not None and expected_generation != self._desktop_scenarios_generation:
             return False
         self._desktop_scenarios[key] = DesktopScenariosSnapshot(
             cached_at, expires_at, stamp, tuple(entries), dependencies,
+            admission_fingerprint, admission_expires_at,
         )
         self._desktop_scenarios.move_to_end(key)
         while len(self._desktop_scenarios) > 64:

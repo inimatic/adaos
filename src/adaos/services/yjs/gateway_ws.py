@@ -996,7 +996,7 @@ def _compact_materialized_payload_for_room_history(payload: Mapping[str, Any]) -
     compact = {
         str(key): value
         for key, value in dict(payload or {}).items()
-        if str(key) != "skill_decls"
+        if str(key) not in {"skill_decls", "_shared_projection_context"}
     }
     try:
         return json.loads(json.dumps(compact, ensure_ascii=False))
@@ -1207,6 +1207,33 @@ async def _wait_live_refresh_client_sync(
         if time.perf_counter() >= deadline:
             return _mark_live_refresh_wait_timeout(key) or _live_refresh_snapshot_by_key(key)
         await asyncio.sleep(0.002)
+
+
+def _confirmed_release_bound_owner_apply(
+    webspace_id: str, payload: Mapping[str, Any], identity: Any, result: Mapping[str, Any],
+) -> bool:
+    """The bound Client confirms its own exact live YDoc, not observer timing."""
+    from adaos.services.yjs.projection_convergence import current_navigation_projection, navigation_target
+
+    navigation_id = str(payload.get("navigation_id") or "")
+    target = navigation_target(webspace_id, navigation_id)
+    selector = result.get("overlay_persistence")
+    if (
+        target is None or target.release_expectation is None
+        or target.scenario_id != payload.get("scenario_id")
+        or not isinstance(identity, Mapping)
+        or identity.get("webspace_id") != webspace_id or identity.get("scenario_id") != target.scenario_id
+        or not target.release_expectation.matches(identity.get("application_id"), identity.get("application_release_digest"))
+        or not isinstance(selector, Mapping)
+        or selector.get("request_id") != navigation_id
+        or selector.get("scenario_id") != target.scenario_id
+        or selector.get("state") not in {"ready", "deferred"}
+    ):
+        return False
+    current = current_navigation_projection(webspace_id)
+    return (current.get("ready") is True and current.get("reason") == "projected_navigation"
+            and current.get("request_id") == navigation_id
+            and current.get("scenario_id") == target.scenario_id)
 
 
 def note_authoritative_current_scenario(webspace_id: str, scenario_id: str, *, reason: str = "scenario_switch") -> None:
@@ -8540,7 +8567,9 @@ async def _apply_room_materialized_payload(
             setattr(room, "_last_materialized_payload", _compact_materialized_payload_for_room_history(payload))
         except Exception:
             try:
-                setattr(room, "_last_materialized_payload", dict(payload))
+                setattr(room, "_last_materialized_payload", {
+                    key: value for key, value in payload.items() if key != "_shared_projection_context"
+                })
             except Exception:
                 pass
         return bytes(update or b""), {
@@ -9178,6 +9207,17 @@ async def _update_live_webspace_effective_branches(
                     client_count = 0
                 if client_count <= 0:
                     broadcast_diagnostics = _mark_live_refresh_no_clients(marker_key)
+                elif scenario_switch_boundary and _confirmed_release_bound_owner_apply(
+                    key, materialized_payload, materialization_identity, direct_result,
+                ):
+                    # The durable owner commit succeeded and direct delivery
+                    # has been attempted. The passive observer can finish
+                    # asynchronously; only the new bound Client decides
+                    # readiness from its own exact live projection.
+                    broadcast_diagnostics = _mark_live_refresh_wait_skipped(
+                        marker_key, client_count=client_count,
+                        reason="bound_owner_committed_client_confirms",
+                    )
                 elif float(_LIVE_ROOM_REFRESH_CLIENT_SYNC_WAIT_MS) <= 0.0:
                     broadcast_diagnostics = _mark_live_refresh_wait_skipped(
                         marker_key,

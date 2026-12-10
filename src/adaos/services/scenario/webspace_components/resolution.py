@@ -14,6 +14,7 @@ from typing import Any, Dict, List
 from adaos.services.yjs.scenario_projection import (
     commit_projection,
     effective_branch,
+    is_shared_projection_scope,
     open_projection,
     projection_can_be_retained,
     projection_scope,
@@ -23,7 +24,7 @@ from adaos.services.yjs.scenario_projection import (
 from adaos.services.scenario.invocation_surfaces import (
     MaterializedLauncher, local_immutable_ui_source, resolved_launch_surfaces,
 )
-from adaos.services.yjs.projection_convergence import detach_projection_contract, navigation_commit, publish
+from adaos.services.yjs.projection_convergence import detach_projection_contract, navigation_commit, navigation_target, publish
 
 
 _SHARED_UI_CACHE_LOCK = RLock()
@@ -1481,7 +1482,33 @@ class WebspaceResolutionService:
         # collaborative edits. Reuse it on idempotent same-payload rebuilds.
         identity = operations.coerce_dict(materialization_contract.get("identity") or {})
         projection_scenario = str(resolved.scenario_id or ui_map.get("current_scenario") or "").strip()
-        scope = projection_scope(identity, resolved.source_mode)
+        shared_cut = None
+        shared_context = getattr(effective_inputs, "shared_projection_context", None)
+        application_metadata = effective_inputs.metadata.get("application")
+        bound = navigation_target(webspace_id, expected_request_id) if expected_request_id and shared_context else None
+        if (
+            isinstance(shared_context, Mapping)
+            and bound is not None and bound.release_expectation is not None
+            and bound.scenario_id == projection_scenario
+            and bound.release_expectation.matches(identity.get("application_id"), identity.get("application_release_digest"))
+            and shared_context.get("navigation_id") == expected_request_id
+            and isinstance(application_metadata, Mapping)
+            and application_metadata.get("stage") == "stable"
+            and application_metadata.get("id") == identity.get("application_id")
+            and application_metadata.get("release_digest") == identity.get("application_release_digest")
+        ):
+            try:
+                from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+                state = Path(getattr(runtime.ctx, "authority_state_dir", None) or runtime.ctx.paths.state_dir())
+                shared_cut = ApplicationRegistryProjection(state).navigation.shared_render_cut()
+            except (OSError, RuntimeError, ValueError, AttributeError):
+                # Unknown/changing policy cannot qualify cross-Application
+                # retention. The target still follows its ordinary exact
+                # admission and conservative projection path.
+                pass
+        scope = projection_scope(identity, resolved.source_mode,
+                                 shared_context=shared_context, current_shared_cut=shared_cut)
         # Advertise only this rendered cut's selected exact launchers/page.
         # This is one APREG query over actual presentation refs, not a
         # per-widget authority lookup. Client-visible metadata is a hint
@@ -1711,6 +1738,7 @@ class WebspaceResolutionService:
             "selector_reasserted": selector_apply_mode == "reasserted",
             "selector_apply_mode": selector_apply_mode,
             "projection_layout": "by_scenario",
+            "projection_retention_scope": "shared_workspace" if is_shared_projection_scope(scope) else "exact_target",
         }
         runtime._last_apply_phase_timings_ms = phase_timings_ms or None
 
