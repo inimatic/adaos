@@ -101,6 +101,8 @@ page.on('pageerror', error => report.errors.push({kind:'pageerror',type:error.na
 // Keep the observation request distinct from the navigation/paint budget.
 // Only record the contract state and HTTP outcome, never headers or cookies.
 const switchReads = new Map()
+const rebuildReads = new Map()
+report.rebuildReads = []
 const openIntents = new Map()
 const recordOpenIntent = (payload, transport) => {
   if (!requireBoundRuntime || !payload || typeof payload !== 'object' ||
@@ -119,6 +121,7 @@ page.on('websocket', ws => ws.on('framesent', frame => {
 }))
 report.switchReads = []
 const isSwitchRead = request => new URL(request.url()).pathname.endsWith('/application-switches')
+const isRebuildRead = request => new URL(request.url()).pathname==='/api/node/yjs/webspaces/'+encodeURIComponent(room)+'/rebuild'
 page.on('request', request => {
   if (requireBoundRuntime && request.method()==='POST' &&
       new URL(request.url()).pathname==='/api/node/yjs/webspaces/'+encodeURIComponent(room)+'/scenario') {
@@ -129,8 +132,19 @@ page.on('request', request => {
     switchReads.set(request,row)
     report.switchReads.push(row)
   }
+  if (requireBoundRuntime && isRebuildRead(request)) {
+    const row={startedAt:new Date().toISOString(),started:performance.now()}
+    rebuildReads.set(request,row)
+    report.rebuildReads.push(row)
+  }
 })
 page.on('requestfailed', request => {
+  const rebuild=rebuildReads.get(request)
+  if (rebuild) {
+    rebuild.durationMs=performance.now()-rebuild.started
+    rebuild.outcome='request_failed'
+    rebuildReads.delete(request)
+  }
   const row=switchReads.get(request)
   if (!row) return
   row.durationMs=performance.now()-row.started
@@ -138,6 +152,22 @@ page.on('requestfailed', request => {
   switchReads.delete(request)
 })
 page.on('requestfinished', async request => {
+  const rebuild=rebuildReads.get(request)
+  if (rebuild) {
+    rebuild.durationMs=performance.now()-rebuild.started
+    rebuildReads.delete(request)
+    try {
+      const response=await request.response()
+      rebuild.http=response?.status()
+      const body=await response?.json()
+      const observed=body?.rebuild
+      rebuild.request_id=observed?.request_id
+      rebuild.status=observed?.status
+      rebuild.pending=observed?.pending
+      rebuild.runtime_authority_digest=observed?.runtime_authority_digest
+      rebuild.materialization_ready=observed?.materialization?.ready
+    } catch { rebuild.outcome='response_unavailable' }
+  }
   const row=switchReads.get(request)
   if (!row) return
   row.durationMs=performance.now()-row.started
@@ -280,6 +310,18 @@ async function switchTo(target, warmup, index) {
     row.ready=false
     row.errorType=error?.name||'Error'
     row.error=String(error?.message||'').slice(0,300)
+    if (requireBoundRuntime) {
+      row.openIntentsAtFailure=[...openIntents.entries()].filter(([,intents])=>intents.some(intent=>intent.scenario_id===target.scenario_id))
+        .map(([navigationId,intents])=>({navigationId,intents}))
+      try {
+        const current=await materialization()
+        row.ownerAtFailure={scenario_id:current.materialization?.current_scenario,ready:current.materialization?.ready,
+          request_id:current.rebuild?.request_id,status:current.rebuild?.status,pending:current.rebuild?.pending,
+          error:current.rebuild?.error,runtimeAuthorityDigest:current.rebuild?.runtime_authority_digest,
+          navigationId:current.convergence?.navigation_id,generation:current.convergence?.generation,
+          observedAuthority:current.convergence?.identity?.runtime_authority_digest}
+      } catch { row.ownerAtFailure={unavailable:true} }
+    }
     // Keep actionability findings without recording inspected DOM text (which
     // can be Application data). A badge click blocked by another UI element
     // is a different failure from an unavailable Core observation.
