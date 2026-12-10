@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 from test_builder_publication_preview_authority import committed as _committed
 from test_builder_workflow import workflow_project as _workflow_project
+from test_builder_preview_sdk import _Workbench, exact_operation_fixture
 
 from adaos.sdk.builder import preview, prototype
 from adaos.services.resources.prototype import prototype_webui_digest
@@ -32,9 +33,15 @@ def delivery(monkeypatch):
     calls = []
     response = {"ok": True, "accepted": True, "action": "builder_revision_apply",
                 "webspace_id": "host-dev", "scenario_id": "screen", "request_id": "owner-1",
+                "preview_operation_id": "preview-"+"b"*16,
                 "materialization_identity": {
                     "webspace_id": "host-dev", "scenario_id": "screen", "revision": "002",
                     "source_fingerprint": "prototype:sha256:" + "c" * 64}}
+    workbench = _Workbench()
+    exact_operation_fixture(workbench, kind="project", project_id="app", scenario_id="screen",
+                            preview_id="host-dev", stage="prototype", revision="002",
+                            operation_id=response["preview_operation_id"])
+    monkeypatch.setattr(preview, "_service", lambda: workbench)
 
     def refresh(*args, **kwargs):
         calls.append(("refresh", args, kwargs))
@@ -122,7 +129,8 @@ def test_pinned_or_unrelated_preview_is_not_changed(delivery, fault):
     assert not calls and binding == before
 
 
-@pytest.mark.parametrize("fault", ["queued", "rejected", "no_acceptance", "revision", "webspace", "scenario", "stage", "identity"])
+@pytest.mark.parametrize("fault", ["queued", "rejected", "no_acceptance", "revision", "webspace", "scenario", "stage",
+                                    "identity", "uncorrelated", "superseded"])
 def test_scheduled_or_different_owner_receipt_cannot_claim_delivery(delivery, fault):
     publication, _, response, _ = delivery
     if fault == "queued":
@@ -137,6 +145,10 @@ def test_scheduled_or_different_owner_receipt_cannot_claim_delivery(delivery, fa
         response[fault + "_id"] = "other"
     elif fault == "stage":
         response["materialization_identity"]["source_fingerprint"] = "automation:sha256:any"
+    elif fault == "uncorrelated":
+        response.pop("preview_operation_id")
+    elif fault == "superseded":
+        response["preview_operation_id"] = "preview-other"
     else:
         response.pop("materialization_identity")
     result = deliver(publication)
@@ -181,10 +193,11 @@ def test_target_or_head_change_prevents_false_delivery(delivery, monkeypatch, wh
 
 def test_real_committed_store_and_owner_content_ignore_conflicting_dev_revision(committed, monkeypatch):
     from test_builder_generation_authoring import source_bytes
-    from test_builder_preview_sdk import _Workbench
 
     workflow, root, prepared, operations = committed
     workbench = _Workbench()
+    exact_operation_fixture(workbench, kind="scenario", project_id="recipes", scenario_id="recipes",
+                            preview_id="host-dev", stage="prototype", revision=prepared["revision"])
     monkeypatch.setattr(preview, "_service", lambda: workbench)
     monkeypatch.setattr("adaos.sdk.data.events.publish", lambda *args, **kwargs: pytest.fail("Duplicate async delivery"))
     source_before = source_bytes(root)
@@ -199,6 +212,7 @@ def test_real_committed_store_and_owner_content_ignore_conflicting_dev_revision(
         rendered.append(content)
         return {"ok": True, "accepted": True, "action": "builder_revision_apply",
                 "webspace_id": kwargs["webspace_id"], "scenario_id": kwargs["scenario_id"],
+                "preview_operation_id": "preview-current",
                 "materialization_identity": {
                     "webspace_id": kwargs["webspace_id"], "scenario_id": kwargs["scenario_id"],
                     "revision": kwargs["revision"],

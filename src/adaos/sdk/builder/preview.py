@@ -709,6 +709,38 @@ def _publish_host_selection(service: Any, source_webspace_id: str) -> dict[str, 
         }
 
 
+def _matches_current_exact_operation(
+    source: str, preview_id: str, scenario_id: str, *, kind: str,
+    project_id: str, stage: str, revision: str, operation_id: Any,
+) -> bool:
+    """An accepted materialization is not an address for another selection.
+
+    A mixed-version owner may return a materialization receipt without
+    the requested operation correlation. Such a receipt cannot establish
+    exact Preview delivery. Readiness remains the reconciler's own proof.
+    """
+    if not isinstance(operation_id, str) or not operation_id:
+        return False
+    owner = _service()
+    current = owner.reconciler.describe(source)
+    selected = {"kind": kind, "id": project_id}
+    if (
+        current.get("operation_id") != operation_id
+        or current.get("selected_project") != selected
+        or current.get("preview_webspace_id") != preview_id
+        or current.get("desired_scenario") != scenario_id
+        or current.get("exact_target") != {"stage": stage, "revision": revision}
+        or current.get("status") not in {"requested", "running", "accepted", "ready"}
+    ):
+        return False
+    try:
+        return owner.exact_preview_selection(
+            source_webspace_id=source, preview_webspace_id=preview_id, scenario_id=scenario_id,
+        ) == selected
+    except ValueError:
+        return False
+
+
 def select_target(
     object_type: str,
     object_id: str,
@@ -859,18 +891,12 @@ def select_target(
     delivery_timings["materialize_requested_revision"] = round((time.perf_counter() - stage_started) * 1000, 3)
     if materialized.get("ok") is False or materialized.get("accepted") is False:
         return {"ok": False, "materialization": materialized, "preview_webspace_id": preview_id}
-    if materialized.get("preview_operation_id"):
-        owner = _service()
-        current_operation = owner.reconciler.describe(source)
-        try:
-            current_selection = owner.exact_preview_selection(source_webspace_id=source,
-                preview_webspace_id=preview_id, scenario_id=scenario_id)
-        except ValueError:
-            current_selection = {}
-        if (current_operation.get("operation_id") != materialized["preview_operation_id"]
-                or current_selection != {"kind": kind, "id": project_id}):
-            return {"ok": False, "reason": "preview_operation_superseded",
-                    "materialization": materialized, "preview_webspace_id": preview_id}
+    if via_owner and target_revision and not _matches_current_exact_operation(
+        source, preview_id, scenario_id, kind=kind, project_id=project_id,
+        stage=stage_token, revision=target_revision, operation_id=materialized.get("preview_operation_id"),
+    ):
+        return {"ok": False, "reason": "preview_operation_unconfirmed",
+                "materialization": materialized, "preview_webspace_id": preview_id}
     target = {
         "schema": "adaos.builder.preview_target.v1",
         "object_type": kind,
@@ -1056,7 +1082,11 @@ def deliver_generation_publication(
                  and identity.get("revision") == revision
                  and re.fullmatch(r"prototype(?:_sha256_|:sha256:)[a-f0-9]{64}",
                                   str(identity.get("source_fingerprint") or "")) is not None
-                 and not owner.get("scheduled") and target_is_current())
+                 and not owner.get("scheduled") and target_is_current()
+                 and _matches_current_exact_operation(
+                     source, preview_id, scenario_id, kind=target_kind, project_id=target_id,
+                     stage="prototype", revision=revision, operation_id=owner.get("preview_operation_id"),
+                 ))
     receipt = {key: owner[key] for key in (
         "ok", "accepted", "action", "webspace_id", "scenario_id", "request_id",
         "materialization_identity", "source_of_truth", "switch_mode", "preview_operation_id",
