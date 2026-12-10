@@ -180,35 +180,27 @@ class ApplicationLifecycleService:
         """Resolve declared Application ownership; never guess from display names."""
         if source_kind not in {"project", "skill", "scenario"} or not source_id:
             raise ValueError("An explicit authoring source kind/id is required")
-        matches = []
-        # Read each collection once, not one installation path for every
-        # registered Application (including hundreds of inactive definitions).
-        selections = self.store.list_runtime_selections() if source_kind != "project" else ()
-        installations = {item.application_id: item for item in self.store.list_installations()} if source_kind != "project" else {}
-        for app in self.store.list_applications():
-            if source_kind == "project":
-                if app.legacy_project_id == source_id:
-                    matches.append(app.application_id)
-                continue
-            ref = f"{source_kind}:{source_id}"
-            if any(e.get("presentation_ref") == ref for e in app.entrypoints):
-                matches.append(app.application_id)
-                continue
-            releases = {s.release_digest for s in selections if s.application_id == app.application_id}
-            baseline = installations.get(app.application_id)
-            if baseline is not None and baseline.status == "active":
-                releases.add(baseline.installed_release_digest)
-            for digest in releases:
-                if self.store.release_owns_source(app.application_id, digest, ref):
-                    matches.append(app.application_id)
-                    break
-        matches = sorted(set(matches))
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        try:
+            matches = self.store.list_source_applications(
+                source_kind, source_id,
+                require_addressed=bool(getattr(self.owner, "application_registry_profile_required", False)),
+            )
+        except NavigationProjectionUnavailable as exc:
+            reason = ("ApplicationRegistryPreparing" if exc.reason_code in {
+                "source_profile_unprepared", "registry_rebuilding",
+            } else "ApplicationRegistryUnavailable")
+            return {"schema": "adaos.application.lifecycle_source.v1", "available": False,
+                    "reason": reason, "registry_reason": exc.reason_code,
+                    "summary": "Current Application source ownership is not available; retry the observation.",
+                    "source_ref": f"{source_kind}:{source_id}"}
         if len(matches) != 1:
             return {"schema": "adaos.application.lifecycle_source.v1", "available": False,
                     "reason": "ApplicationNotRegistered" if not matches else "ApplicationOwnershipAmbiguous",
                     "summary": "No unique Core Application owner is registered for this source.",
                     "source_ref": f"{source_kind}:{source_id}"}
-        return self.snapshot(matches[0], webspace_id=webspace_id)
+        return self.snapshot(matches[0].application_id, webspace_id=webspace_id)
 
     def operations(self, application_id: str, *, limit: int = 50) -> dict:
         """Correlated, bounded, redacted history over existing journals."""

@@ -140,11 +140,24 @@ def _distribution_service():
 
 
 def _application_for_project(project_id: str) -> Application | None:
-    matches = [
-        item
-        for item in _application_service().store.list_applications()
-        if item.legacy_project_id == str(project_id or "").strip()
-    ]
+    from adaos.sdk.core.errors import SdkRuntimeNotInitialized
+
+    project_id = str(project_id or "").strip()
+    if not project_id:
+        return None
+    store = _application_service().store
+    # A serving Builder read must not reinterpret an unprepared registry as
+    # an absent Project association. The actual register command still owns
+    # uniqueness under its authority mutation lock.
+    try:
+        ctx = _ctx()
+        owner = getattr(ctx, "authority_context", None) or ctx
+    except SdkRuntimeNotInitialized:
+        owner = None  # explicitly injected standalone service
+    matches = store.list_source_applications(
+        "project", project_id,
+        require_addressed=bool(getattr(owner, "application_registry_profile_required", False)),
+    )
     if len(matches) > 1:
         raise ValueError("Project is bound to multiple Application aggregates")
     return matches[0] if matches else None

@@ -84,11 +84,27 @@ class ComponentCandidates:
 
 
 @dataclass(frozen=True, slots=True)
+class DeliveryAuthorityCandidate:
+    """Both current edition witnesses for one matching delivery relation."""
+
+    application_id: str
+    installed_digest: str | None
+    installation_revision: int | None
+    installation_status: str | None
+    selected_digest: str | None
+    selection_digest: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class DeliveryCandidates:
     """Exact selected/installed delivery candidates; never a policy result."""
 
-    application_ids: tuple[str, ...]
+    authorities: tuple[DeliveryAuthorityCandidate, ...]
     membership_digest: str
+
+    @property
+    def application_ids(self) -> tuple[str, ...]:
+        return tuple(item.application_id for item in self.authorities)
 
 
 def _json(value: Any) -> str:
@@ -1162,6 +1178,7 @@ class ApplicationNavigationProjection:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "workspace_selections", outcome)] += 1
 
+    @observe_read("application_registry.delivery_candidates")
     def delivery_candidates(
         self, component_ref: str, *, webspace_id: str = "", application_id: str = "",
     ) -> DeliveryCandidates | None:
@@ -1231,7 +1248,10 @@ class ApplicationNavigationProjection:
                     raise NavigationProjectionUnavailable("addressed_projection_pending")
                 outcome = "indexed"
                 return DeliveryCandidates(
-                    tuple(row["application_id"] for row in rows),
+                    tuple(DeliveryAuthorityCandidate(
+                        row["application_id"], row["installed_digest"], row["revision"],
+                        row["status"], row["selected_digest"], row["selection_digest"],
+                    ) for row in rows),
                     canonical_payload_digest([dict(row) for row in rows]),
                 )
         finally:

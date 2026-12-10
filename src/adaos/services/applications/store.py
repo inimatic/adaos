@@ -255,6 +255,109 @@ class ApplicationStore:
             source="definition_candidates",
         )
 
+    def list_source_applications(
+        self, source_kind: str, source_id: str, *, require_addressed: bool = False,
+    ) -> tuple[Application, ...]:
+        """Resolve authoring ownership from the existing definition/delivery relations.
+
+        A Project association, a presentation declaration and exact owned
+        release membership are distinct facts. Delivery includes shared
+        dependencies and is only a candidate relation. Verify matching
+        authorities and recheck the relevant relation before returning;
+        neither a dirty projection nor an unresolved edition proves absence.
+        Unprepared standalone/migration stores retain explicit compatibility.
+        """
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        if source_kind not in {"project", "skill", "scenario"} or not isinstance(source_id, str) or not source_id:
+            raise ValueError("An explicit authoring source kind/id is required")
+        navigation = self._navigation_projection()
+        ref = f"{source_kind}:{source_id}"
+        if source_kind == "project":
+            candidates = navigation.definition_ids(legacy_project_id=source_id)
+        else:
+            candidates = navigation.lookup(ref, runtime=False)
+        if candidates is None:
+            if require_addressed:
+                raise NavigationProjectionUnavailable("source_profile_unprepared")
+            return self._list_source_applications_compatibility(source_kind, source_id)
+
+        if source_kind == "project":
+            try:
+                values = tuple(self.get_application(identity) for identity in candidates)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise NavigationProjectionUnavailable("source_definition_authority_changed") from exc
+            if (any(item.legacy_project_id != source_id for item in values)
+                    or navigation.definition_ids(legacy_project_id=source_id) != candidates):
+                raise NavigationProjectionUnavailable("source_definition_authority_changed")
+            return values
+
+        delivery = navigation.delivery_candidates(ref)
+        if delivery is None:
+            raise NavigationProjectionUnavailable("source_delivery_projection_changed")
+        definitions = set(candidates)
+        authorities = {item.application_id: item for item in delivery.authorities}
+        matches = []
+        try:
+            for application_id in sorted(definitions | authorities.keys()):
+                app = self.get_application(application_id)
+                declared = any(entry.get("presentation_ref") == ref for entry in app.entrypoints)
+                if declared != (application_id in definitions):
+                    raise NavigationProjectionUnavailable("source_definition_authority_changed")
+                if declared or self._delivery_authority_owns_source(authorities[application_id], ref):
+                    matches.append(app)
+        except NavigationProjectionUnavailable:
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise NavigationProjectionUnavailable("source_delivery_authority_changed") from exc
+        if (navigation.lookup(ref, runtime=False) != candidates
+                or navigation.delivery_candidates(ref) != delivery):
+            raise NavigationProjectionUnavailable("source_delivery_projection_changed")
+        return tuple(matches)
+
+    def _delivery_authority_owns_source(self, candidate, ref: str) -> bool:
+        """Check one exact selected/installed witness and its owned members."""
+        from adaos.domain.application_access import canonical_payload_digest
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        app_id = candidate.application_id
+        try:
+            baseline = self.get_installation(app_id)
+        except FileNotFoundError:
+            baseline = None
+        installed = (
+            (baseline.installed_release_digest, baseline.revision, baseline.status)
+            if baseline is not None else (None, None, None)
+        )
+        if installed != (candidate.installed_digest, candidate.installation_revision, candidate.installation_status):
+            raise NavigationProjectionUnavailable("source_installation_authority_changed")
+        selections = self.list_application_runtime_selections(app_id, require_addressed=True)
+        selected_digest = selections[0].release_digest if selections else None
+        selection_digest = canonical_payload_digest([value.to_dict() for value in selections]) if selections else None
+        if ((selected_digest, selection_digest) != (candidate.selected_digest, candidate.selection_digest)
+                or any(item.release_digest != selected_digest for item in selections)):
+            raise NavigationProjectionUnavailable("source_selection_authority_changed")
+        releases = {item.release_digest for item in selections}
+        if baseline is not None and baseline.status == "active":
+            releases.add(baseline.installed_release_digest)
+        return any(self.release_owns_source(app_id, release_digest, ref) for release_digest in sorted(releases))
+
+    def _list_source_applications_compatibility(self, source_kind: str, source_id: str) -> tuple[Application, ...]:
+        if source_kind == "project":
+            return tuple(item for item in self.list_applications() if item.legacy_project_id == source_id)
+        ref = f"{source_kind}:{source_id}"
+        releases: dict[str, set[str]] = {}
+        for item in self.list_runtime_selections():
+            releases.setdefault(item.application_id, set()).add(item.release_digest)
+        for item in self.list_installations():
+            if item.status == "active":
+                releases.setdefault(item.application_id, set()).add(item.installed_release_digest)
+        return tuple(app for app in self.list_applications() if (
+            any(entry.get("presentation_ref") == ref for entry in app.entrypoints)
+            or any(self.release_owns_source(app.application_id, release_digest, ref)
+                   for release_digest in sorted(releases.get(app.application_id, ())))
+        ))
+
     def runtime_application_ids_for_entrypoint(self, presentation_ref: str, *, require_addressed: bool = False) -> tuple[str, ...]:
         """Find candidate owners with a channel or legacy runtime selection.
 
