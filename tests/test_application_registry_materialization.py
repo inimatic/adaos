@@ -538,6 +538,74 @@ def test_implicit_installation_open_respects_native_pending_transition(tmp_path,
     assert not webspace_runtime._verify_expected_scenario_release("desktop", "editor", expectation)
 
 
+@pytest.mark.parametrize("placement", ["implicit", "placed", "unplaced"])
+def test_bound_open_reuses_exact_preflight_for_placement_without_rediscovery(tmp_path, monkeypatch, placement):
+    from adaos.domain.application import ApplicationReleaseExpectation
+    from adaos.services.applications import runtime_placement
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+
+    store, _, ctx, app, value = fixture_state(tmp_path)
+    channel = ApplicationRuntimeChannel(store.state_dir, app.application_id)
+    if placement != "implicit":
+        first = store.save_runtime_selection(selection(value, trial=False), expected_revision=0)
+        if placement == "unplaced":
+            snapshot = channel.read_snapshot()
+            assert channel.detach_placement(first, expected_channel=snapshot.review_payload()) == "detached"
+    row = SimpleNamespace(is_dev=False)
+    monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
+    monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(runtime_placement, "get_workspace", lambda _: row)
+    monkeypatch.setattr(runtime_placement, "is_workspace_deleted", lambda _: False)
+    expectation = ApplicationReleaseExpectation(app.application_id, value.release_digest)
+    observed = webspace_runtime._verify_expected_scenario_release("desktop", "editor", expectation,
+                                                                return_observation=True)
+    assert isinstance(observed, runtime_selection.RuntimeAuthorityObservation)
+    monkeypatch.setattr(runtime_placement, "scenario_runtime_channel",
+                        lambda *_, **__: pytest.fail("placement repeated global entrypoint discovery"))
+    attached = runtime_placement.attach_scenario_runtime(ctx, "desktop", "editor", workspace=row,
+        release_expectation=expectation, open_observation=observed)
+    assert attached is (placement == "unplaced")
+    actual = channel.read_snapshot()
+    if placement == "implicit":
+        assert actual is None
+    else:
+        assert actual.selected_edition == observed.channel.snapshot.selected_edition
+        assert actual.placement("desktop") is not None
+
+
+def test_bound_placement_cannot_join_a_same_release_edition_changed_after_preflight(tmp_path, monkeypatch):
+    from adaos.domain.application import ApplicationReleaseExpectation, SelectedRuntimeEdition
+    from adaos.services.applications import runtime_placement
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
+    from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition, TransitionStep
+
+    store, _, ctx, app, value = fixture_state(tmp_path)
+    first = store.save_runtime_selection(selection(value, trial=False), expected_revision=0)
+    channel = ApplicationRuntimeChannel(store.state_dir, app.application_id)
+    snapshot = channel.read_snapshot()
+    assert channel.detach_placement(first, expected_channel=snapshot.review_payload()) == "detached"
+    row = SimpleNamespace(is_dev=False)
+    monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
+    monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(runtime_placement, "get_workspace", lambda _: row)
+    monkeypatch.setattr(runtime_placement, "is_workspace_deleted", lambda _: False)
+    expectation = ApplicationReleaseExpectation(app.application_id, value.release_digest)
+    observed = webspace_runtime._verify_expected_scenario_release("desktop", "editor", expectation,
+                                                                return_observation=True)
+    current = channel.read_snapshot()
+    target = SelectedRuntimeEdition(app.application_id, "local_trial", value.release_digest,
+                                    f"trial:{value.accepted_candidate_id}", current.edition_revision + 1)
+    result = ApplicationRuntimeTransition(channel).run("same-release-cutover",
+        contract_digest="sha256:" + "a" * 64, expected=current.placements, expected_channel=current.review_payload(),
+        target=target, steps=[TransitionStep("verify", lambda _: {"ok": True})])
+    assert result["completed"]
+    current = channel.read_snapshot()
+    with pytest.raises(RuntimeChannelConflict, match="edition changed"):
+        runtime_placement.attach_scenario_runtime(ctx, "desktop", "editor", workspace=row,
+            release_expectation=expectation, open_observation=observed)
+    assert channel.read_snapshot() == current and not current.placements
+
+
 def test_dirty_current_catalog_is_not_an_empty_desktop(tmp_path):
     store, nav, ctx, _, value = fixture_state(tmp_path)
     nav.begin_installation(installation(value, revision=2, status="removed"))

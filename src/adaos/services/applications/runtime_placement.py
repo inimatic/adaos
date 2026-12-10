@@ -1,8 +1,9 @@
 """Attach a desktop to an admitted Application channel on explicit open."""
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from adaos.domain.application import ApplicationReleaseExpectation
+from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation, RuntimeSelection
 from adaos.services.agent_context import use_ctx
 from adaos.services.workspaces.index import WebspaceManifest, get_workspace, is_workspace_deleted, workspace_lifecycle_lock
 
@@ -10,6 +11,9 @@ from .lifecycle import observe_runtime_admission, trial_launcher_blocker
 from .runtime_channel import RuntimeChannelConflict
 from .store import ApplicationRevisionConflict, ApplicationStore
 from .trial_runtime import TrialRuntimeUnavailable
+
+if TYPE_CHECKING:
+    from .runtime_selection import RuntimeAuthorityObservation
 
 
 def scenario_runtime_channel(
@@ -69,6 +73,7 @@ def attach_scenario_runtime(
     home_navigation: bool = False,
     workspace: WebspaceManifest | None = None,
     release_expectation: ApplicationReleaseExpectation | None = None,
+    open_observation: "RuntimeAuthorityObservation | None" = None,
 ) -> bool:
     """Join the same admitted edition; never select another or copy data.
 
@@ -93,7 +98,32 @@ def attach_scenario_runtime(
         return False
     state = Path(ctx.paths.state_dir())
     store = ApplicationStore(state)
-    snapshot = scenario_runtime_channel(store, scenario_id, require_addressed=release_expectation is not None)
+    if open_observation is not None:
+        from .runtime_selection import InstalledApplicationAuthority, RuntimeAuthorityObservation
+
+        if (not isinstance(open_observation, RuntimeAuthorityObservation) or release_expectation is None
+                or open_observation.webspace_id != webspace_id
+                or open_observation.release.component_ref != f"scenario:{scenario_id}"
+                or not open_observation.release.member):
+            raise ApplicationReleaseChanged()
+        authority = open_observation.authority
+        release_expectation.require(authority.application_id, authority.release_digest)
+        if open_observation.admission_fact is None or trial_launcher_blocker(open_observation.admission_fact):
+            raise ApplicationReleaseChanged()
+        if isinstance(authority, InstalledApplicationAuthority):
+            # The implicit installed baseline has no selected placement
+            # effect. The later exact materialization rechecks its authority.
+            return False
+        snapshot = open_observation.channel.snapshot
+        if (snapshot is None or snapshot.selected_edition is None
+                or not snapshot.selected_edition.matches(authority)):
+            raise ApplicationReleaseChanged()
+        actual_placement = snapshot.placement(webspace_id)
+        expected_placement = authority if isinstance(authority, RuntimeSelection) else None
+        if actual_placement != expected_placement:
+            raise ApplicationReleaseChanged()
+    else:
+        snapshot = scenario_runtime_channel(store, scenario_id, require_addressed=release_expectation is not None)
     if snapshot is None or snapshot.selected_edition is None:
         return False
     selected = snapshot.selected_edition

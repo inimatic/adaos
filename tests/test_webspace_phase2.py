@@ -2347,6 +2347,40 @@ def test_open_during_registry_startup_does_not_scan_or_replace_previous_view(mon
     }
 
 
+def test_release_bound_switch_reuses_verified_workspace_component_observation(tmp_path, monkeypatch):
+    from adaos.services.applications import runtime_selection, runtime_placement
+    from test_application_registry_materialization import fixture_state
+
+    room = "phase2-bound-owner-observation"
+    ensure_workspace(room)
+    set_workspace_current_scenario_overlay(room, "web_desktop")
+    _patch_switch_dependencies(monkeypatch)
+    store, _, ctx, app, value = fixture_state(tmp_path)
+    observed = runtime_selection.addressed_scenario_release_observation(
+        ctx, room, "editor", workspace_is_dev=False, observe_admission=True)
+    assert observed.admission_fact["admission"] == "admitted"
+    monkeypatch.setattr(webspace_runtime_module, "_verify_expected_scenario_release", lambda *_: observed)
+    calls = []
+    def attach(_ctx, target, scenario, **kwargs):
+        calls.append((target, scenario, kwargs["open_observation"]))
+        return False
+    monkeypatch.setattr(runtime_placement, "attach_scenario_runtime", attach)
+    original = webspace_runtime_module._scenario_exists_in_webspace
+    def existence(scenario, **kwargs):
+        if scenario == "editor":
+            pytest.fail("Workspace existence repeated the verified Application component lookup")
+        return original(scenario, **kwargs)
+    monkeypatch.setattr(webspace_runtime_module, "_scenario_exists_in_webspace", existence)
+    scheduled = []
+    monkeypatch.setattr(webspace_runtime_module, "_schedule_scenario_switch_rebuild",
+                        lambda *args, **kwargs: scheduled.append((args, kwargs)))
+    result = asyncio.run(webspace_runtime_module.switch_webspace_scenario(
+        room, "editor", request_id="nav:bound-owner-observation", wait_for_rebuild=False,
+        expected_application_id=app.application_id, expected_release_digest=value.release_digest))
+    assert result["accepted"] is True
+    assert calls == [(room, "editor", observed)] and len(scheduled) == 1
+
+
 @pytest.mark.parametrize("failure", ["missing", "wrong_target", "owner_rejected", "release_changed"])
 def test_explicit_switch_does_not_announce_a_failed_target_as_ready(monkeypatch, failure):
     from adaos.services.yjs import projection_convergence as convergence

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 from collections.abc import Iterable, Mapping
 import atexit
 import asyncio
@@ -18,6 +18,9 @@ import sys
 import time
 
 import y_py as Y
+
+if TYPE_CHECKING:
+    from adaos.services.applications.runtime_selection import RuntimeAuthorityObservation
 
 from adaos.domain.project_events import (
     BUILDER_CONTEXT_SELECTED,
@@ -5616,7 +5619,8 @@ _UNBOUND_RUNTIME_AUTHORITY = object()
 def _verify_expected_scenario_release(
     webspace_id: str, scenario_id: str, expectation: ApplicationReleaseExpectation,
     runtime_authority_digest: Any = _UNBOUND_RUNTIME_AUTHORITY,
-) -> bool:
+    return_observation: bool = False,
+) -> bool | RuntimeAuthorityObservation:
     from adaos.services.applications.lifecycle import trial_launcher_blocker
     from adaos.services.applications.runtime_selection import addressed_scenario_release_observation
     from adaos.services.applications.store import ApplicationStoreError
@@ -5635,7 +5639,9 @@ def _verify_expected_scenario_release(
         # resolver; a missing witness is not the current-format proof.
         if runtime_authority_digest is not _UNBOUND_RUNTIME_AUTHORITY and observed.digest != runtime_authority_digest:
             return False
-        return observed.admission_fact is not None and trial_launcher_blocker(observed.admission_fact) is None
+        if observed.admission_fact is None or trial_launcher_blocker(observed.admission_fact) is not None:
+            return False
+        return observed if return_observation else True
     except (NavigationProjectionUnavailable, RuntimeChannelConflict, TrialRuntimeUnavailable,
             ApplicationStoreError, OSError, ValueError, KeyError, TypeError):
         return False
@@ -9744,13 +9750,16 @@ def _scenario_switch_operations(
         sync_webspace_listing_target=_sync_webspace_listing_target,
         schedule_scenario_switch_rebuild=_schedule_scenario_switch_rebuild,
         complete_scenario_switch_rebuild=_complete_scenario_switch_rebuild,
-        prepare_scenario_runtime=lambda target, scenario, *, workspace, release_expectation=None: attach_scenario_runtime(
+        prepare_scenario_runtime=lambda target, scenario, *, workspace, release_expectation=None, open_observation=None: attach_scenario_runtime(
             get_ctx(), target, scenario, home_navigation=home_navigation, workspace=workspace,
             **({"release_expectation": release_expectation} if release_expectation is not None else {}),
+            **({"open_observation": open_observation} if open_observation is not None else {}),
         ),
         read_switch_snapshot=_read_webspace_switch_snapshot,
         home_navigation=home_navigation,
-        verify_scenario_release=_verify_expected_scenario_release,
+        verify_scenario_release=lambda target, scenario, expectation: _verify_expected_scenario_release(
+            target, scenario, expectation, _UNBOUND_RUNTIME_AUTHORITY, True,
+        ),
     )
 
 
