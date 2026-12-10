@@ -6,7 +6,7 @@ import pytest
 
 from adaos.domain.application import Application, RuntimeSelection
 from adaos.services.applications import runtime_placement
-from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
+from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, RuntimeChannelSnapshot
 from adaos.services.applications.store import ApplicationStore
 from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
 from adaos.services.agent_context import get_ctx
@@ -29,6 +29,10 @@ def placement(tmp_path, monkeypatch):
         def list_application_runtime_selections(self, application_id, **_kwargs):
             assert application_id == "sample"
             return channel.read()
+
+        def read_application_runtime_channel(self, application_id, **_kwargs):
+            assert application_id == "sample"
+            return channel.read_snapshot()
 
         def release_has_runtime_entrypoint(self, application_id, digest, presentation_ref):
             return presentation_ref == "scenario:editor"
@@ -137,7 +141,7 @@ def test_join_cannot_resurrect_a_tombstoned_workspace(placement, monkeypatch):
     assert [item.webspace_id for item in placement.channel.read()] == ["desktop"]
 
 
-def test_deleted_workspace_reconciliation_detaches_only_redundant_exact_placements(editor_application, monkeypatch):
+def test_deleted_workspace_reconciliation_retains_edition_at_zero_placements(editor_application, monkeypatch):
     from pathlib import Path
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.workspaces import index
@@ -169,12 +173,31 @@ def test_deleted_workspace_reconciliation_detaches_only_redundant_exact_placemen
     assert store.list_application_runtime_selections(editor_application.application_id, require_addressed=True) == (keep,)
     assert runtime_placement.reconcile_deleted_workspace_placements(ctx, "deleted", apply=True)["complete"]
 
-    # The existing channel model cannot represent a selected edition with
-    # zero placements. Preserve that anchor rather than revoke the edition.
+    before = store.read_application_runtime_channel(editor_application.application_id)
     index.delete_workspace("retained")
+    assert runtime_placement.reconcile_deleted_workspace_placements(ctx, "retained")["placements"][0]["status"] == "detachable"
     last = runtime_placement.reconcile_deleted_workspace_placements(ctx, "retained", apply=True)
-    assert not last["complete"] and last["placements"][0]["status"] == "channel_anchor_retained"
-    assert store.get_runtime_selection("retained", editor_application.application_id) == keep
+    assert last["complete"] and last["placements"][0]["status"] == "detached"
+    after = store.read_application_runtime_channel(editor_application.application_id, require_addressed=True)
+    assert after.selected_edition == before.selected_edition and after.placements == ()
+    assert after.placements_revision == before.placements_revision + 1
+    with pytest.raises(FileNotFoundError):
+        store.get_runtime_selection("retained", editor_application.application_id)
+    navigation = ApplicationRegistryProjection(store.state_dir).navigation
+    assert navigation.component_candidates("scenario:editor", include_placements=False).selected_editions == (after.selected_edition,)
+    # Passive observation and rebuild preserve the logical owner; no old
+    # deleted room may be resurrected by an explicit Open.
+    assert navigation.rebuild(store)["selected_applications"] == 1
+    assert store.read_application_runtime_channel(editor_application.application_id) == after
+    assert not runtime_placement.attach_scenario_runtime(ctx, "retained", "editor")
+    index.ensure_workspace("next")
+    monkeypatch.setattr(runtime_placement, "observe_runtime_admission", lambda *_args, **_kw: {
+        "admission": "admitted", "admission_kind": "installed_local_beta"})
+    assert runtime_placement.attach_scenario_runtime(ctx, "next", "editor")
+    joined = store.read_application_runtime_channel(editor_application.application_id)
+    assert joined.selected_edition == after.selected_edition
+    assert joined.placements_revision == after.placements_revision + 1
+    assert [item.webspace_id for item in joined.placements] == ["next"]
 
 
 def test_redundant_detach_rejects_changed_exact_selection(placement):
@@ -182,7 +205,8 @@ def test_redundant_detach_rejects_changed_exact_selection(placement):
     second = replace(first, webspace_id="second", revision=1)
     placement.channel.select(second, expected_revision=0, join_existing=True)
     with pytest.raises(RuntimeChannelConflict, match="changed before detachment"):
-        placement.channel.detach_redundant_placement(replace(second, revision=2))
+        placement.channel.detach_placement(replace(second, revision=2),
+            expected_channel=placement.channel.read_snapshot().review_payload())
     assert len(placement.channel.read()) == 2
 
 
@@ -190,7 +214,8 @@ def test_targeted_admission_preserves_ambiguity(placement, monkeypatch):
     store = runtime_placement.ApplicationStore(None)
     first = placement.channel.read()[0]
     store.runtime_application_ids_for_entrypoint = lambda ref: ("sample", "other")
-    store.list_application_runtime_selections = lambda app: (replace(first, application_id=app),)
+    store.read_application_runtime_channel = lambda app: RuntimeChannelSnapshot.from_legacy(
+        app, (replace(first, application_id=app),))
     monkeypatch.setattr(runtime_placement, "ApplicationStore", lambda _: store)
     with pytest.raises(RuntimeChannelConflict, match="Ambiguous Application owner"):
         runtime_placement.attach_scenario_runtime(placement.ctx, "second", "editor")
@@ -266,11 +291,55 @@ def test_concurrent_same_channel_open_is_idempotent(placement):
     assert len(placement.channel.read()) == 2
 
 
-def test_stable_channel_does_not_need_a_beta_placement(placement):
+def test_open_joins_a_selected_beta_without_manufacturing_an_anchor(placement):
+    current = placement.channel.read_snapshot()
+    assert placement.channel.detach_placement(current.placements[0], expected_channel=current.review_payload()) == "detached"
+    unplaced = placement.channel.read_snapshot()
+    assert placement.channel.read_snapshot() == unplaced
+    assert runtime_placement.attach_scenario_runtime(placement.ctx, "second", "editor")
+    attached = placement.channel.read_snapshot()
+    assert attached.selected_edition == unplaced.selected_edition
+    assert attached.placements_revision == unplaced.placements_revision + 1
+    assert tuple(item.webspace_id for item in attached.placements) == ("second",)
+    assert placement.calls[0][1]["expected_edition_revision"] == unplaced.edition_revision
+
+
+def test_same_identity_edition_aba_cannot_attach_stale_open(placement):
+    original = placement.channel.read()[0]
+    def cutover_and_return(_):
+        intermediate = replace(original, release_digest="sha256:" + "b" * 64,
+                               runtime_root_ref="trial:other", revision=original.revision + 1)
+        placement.channel.select(intermediate, expected_revision=original.revision)
+        placement.channel.select(replace(original, revision=original.revision + 2),
+                                 expected_revision=intermediate.revision)
+    placement.before_save.append(cutover_and_return)
+    with pytest.raises(RuntimeChannelConflict, match="edition changed"):
+        runtime_placement.attach_scenario_runtime(placement.ctx, "second", "editor")
+    assert placement.channel.read_snapshot().placement("second") is None
+
+
+def test_explicit_selected_stable_joins_same_edition(placement):
     current = placement.channel.read()[0]
     placement.channel.select(replace(current, source="stable_installation", runtime_root_ref="workspace", revision=2),
         expected_revision=1)
-    assert not runtime_placement.attach_scenario_runtime(placement.ctx, "second", "editor")
+    before = placement.channel.read_snapshot()
+    placement.admission.update(admission="admitted", admission_kind="stable")
+    assert runtime_placement.attach_scenario_runtime(placement.ctx, "second", "editor")
+    joined = placement.channel.read_snapshot()
+    assert joined.selected_edition == before.selected_edition
+    assert joined.placement("second").runtime_root_ref == "workspace"
+    assert joined.placements_revision == before.placements_revision + 1
+
+
+def test_explicit_selected_stable_without_exact_installation_cannot_attach(placement):
+    current = placement.channel.read()[0]
+    placement.channel.select(replace(current, source="stable_installation", runtime_root_ref="workspace", revision=2),
+        expected_revision=1)
+    cut = placement.channel.read_snapshot()
+    assert placement.channel.detach_placement(cut.placements[0], expected_channel=cut.review_payload()) == "detached"
+    placement.admission.update(admission="unavailable", reason="SelectedInstallationChanged")
+    with pytest.raises(TrialRuntimeUnavailable, match="SelectedInstallationChanged"):
+        runtime_placement.attach_scenario_runtime(placement.ctx, "second", "editor")
     assert placement.calls == []
 
 
@@ -320,6 +389,7 @@ def test_legacy_management_home_preserves_builtin_until_explicit_versioned_launc
     calls = []
     store = SimpleNamespace(runtime_application_ids_for_entrypoint=lambda ref: ("web_desktop",),
         list_application_runtime_selections=lambda app: (selection,),
+        read_application_runtime_channel=lambda app: RuntimeChannelSnapshot.from_legacy(app, (selection,)),
         release_has_runtime_entrypoint=lambda *_, **__: True,
         save_runtime_selection=lambda value, **kwargs: calls.append((value, kwargs)))
     monkeypatch.setattr(runtime_placement, "ApplicationStore", lambda _: store)

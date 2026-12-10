@@ -15,8 +15,7 @@ from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.artifact_pipeline.candidates import CandidateStore
 from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
 
-from .runtime_channel import ApplicationRuntimeChannel, selected_edition
-from .runtime_transition import ApplicationRuntimeTransition
+from .runtime_channel import ApplicationRuntimeChannel
 from .store import ApplicationStore
 from .transition_observation import observe_transition, observed_finalization_task
 from .publication_readiness import candidate_publication_blocker, missing_trial_package
@@ -54,7 +53,10 @@ def _recovery_candidate_id(*, operation: Any, transition: Mapping[str, Any] | No
     if operation_candidate:
         return str(operation_candidate)
     intent = (transition or {}).get("intent") or {}
-    runtime_refs = [((intent.get("target") or {}).get("runtime_root_ref"))]
+    source = (intent.get("expected_channel") or {}).get("selected_edition") or {}
+    runtime_refs = [(intent.get("target") or {}).get("runtime_root_ref"),
+                    (intent.get("restored_edition") or {}).get("runtime_root_ref"),
+                    source.get("runtime_root_ref")]
     runtime_refs.extend(item.get("runtime_root_ref") for item in intent.get("expected") or []
                         if isinstance(item, Mapping))
     trial_ids = {str(ref).removeprefix("trial:") for ref in runtime_refs
@@ -64,7 +66,7 @@ def _recovery_candidate_id(*, operation: Any, transition: Mapping[str, Any] | No
     return str(selected_candidate_id or "")
 
 
-def workspace_release_kind(store, application_id: str, digest: str) -> str:
+def workspace_release_kind(store, application_id: str, digest: str, *, verified_lifecycle: str | None = None) -> str:
     """The legacy stable_installation source means Workspace, not stability."""
     channels = store.get_channels(application_id).get("channels", {}) if hasattr(store, "get_channels") else {}
     if channels.get("stable") == digest:
@@ -75,15 +77,50 @@ def workspace_release_kind(store, application_id: str, digest: str) -> str:
         stage = store.get_release_link_stage(application_id, digest)
         if stage is not None:
             return "stable" if stage == "stable" else "prerelease"
-    release = store.get_release(application_id, digest)
-    return "stable" if getattr(release, "lifecycle", "stable") == "stable" else "prerelease"
+    lifecycle = verified_lifecycle if verified_lifecycle is not None else getattr(
+        store.get_release(application_id, digest), "lifecycle", "stable")
+    return "stable" if lifecycle == "stable" else "prerelease"
+
+
+_INSTALLATION_UNOBSERVED = object()
 
 
 def observe_runtime_admission(state: Path, selected: Any, *, now: datetime | None = None,
-                              store=None) -> dict[str, Any]:
+                              store=None, transition_pending: bool | None = None,
+                              installation: Any = _INSTALLATION_UNOBSERVED,
+                              workspace_kind: str | None = None) -> dict[str, Any]:
     """One cheap admission projection shared by inventory, detail and clock observer."""
-    fact = _observe_selected_runtime_admission(state, selected, now=now, store=store)
-    if selected is not None and ApplicationRuntimeChannel(state, selected.application_id).pending_transitions():
+    fact = _observe_selected_runtime_admission(state, selected, now=now, store=store,
+                                               installation=installation, workspace_kind=workspace_kind)
+    if selected is not None and (transition_pending if transition_pending is not None
+                                 else bool(ApplicationRuntimeChannel(state, selected.application_id).pending_transitions())):
+        fact.update(admission="recovery_required", reason="RuntimeTransitionPending")
+    return fact
+
+
+def _workspace_admission(kind: str) -> dict[str, Any]:
+    return {"admission": "admitted", "reason": "StableInstallation" if kind == "stable" else "InstalledPrerelease",
+            "expires_at": None, "remaining_seconds": None,
+            "admission_kind": "stable" if kind == "stable" else "installed_prerelease", "trial_expires_at": None}
+
+
+def observe_effective_runtime_admission(state: Path, application_id: str, edition: Any, installation: Any = None,
+                                        *, now: datetime | None = None, store=None, baseline_kind: str | None = None,
+                                        transition_pending: bool | None = None) -> dict[str, Any]:
+    """Observe selection or the installed baseline without fabricating a placement."""
+    if edition is not None:
+        return observe_runtime_admission(state, edition, now=now, store=store,
+                                         transition_pending=transition_pending, installation=installation)
+    baseline_active = installation is not None and installation.status == "active"
+    if baseline_active:
+        kind = baseline_kind or workspace_release_kind(store or ApplicationStore(state), application_id,
+                                                       installation.installed_release_digest)
+        fact = _workspace_admission(kind)
+    else:
+        fact = _observe_selected_runtime_admission(state, None, now=now, store=store)
+    pending = (transition_pending if transition_pending is not None
+               else bool(baseline_active and ApplicationRuntimeChannel(state, application_id).pending_transitions()))
+    if pending:
         fact.update(admission="recovery_required", reason="RuntimeTransitionPending")
     return fact
 
@@ -101,15 +138,26 @@ def trial_launcher_blocker(admission: dict[str, Any]) -> str | None:
 
 
 def _observe_selected_runtime_admission(state: Path, selected: Any, *, now: datetime | None = None,
-                                        store=None) -> dict[str, Any]:
+                                        store=None, installation: Any = _INSTALLATION_UNOBSERVED,
+                                        workspace_kind: str | None = None) -> dict[str, Any]:
     observed = now or datetime.now(timezone.utc)
     if selected is None:
         return {"admission": "not_selected", "reason": "NoSelectedRuntime", "expires_at": None,
                 "remaining_seconds": None, "admission_kind": None, "trial_expires_at": None}
-    if selected.source != "local_trial":
-        kind = workspace_release_kind(store or ApplicationStore(state), selected.application_id, selected.release_digest)
-        return {"admission": "admitted", "reason": "StableInstallation" if kind == "stable" else "InstalledPrerelease", "expires_at": None,
-                "remaining_seconds": None, "admission_kind": "stable" if kind == "stable" else "installed_prerelease", "trial_expires_at": None}
+    if selected.runtime_root_ref == "workspace":
+        actual_store = store or ApplicationStore(state)
+        if installation is _INSTALLATION_UNOBSERVED:
+            try:
+                installation = actual_store.get_installation(selected.application_id)
+            except FileNotFoundError:
+                installation = None
+        if (installation is None or installation.status != "active"
+                or installation.installed_release_digest != selected.release_digest):
+            return {"admission": "unavailable", "reason": "SelectedInstallationChanged",
+                    "expires_at": None, "remaining_seconds": None, "admission_kind": None,
+                    "trial_expires_at": None}
+        kind = workspace_kind or workspace_release_kind(actual_store, selected.application_id, selected.release_digest)
+        return _workspace_admission(kind)
     from .local_beta_admission import read_local_beta_admission
     candidate_id = selected.runtime_root_ref.removeprefix("trial:")
     activation = TrialActivationStore(Path(state) / "artifact_pipeline/trial-activations").load(candidate_id) or {}
@@ -117,7 +165,8 @@ def _observe_selected_runtime_admission(state: Path, selected: Any, *, now: date
     expiry = timestamp(activation.get("expires_at"))
     remaining = int((expiry - observed).total_seconds()) if expiry else None
     try:
-        installed = read_local_beta_admission(state, candidate_id, selected.release_digest, activation)
+        installed = (read_local_beta_admission(state, candidate_id, selected.release_digest, activation)
+                     if selected.source == "local_trial" else None)
     except (OSError, ValueError, KeyError):
         return {"admission": "unavailable", "reason": "InstalledLocalBetaAdmissionInvalid",
                 "expires_at": None, "remaining_seconds": None, "admission_kind": "invalid_local_beta",
@@ -259,8 +308,10 @@ class ApplicationLifecycleService:
                  now: datetime | None = None) -> dict[str, Any]:
         observed = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         application = self.store.get_application(application_id)
-        selections = self.store.list_application_runtime_selections(application_id)
-        selected = selected_edition(selections, webspace_id)
+        observation = self.store.observe_application_runtime_channel(application_id)
+        runtime_channel = observation.snapshot
+        selections = tuple(sorted(runtime_channel.placements, key=lambda item: item.webspace_id))
+        selected = runtime_channel.selected_edition
         try:
             baseline = self.store.get_installation(application_id)
         except FileNotFoundError:
@@ -295,21 +346,23 @@ class ApplicationLifecycleService:
                               if is_beta and candidate_id else None)
         except (OSError, ValueError, KeyError):
             installed_beta = None  # Observation stays available for data-only recovery.
-        admission_fact = observe_runtime_admission(self.state, selected, now=observed, store=self.store)
+        pending = observation.pending_transitions
+        transition = next(iter(pending), None)
+        admission_fact = observe_effective_runtime_admission(
+            self.state, application_id, selected, baseline, now=observed, store=self.store,
+            baseline_kind=baseline_kind, transition_pending=transition is not None,
+        )
         admission, reason = admission_fact["admission"], admission_fact["reason"]
-        if digest:
-            admission, reason = "admitted", ("StableInstallation" if baseline_kind == "stable" else "InstalledPrerelease") if not is_beta else "TrialActive"
-        if is_beta:
-            admission, reason = admission_fact["admission"], admission_fact["reason"]
-        channel = ApplicationRuntimeChannel(self.state, application_id)
-        transition = next(iter(channel.pending_transitions()), None)
         if transition:
             admission, reason = "recovery_required", "RuntimeTransitionPending"
         if candidate_id:
-            runner = ApplicationRuntimeTransition(channel)
+            # These exact operation records are already included in the same
+            # native read cut. Preserve the preference for the active
+            # Candidate's publication journal without reopening SQLite.
+            by_id = {record.get("operation_id"): record for record in pending}
             for prefix in ("application-stable", "application-beta"):
-                record = runner.get(f"{prefix}:{application_id}:{candidate_id}")
-                if record and not record.get("completed") and not record.get("aborted"):
+                record = by_id.get(f"{prefix}:{application_id}:{candidate_id}")
+                if record:
                     transition = record
                     admission, reason = "recovery_required", "RuntimeTransitionPending"
                     break
@@ -325,7 +378,7 @@ class ApplicationLifecycleService:
         if materialization_record:
             rooms = sorted(set(materialization_record.get("webspace_ids", [])) | {s.webspace_id for s in selections})
             expected_projection = _materialization_identity(application_id, selections, rooms,
-                materialization_record.get("priority_webspace_ids", []))
+                materialization_record.get("priority_webspace_ids", []), selected_edition=selected)
             if materialization_record.get("request_digest") != expected_projection:
                 materialization_status = "stale"
         materialization = {"status": materialization_status,
@@ -465,6 +518,7 @@ class ApplicationLifecycleService:
                 "stable_candidate": stable_candidate,
                 "publisher_ref": getattr(application, "publisher_ref", None),
                 "selection_revisions": {s.webspace_id: s.revision for s in selections},
+                "runtime_channel_cut": runtime_channel.review_payload(),
                 "installation_revision": baseline.revision if baseline else 0,
                 "release_digest": digest, "candidate_digest": candidate.digest if candidate else None,
                 "candidate_status": candidate.status if candidate else None,
@@ -503,9 +557,13 @@ class ApplicationLifecycleService:
                         "runtime_root_ref": selected.runtime_root_ref if selected else "workspace" if baseline_active else None,
                         "webspace_ids": sorted(s.webspace_id for s in selections),
                         "selections": [s.to_dict() for s in selections],
+                        "selected_edition": selected.to_dict() if selected else None,
+                        "edition_revision": runtime_channel.edition_revision,
+                        "placements_revision": runtime_channel.placements_revision,
+                        "placed_here": runtime_channel.placement(webspace_id) is not None,
+                        "channel_cut": refs["runtime_channel_cut"],
                         "admission": admission, "reason": reason,
-                        "admission_kind": admission_fact["admission_kind"] if selected else (
-                            "stable" if baseline_kind == "stable" else "installed_prerelease") if baseline_active else None,
+                        "admission_kind": admission_fact["admission_kind"],
                         "trial_expires_at": admission_fact["trial_expires_at"],
                         "expires_at": admission_fact["expires_at"],
                         "remaining_seconds": admission_fact["remaining_seconds"],

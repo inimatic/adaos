@@ -410,6 +410,26 @@ class ApplicationDevelopmentCoordinator:
             raise ApplicationDevelopmentError("expected_revision must be a non-negative integer")
         key = self._identity(idempotency_key, "idempotency_key")
         bounded_intent = dict(intent)
+        if action_id == "promote_stable" and bounded_intent.get("candidate_id"):
+            # Capture the actual owner cut once at this admitted authoring
+            # boundary. A transport replay retains the original intent
+            # (including a pre-header journal), never a newly observed cut.
+            retained = self.find_idempotency(key)
+            generated = {"expected_channel", "expected_selections"}
+            if retained is not None:
+                previous = dict(retained.get("intent") or {})
+                if (bounded_intent == previous
+                        or bounded_intent == {k: v for k, v in previous.items() if k not in generated}):
+                    bounded_intent = previous
+            else:
+                from .store import ApplicationStore
+                cut = ApplicationStore(self.state_dir).read_application_runtime_channel(application)
+                observed = {"expected_channel": cut.review_payload(),
+                            "expected_selections": [item.to_dict() for item in sorted(
+                                cut.placements, key=lambda item: item.webspace_id)]}
+                if any(k in bounded_intent and bounded_intent[k] != v for k, v in observed.items()):
+                    raise ApplicationDevelopmentError("Reviewed Application channel changed")
+                bounded_intent.update(observed)
         intent_digest = canonical_payload_digest(bounded_intent)
         identity = hashlib.sha256(
             f"{action_id}\x1f{application}\x1f{key}\x1f{intent_digest}".encode("utf-8")

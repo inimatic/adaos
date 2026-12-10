@@ -10,7 +10,7 @@ from adaos.services.application_registry_projection import ApplicationRegistryPr
 from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 from adaos.services.applications.service import ApplicationService
 from adaos.services.applications.store import ApplicationStore
-from test_application_registry_navigation import application, installation, release, selection
+from test_application_registry_navigation import application, digest, installation, release, selection
 from test_application_registry_projection import _project, _write_project
 
 
@@ -67,6 +67,55 @@ def identities(rows):
         value.get("installed"), value.get("local_beta_active"),
         (value.get("channels") or {}).get("stable"),
     ) for value in rows]
+
+
+def test_selected_unplaced_beta_stays_in_catalog_and_sdk_model_without_host_authority(catalog):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    store, projection, service = catalog
+    channel = ApplicationRuntimeChannel(store.state_dir, "trial_app")
+    snapshot = channel.read_snapshot()
+    assert channel.detach_placement(snapshot.placements[0], expected_channel=snapshot.review_payload()) == "detached"
+    for summary in (False, True):
+        model = service.get_model("trial_app", summary=summary)
+        assert model["installed"] and model["local_beta_active"]
+        assert model["runtime_selections"] == []
+        assert model["selected_edition"] == snapshot.selected_edition.to_dict()
+        assert model["active_release"]["release_digest"] == snapshot.selected_edition.release_digest
+        projected = sdk._installation_summary(model, webspace_id="desktop")
+        assert projected["status"] == "beta_active" and projected["webspace_id"] is None
+        assert projected["placed_here"] is False
+        assert projected["edition_revision"] == snapshot.edition_revision
+        assert "trial_app" in {row["application"]["application_id"]
+                               for row in service.list_models(installed_only=True, summary=summary)}
+    management = service.get_management_target("trial_app", webspace_id="desktop")
+    assert management["selected_edition"] == snapshot.selected_edition.to_dict()
+    assert not management["installed"] and management["management_runtime_selection"] is None
+    assert management["active_release"] is None
+    assert sdk._active_release_for_webspace(management, webspace_id="desktop") == {}
+
+
+def test_catalog_models_reuse_the_native_pending_cut(catalog, monkeypatch):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
+    from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition, TransitionStep
+
+    store, _, service = catalog
+    channel = ApplicationRuntimeChannel(store.state_dir, "trial_app")
+    snapshot = channel.read_snapshot()
+    target = snapshot.selected_edition
+    # A failed reviewed transition retains its source and recovery fence.
+    with pytest.raises(RuntimeChannelConflict):
+        ApplicationRuntimeTransition(channel).run("catalog-pending",
+            contract_digest=digest("catalog-contract"), expected=snapshot.placements,
+            expected_channel=snapshot.review_payload(), target=target,
+            steps=[TransitionStep("verify", lambda _: {"ok": False})])
+    monkeypatch.setattr(ApplicationRuntimeChannel, "pending_transitions",
+                        lambda *_: pytest.fail("model reopened the transition journal"))
+    for summary in (False, True):
+        single = service.get_model("trial_app", summary=summary)
+        assert single["runtime_admission"]["reason"] == "RuntimeTransitionPending"
+        models = service.list_models(summary=summary)
+        selected = next(item for item in models if item["application"]["application_id"] == "trial_app")
+        assert selected["runtime_admission"] == single["runtime_admission"]
 
 
 @pytest.mark.parametrize("filters", [

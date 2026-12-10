@@ -20,8 +20,9 @@ def prepared(tmp_path):
 
 def test_rejection_retires_all_reviewed_exact_candidate_hosts(tmp_path):
     channel, runner, target = prepared(tmp_path)
-    reviewed = channel.read()
-    result = runner.reject_completed('beta', contract_digest=DIGEST, expected_current=reviewed,
+    reviewed = channel.read_snapshot()
+    result = runner.reject_completed('beta', contract_digest=DIGEST, expected_current=reviewed.placements,
+        expected_current_channel=reviewed.review_payload(),
         steps=[TransitionStep('verify_empty_baseline', lambda key: {'ok': True})])
     assert result['completed']
     assert {row['webspace_id'] for row in result['intent']['expected']} == {'desktop', 'second-host'}
@@ -39,8 +40,9 @@ def test_reviewed_rejection_cannot_replace_a_different_release(tmp_path):
 
 def test_reviewed_rejection_preserves_concurrent_change_guard(tmp_path):
     channel, runner, target = prepared(tmp_path)
-    reviewed = channel.read()
+    reviewed = channel.read_snapshot()
     channel.select(replace(target, webspace_id='third-host'), expected_revision=0)
-    with pytest.raises(RuntimeChannelConflict, match='channel changed before'):
-        runner.reject_completed('beta', contract_digest=DIGEST, expected_current=reviewed,
+    with pytest.raises(RuntimeChannelConflict, match='Channel changed before'):
+        runner.reject_completed('beta', contract_digest=DIGEST, expected_current=reviewed.placements,
+            expected_current_channel=reviewed.review_payload(),
             steps=[TransitionStep('verify', lambda key: {'ok': True})])

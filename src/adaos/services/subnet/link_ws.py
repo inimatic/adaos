@@ -12,6 +12,7 @@ from fastapi.websockets import WebSocketDisconnect
 
 from adaos.services.agent_context import get_ctx
 from adaos.services.subnet.link_manager import get_hub_link_manager
+from adaos.services.storage.owner_protocol import StorageOwnerUnavailable
 
 router = APIRouter()
 _log = logging.getLogger("adaos.subnet.ws")
@@ -149,6 +150,7 @@ async def subnet_ws(websocket: WebSocket) -> None:
     node_names: Any = []
     link = None
     registered = False
+    operation_task: asyncio.Task | None = None
     member_rpc_tasks: set[asyncio.Task[Any]] = set()
     try:
         try:
@@ -275,13 +277,25 @@ async def subnet_ws(websocket: WebSocket) -> None:
                 pass
             if t == "operations.exchange" and raw.get("operation_exchange_version") == 1:
                 from adaos.services.operation_registry import OperationRegistry
-                try:
-                    registry = OperationRegistry.from_context(get_ctx())
-                    response = await asyncio.to_thread(registry.respond, node_id, msg)
-                except (ValueError, TypeError):
-                    await websocket.close(code=1008, reason="invalid_operation_metadata")
-                    return
-                await link.send_json(response)
+                async def exchange(request):
+                    try:
+                        registry = await asyncio.to_thread(OperationRegistry.from_context, get_ctx())
+                        response = await asyncio.to_thread(registry.respond, node_id, request)
+                        await link.send_json(response)
+                    except StorageOwnerUnavailable:
+                        # Metadata is replayable. No ACK advances a cursor,
+                        # and an unavailable store must not detach a member.
+                        _log.debug("operation metadata temporarily unavailable node_id=%s", node_id)
+                    except (ValueError, TypeError):
+                        await websocket.close(code=1008, reason="invalid_operation_metadata")
+                    except Exception:
+                        _log.warning("operation metadata exchange failed node_id=%s", node_id, exc_info=True)
+                # One in-flight page per admitted peer. Ping, RPC and Yjs
+                # handling never await a database or its recovery here.
+                if operation_task is None or operation_task.done():
+                    if operation_task is not None:
+                        await asyncio.gather(operation_task, return_exceptions=True)
+                    operation_task = asyncio.create_task(exchange(msg), name="member-operation-metadata")
                 continue
             if t == "ping":
                 try:
@@ -408,6 +422,9 @@ async def subnet_ws(websocket: WebSocket) -> None:
 
             _ = link
     finally:
+        if operation_task is not None:
+            operation_task.cancel()
+            await asyncio.gather(operation_task, return_exceptions=True)
         for task in list(member_rpc_tasks):
             task.cancel()
         if member_rpc_tasks:

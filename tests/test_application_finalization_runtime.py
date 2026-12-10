@@ -371,6 +371,50 @@ def test_finalize_from_an_unplaced_webspace_uses_the_reviewed_beta_placement(ver
         ops.store.get_runtime_selection('desktop', 'example')
 
 
+def test_finalize_of_unplaced_edition_reviews_owner_without_inventing_room(verified_operations, monkeypatch):
+    from adaos.domain.application import SelectedRuntimeEdition
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition, TransitionStep
+    ops, subnet, _, candidate = verified_operations
+    channel = ApplicationRuntimeChannel(ops.state, "example")
+    current = channel.read_snapshot()
+    assert channel.detach_placement(current.placements[0], expected_channel=current.review_payload()) == "detached"
+    cut = channel.read_snapshot()
+    receipt = confirm(ops, subnet, candidate)
+    plan = receipt["plan"]
+    assert plan["webspace_id"] is None and plan["requested_webspace_id"] == "desktop"
+    assert plan["affected_webspace_ids"] == [] and plan["expected_selections"] == []
+    assert plan["expected_channel"] == cut.review_payload()
+    def publish(owner, application_id, **kwargs):
+        assert kwargs["webspace_id"] is None
+        target = SelectedRuntimeEdition(application_id, "stable_installation", candidate.release_digest,
+                                        "workspace", cut.edition_revision + 1)
+        ApplicationRuntimeTransition(channel).run("tested-finalize", contract_digest=receipt["plan_digest"],
+            expected=(), expected_channel=cut.review_payload(), target=target,
+            steps=[TransitionStep("verified-fixture-publication", lambda _: {"ok": True})])
+        return {"ok": True}
+    monkeypatch.setattr("adaos.services.applications.candidate_acceptance.accept_selected_candidate", publish)
+    assert reconcile_finalizations(ops.owner) == [{"operation_id": receipt["operation_id"], "status": "succeeded"}]
+    assert channel.read_snapshot().placements == ()
+    assert channel.read_snapshot().selected_edition.source == "stable_installation"
+
+
+def test_unplaced_finalize_does_not_reuse_review_after_an_actual_join(verified_operations, monkeypatch):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    ops, subnet, _, candidate = verified_operations
+    channel = ApplicationRuntimeChannel(ops.state, "example")
+    current = channel.read_snapshot()
+    assert channel.detach_placement(current.placements[0], expected_channel=current.review_payload()) == "detached"
+    cut = channel.read_snapshot()
+    receipt = confirm(ops, subnet, candidate)
+    channel.select(cut.selected_edition.place("desktop"), expected_revision=0, join_existing=True,
+                   expected_edition_revision=cut.edition_revision)
+    monkeypatch.setattr("adaos.services.applications.candidate_acceptance.accept_selected_candidate",
+                        lambda *_args, **_kw: pytest.fail("stale reviewed membership cannot publish"))
+    assert reconcile_finalizations(ops.owner) == [{"operation_id": receipt["operation_id"], "status": "failed"}]
+    assert channel.read_snapshot().selected_edition == cut.selected_edition
+
+
 def test_confirmation_is_durable_before_ack_and_needs_no_open_browser(verified_operations, monkeypatch):
     ops, subnet, _, candidate = verified_operations
     effects = []

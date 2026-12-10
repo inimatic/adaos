@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import yaml
@@ -41,17 +41,23 @@ class ApplicationRuntimeConfiguration:
             return None, schema, defaults, store, nullcontext()
         state = Path(getattr(self.ctx, "authority_state_dir", None) or self.ctx.paths.state_dir())
         catalog = ApplicationStore(state)
-        matches = {}
-        all_selections = catalog.list_runtime_selections()
         ref = f"skill:{current.name}"
-        # Many Webspaces select the same immutable release. Inspect each
-        # distinct release once per call; ownership is still checked freshly.
-        inspected = set()
-        for selection in all_selections:
-            identity = (selection.application_id, selection.release_digest)
-            if selection.application_id in matches or identity in inspected:
-                continue
-            inspected.add(identity)
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        def candidates():
+            try:
+                return catalog._navigation_projection().component_candidates(
+                    ref, installed_compatibility=False, include_placements=False,
+                )
+            except NavigationProjectionUnavailable as exc:
+                raise ConfigurationConflict("Application configuration owner observation unavailable") from exc
+
+        indexed = candidates()
+        editions = indexed.selected_editions if indexed is not None else catalog.list_selected_runtime_editions()
+        if len({item.application_id for item in editions}) != len(editions):
+            raise ConfigurationConflict("Conflicting Application editions require reconciliation")
+        matches = {}
+        for selection in editions:
             release = catalog.get_release(selection.application_id, selection.release_digest).project_release
             composition = release.composition_lock
             if composition and any(member.ref == ref and member.lifecycle == "bound" for member in composition.members):
@@ -62,10 +68,26 @@ class ApplicationRuntimeConfiguration:
         actual_root = str(getattr(self.ctx.paths, "runtime_channel_ref", "workspace"))
         if actual_root != selected.runtime_root_ref:
             raise ConfigurationConflict("Application configuration channel is inactive")
+        channel = ApplicationRuntimeChannel(state, selected.application_id)
+        native = channel.read_snapshot()
+        snapshot = native if native is not None else catalog.read_application_runtime_channel(
+            selected.application_id, require_addressed=indexed is not None,
+        )
+        if snapshot.selected_edition != selected:
+            raise ConfigurationConflict("Application configuration owner changed")
         store = ApplicationConfigurationStore(state, selected.application_id, ref)
-        lease = ApplicationRuntimeChannel(state, selected.application_id).execution(actual_root, selected.release_digest,
-            legacy=tuple(item for item in all_selections if item.application_id == selected.application_id))
-        return selected, schema, defaults, store, lease
+
+        @contextmanager
+        def lease():
+            with channel.execution(actual_root, selected.release_digest, legacy=snapshot.placements,
+                                   expected_edition=(selected.revision, selected.source) if native is not None else None):
+                if indexed is not None:
+                    observed = candidates()
+                    if observed is None or observed.selected_editions != indexed.selected_editions:
+                        raise ConfigurationConflict("Application configuration owner changed")
+                yield
+
+        return selected, schema, defaults, store, lease()
 
     @staticmethod
     def _current(selected, schema, defaults, record):

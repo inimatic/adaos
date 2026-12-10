@@ -699,7 +699,8 @@ def test_selected_trial_cannot_be_deleted_and_actor_cannot_be_substituted(operat
                   subnet_ref=subnet, capability="applications.apply")
 
 
-def test_deactivation_retains_candidate_decision_and_beta_data(operations, monkeypatch):
+@pytest.mark.parametrize("unplaced", [False, True])
+def test_deactivation_retains_candidate_decision_and_beta_data(operations, monkeypatch, unplaced):
     ops, subnet, _, candidate = operations
     from adaos.services.applications.data_lifecycle import LocalApplicationDataLifecycle
     from adaos.services.applications import local_release_transition
@@ -709,14 +710,21 @@ def test_deactivation_retains_candidate_decision_and_beta_data(operations, monke
         private_root=ops.workspace.parent, application_id="example", candidate_id=candidate.candidate_id,
         release_digest=candidate.release_digest, stable_digest=None, components=())
     data.prepare_beta(webspace_id="desktop", activate=lambda _: {"ok": True})
+    if unplaced:
+        current = channel.read_snapshot()
+        assert channel.detach_placement(current.placements[0], expected_channel=current.review_payload()) == "detached"
     monkeypatch.setattr(local_release_transition, "bind_local_data_lifecycle", lambda *_, **kw: data)
     root = trial_workspace_root(ops.workspace, candidate.candidate_id)
     (root / ".adaos/data-transition.json").write_text('{"stable_release_digest":null}', encoding="utf-8")
     payload = root / "retained-test-data.json"
     payload.write_text('{"synthetic":true}', encoding="utf-8")
     planned = plan(ops, subnet, "deactivate_beta", acknowledge_write_loss=True)
+    reviewed = channel.read_snapshot()
+    assert planned["plan"]["expected_channel"] == reviewed.review_payload()
     assert apply(ops, subnet, planned)["status"] == "succeeded"
-    assert channel.read() == () and payload.is_file()
+    retired = channel.read_snapshot()
+    assert retired.placements == () and retired.selected_edition is None and payload.is_file()
+    assert retired.edition_revision == reviewed.edition_revision + 1
     assert CandidateStore(ops.state / "artifact_pipeline/candidates").load(candidate.candidate_id).status == "accepted"
 
 
@@ -733,15 +741,34 @@ def test_unused_trial_deletion_is_recoverable_and_keeps_data(operations):
     assert (Path(deletion["archive"]) / "retained-test-data.json").is_file()
 
 
-def test_admission_only_preserves_live_execution_and_exact_channel(operations):
+@pytest.mark.parametrize("unplaced", [False, True])
+def test_admission_only_preserves_live_execution_and_exact_channel(operations, unplaced):
     ops, subnet, _, candidate = operations
-    planned = plan(ops, subnet, "retain_local_beta")
     channel = ApplicationRuntimeChannel(ops.state, "example")
-    before = channel.read()
+    before = channel.read_snapshot()
+    if unplaced:
+        assert channel.detach_placement(before.placements[0], expected_channel=before.review_payload()) == "detached"
+        before = channel.read_snapshot()
+    planned = plan(ops, subnet, "retain_local_beta")
+    assert planned["plan"]["expected_channel"] == before.review_payload()
     with channel.execution("trial:candidate-example", candidate.release_digest):
         assert apply(ops, subnet, planned)["status"] == "succeeded"
         assert admission_path(ops.state, candidate.candidate_id).is_file()
-    assert channel.read() == before
+    assert channel.read_snapshot() == before
+
+
+def test_unplaced_selected_trial_renewal_changes_lease_not_placement(verified_operations):
+    ops, subnet, activations, candidate = verified_operations
+    channel = ApplicationRuntimeChannel(ops.state, "example")
+    before = channel.read_snapshot()
+    assert channel.detach_placement(before.placements[0], expected_channel=before.review_payload()) == "detached"
+    before = channel.read_snapshot()
+    activations.update(candidate.candidate_id, expires_at="2000-01-01T00:00:00+00:00")
+    reviewed = plan(ops, subnet, "renew_beta")
+    assert reviewed["plan"]["expected_channel"] == before.review_payload()
+    assert apply(ops, subnet, reviewed)["status"] == "succeeded"
+    assert channel.read_snapshot() == before
+    assert activations.load(candidate.candidate_id)["expires_at"] == reviewed["plan"]["renewed_expires_at"]
 
 
 def test_unresolved_generation_jobs_block_trial_deletion(operations):
@@ -790,6 +817,26 @@ def test_core_clock_observes_expiry_without_opening_any_application(operations):
     resumed = LifecycleEvents(ops.state).poll(cursor=first["cursor"])
     assert len(resumed["events"]) == 1
     assert resumed["events"][0]["observation"]["reason"] == "TrialExpired"
+
+
+def test_core_clock_observes_unplaced_edition_without_reopening_channel_for_pending_fence(operations, monkeypatch):
+    ops, _, _, _ = operations
+    from adaos.services.applications.lifecycle_runtime import observe_lifecycle_leases
+    from adaos.services.applications.lifecycle_events import LifecycleEvents
+    channel = ApplicationRuntimeChannel(ops.state, "example")
+    snapshot = channel.read_snapshot()
+    assert channel.detach_placement(snapshot.placements[0], expected_channel=snapshot.review_payload()) == "detached"
+    monkeypatch.setattr(ApplicationRuntimeChannel, "pending_transitions",
+                        lambda *_: pytest.fail("observer reopened an already observed native fence"))
+    assert observe_lifecycle_leases(ops.owner, now=datetime(2039, 12, 30, tzinfo=timezone.utc))["changed"] == 1
+    events = LifecycleEvents(ops.state).poll(application_id="example")
+    fact = events["events"][-1]["observation"]
+    assert fact["selected_edition"] == snapshot.selected_edition.to_dict()
+    assert fact["webspace_ids"] == [] and fact["selections"] == []
+    assert fact["admission"] == "expiring"
+    assert observe_lifecycle_leases(ops.owner, now=datetime(2039, 12, 30, 0, 1, tzinfo=timezone.utc))["changed"] == 0
+    assert observe_lifecycle_leases(ops.owner, now=datetime(2040, 1, 2, tzinfo=timezone.utc))["changed"] == 1
+    assert LifecycleEvents(ops.state).poll(application_id="example", cursor=events["cursor"])["events"][-1]["observation"]["reason"] == "TrialExpired"
 
 
 def test_candidate_acceptance_is_core_owned_and_has_no_scenario_or_root_dependency(operations):

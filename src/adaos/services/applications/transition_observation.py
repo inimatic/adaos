@@ -9,14 +9,11 @@ from threading import Lock
 from typing import Any, Mapping
 
 from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.services.application_operation_projection import operation_task_status
 from .publication_readiness import PublicationPreconditionFailed, TEST_QUALIFICATION_BLOCKERS
 
 _ACTIVE: Counter[tuple[str, str]] = Counter()
 _LOCK = Lock()
-_TASK_STATUS = {
-    "planned": "input_required", "applying": "running", "reconciling": "running",
-    "succeeded": "completed", "failed": "failed", "cancelled": "cancelled",
-}
 
 
 def transition_worker(operation_id: str, worker_id: str, delta: int) -> None:
@@ -68,11 +65,7 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
     receipt = result.get("execution") or {}
     status = operation.get("status")
     execution = operation.get("execution_status") or receipt.get("status")
-    task_status = _TASK_STATUS.get(status, "unknown")
-    if execution == "blocked":
-        task_status = "failed"
-    elif execution in {"queued", "retrying"}:
-        task_status = "queued"
+    task_status = operation_task_status(operation)
     task = {"id": operation["operation_id"], "revision": operation.get("revision", 0),
             "status": task_status, "can_cancel": status == "planned" and task_status == "input_required"}
     for field in ("started_at", "updated_at"):
@@ -89,7 +82,6 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
         return task
     failure = operation.get("execution_failure") or receipt.get("failure") or {}
     if status == "cancelled" and execution == "cancelled":
-        task["status"] = "cancelled"
         task["message"] = "Stable acceptance was cancelled after verified recovery. The retained Beta can be reviewed again."
     elif failure.get("code") == "RecoveryRelocationInProgress":
         task["message" if execution == "retrying" else "error"] = (
@@ -99,7 +91,6 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
             + ("No application data was changed." if failure.get("stage") == "preflight" else
                "Completed steps and the original decision are retained."))
     elif failure.get("code") == "WorkspaceSlotPackageConflict":
-        task["status"] = "failed"
         task["error"] = (
             f"Stable acceptance is blocked: {failure['project_id']} uses "
             f"{failure['component_ref']} {failure['active_version']}, but this Beta requires "
@@ -123,7 +114,6 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
             if failure.get("stage") != "preflight":
                 task[field] += " Continue the exact Stable operation before replacing the Beta."
     elif failure.get("code") == "SharedSkillConflict":
-        task["status"] = "failed"
         conflicts = failure.get("conflicts") or []
         providers = "; ".join(f"{item['skill']}" + (f" (Beta requires {item['candidate_version']}; active {item['active_version']})"
                               if item.get('candidate_version') and item.get('active_version') else '') +
@@ -135,7 +125,6 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
                 "Completed steps are retained." if transition and transition.get('completed_steps') else
                 "No application data was moved."))
     elif failure.get("code") == "StableDataDiverged":
-        task["status"] = "failed"
         task["error"] = ("Stable data changed after Beta started, and those changes are absent from its original snapshot. "
             "Acceptance stopped to protect the newer Stable data. Both data branches are retained; "
             "choose how to align them before accepting Stable.")

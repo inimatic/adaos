@@ -436,6 +436,9 @@
               "$ref": "#/$defs/selected_application"
             },
             {
+              "$ref": "#/$defs/selected_application_edition"
+            },
+            {
               "$ref": "#/$defs/runtime_closure"
             }
           ]
@@ -657,6 +660,35 @@
               }
             }
           }
+        }
+      ]
+    },
+    "selected_application_edition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind", "application_id", "release_digest", "permission_profile_digest",
+        "release_interface_digest", "runtime_root_ref", "runtime_source",
+        "edition_revision", "installation_id", "installation_revision"
+      ],
+      "properties": {
+        "kind": {"const": "selected_application_edition"},
+        "application_id": {"$ref": "#/$defs/selected_application/properties/application_id"},
+        "release_digest": {"$ref": "#/$defs/selected_application/properties/release_digest"},
+        "permission_profile_digest": {"$ref": "#/$defs/selected_application/properties/permission_profile_digest"},
+        "release_interface_digest": {"$ref": "#/$defs/selected_application/properties/release_interface_digest"},
+        "runtime_root_ref": {"$ref": "#/$defs/selected_application/properties/runtime_root_ref"},
+        "runtime_source": {"$ref": "#/$defs/selected_application/properties/runtime_source"},
+        "edition_revision": {"$ref": "#/$defs/selected_application/properties/selection_revision"},
+        "installation_id": {"$ref": "#/$defs/selected_application/properties/installation_id"},
+        "installation_revision": {"$ref": "#/$defs/selected_application/properties/installation_revision"}
+      },
+      "allOf": [
+        {"$ref": "#/$defs/selected_application/allOf/0"},
+        {
+          "if": {"properties": {"installation_id": {"type": "null"}}},
+          "then": {"properties": {"installation_revision": {"type": "null"}}},
+          "else": {"properties": {"installation_revision": {"type": "integer"}}}
         }
       ]
     },

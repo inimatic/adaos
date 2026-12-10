@@ -65,6 +65,8 @@ from adaos.apps.supervisor_runtime.source import (
     CheckoutRuntimeSource, CHECKOUT_SOURCE_MODE, MANAGED_SLOT_SOURCE_MODE, SOURCE_MODE_ENV,
     RuntimeOwnershipConflict, same_node_source_profile,
 )
+from adaos.apps.supervisor_runtime.storage_owner import StorageOwnerController
+from adaos.services.storage.owner_protocol import selected as storage_index_selected
 from adaos.services.agent_context import get_ctx
 from adaos.services.process_resource_policy import protected_creationflags, ensure_protected_process_priority
 from adaos.services.bootstrap_update import SIDECAR_CONTROLLED_PATHS
@@ -2428,6 +2430,11 @@ class SupervisorManager:
             self._node_identity = {"node_id": str(config.node_id or ""), "subnet_id": str(config.subnet_id or "")}
         except Exception:
             self._node_identity = {"node_id": "", "subnet_id": ""}
+        self._storage_owner = StorageOwnerController(
+            Path(self._node_base_dir) / "state", self._node_identity["node_id"], self._node_identity["subnet_id"],
+            self.token, python=getattr(checkout_source, "python", None),
+            source_root=getattr(checkout_source, "repo_root", None),
+        )
         self._process_supervisor = ProcessSupervisor(psutil)
         self._monitoring = SupervisorMonitoringService()
         self._status_service = SupervisorStatusService()
@@ -6379,6 +6386,7 @@ class SupervisorManager:
         env["ADAOS_RUNTIME_PORT"] = str(slot_port)
         if self.token:
             env["ADAOS_TOKEN"] = self.token
+        self._storage_owner.runtime_environment(env)
         if slot:
             env["ADAOS_ACTIVE_CORE_SLOT"] = slot
             env["ADAOS_ACTIVE_CORE_SLOT_DIR"] = slot_dir
@@ -6419,11 +6427,13 @@ class SupervisorManager:
         )
 
     def _runtime_state_payload(self, *, runtime_api_timeout: float = 0.75) -> dict[str, Any]:
-        return self._status_service.runtime_state_payload(
+        payload = self._status_service.runtime_state_payload(
             self,
             self._status_operations(),
             runtime_api_timeout=runtime_api_timeout,
         )
+        payload["storage_owner"] = self._storage_owner.status()
+        return payload
 
     def _publish_status_snapshot(
         self,
@@ -7502,6 +7512,30 @@ class SupervisorManager:
             reason=reason,
         )
 
+    async def _ensure_storage_owner_started(self, *, operator_hold=None):
+        if not self._storage_owner.configured:
+            return False
+        # Pilot qualification is checkout-only. An older slot binary lacks
+        # the durable backend fence. Never mix it with the selected owner.
+        if not self.uses_checkout:
+            raise RuntimeOwnershipConflict("storage_owner_requires_checkout_profile")
+        allow_import = False
+        durable = storage_index_selected(self._storage_owner.state, self._storage_owner.subnet_id)
+        if not durable:
+            # First selection is an offline operation, even if no SQLite
+            # index has been materialized yet.
+            if (_yjs_authority_handoff_guard_path().exists()
+                    or (operator_hold is not None and operator_hold.get("state") != "confirmed")
+                    or any(p is not None and p.poll() is None for p in (self._proc, self._candidate_proc))):
+                raise RuntimeOwnershipConflict("storage_owner_offline_selection_required")
+            ports = {self.active_runtime_port, self.slot_runtime_port("A"), self.slot_runtime_port("B")}
+            for port in ports:
+                if port and await asyncio.to_thread(_listener_running, self.runtime_host, port):
+                    raise RuntimeOwnershipConflict("storage_owner_offline_selection_required")
+            allow_import = operator_hold is not None and operator_hold.get("state") == "confirmed"
+        return await self._storage_owner.start(allow_legacy_import=allow_import,
+                                               handoff_wait_s=8 if durable else 0)
+
     async def _spawn_runtime_locked(
         self,
         *,
@@ -7512,6 +7546,7 @@ class SupervisorManager:
         if _yjs_authority_handoff_guard_path().exists():
             self._process_supervisor.desired_running=False
             raise RuntimeError("yjs_authority_handoff_reserved")
+        await self._ensure_storage_owner_started()
         if self._proc is not None and self._proc.poll() is None:
             return
         if adopt_existing and self._adopt_active_runtime_listener(reason="supervisor.adopt.active_listener"):
@@ -7782,6 +7817,9 @@ class SupervisorManager:
                         raise RuntimeOwnershipConflict("runtime_listener_not_owned")
                 elif self.uses_checkout:
                     prepared_checkout = await self._prepare_checkout_source()
+            # Keep the verified stop receipt until the first selection/legacy
+            # import is complete. Core and transport launches cannot race it.
+            storage_started = await self._ensure_storage_owner_started(operator_hold=operator_hold)
             if operator_hold is not None and not reserved:
                 # Explicit start changes the node's desired state. Failure
                 # after that still follows the normal fenced start/recovery
@@ -7806,6 +7844,8 @@ class SupervisorManager:
                 self._last_error = str(exc)
                 # Do not leave a failed initial launch in a blind restart loop.
                 self._process_supervisor.desired_running = False
+                if storage_started and (self._proc is None or self._proc.poll() is not None):
+                    await self._storage_owner.stop()
                 self._persist_runtime_state()
                 raise
             self._persist_runtime_state()
@@ -8224,6 +8264,7 @@ class SupervisorManager:
                     _listener_running, str(sidecar_before.get("host") or "127.0.0.1"),
                     int(sidecar_before.get("port") or 0))):
                 raise RuntimeOwnershipConflict("sidecar_listener_stop_unconfirmed")
+            await self._storage_owner.stop()
             if operator_stop:
                 self._operator_stop_intent()
                 self._record_operator_stop(reason, confirmed=True)
@@ -9174,6 +9215,9 @@ class SupervisorManager:
         await self._process_supervisor.stop_monitor()
         preserve_managed_children = self._service_restart_pending
         if preserve_managed_children:
+            # The storage worker has a parent-lifetime pipe, not a mutable
+            # slot ownership relationship. The successor reopens its DB.
+            await self._storage_owner.stop()
             reaper = self._schedule_managed_handoff_reaper()
             retired_cleanup = self._schedule_retired_runtime_cleanup()
             _LOG.info(
@@ -9187,11 +9231,14 @@ class SupervisorManager:
             self._persist_runtime_state()
             return
         if self._operator_stop_receipt is not None and self._proc is None and self._sidecar_proc is None:
+            await self._storage_owner.stop()
             return
         try:
             await self.stop_node(reason="supervisor.shutdown", operator_stop=False)
         except Exception:
             _LOG.warning("failed to stop supervised node", exc_info=True)
+        finally:
+            await self._storage_owner.stop()
 
     def status(
         self,
@@ -9229,6 +9276,7 @@ class SupervisorManager:
             key: self._operator_stop_receipt.get(key) for key in ("state", "reason", "observed_at")
         })
         payload["runtime_event_publisher"] = self._runtime_event_publisher.snapshot()
+        payload["storage_owner"] = self._storage_owner.status()
         payload["workload_admission"] = {
             "core_update_holds_skill_migration_gate": self._skill_runtime_migration_gate_lease is not None,
             "skill_migration_lease_path": self._skill_runtime_migration_lease_path,

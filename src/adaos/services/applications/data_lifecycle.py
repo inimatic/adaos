@@ -18,13 +18,13 @@ import json
 import re
 import sqlite3
 
-from adaos.domain.application import RuntimeSelection
+from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition
 from adaos.domain.relational_storage import RelationalMigration
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
 from .configuration import ApplicationConfigurationStore, ConfigurationConflict, _digest
 from .blob_data_transition import BlobDataTransition
-from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
-from .runtime_transition import ApplicationRuntimeTransition, TransitionStep
+from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, decode_runtime_target, same_runtime_selections
+from .runtime_transition import ApplicationRuntimeTransition, TransitionStep, reviewed_source_channel
 from .sqlite_data_transition import SQLiteDataTransition
 from .recovery_storage import ApplicationRecoveryStorage, recovery_access
 
@@ -1072,8 +1072,11 @@ class LocalApplicationDataLifecycle:
             atomic_write_json(marker, intent)
         self.skill_memory.install(staged, target, staged_digest=digest)
 
-    def _run(self, mode: str, webspace_id: str, steps, *, allow_beta_data_reset=False):
+    def _run(self, mode: str, webspace_id: str | None, steps, *, allow_beta_data_reset=False):
         path = (self.stable_recovery if mode == "stable" else self.recovery) / f"{mode}.intent.json"
+        operation_id = self.stable_operation_id if mode == "stable" else f"application-{mode}:{self.application_id}:{self.candidate_id}"
+        from .publication_attempts import current_publication_channel_review
+        reviewed = current_publication_channel_review(self.application_id, self.candidate_id) if mode == "stable" else None
         with mutation_lock(path.with_suffix(".lock")):
             contract = self._contract()
             if path.exists():
@@ -1081,31 +1084,55 @@ class LocalApplicationDataLifecycle:
                 if saved["contract"] != contract or saved["webspace_id"] != webspace_id:
                     raise RuntimeChannelConflict("Retained migration intent differs from requested candidate")
             else:
-                expected = self.channel.read() or ()
-                current = next((value for value in expected if value.webspace_id == webspace_id), None)
-                if current is None and (expected or mode != "beta" or self.stable_digest):
+                from .store import ApplicationStore
+                cut = ApplicationStore(self.state).read_application_runtime_channel(self.application_id)
+                if reviewed is not None and not cut.matches_review(reviewed.placements, reviewed.review_payload()):
+                    raise RuntimeChannelConflict("Reviewed Application channel changed before data cutover")
+                expected, edition = cut.placements, cut.selected_edition
+                current = cut.placement(webspace_id) if webspace_id else None
+                if (current is None and expected
+                        or edition is None and (mode != "beta" or self.stable_digest)
+                        or mode == "beta" and not webspace_id):
                     raise RuntimeChannelConflict("Data cutover requires an explicitly selected Application installation")
-                if mode == "beta" and current and current.runtime_root_ref == "workspace" and current.release_digest != self.stable_digest:
+                if mode == "beta" and edition and edition.runtime_root_ref == "workspace" and edition.release_digest != self.stable_digest:
                     raise RuntimeChannelConflict("Selected Stable release differs from the migration base")
-                if mode == "beta" and current and current.runtime_root_ref.startswith("trial:"):
+                if mode == "beta" and edition and edition.runtime_root_ref.startswith("trial:"):
                     if self.beta_source_ref:
-                        if (current.runtime_root_ref, current.release_digest) != self.beta_source_ref:
+                        if (edition.runtime_root_ref, edition.release_digest) != self.beta_source_ref:
                             raise RuntimeChannelConflict("Selected Beta differs from the retained upgrade source")
                     elif not allow_beta_data_reset:
                         raise RuntimeChannelConflict("Replacing Beta working data requires explicit data-loss acknowledgement and recovery protection")
-                if mode == "beta" and self.beta_source_ref and (not current or (current.runtime_root_ref, current.release_digest) != self.beta_source_ref):
+                if mode == "beta" and self.beta_source_ref and (not edition or (edition.runtime_root_ref, edition.release_digest) != self.beta_source_ref):
                     raise RuntimeChannelConflict("Selected Beta differs from the retained upgrade source")
-                if mode == "stable" and (current.runtime_root_ref != f"trial:{self.candidate_id}" or current.release_digest != self.release_digest):
+                if mode == "stable" and (edition.runtime_root_ref != f"trial:{self.candidate_id}" or edition.release_digest != self.release_digest):
                     raise RuntimeChannelConflict("Accept only the exact selected Beta")
                 source, root = ("local_trial", f"trial:{self.candidate_id}") if mode == "beta" else ("stable_installation", "workspace")
-                target = (current.advance(expected_revision=current.revision, source=source,
+                target = (SelectedRuntimeEdition(self.application_id, source, self.release_digest, root,
+                                                cut.edition_revision + 1)
+                          if mode == "stable" and not expected else
+                          current.advance(expected_revision=current.revision, source=source,
                                           release_digest=self.release_digest, runtime_root_ref=root)
                           if current else RuntimeSelection(webspace_id=webspace_id, application_id=self.application_id,
                               source=source, release_digest=self.release_digest, runtime_root_ref=root, revision=1))
                 saved = {"contract": contract, "webspace_id": webspace_id,
-                         "expected": [value.to_dict() for value in expected], "target": target.to_dict()}
+                         "expected": [value.to_dict() for value in expected], "target": target.to_dict(),
+                         "expected_channel": cut.review_payload()}
                 atomic_write_json(path, saved)
-            operation_id = self.stable_operation_id if mode == "stable" else f"application-{mode}:{self.application_id}:{self.candidate_id}"
+            expected = tuple(RuntimeSelection.from_mapping(value) for value in saved["expected"])
+            expected_channel = saved.get("expected_channel")
+            if reviewed is not None:
+                if (not same_runtime_selections(expected, reviewed.placements)
+                        or expected_channel is not None and expected_channel != reviewed.review_payload()):
+                    raise RuntimeChannelConflict("Retained migration intent differs from the reviewed channel")
+                if expected_channel is None:
+                    # Do not change a pre-header retained journal's effect
+                    # keys. A saved but not-started intent can use the exact
+                    # newly reviewed cut without modifying its old file.
+                    retained = ApplicationRuntimeTransition(self.channel).get(operation_id)
+                    if retained is None or "expected_channel" in retained["intent"]:
+                        expected_channel = reviewed.review_payload()
+                    elif not reviewed.placements:
+                        raise RuntimeChannelConflict("Legacy migration intent cannot name an unplaced selected edition")
             from adaos.services.node_maintenance.recovery import register_point
             register_point(self.recovery, application_id=self.application_id, candidate_id=self.candidate_id,
                 release_digest=self.release_digest, operation_id=operation_id, status="pending")
@@ -1114,13 +1141,17 @@ class LocalApplicationDataLifecycle:
                 review = {key: self._stable_attempt[key] for key in
                     ("review_id", "previous_operation_id", "recovery_digest")}
             result = ApplicationRuntimeTransition(self.channel).run(operation_id, contract_digest=contract,
-                expected=tuple(RuntimeSelection.from_mapping(value) for value in saved["expected"]),
-                target=RuntimeSelection.from_mapping(saved["target"]), steps=steps, publication_review=review)
+                expected=expected, expected_channel=expected_channel,
+                target=decode_runtime_target(saved["target"]), steps=steps, publication_review=review)
             register_point(self.recovery, application_id=self.application_id, candidate_id=self.candidate_id,
                 release_digest=self.release_digest, operation_id=operation_id,
                 status="completed" if result["completed"] else "pending")
+            observed = self.channel.read_snapshot()
+            placement = observed.placement(webspace_id) if webspace_id else None
             return {"ok": True, "operation_id": operation_id, "completed": result["completed"],
-                    "runtime_selection": next(value for value in self.channel.read() if value.webspace_id == webspace_id).to_dict()}
+                    "runtime_selection": placement.to_dict() if placement else None,
+                    "selected_edition": observed.selected_edition.to_dict() if observed.selected_edition else None,
+                    "runtime_channel_cut": observed.review_payload()}
 
     @recovery_access
     def prepare_beta(self, *, webspace_id: str, activate: Callable[[str], Mapping[str, Any]], allow_beta_data_reset=False,
@@ -1284,7 +1315,7 @@ class LocalApplicationDataLifecycle:
             store.deactivate_beta(candidate_id=self.candidate_id, expected_revision=state["revision"])
 
     @recovery_access
-    def accept_beta(self, *, webspace_id: str, publish: Callable[[str], Mapping[str, Any]],
+    def accept_beta(self, *, webspace_id: str | None, publish: Callable[[str], Mapping[str, Any]],
                     prepare_core_state: Callable[[str], Mapping[str, Any]] | None = None):
         def transfer(key):
             if prepare_core_state is not None and prepare_core_state(key).get('ok') is not True:
@@ -1508,9 +1539,10 @@ class LocalApplicationDataLifecycle:
         operation = f"application-beta:{self.application_id}:{self.candidate_id}"
         record = runner.get(operation)
         source_ref = self.beta_source_ref or ("workspace", self.stable_digest)
+        source = reviewed_source_channel(self.application_id, record["intent"]).selected_edition if record else None
         if (not record or record["intent"]["target"]["runtime_root_ref"] != f"trial:{self.candidate_id}"
-                or any((item["runtime_root_ref"], item["release_digest"]) != source_ref
-                       for item in record["intent"]["expected"])):
+                or (source is not None and (source.runtime_root_ref, source.release_digest) != source_ref)
+                or (source is None and source_ref[1] is not None)):
             raise RuntimeChannelConflict("Only a failed preparation from the pinned source can be cancelled")
         if runner.get(self.stable_operation_id):
             raise RuntimeChannelConflict("Stable data adoption has started; recover that exact publication instead")
@@ -1591,18 +1623,18 @@ class LocalApplicationDataLifecycle:
         )
 
     @recovery_access
-    def reject_beta(self, *, webspace_id: str,
+    def reject_beta(self, *, webspace_id: str | None,
                     verify_source: Callable[[str], Mapping[str, Any]],
                     source_guard: Callable = nullcontext,
                     verify_idle: Callable[[str], Mapping[str, Any]] | None = None,
                     restore_source: bool = True,
-                    expected_current=None, restored_source=None):
+                    expected_current=None, expected_current_channel=None, restored_source=None):
         """Deselect a reviewed Beta while retaining its isolated data evidence."""
         runner = ApplicationRuntimeTransition(self.channel)
         operation = f"application-beta:{self.application_id}:{self.candidate_id}"
         record = runner.get(operation)
         if (not record or not record["completed"]
-                or expected_current is None and record["intent"]["target"]["webspace_id"] != webspace_id
+                or expected_current is None and record["intent"]["target"].get("webspace_id") != webspace_id
                 or record["intent"]["target"]["runtime_root_ref"] != f"trial:{self.candidate_id}"):
             raise RuntimeChannelConflict("Reject only the exact completed Beta selection")
         stable = runner.get(self.stable_operation_id)
@@ -1628,4 +1660,4 @@ class LocalApplicationDataLifecycle:
             TransitionStep("deactivate_configuration", configure),
             TransitionStep("verify_source", verify_source),
         ], source_guard=source_guard, restore_source=restore_source, expected_current=expected_current,
-            restored_source=restored_source)
+            expected_current_channel=expected_current_channel, restored_source=restored_source)

@@ -64,9 +64,9 @@ def reconcile_test_followups(operations, *, limit: int) -> list[dict[str, str]]:
                 op = operations.store.get_operation(recorded.operation_id)
                 if op.revision != recorded.revision:
                     continue
-                if not any(s.source == "local_trial" and s.release_digest == plan["release_digest"]
-                           and s.runtime_root_ref == f"trial:{plan['candidate_id']}"
-                           for s in operations.store.list_application_runtime_selections(op.application_id)):
+                edition = operations.store.read_application_runtime_channel(op.application_id).selected_edition
+                if (edition is None or edition.source != "local_trial" or edition.release_digest != plan["release_digest"]
+                        or edition.runtime_root_ref != f"trial:{plan['candidate_id']}"):
                     continue
                 if execution.get("effects_started") is not False:
                     op = settle_recovered_finalization(operations, op) or op

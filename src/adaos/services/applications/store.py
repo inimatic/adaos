@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 import copy
+from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
 import json
@@ -11,7 +12,7 @@ import os
 from pathlib import Path
 import time
 import threading
-from typing import Any, Callable, Iterable, Mapping, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, TypeVar
 
 from adaos.domain.application import (
     Application,
@@ -20,10 +21,14 @@ from adaos.domain.application import (
     ApplicationRelease,
     ApplicationSubscription,
     RuntimeSelection,
+    SelectedRuntimeEdition,
     TrialAccessGrant,
 )
 from adaos.domain.application_access import ApplicationAccessGrant
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+
+if TYPE_CHECKING:
+    from .runtime_channel import RuntimeChannelSnapshot, RuntimeChannelObservation
 
 
 _log = logging.getLogger(__name__)
@@ -51,6 +56,20 @@ class ApplicationChannelConflict(ApplicationStoreError):
         )
         self.expected = expected
         self.observed = observed
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseComponentObservation:
+    """Exact immutable component membership and the verified source bytes."""
+
+    application_id: str
+    release_digest: str
+    component_ref: str
+    source_bytes_digest: str
+    lifecycle: str
+    accepted_candidate_id: str
+    member: bool
+    runtime_entrypoint: bool | None = None
 
 
 _T = TypeVar("_T")
@@ -317,7 +336,6 @@ class ApplicationStore:
 
     def _delivery_authority_owns_source(self, candidate, ref: str) -> bool:
         """Check one exact selected/installed witness and its owned members."""
-        from adaos.domain.application_access import canonical_payload_digest
         from .registry_navigation import NavigationProjectionUnavailable
 
         app_id = candidate.application_id
@@ -331,13 +349,13 @@ class ApplicationStore:
         )
         if installed != (candidate.installed_digest, candidate.installation_revision, candidate.installation_status):
             raise NavigationProjectionUnavailable("source_installation_authority_changed")
-        selections = self.list_application_runtime_selections(app_id, require_addressed=True)
-        selected_digest = selections[0].release_digest if selections else None
-        selection_digest = canonical_payload_digest([value.to_dict() for value in selections]) if selections else None
-        if ((selected_digest, selection_digest) != (candidate.selected_digest, candidate.selection_digest)
-                or any(item.release_digest != selected_digest for item in selections)):
+        snapshot = self.read_application_runtime_channel(app_id, require_addressed=True)
+        edition = snapshot.selected_edition
+        selected_digest = edition.release_digest if edition is not None else None
+        selection_digest = snapshot.observation_digest() if edition is not None else None
+        if (selected_digest, selection_digest) != (candidate.selected_digest, candidate.selection_digest):
             raise NavigationProjectionUnavailable("source_selection_authority_changed")
-        releases = {item.release_digest for item in selections}
+        releases = {selected_digest} if selected_digest else set()
         if baseline is not None and baseline.status == "active":
             releases.add(baseline.installed_release_digest)
         return any(self.release_owns_source(app_id, release_digest, ref) for release_digest in sorted(releases))
@@ -347,8 +365,10 @@ class ApplicationStore:
             return tuple(item for item in self.list_applications() if item.legacy_project_id == source_id)
         ref = f"{source_kind}:{source_id}"
         releases: dict[str, set[str]] = {}
-        for item in self.list_runtime_selections():
-            releases.setdefault(item.application_id, set()).add(item.release_digest)
+        snapshots, _ = self.runtime_channel_catalog_snapshot(include_pending=False)
+        for snapshot in snapshots:
+            if snapshot.selected_edition is not None:
+                releases.setdefault(snapshot.application_id, set()).add(snapshot.selected_edition.release_digest)
         for item in self.list_installations():
             if item.status == "active":
                 releases.setdefault(item.application_id, set()).add(item.installed_release_digest)
@@ -529,10 +549,13 @@ class ApplicationStore:
                 raise ApplicationStoreError(
                     "published Application channels cannot be deleted as local development"
                 )
+            from .runtime_channel import ApplicationRuntimeChannel
+
             referenced = (
                 any(item.application_id == application_id for item in self.list_installations())
                 or any(item.application_id == application_id for item in self.list_subscriptions())
-                or any(item.application_id == application_id for item in self.list_runtime_selections())
+                or self.read_application_runtime_channel(application_id, authority_only=True).selected_edition is not None
+                or bool(ApplicationRuntimeChannel(self.state_dir, application_id).pending_transitions())
                 or bool(self.list_grants(application_id))
                 or bool(self.list_application_access_grants(application_id))
             )
@@ -816,9 +839,12 @@ class ApplicationStore:
         historical releases without declarations preserve the old definition
         and delivered-component intersection, never broaden to all members.
         """
+        release = self._verified_release(application_id, release_digest)
+        return self._release_has_runtime_entrypoint(release, presentation_ref)
+
+    def _release_has_runtime_entrypoint(self, release: ApplicationRelease, presentation_ref: str) -> bool:
         from .release_interface import declared_release_entrypoints
 
-        release = self._verified_release(application_id, release_digest)
         project = release.project_release
         if not any(item.key == presentation_ref for item in project.components):
             return False
@@ -828,7 +854,17 @@ class ApplicationStore:
         if status == "exact":
             return any(item["presentation_ref"] == presentation_ref for item in entries)
         return any(item["presentation_ref"] == presentation_ref
-                   for item in self.get_application(application_id).entrypoints)
+                   for item in self.get_application(release.application_id).entrypoints)
+
+    def observe_release_component(self, application_id: str, release_digest: str, *, kind: str, artifact_id: str,
+                                  runtime_entrypoint: bool = False) -> ReleaseComponentObservation:
+        """Read/verify immutable source once; expose no release or grant body."""
+        release, source_digest = self._verified_release_record(application_id, release_digest)
+        component_ref = f"{kind}:{artifact_id}"
+        member = any(item.key == component_ref for item in release.project_release.components)
+        entrypoint = self._release_has_runtime_entrypoint(release, component_ref) if runtime_entrypoint else None
+        return ReleaseComponentObservation(application_id, release_digest, component_ref, source_digest,
+                                           release.lifecycle, release.accepted_candidate_id, member, entrypoint)
 
     def release_owns_source(self, application_id: str, release_digest: str, source_ref: str) -> bool:
         """Verified declared ownership, without copying a full release contract."""
@@ -837,6 +873,9 @@ class ApplicationStore:
                                  for member in lock.members))
 
     def _verified_release(self, application_id: str, release_digest: str) -> ApplicationRelease:
+        return self._verified_release_record(application_id, release_digest)[0]
+
+    def _verified_release_record(self, application_id: str, release_digest: str) -> tuple[ApplicationRelease, str]:
         path = self._release_path(application_id, release_digest)
         if not path.is_file():
             raise FileNotFoundError(f"ApplicationRelease not found: {application_id}@{release_digest}")
@@ -854,7 +893,7 @@ class ApplicationStore:
                 if cached[0].application_id != application_id or cached[0].release_digest != release_digest:
                     raise ApplicationStoreError("ApplicationRelease path identity mismatch")
                 _VERIFIED_RELEASE_CACHE.move_to_end(key)
-                return cached[0]
+                return cached[0], "sha256:" + key[1].hex()
         try:
             payload = json.loads(content)
         except json.JSONDecodeError as exc:
@@ -872,7 +911,7 @@ class ApplicationStore:
                 item[1] for item in _VERIFIED_RELEASE_CACHE.values()
             ) > _VERIFIED_RELEASE_CACHE_BYTES:
                 _VERIFIED_RELEASE_CACHE.popitem(last=False)
-        return value
+        return value, "sha256:" + key[1].hex()
 
     def get_release_summary(self, application_id: str, release_digest: str) -> dict[str, Any]:
         """Read only immutable release fields required by catalog projections."""
@@ -1177,24 +1216,25 @@ class ApplicationStore:
             raise NavigationProjectionUnavailable("workspace_selection_authority_changed")
         return values
 
-    def detach_redundant_runtime_placement(self, expected: RuntimeSelection) -> str:
+    def detach_runtime_placement(self, expected: RuntimeSelection) -> str:
         """Owner CAS for a single placement; retain an application-wide edition."""
         from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
 
         with mutation_lock(self.lock_path, timeout_s=30.0):
             channel = ApplicationRuntimeChannel(self.state_dir, expected.application_id)
-            values = self.list_application_runtime_selections(expected.application_id, require_addressed=True)
-            current = next((item for item in values if item.webspace_id == expected.webspace_id), None)
+            snapshot = self.read_application_runtime_channel(expected.application_id, require_addressed=True)
+            values = snapshot.placements
+            current = snapshot.placement(expected.webspace_id)
             if current is None:
                 return "absent"
             if current != expected:
                 raise RuntimeChannelConflict("Application placement changed before detachment")
-            if len(values) <= 1:
-                return "channel_anchor_retained"
             # The current channel owns its transaction. Migration-era
             # selections, when present, initialize it from the verified
             # addressed Application cut, never a global scan.
-            return channel.detach_redundant_placement(expected, legacy=values)
+            return channel.detach_placement(expected, legacy=values, expected_channel=snapshot.review_payload())
+
+    detach_redundant_runtime_placement = detach_runtime_placement
 
     def list_application_runtime_selections(
         self, application_id: str, *, authority_only: bool = False, require_addressed: bool = False,
@@ -1204,49 +1244,127 @@ class ApplicationStore:
 
         values = ApplicationRuntimeChannel(self.state_dir, application_id).read()
         if values is None:
-            candidates = None if authority_only else self._navigation_projection().selections_for_application(application_id)
-            if candidates is None:
-                if require_addressed:
-                    from .registry_navigation import NavigationProjectionUnavailable
-
-                    raise NavigationProjectionUnavailable("application_selection_projection_unprepared")
-                values = tuple(item for item in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
-                               if item.application_id == application_id)
-            else:
-                # Migration-era JSON selections are addressed by Webspace
-                # and Application after indexed discovery. Verify only those
-                # authority records instead of opening every legacy file.
-                values = tuple(self.get_runtime_selection(item.webspace_id, application_id) for item in candidates)
-                if values != candidates:
-                    raise ApplicationStoreError("RuntimeSelection changed during indexed lookup")
+            values = self._legacy_application_runtime_selections(
+                application_id, authority_only=authority_only, require_addressed=require_addressed,
+            )
         return tuple(sorted(values, key=lambda item: item.webspace_id))
+
+    def _legacy_application_runtime_selections(
+        self, application_id: str, *, authority_only: bool, require_addressed: bool,
+    ) -> tuple[RuntimeSelection, ...]:
+        candidates = None if authority_only else self._navigation_projection().selections_for_application(application_id)
+        if candidates is None:
+            if require_addressed:
+                from .registry_navigation import NavigationProjectionUnavailable
+
+                raise NavigationProjectionUnavailable("application_selection_projection_unprepared")
+            return tuple(item for item in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
+                         if item.application_id == application_id)
+        # Migration-era JSON selections are addressed by Webspace and
+        # Application after indexed discovery, never a prepared global scan.
+        values = tuple(self.get_runtime_selection(item.webspace_id, application_id) for item in candidates)
+        if values != candidates:
+            raise ApplicationStoreError("RuntimeSelection changed during indexed lookup")
+        return values
+
+    def read_application_runtime_channel(
+        self, application_id: str, *, authority_only: bool = False, require_addressed: bool = False,
+    ) -> RuntimeChannelSnapshot:
+        """Read the exact edition and its real placements, including retirement."""
+        return self.observe_application_runtime_channel(
+            application_id, authority_only=authority_only, require_addressed=require_addressed,
+            include_pending=False,
+        ).snapshot
+
+    def observe_application_runtime_channel(
+        self, application_id: str, *, authority_only: bool = False, require_addressed: bool = False,
+        include_pending: bool = True,
+    ) -> RuntimeChannelObservation:
+        """One exact authority read, including the native transition fence."""
+        from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot, RuntimeChannelObservation
+
+        channel = ApplicationRuntimeChannel(self.state_dir, application_id)
+        observation = channel.observe_snapshot(include_pending=include_pending)
+        if observation.snapshot is not None:
+            return observation
+        values = self._legacy_application_runtime_selections(
+            application_id, authority_only=authority_only, require_addressed=require_addressed,
+        )
+        # An initializer may have installed a native authority while the
+        # migration records were read. Its real cut takes precedence.
+        observation = channel.observe_snapshot(include_pending=include_pending)
+        return (observation if observation.snapshot is not None else
+                RuntimeChannelObservation(RuntimeChannelSnapshot.from_legacy(application_id, values)))
 
     def runtime_selection_snapshot(
         self, *, include_pending: bool = True, pending_application_ids: set[str] | None = None,
-    ) -> tuple[tuple[RuntimeSelection, ...], tuple[RuntimeSelection, ...]]:
+        channel_snapshots: dict[str, RuntimeChannelSnapshot] | None = None,
+    ) -> tuple[tuple[RuntimeSelection, ...], tuple[RuntimeSelection | SelectedRuntimeEdition, ...]]:
         """Combine live channels and legacy projections with one channel scan."""
-        from .runtime_channel import ApplicationRuntimeChannel
+        from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot
 
         channels, pending, application_ids = ApplicationRuntimeChannel.read_catalog_snapshot(
             self.state_dir, include_pending=include_pending,
             **({"pending_application_ids": pending_application_ids} if pending_application_ids is not None else {}),
+            **({"channel_snapshots": channel_snapshots} if channel_snapshots is not None else {}),
         )
         # An empty channel is an authoritative removal tombstone and must mask
         # legacy JSON projections just as a selected channel does.
-        values = [item for item in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
-                  if item.application_id not in application_ids] + list(channels)
+        legacy = [item for item in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
+                  if item.application_id not in application_ids]
+        if channel_snapshots is not None:
+            grouped: dict[str, list[RuntimeSelection]] = {}
+            for value in legacy:
+                grouped.setdefault(value.application_id, []).append(value)
+            channel_snapshots.update((identity, RuntimeChannelSnapshot.from_legacy(identity, items))
+                                     for identity, items in grouped.items())
+        values = legacy + list(channels)
         return tuple(sorted(values, key=lambda item: (item.webspace_id, item.application_id))), pending
 
+    def runtime_channel_catalog_snapshot(
+        self, *, include_pending: bool = True, pending_application_ids: set[str] | None = None,
+    ) -> tuple[tuple[RuntimeChannelSnapshot, ...], tuple[RuntimeSelection | SelectedRuntimeEdition, ...]]:
+        """Maintenance discovery reads each native channel once; not a hot-path registry scan."""
+        snapshots: dict[str, RuntimeChannelSnapshot] = {}
+        _, pending = self.runtime_selection_snapshot(
+            include_pending=include_pending, pending_application_ids=pending_application_ids,
+            channel_snapshots=snapshots,
+        )
+        return tuple(snapshots[identity] for identity in sorted(snapshots)), pending
+
+    def list_selected_runtime_editions(self) -> tuple[SelectedRuntimeEdition, ...]:
+        """Maintenance observation of one logical edition per native channel."""
+        snapshots, _ = self.runtime_channel_catalog_snapshot(include_pending=False)
+        return tuple(snapshot.selected_edition for snapshot in snapshots if snapshot.selected_edition is not None)
+
     def save_runtime_selection(self, value: RuntimeSelection, *, expected_revision: int,
-                               join_existing: bool = False) -> RuntimeSelection:
+                               join_existing: bool = False, expected_edition_revision: int | None = None,
+                               expected_channel: Mapping | None = None) -> RuntimeSelection:
         from .runtime_channel import ApplicationRuntimeChannel
 
         self.get_application(value.application_id)
         with mutation_lock(self.lock_path):
-            legacy = tuple(item for item in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
-                           if item.application_id == value.application_id)
-            return ApplicationRuntimeChannel(self.state_dir, value.application_id).select(
-                value, expected_revision=expected_revision, legacy=legacy, join_existing=join_existing)
+            channel = ApplicationRuntimeChannel(self.state_dir, value.application_id)
+            legacy = () if channel.read_snapshot() is not None else self._legacy_application_runtime_selections(
+                value.application_id, authority_only=True, require_addressed=False)
+            return channel.select(value, expected_revision=expected_revision, legacy=legacy,
+                                  join_existing=join_existing, expected_edition_revision=expected_edition_revision,
+                                  **({"expected_channel": expected_channel} if expected_channel is not None else {}))
+
+    def save_installed_runtime_edition(self, value: SelectedRuntimeEdition, *, expected: RuntimeChannelSnapshot,
+                                       expected_installation_revision: int) -> SelectedRuntimeEdition:
+        """One owner reconciliation, bound to its actual installed release."""
+        from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
+        if value.source != "stable_installation" or value.runtime_root_ref != "workspace":
+            raise RuntimeChannelConflict("Installed edition must use the Workspace runtime")
+        with mutation_lock(self.lock_path):
+            self.get_release(value.application_id, value.release_digest)
+            installation = self.get_installation(value.application_id)
+            if (installation.revision != expected_installation_revision or installation.status != "active"
+                    or installation.installed_release_digest != value.release_digest):
+                raise RuntimeChannelConflict("Installation changed before edition reconciliation")
+            return ApplicationRuntimeChannel(self.state_dir, value.application_id).reconcile_edition(
+                value, expected=expected)
 
     def get_operation(self, operation_id: str) -> ApplicationOperation:
         path = self._current_path("operations", operation_id)

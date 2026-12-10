@@ -11,9 +11,8 @@ from threading import Event
 
 from adaos.sdk.core.decorators import subscribe
 from adaos.services.agent_context import get_ctx
-from adaos.domain.application import RuntimeSelection
 from adaos.domain.artifact_release import canonical_payload_digest
-from .lifecycle import observe_runtime_admission
+from .lifecycle import observe_effective_runtime_admission
 from .lifecycle_events import LifecycleEvents
 from .materialization import reconcile_materializations, recover_materialization_requests, request_path
 from .store import ApplicationStore
@@ -65,14 +64,16 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None) -> dict:
     # Standalone/legacy tooling retains an explicit compatibility read.
     # The serving observer needs prepared header facts, not every body.
     for application in definitions if definitions is not None else store.list_applications():
-        grouped[application.application_id] = []
+        grouped[application.application_id] = None
         applications[application.application_id] = application
     phases["definitions_and_operations"] = round((time.perf_counter() - phase_started) * 1000, 3)
     phase_started = time.perf_counter()
     pending_applications: set[str] = set()
-    selections, _ = store.runtime_selection_snapshot(include_pending=False, pending_application_ids=pending_applications)
-    for selection in selections:
-        grouped.setdefault(selection.application_id, []).append(selection)
+    channels, _ = store.runtime_channel_catalog_snapshot(include_pending=False,
+                                                        pending_application_ids=pending_applications)
+    for snapshot in channels:
+        if snapshot.selected_edition is not None or snapshot.application_id in grouped:
+            grouped[snapshot.application_id] = snapshot
     installations = {item.application_id: item for item in store.list_installations()}
     channel_sets = store.list_channel_sets()
     request_names = {path.name for path in (state / "applications/materialization_requests").glob("*.json")}
@@ -80,21 +81,25 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None) -> dict:
     phase_started = time.perf_counter()
     observations = []
     slot_observations = {}
-    for application_id, selections in grouped.items():
-        selection = next(iter(selections), None)
-        if selection is None:
-            baseline = installations.get(application_id)
-            if baseline is not None and baseline.status == "active":
-                selection = RuntimeSelection(webspace_id="desktop", application_id=application_id,
-                    source="stable_installation", release_digest=baseline.installed_release_digest,
-                    runtime_root_ref="workspace", revision=1)
-        fact = {"source": selection.source if selection else None,
-                "release_digest": selection.release_digest if selection else None,
-                "runtime_root_ref": selection.runtime_root_ref if selection else None,
+    for application_id, snapshot in grouped.items():
+        selection = snapshot.selected_edition if snapshot else None
+        selections = snapshot.placements if snapshot else ()
+        baseline = installations.get(application_id)
+        baseline_active = baseline is not None and baseline.status == "active"
+        source = selection.source if selection else "stable_installation" if baseline_active else None
+        release_digest = selection.release_digest if selection else baseline.installed_release_digest if baseline_active else None
+        runtime_root_ref = selection.runtime_root_ref if selection else "workspace" if baseline_active else None
+        fact = {"source": source, "release_digest": release_digest, "runtime_root_ref": runtime_root_ref,
                 "webspace_ids": sorted(s.webspace_id for s in selections),
+                "selected_edition": selection.to_dict() if selection else None,
+                "edition_revision": snapshot.edition_revision if snapshot else 0,
+                "placements_revision": snapshot.placements_revision if snapshot else 0,
                 "admission": "admitted", "reason": "StableInstallation", "expires_at": None}
         try:
-            admission = observe_runtime_admission(state, selection, now=observed, store=store)
+            admission = observe_effective_runtime_admission(
+                state, application_id, selection, baseline, now=observed, store=store,
+                transition_pending=application_id in pending_applications,
+            )
             # Remaining seconds is display-only, not a new event per tick.
             admission.pop("remaining_seconds", None)
             fact.update(admission)
@@ -113,13 +118,13 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None) -> dict:
         fact["selections"] = [{key: getattr(item, key) for key in (
             "webspace_id", "source", "release_digest", "runtime_root_ref", "revision")}
             for item in sorted(selections, key=lambda item: item.webspace_id)]
-        if selection and selection.runtime_root_ref == "workspace":
+        if release_digest and runtime_root_ref == "workspace":
             # The existing invalidation stream must also observe provenance
             # adoption and same-version slot changes. Only bounded slot facts
             # are read here; no package hashing, activation or repair.
             from .runtime_integrity import runtime_slot_observation
             try:
-                release = store.get_release(application_id, selection.release_digest).project_release
+                release = store.get_release(application_id, release_digest).project_release
                 skills = {item.artifact_id for item in (*release.components, *release.resolved_dependencies)
                           if item.kind == "skill"}
                 for skill in sorted(skills - slot_observations.keys()):

@@ -187,19 +187,8 @@ def bind_local_data_lifecycle(
                 )
             if stable_digest == runtime.release_digest:
                 raise ValueError("Published Candidate has no retained migration binding; explicit recovery required")
-            selections = ApplicationRuntimeChannel(state, application_id).read()
-            if not isinstance(selections, (tuple, list)):
-                selections = tuple(
-                    item
-                    for item in store.list_runtime_selections()
-                    if item.application_id == application_id
-                )
-            sources = {(item.runtime_root_ref, item.release_digest) for item in selections}
-            if len(sources) > 1:
-                raise ValueError(
-                    "Reconcile divergent Application channels before upgrading Beta"
-                )
-            selected_source = next(iter(sources), None)
+            selected = store.read_application_runtime_channel(application_id).selected_edition
+            selected_source = (selected.runtime_root_ref, selected.release_digest) if selected else None
             selected_beta = bool(
                 selected_source
                 and selected_source[0].startswith("trial:")
@@ -507,16 +496,17 @@ def bind_local_data_lifecycle(
         lifecycle.beta_source_runtime_root = source_root
         lifecycle.beta_data_transition = dict(binding.get("data_transition") or {})
         if completed_beta is not None:
+            from .runtime_transition import reviewed_source_channel
             intent = completed_beta.get("intent") or {}
             target = intent.get("target") or {}
+            source_edition = reviewed_source_channel(application_id, intent).selected_edition
             snapshot = (completed_beta.get("receipts") or {}).get("snapshot_migrate_data") or {}
             if (intent.get("contract_digest") != lifecycle._contract()
                     or target.get("application_id") != application_id
                     or target.get("runtime_root_ref") != f"trial:{runtime.candidate_id}"
                     or target.get("release_digest") != release.release_digest
-                    or not intent.get("expected")
-                    or any((item.get("runtime_root_ref"), item.get("release_digest")) != lifecycle.beta_source_ref
-                           for item in intent["expected"])
+                    or source_edition is None
+                    or (source_edition.runtime_root_ref, source_edition.release_digest) != lifecycle.beta_source_ref
                     or snapshot.get("ok") is not True
                     or snapshot.get("contract_digest") != lifecycle._contract()):
                 raise ValueError("Completed Beta migration differs from the retained data binding")
@@ -524,8 +514,8 @@ def bind_local_data_lifecycle(
             atomic_write_json(binding_path, binding)
         # Adopt legacy selections without changing their channel or revision.
         channel = ApplicationRuntimeChannel(state, application_id)
-        if channel.read() is None:
-            legacy = tuple(item for item in store.list_runtime_selections() if item.application_id == application_id)
+        if channel.read_snapshot() is None:
+            legacy = store.read_application_runtime_channel(application_id).placements
             with channel._connection() as connection:
                 channel._initialize(connection, legacy)
         return lifecycle
@@ -546,12 +536,13 @@ def reconcile_rejected_local_trial(owner, candidate_id: str, release_digest: str
     archive_value = str(rollback.get("archive") or "").strip()
     if not activation or activation.get("status") != "detached" or not archive_value:
         return {"ok": True, "status": "not_local_or_not_detached"}
-    selections = ApplicationStore(state).list_runtime_selections()
+    store = ApplicationStore(state)
+    editions = store.list_selected_runtime_editions()
     expected_root = f"trial:{candidate_id}"
     has_exact_selection = any(
         item.runtime_root_ref == expected_root
         and item.release_digest == release_digest
-        for item in selections
+        for item in editions
     )
     root = Path(archive_value).resolve()
     from adaos.services.artifact_pipeline.trial_activation import trial_rollback_workspace, trial_workspace_root
@@ -654,7 +645,9 @@ def reconcile_rejected_local_trial(owner, candidate_id: str, release_digest: str
             "operation_id": result["operation_id"],
         }
 
-    if not has_exact_selection:
+    current_cut = store.read_application_runtime_channel(lifecycle.application_id)
+    edition = current_cut.selected_edition
+    if edition is None or (edition.runtime_root_ref, edition.release_digest) != (expected_root, release_digest):
         # Candidate decisions and runtime placement are separate durable
         # authorities. A newer Beta may replace this Candidate before its
         # workflow projection resumes; rejecting the stale Candidate must not
@@ -667,6 +660,9 @@ def reconcile_rejected_local_trial(owner, candidate_id: str, release_digest: str
             "release_digest": release_digest,
         }
 
+    retained_rejection = ApplicationRuntimeTransition(lifecycle.channel).get(operation_id + ":rejected")
+    reviewed_cut = (None if retained_rejection and "expected_channel" not in retained_rejection["intent"]
+                    else current_cut.review_payload())
     result = lifecycle.reject_beta(
         webspace_id=webspace_id,
         verify_source=verify,
@@ -674,7 +670,8 @@ def reconcile_rejected_local_trial(owner, candidate_id: str, release_digest: str
         # Opening another host may add an exact Candidate placement after
         # preparation. Review the current complete channel; the transition
         # coordinator still rejects another release or any concurrent change.
-        expected_current=tuple(item for item in selections if item.application_id == release.project_id),
+        expected_current=tuple(sorted(current_cut.placements, key=lambda item: item.webspace_id)),
+        expected_current_channel=reviewed_cut,
     )
     return {
         "ok": True,
@@ -707,8 +704,10 @@ def promote_with_local_data(owner, candidate_id, promote):
     if not binding.exists():
         if activation:
             store = ApplicationStore(state)
-            selected = any(item.runtime_root_ref == f"trial:{candidate_id}" for item in store.list_runtime_selections())
-            if selected and any(path.is_file() for path in (root / "skills/.runtime").glob("*/v*/data/**/*")):
+            channels, _ = store.runtime_channel_catalog_snapshot(include_pending=False)
+            selected = next((cut for cut in channels if cut.selected_edition
+                             and cut.selected_edition.runtime_root_ref == f"trial:{candidate_id}"), None)
+            if selected and (not selected.placements or any(path.is_file() for path in (root / "skills/.runtime").glob("*/v*/data/**/*"))):
                 raise ValueError("Selected legacy Trial data has no migration evidence; explicit data recovery required")
         return promote()
     if not activation or activation.get("status") != "completed":
@@ -735,7 +734,7 @@ def promote_with_local_data(owner, candidate_id, promote):
         lifecycle.stable_operation_id
     )
     if prior_transition:
-        webspace_id = prior_transition["intent"]["target"]["webspace_id"]
+        webspace_id = prior_transition["intent"]["target"].get("webspace_id")
     if prior_transition and prior_transition.get("completed"):
         if not result_path.is_file():
             raise RuntimeChannelConflict(
@@ -761,18 +760,28 @@ def promote_with_local_data(owner, candidate_id, promote):
                 "receipts": [],
             },
         }
-    selections = lifecycle.channel.read() or ()
-    if not prior_transition and selections and all(item.webspace_id != webspace_id for item in selections):
+    cut = lifecycle.channel.read_snapshot()
+    selections = cut.placements if cut else ()
+    edition = cut.selected_edition if cut else None
+    if not prior_transition and not selections:
+        webspace_id = None
+    elif not prior_transition and all(item.webspace_id != webspace_id for item in selections):
         # The original placement may have been removed since the Trial was prepared.
         webspace_id = min(item.webspace_id for item in selections)
-    if not any(item.webspace_id == webspace_id and item.runtime_root_ref == f"trial:{candidate_id}"
-               and item.release_digest == release.release_digest for item in selections):
+    if (edition is None or edition.source != "local_trial" or edition.runtime_root_ref != f"trial:{candidate_id}"
+            or edition.release_digest != release.release_digest
+            or (webspace_id is None and selections)
+            or (webspace_id is not None and cut.placement(webspace_id) is None)):
         # Validate the exact reviewed Beta before drain, runtime preparation,
         # data snapshots or publication.  The transition coordinator repeats
         # this fence under its mutation lock; this early check prevents a
         # legacy artifact-only Trial from creating executable/data effects
         # before the authoritative Application channel rejects it.
         raise RuntimeChannelConflict("Accept only the exact selected Beta")
+    from .publication_attempts import current_publication_channel_review
+    reviewed = current_publication_channel_review(lifecycle.application_id, candidate_id)
+    if reviewed is not None and not cut.matches_review(reviewed.placements, reviewed.review_payload()):
+        raise RuntimeChannelConflict("Reviewed Application channel changed before data cutover")
 
     def publish(_key):
         from .native_data_adoption import adopted_native_data

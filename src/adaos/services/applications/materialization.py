@@ -44,12 +44,20 @@ def request_path(state: Path, application_id: str) -> Path:
 def request_materialization(owner: Any, application_id: str, *, webspace_ids=()) -> dict:
     authority = getattr(owner, "authority_context", None) or owner
     state = Path(authority.paths.state_dir())
-    selections = ApplicationStore(state).list_application_runtime_selections(application_id)
-    return _record_materialization_request(state, application_id, selections, webspace_ids)
+    snapshot = ApplicationStore(state).read_application_runtime_channel(application_id)
+    return _record_materialization_request(state, application_id, snapshot.placements, webspace_ids,
+                                           selected_edition=snapshot.selected_edition)
 
 
-def _materialization_identity(application_id: str, selections, rooms, priority) -> str:
-    payload = {"application_id": application_id, "selections": [s.to_dict() for s in selections], "webspace_ids": rooms}
+def _materialization_identity(application_id: str, selections, rooms, priority, *, selected_edition=None) -> str:
+    payload = {"application_id": application_id,
+               "selections": [s.to_dict() for s in sorted(selections, key=lambda item: item.webspace_id)],
+               "webspace_ids": rooms}
+    if not selections and selected_edition is not None:
+        # Existing placed receipts already carry the exact edition through
+        # their real placement revisions. Preserve those identities across
+        # migration. A selected-but-unplaced channel needs its own witness.
+        payload["selected_edition"] = selected_edition.to_dict()
     # Preserve pre-priority request identities: deploying a scheduling hint
     # must not invalidate and rebuild every completed Application projection.
     if priority:
@@ -59,7 +67,7 @@ def _materialization_identity(application_id: str, selections, rooms, priority) 
 
 def _record_materialization_request(state: Path, application_id: str, selections, webspace_ids, *,
                                     retained_webspace_ids=(), expected_request_digest: str | None = None,
-                                    preserve_priority: bool = False) -> dict:
+                                    preserve_priority: bool = False, selected_edition=None) -> dict:
     priority = sorted(set(webspace_ids))
     path = request_path(state, application_id)
     with mutation_lock(path.with_suffix(".lock")):
@@ -72,7 +80,7 @@ def _record_materialization_request(state: Path, application_id: str, selections
             priority = sorted(set(priority) | set(prior.get("priority_webspace_ids", ())))
             retained_webspace_ids = set(retained_webspace_ids) | set(prior.get("webspace_ids", ()))
         rooms = sorted(set(priority) | set(retained_webspace_ids) | {s.webspace_id for s in selections})
-        identity = _materialization_identity(application_id, selections, rooms, priority)
+        identity = _materialization_identity(application_id, selections, rooms, priority, selected_edition=selected_edition)
         if prior.get("request_digest") == identity and prior.get("status") in {"pending", "completed"}:
             return {"ok": prior["status"] == "completed", "pending": prior["status"] != "completed",
                     "status": "refreshed" if prior["status"] == "completed" else "refresh_pending",
@@ -109,19 +117,20 @@ def recover_materialization_requests(owner: Any, *, application_ids: set[str] | 
 
     retired = deleted_workspace_ids()
     state = Path(owner.paths.state_dir())
-    grouped = {}
-    selected = set()
-    for selection in ApplicationStore(state).list_runtime_selections():
-        app_id = selection.application_id
+    channels, _ = ApplicationStore(state).runtime_channel_catalog_snapshot(include_pending=False)
+    selected = {}
+    for snapshot in channels:
+        app_id = snapshot.application_id
         if application_ids is not None and app_id not in application_ids:
             continue
-        grouped.setdefault(app_id, []).append(selection)
-        if (selection.source == "stable_installation" and selection.runtime_root_ref == "workspace"
-                and selection.webspace_id not in retired):
-            selected.add(app_id)
+        edition = snapshot.selected_edition
+        if (edition is not None and edition.source == "stable_installation" and edition.runtime_root_ref == "workspace"
+                and any(item.webspace_id not in retired for item in snapshot.placements)):
+            selected[app_id] = snapshot
     requests = [
         {"application_id": app_id, **_record_materialization_request(
-            state, app_id, grouped[app_id], (), preserve_priority=True)}
+            state, app_id, selected[app_id].placements, (), preserve_priority=True,
+            selected_edition=selected[app_id].selected_edition)}
         for app_id in sorted(selected)
     ]
     return {"status": "queued" if any(item["pending"] for item in requests)
@@ -144,9 +153,8 @@ def _prepare_materialization_work(state: Path, limit: int, room_limit: int, now:
     paths = sorted((state / "applications/materialization_requests").glob("*.json"))
     if not paths:
         return []
-    grouped = {}
-    for selection in ApplicationStore(state).list_runtime_selections():
-        grouped.setdefault(selection.application_id, []).append(selection)
+    channels, _ = ApplicationStore(state).runtime_channel_catalog_snapshot(include_pending=False)
+    grouped = {snapshot.application_id: snapshot for snapshot in channels}
     due = []
     now_ts = now.timestamp()
     sequence = 0
@@ -157,15 +165,18 @@ def _prepare_materialization_work(state: Path, limit: int, room_limit: int, now:
         if int(request.get("last_dispatch") or 0) > sequence:
             sequence = request["last_dispatch"]
             priority_streak = int(request.get("priority_streak") or 0)
-        selections = grouped.get(request["application_id"], [])
+        snapshot = grouped.get(request["application_id"])
+        selections = snapshot.placements if snapshot else ()
+        edition = snapshot.selected_edition if snapshot else None
         rooms = sorted(set(request["webspace_ids"]) | {s.webspace_id for s in selections})
-        expected = _materialization_identity(request["application_id"], selections, rooms, request.get("priority_webspace_ids", []))
+        expected = _materialization_identity(request["application_id"], selections, rooms,
+                                             request.get("priority_webspace_ids", []), selected_edition=edition)
         if request.get("request_digest") != expected:
             if revised >= limit:
                 continue
             saved = _record_materialization_request(state, request["application_id"], selections,
                 request.get("priority_webspace_ids", []), retained_webspace_ids=rooms,
-                expected_request_digest=request["request_digest"])
+                expected_request_digest=request["request_digest"], selected_edition=edition)
             if saved["status"] == "superseded":
                 continue
             request = json.loads(path.read_text(encoding="utf-8"))

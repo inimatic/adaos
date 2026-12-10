@@ -2,6 +2,7 @@
 from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -531,12 +532,112 @@ def test_workspace_selection_read_does_not_open_unrelated_channels(registry, mon
     assert r.nav.diagnostics()["process_lookup_counts"]["workspace_selections.indexed"] >= 4
 
 
+def test_placement_payloads_are_addressed_without_decoding_other_rooms(registry):
+    r = registry
+    first = r.store.get_runtime_selection("desktop", r.app.application_id)
+    second = r.store.save_runtime_selection(selection(r.beta, room="other-room"), expected_revision=0)
+    with r.nav._read() as con:
+        rows = con.execute("""SELECT webspace_id,payload_json FROM application_selected_placement_index
+            WHERE application_id=? ORDER BY webspace_id""", (r.app.application_id,)).fetchall()
+        assert [(row["webspace_id"], json.loads(row["payload_json"])) for row in rows] == [
+            (first.webspace_id, first.to_dict()), (second.webspace_id, second.to_dict())]
+        assert con.execute("SELECT selections_json FROM application_selected_release_index WHERE application_id=?",
+                           (r.app.application_id,)).fetchone()[0] == "[]"
+    assert r.nav.selections_for_application(r.app.application_id) == (first, second)
+    assert r.nav.component_candidates("skill:worker").selections == (first, second)
+    # Even an invalid historical array is not a current input. Deliberately
+    # damage a different room's derived row: this room can still be observed
+    # exactly, but a read requesting that damaged row must fail closed.
+    with r.nav._write() as con:
+        con.execute("UPDATE application_selected_release_index SET selections_json='obsolete' WHERE application_id=?",
+                    (r.app.application_id,))
+        con.execute("UPDATE application_selected_placement_index SET payload_json='invalid' WHERE webspace_id='other-room'")
+    assert r.nav.selections_for_webspace("desktop") == (first,)
+    scoped = r.nav.component_candidates("skill:worker", webspace_id="desktop")
+    assert scoped.selections == (first,)
+    assert len(scoped.selected_editions) == 1
+    assert r.nav.desktop_inventory(space="workspace", webspace_id="desktop").selections == (first,)
+    logical = r.nav.component_candidates("skill:worker", include_placements=False)
+    assert logical.selected_editions == scoped.selected_editions and not logical.selections
+    for read in (
+        lambda: r.nav.selections_for_webspace("other-room"),
+        lambda: r.nav.component_candidates("skill:worker", webspace_id="other-room"),
+        lambda: r.nav.component_candidates("skill:worker"),
+        lambda: r.nav.selections_for_application(r.app.application_id),
+    ):
+        with pytest.raises(NavigationProjectionUnavailable, match="selected_placement_projection_invalid"):
+            read()
+    with r.nav._write() as con:
+        con.execute("DELETE FROM application_selected_placement_index WHERE webspace_id='other-room'")
+    with pytest.raises(NavigationProjectionUnavailable, match="application_selection_projection_inconsistent"):
+        r.nav.selections_for_application(r.app.application_id)
+    r.nav.rebuild(r.store)
+    assert r.nav.selections_for_application(r.app.application_id) == (first, second)
+
+
+def test_placement_payload_profile_upgrade_rebuilds_from_native_owner(registry):
+    r = registry
+    snapshot = r.store.read_application_runtime_channel(r.app.application_id)
+    # Emulate the actual previous derived table layout/profile. No native
+    # channel bytes change. The old projection cannot be used as current.
+    with r.nav._write() as con:
+        con.execute("ALTER TABLE application_selected_placement_index DROP COLUMN payload_json")
+        con.execute("UPDATE application_selected_release_index SET selections_json=? WHERE application_id=?",
+                    (json.dumps([item.to_dict() for item in snapshot.placements]), r.app.application_id))
+        con.execute("UPDATE application_navigation_state SET profile_version=17 WHERE singleton=1")
+    assert r.nav.selections_for_webspace("desktop") is None
+    assert r.nav.selections_for_application(r.app.application_id) is None
+    assert r.nav.component_candidates("skill:worker", webspace_id="desktop") is None
+    with pytest.raises(NavigationProjectionUnavailable, match="workspace_selection_projection_unprepared"):
+        r.store.list_webspace_runtime_selections("desktop", require_addressed=True)
+    r.nav.rebuild(r.store)
+    assert r.store.read_application_runtime_channel(r.app.application_id) == snapshot
+    assert r.nav.selections_for_application(r.app.application_id) == snapshot.placements
+    assert r.nav.selections_for_webspace("desktop") == snapshot.placements
+    with r.nav._read() as con:
+        assert con.execute("SELECT profile_version FROM application_navigation_state").fetchone()[0] == 18
+        assert con.execute("SELECT selections_json FROM application_selected_release_index").fetchone()[0] == "[]"
+
+
+def test_placement_owner_commit_only_writes_changed_placement_rows(registry, monkeypatch):
+    r = registry
+    stable = release(r.app, "stable_screen", version="1.1.0")
+    r.store.put_release(stable)
+    original = ApplicationNavigationProjection._apply_selection
+    changes = []
+    def traced(owner, con, snapshot, descriptor, **kwargs):
+        # Record actual SQL row effects in this projection transaction.
+        # Connection-local triggers do not add persistent diagnostic state.
+        con.create_function("trace_placement_change", 2, lambda action, room: changes.append((action, room)))
+        for action, ref in (("INSERT", "new"), ("UPDATE", "new"), ("DELETE", "old")):
+            con.execute(f"""CREATE TEMP TRIGGER trace_placement_{action}
+                AFTER {action} ON application_selected_placement_index
+                BEGIN SELECT trace_placement_change('{action}', {ref}.webspace_id); END""")
+        return original(owner, con, snapshot, descriptor, **kwargs)
+    monkeypatch.setattr(ApplicationNavigationProjection, "_apply_selection", traced)
+    r.store.save_runtime_selection(selection(r.beta, room="other-room"), expected_revision=0)
+    assert changes == [("INSERT", "other-room")]
+    changes.clear()
+    channel = ApplicationRuntimeChannel(r.state, r.app.application_id)
+    snapshot = channel.read_snapshot()
+    assert channel.detach_placement(snapshot.placement("desktop"), expected_channel=snapshot.review_payload()) == "detached"
+    assert changes == [("DELETE", "desktop")]
+    changes.clear()
+    # An actual edition change updates the remaining real placement.
+    snapshot = channel.read_snapshot()
+    channel.select(selection(stable, room="other-room", revision=2, trial=False),
+                   expected_revision=1, expected_channel=snapshot.review_payload())
+    assert changes == [("UPDATE", "other-room")]
+    assert r.nav.selections_for_application(r.app.application_id) == channel.read_snapshot().placements
+
+
 def test_workspace_selection_intent_covers_old_and_proposed_placements_without_blocking_others(registry):
     r = registry
     old = r.store.get_runtime_selection("desktop", r.app.application_id)
     proposed = replace(old, webspace_id="new-room")
-    descriptor = r.nav.prepare_selection_interface(r.app.application_id, (proposed,))
-    r.nav.begin_selection(r.app.application_id, descriptor, selections=(proposed,))
+    snapshot = r.store.read_application_runtime_channel(r.app.application_id).with_edition(proposed, (proposed,))
+    descriptor = r.nav.prepare_selection_interface(snapshot)
+    r.nav.begin_selection(snapshot, descriptor)
     for room in ("desktop", "new-room"):
         with pytest.raises(NavigationProjectionUnavailable, match="workspace_selection_projection_pending"):
             r.store.list_webspace_runtime_selections(room)
@@ -554,7 +655,8 @@ def test_workspace_selection_rechecks_actual_authority_and_legacy_unscoped_inten
         value = original(room, application_id)
         # The read crossed a pending owner obligation. Returning the old
         # placement as current (or scanning all channels) would be incorrect.
-        r.nav.begin_selection(application_id, r.nav.prepare_selection_interface(application_id, (old,)), selections=(old,))
+        snapshot = r.store.read_application_runtime_channel(application_id)
+        r.nav.begin_selection(snapshot, r.nav.prepare_selection_interface(snapshot))
         return value
     monkeypatch.setattr(r.store, "get_runtime_selection", changing)
     with pytest.raises(NavigationProjectionUnavailable, match="workspace_selection_projection_pending"):
@@ -567,6 +669,55 @@ def test_workspace_selection_rechecks_actual_authority_and_legacy_unscoped_inten
         r.store.list_webspace_runtime_selections("unrelated-room")
     assert r.nav.recover_pending(r.store, older_than_seconds=0)["recovered"] == 1
     assert r.store.list_webspace_runtime_selections("desktop") == (old,)
+
+
+def test_unplaced_selected_edition_rebuild_and_interrupted_owner_obligation(registry, monkeypatch):
+    r = registry
+    channel = ApplicationRuntimeChannel(r.state, r.app.application_id)
+    current = channel.read_snapshot()
+    unplaced = current.with_edition(current.selected_edition, ())
+    # Lose the projection acknowledgement in the ordinary native last
+    # detachment path, after the owner commit. No raw authority seeding.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(type(r.nav), "finish_selection",
+            lambda *_args, **_kw: (_ for _ in ()).throw(OSError("lost projection acknowledgement")))
+        with pytest.raises(OSError, match="lost projection acknowledgement"):
+            channel.detach_placement(current.placements[0], expected_channel=current.review_payload())
+    # Lost projection acknowledgement: only the old placement's room is
+    # dirty. A subsequent recovery reads the exact native edition.
+    with pytest.raises(NavigationProjectionUnavailable, match="workspace_selection_projection_pending"):
+        r.nav.selections_for_webspace("desktop")
+    assert r.nav.selections_for_webspace("unrelated-room") == ()
+    assert r.nav.recover_pending(r.store, older_than_seconds=0)["recovered"] == 1
+    assert r.store.read_application_runtime_channel(r.app.application_id) == unplaced
+    for rebuild in (False, True):
+        if rebuild:
+            assert r.nav.rebuild(r.store)["selected_applications"] == 1
+        assert r.nav.lookup("scenario:editor", runtime=True) == (r.app.application_id,)
+        assert r.nav.selections_for_application(r.app.application_id) == ()
+        assert r.nav.selections_for_webspace("desktop") == ()
+        candidates = r.nav.component_candidates("skill:worker", installed_compatibility=True, include_placements=False)
+        assert candidates.selected_editions == (unplaced.selected_edition,)
+        assert candidates.selections == () and candidates.installations == ()
+        assert r.nav.delivery_candidates("skill:worker").application_ids == (r.app.application_id,)
+        assert r.store.list_source_applications("skill", "worker", require_addressed=True) == (r.app,)
+        inventory = r.nav.desktop_inventory(space="workspace", webspace_id="unbound-room")
+        assert inventory.selected_editions == (unplaced.selected_edition,)
+        assert inventory.selections == ()
+        assert (r.app.application_id, r.beta.release_digest) in inventory.releases
+        with r.nav._read() as con:
+            row = con.execute("SELECT payload_json,local_beta FROM application_index WHERE application_id=?",
+                              (r.app.application_id,)).fetchone()
+            header = json.loads(row["payload_json"])
+            assert row["local_beta"] == 1 and header["runtime_selections"] == []
+            assert header["selected_edition"] == unplaced.selected_edition.to_dict()
+            assert header["edition_revision"] == unplaced.edition_revision
+            assert header["placements_revision"] == unplaced.placements_revision
+    # Explicit zero -> zero owner intent is scoped, not an old writer's
+    # unknown membership change.
+    r.nav.begin_selection(unplaced, r.nav.prepare_selection_interface(unplaced))
+    assert r.nav.selections_for_webspace("desktop") == ()
+    assert r.nav.recover_pending(r.store, older_than_seconds=0)["recovered"] == 1
 
 
 def test_cutover_final_commit_updates_index_without_releasing_pending_fence(registry):
@@ -689,11 +840,11 @@ def test_delayed_older_channel_projection_cannot_overwrite_newer_commit(registry
     resume = Event()
     original = ApplicationNavigationProjection.finish_selection
 
-    def delayed(self, intent, selections, descriptor):
-        if selections and selections[0].release_digest == second.release_digest:
+    def delayed(self, intent, snapshot, descriptor):
+        if snapshot.selected_edition and snapshot.selected_edition.release_digest == second.release_digest:
             committed.set()
             assert resume.wait(10)
-        return original(self, intent, selections, descriptor)
+        return original(self, intent, snapshot, descriptor)
 
     monkeypatch.setattr(ApplicationNavigationProjection, "finish_selection", delayed)
     with ThreadPoolExecutor(max_workers=2) as pool:

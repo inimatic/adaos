@@ -29,6 +29,9 @@ def desktop_catalog(tmp_path, monkeypatch):
     store = SimpleNamespace(
         list_installations=lambda: installations,
         list_runtime_selections=lambda: selections,
+        runtime_channel_catalog_snapshot=lambda **_: (
+            tuple(SimpleNamespace(placements=(item,), selected_edition=item) for item in selections), (),
+        ),
         get_application=lambda app: applications[app],
         get_verified_release_projection=release,
     )
@@ -37,7 +40,7 @@ def desktop_catalog(tmp_path, monkeypatch):
         list_development_projects=lambda **_: developments,
         navigation=SimpleNamespace(
             desktop_catalog_cut=lambda **_: None,
-            desktop_inventory=lambda: None,
+            desktop_inventory=lambda **_: None,
         ),
     )
     monkeypatch.setattr(application_store, "ApplicationStore", lambda _: store)

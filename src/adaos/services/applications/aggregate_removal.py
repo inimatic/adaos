@@ -5,7 +5,7 @@ from pathlib import Path
 from adaos.domain.application import RuntimeSelection, utc_now
 from adaos.services.artifact_pipeline.trial_activation import trial_workspace_root
 from .lifecycle_operations import assert_idle_jobs
-from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
+from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, RuntimeChannelSnapshot
 from .runtime_transition import ApplicationRuntimeTransition, TransitionStep
 
 
@@ -16,6 +16,9 @@ def apply_reviewed_removal(service, operation, *, recover=False):
     retained = runner.get("application-remove:" + operation.operation_id) or {}
     external_may_have_run = retained.get("running_step") == "remove_packages" or "remove_packages" in retained.get("receipts", {})
     expected = tuple(RuntimeSelection.from_mapping(s) for s in operation.plan.get("expected_runtime_selections", []))
+    review = operation.plan.get("expected_channel")
+    source = (RuntimeChannelSnapshot.from_review(operation.application_id, expected, review)
+              if review is not None else RuntimeChannelSnapshot.from_legacy(operation.application_id, expected))
     applying = service._transition_operation(operation, "reconciling" if recover else "applying")
     owner = None
     try:
@@ -30,10 +33,10 @@ def apply_reviewed_removal(service, operation, *, recover=False):
 
     def idle(_key):
         assert_idle_jobs(state, operation.application_id, workspace)
-        for selected in expected:
-            if selected.source == "local_trial":
-                assert_idle_jobs(state, operation.application_id,
-                    trial_workspace_root(workspace, selected.runtime_root_ref.removeprefix("trial:")))
+        selected = source.selected_edition
+        if selected is not None and selected.runtime_root_ref.startswith("trial:"):
+            assert_idle_jobs(state, operation.application_id,
+                trial_workspace_root(workspace, selected.runtime_root_ref.removeprefix("trial:")))
         return {"ok": True}
 
     def remove(_key):
@@ -63,7 +66,7 @@ def apply_reviewed_removal(service, operation, *, recover=False):
 
     try:
         journal = runner.retire_reviewed("application-remove:" + operation.operation_id,
-            contract_digest=operation.plan_digest, expected=expected,
+            contract_digest=operation.plan_digest, expected=expected, expected_channel=review,
             steps=[TransitionStep("verify_idle_jobs", idle), TransitionStep("remove_packages", remove),
                    TransitionStep("retire_installation", metadata)])
         result = dict(service.store.get_operation(operation.operation_id).result.get("removal_executor_receipt") or {})

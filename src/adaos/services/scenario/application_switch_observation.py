@@ -68,7 +68,8 @@ def observe_application_switches(
     from adaos.services.applications.runtime_channel import RuntimeChannelConflict
     from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
     from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
-    from adaos.domain.application import RuntimeSelection
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition
     from adaos.services.skill.service_supervisor import observe_application_service_execution
     from adaos.services.yjs import projection_convergence as convergence
 
@@ -85,6 +86,7 @@ def observe_application_switches(
         return unavailable_application_switches(webspace_id, "workspace_profile_unavailable")
     ctx = runtime.get_ctx()
     state_dir = Path(ctx.paths.state_dir())
+    application_store = ApplicationStore(state_dir)
     registry = ApplicationRegistryProjection(state_dir).navigation
     if runtime._scenario_loader_space(row.effective_source_mode) == "dev":
         return unavailable_application_switches(webspace_id, "addressed_launcher_cut_unavailable")
@@ -228,6 +230,22 @@ def observe_application_switches(
         release = str(identity["application_release_digest"])
         runtime_root = authority.get("runtime_root_ref")
         placement_needed = False
+        if authority.get("selected_placement") is True:
+            stage_started = time.perf_counter()
+            try:
+                observed = authority.get("authority_observation")
+                if observed is not None:
+                    if trial_launcher_blocker(observed.admission(state_dir, application_store)):
+                        unqualified += 1
+                        continue
+                elif identity.get("runtime_authority_digest"):
+                    unqualified += 1
+                    continue
+            except (NavigationProjectionUnavailable, TrialRuntimeUnavailable, RuntimeChannelConflict, OSError, RuntimeError, ValueError):
+                unqualified += 1
+                continue
+            finally:
+                mark("candidate_admission", stage_started)
         if authority.get("selected_placement") is not True:
             # The observed/materialized release and the explicit Open
             # destination differ for an installed Stable whose Beta channel
@@ -241,11 +259,20 @@ def observe_application_switches(
                 if intended is None or intended.application_id != item[4]:
                     unqualified += 1
                     continue
-                if isinstance(intended, RuntimeSelection):
+                observed = authority.get("open_authority_observation")
+                if observed is not None:
+                    if trial_launcher_blocker(observed.admission(state_dir, application_store)):
+                        unqualified += 1
+                        continue
+                elif identity.get("runtime_authority_digest"):
+                    unqualified += 1
+                    continue
+                elif isinstance(intended, (RuntimeSelection, SelectedRuntimeEdition)):
                     if trial_launcher_blocker(observe_runtime_admission(state_dir, intended)):
                         unqualified += 1
                         continue
-                    placement_needed = intended.runtime_root_ref != "workspace" and intended.webspace_id != webspace_id
+                if isinstance(intended, (RuntimeSelection, SelectedRuntimeEdition)):
+                    placement_needed = (getattr(intended, "webspace_id", None) != webspace_id)
                 release, runtime_root = intended.release_digest, intended.runtime_root_ref
             except (NavigationProjectionUnavailable, TrialRuntimeUnavailable, RuntimeChannelConflict, OSError, RuntimeError, ValueError):
                 unqualified += 1

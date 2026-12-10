@@ -3019,69 +3019,46 @@ def selected_application_service_supervisor(name: str, default: ServiceSkillSupe
 
     def current_candidates():
         try:
-            return navigation.component_candidates(f"skill:{name}", installed_compatibility=False)
+            return navigation.component_candidates(f"skill:{name}", installed_compatibility=False,
+                                                   include_placements=False)
         except NavigationProjectionUnavailable as exc:
             # A dirty/unresolved current registry is not an unowned service.
             # Do not accidentally route a selected Trial into Workspace.
             raise RuntimeChannelConflict("Application service authority projection unavailable") from exc
 
     indexed = current_candidates()
-    selections = indexed.selections if indexed is not None else store.list_runtime_selections()
-    grouped = {}
-    for item in selections:
-        grouped.setdefault(item.application_id, []).append(item)
-    matches = {}
-    verified_legacy = {}
-    checked_releases = set()
-    checked_applications = set()
-    for selection in selections:
-        release_key = (selection.application_id, selection.release_digest)
-        if release_key in checked_releases:
-            continue
-        checked_releases.add(release_key)
-        if not store.release_has_component(selection.application_id, selection.release_digest, kind="skill", artifact_id=name):
+    editions = indexed.selected_editions if indexed is not None else store.list_selected_runtime_editions()
+    if len({item.application_id for item in editions}) != len(editions):
+        raise RuntimeChannelConflict("Service has conflicting Application runtime authorities")
+    matches = []
+    for edition in editions:
+        if not store.release_has_component(edition.application_id, edition.release_digest, kind="skill", artifact_id=name):
             if indexed is not None:
                 raise RuntimeChannelConflict("Application service release membership changed")
             continue
-        if selection.application_id in checked_applications:
-            continue
-        checked_applications.add(selection.application_id)
-        channel = ApplicationRuntimeChannel(state_dir, selection.application_id)
-        current = channel.read()
-        # JSON-only legacy selections are still checked by execution admission.
-        # A fresh empty channel is a removal fence, never legacy fallback.
-        if current == ():
-            raise RuntimeChannelConflict("Service Application runtime was removed")
-        expected = tuple(sorted(grouped[selection.application_id], key=lambda item: item.webspace_id)) if indexed is not None else tuple(
-            grouped[selection.application_id])
-        if current is None and indexed is not None:
-            # Address migration-era records by the observed owner/placement.
-            # The projected values alone cannot initialize an execution lease.
-            try:
-                selected = tuple(store.get_runtime_selection(item.webspace_id, item.application_id) for item in expected)
-            except FileNotFoundError as exc:
-                raise RuntimeChannelConflict("Application service runtime changed during discovery") from exc
-        else:
-            selected = current if current is not None else expected
-        if indexed is not None and tuple(sorted(selected, key=lambda item: item.webspace_id)) != expected:
-            raise RuntimeChannelConflict("Application service runtime changed during discovery")
-        if current is not None and any(item.release_digest != selection.release_digest for item in selected):
-            raise RuntimeChannelConflict("Application service release changed during discovery")
-        verified_legacy[selection.application_id] = selected
-        for item in selected:
-            identity = (item.application_id, item.runtime_root_ref, item.release_digest)
-            matches[identity] = item
+        matches.append(edition)
     if not matches:
         return default
     if len(matches) != 1:
         raise RuntimeChannelConflict("Service has conflicting Application runtime authorities")
-    identity, selection = next(iter(matches.items()))
+    selection = matches[0]
+    identity = (selection.application_id, selection.runtime_root_ref, selection.release_digest)
     channel = ApplicationRuntimeChannel(state_dir, selection.application_id)
-    legacy = verified_legacy[selection.application_id]
-    with channel.execution(selection.runtime_root_ref, selection.release_digest, legacy=legacy):
+    native = channel.read_snapshot()
+    # A legacy JSON-only channel can be adopted from its verified addressed
+    # records. A native retirement is never absence or a Workspace fallback.
+    snapshot = (native if native is not None else store.read_application_runtime_channel(
+        selection.application_id, require_addressed=indexed is not None,
+    ))
+    if snapshot.selected_edition is None:
+        raise RuntimeChannelConflict("Service Application runtime was removed")
+    if snapshot.selected_edition != selection:
+        raise RuntimeChannelConflict("Application service edition changed during discovery")
+    with channel.execution(selection.runtime_root_ref, selection.release_digest, legacy=snapshot.placements,
+                           expected_edition=(selection.revision, selection.source) if native is not None else None):
         if indexed is not None:
             observed = current_candidates()
-            if observed is None or observed.selections != indexed.selections:
+            if observed is None or observed.selected_editions != indexed.selected_editions:
                 raise RuntimeChannelConflict("Application service authority changed during discovery")
         projection = {"ADAOS_APPLICATION_ID": selection.application_id,
                       "ADAOS_APPLICATION_RELEASE_DIGEST": selection.release_digest,

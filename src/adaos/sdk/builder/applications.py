@@ -277,13 +277,12 @@ def _adopt_legacy_workspace_installation(
             publisher_ref=application.publisher_ref,
             expected_release_digest=None,
         )
-    try:
-        selection = service.store.get_runtime_selection(
-            webspace_id, application.application_id
-        )
-    except FileNotFoundError:
-        selection = None
-    if selection is None:
+    cut = service.store.read_application_runtime_channel(application.application_id)
+    edition = cut.selected_edition
+    if edition is None:
+        if cut.edition_revision or cut.placements_revision:
+            # A native retirement is not a missing compatibility anchor.
+            return application
         service.select_runtime(
             webspace_id=webspace_id,
             application_id=application.application_id,
@@ -294,37 +293,24 @@ def _adopt_legacy_workspace_installation(
             actor_ref="system:legacy-workspace-adoption",
             subnet_ref=application.publisher_ref,
             capability="applications.apply",
+            expected_channel=cut.review_payload(),
         )
-    elif selection.release_digest != slot.release_digest:
-        if selection.source == "local_trial" and selection.runtime_root_ref.startswith(
-            "trial:"
-        ):
-            # Re-entering the same or a newer Trial must preserve the explicit
-            # Beta selection. Its lifecycle journal will decide whether the
-            # operation is idempotent, replaceable, or requires recovery.
-            return application
-        if (
-            selection.source != "stable_installation"
-            or selection.runtime_root_ref != "workspace"
-        ):
-            raise ValueError(
-                "Legacy Workspace adoption cannot replace an active Trial runtime"
-            )
+    elif edition.source == "local_trial":
+        # Re-entering Builder does not place or replace a selected Beta.
+        return application
+    elif edition.release_digest != slot.release_digest:
+        if edition.source != "stable_installation" or edition.runtime_root_ref != "workspace":
+            raise ValueError("Legacy Workspace adoption cannot replace an active Trial runtime")
         # A prior Project-only promotion can commit the Workspace lock and
         # installation before the Application lifecycle observes the result.
         # Exact slot evidence makes this a deterministic recovery, not a new
         # release choice.  Keep it compare-and-swap so concurrent placement
         # still fails closed.
-        service.select_runtime(
-            webspace_id=webspace_id,
-            application_id=application.application_id,
-            source="stable_installation",
-            release_digest=slot.release_digest,
-            runtime_root_ref="workspace",
-            expected_revision=selection.revision,
+        service.reconcile_installed_runtime_edition(
+            application.application_id, slot.release_digest,
+            expected_channel=cut.review_payload(),
             actor_ref="system:legacy-workspace-adoption",
             subnet_ref=application.publisher_ref,
-            capability="applications.apply",
         )
     return application
 
@@ -456,13 +442,14 @@ def verify_candidate_access(
         activation = TrialActivationStore(
             _state_dir() / "artifact_pipeline/trial-activations"
         ).load(candidate_id)
-        target_webspace_id = str(
-            publication_webspace_id or (activation.get("target") or {}).get("webspace_id") or ""
-        ).strip()
+        # An explicit scoped request still verifies that actual placement.
+        # Otherwise publisher review concerns the logical selected edition;
+        # the activation's original room is provenance only.
+        target_webspace_id = str(publication_webspace_id or "").strip() or None
         candidate_digest = str(
             (activation.get("candidate_ref") or {}).get("package_digest") or ""
         ).strip()
-        if not target_webspace_id or not candidate_digest:
+        if not candidate_digest:
             raise ValueError(
                 "The exact healthy Trial identity is unavailable for publication"
             )
@@ -959,7 +946,7 @@ def _promote_local_trial_final_verification(
     management: ApplicationAccessManagementService,
     *,
     application_id: str,
-    webspace_id: str,
+    webspace_id: str | None,
     candidate_id: str,
     candidate_digest: str,
     release_digest: str,
@@ -1816,7 +1803,6 @@ def _reconcile_promoted_project_runtime(
     health = dict(activation.get("health_evidence") or {})
     binding = dict(activation.get("runtime_binding") or {})
     trial_webspace_id = str(target.get("webspace_id") or "").strip()
-    webspace_id = production_webspace_id(trial_webspace_id)
     if (
         activation.get("status") not in {"active", "completed"}
         or identity.get("candidate_id") != candidate_id
@@ -1847,6 +1833,26 @@ def _reconcile_promoted_project_runtime(
             "Active WorkspaceLock differs from the accepted Trial and Project promotion"
         )
 
+    store = distribution.applications.store
+    cut = store.read_application_runtime_channel(application_id)
+    edition = cut.selected_edition
+    from adaos.services.applications.publication_attempts import current_publication_channel_review
+    from adaos.services.applications.publication_readiness import PublicationPreconditionFailed
+    reviewed = current_publication_channel_review(application_id, candidate_id)
+    if (reviewed is not None and not cut.matches_review(reviewed.placements, reviewed.review_payload())
+            and not (edition and edition.source == "stable_installation"
+                     and edition.release_digest == candidate.release_digest)):
+        raise PublicationPreconditionFailed("ReviewedApplicationChannelChanged")
+    if edition is None and (cut.edition_revision or cut.placements_revision):
+        raise ValueError("Completed promotion cannot revive a retired Application channel")
+    if (edition is not None and edition.source != "stable_installation"
+            and (edition.source, edition.runtime_root_ref, edition.release_digest) != (
+                "local_trial", f"trial:{candidate_id}", candidate.release_digest)):
+        raise ValueError("Application recovery cannot replace a different selected Trial")
+    # Activation target is provenance for an existing edition. A deleted
+    # origin room neither blocks logical recovery nor gets recreated.
+    webspace_id = (trial_webspace_id if edition and cut.placement(trial_webspace_id) else
+                   production_webspace_id(trial_webspace_id) if edition is None else None)
     installation = distribution.applications.reconcile_workspace_installation(
         application_id, candidate.release_digest, lock
     )
@@ -1870,20 +1876,6 @@ def _reconcile_promoted_project_runtime(
         raise ValueError(
             "Application runtime recovery requires exact native CBS admission"
         )
-    try:
-        selection = distribution.applications.store.get_runtime_selection(
-            webspace_id, application_id
-        )
-    except FileNotFoundError:
-        selection = None
-    if selection is not None and selection.release_digest != candidate.release_digest:
-        if (
-            selection.source != "stable_installation"
-            or selection.runtime_root_ref != "workspace"
-        ):
-            raise ValueError(
-                "Application recovery cannot replace a non-stable RuntimeSelection"
-            )
     native_activation = None
     if native_admission is not None:
         native_activation = (
@@ -1891,44 +1883,53 @@ def _reconcile_promoted_project_runtime(
                 application_id=application_id,
                 release_digest=candidate.release_digest,
                 admission=native_admission,
-                webspace_id=webspace_id,
+                webspace_id=webspace_id or "",
                 actor_ref=actor_ref,
                 subnet_ref=release.publisher_ref,
                 allow_exact_trial_transition=True,
+                expected_channel=cut.review_payload(),
             )
         )
         if native_activation.get("status") not in {"activated", "current"}:
             raise ValueError(
                 "Native CBS admission did not activate the stable runtime"
             )
-        selection = distribution.applications.store.get_runtime_selection(
-            webspace_id, application_id
-        )
-    elif (
-        selection is None
-        or selection.release_digest != candidate.release_digest
-        or selection.source != "stable_installation"
-        or selection.runtime_root_ref != "workspace"
-    ):
-        selection = distribution.applications.select_runtime(
+    elif edition is not None:
+        if (edition.source, edition.release_digest, edition.runtime_root_ref) != (
+                "stable_installation", candidate.release_digest, "workspace"):
+            distribution.applications.reconcile_installed_runtime_edition(
+                application_id, candidate.release_digest, expected_channel=cut.review_payload(),
+                actor_ref=actor_ref, subnet_ref=release.publisher_ref,
+                allow_exact_trial_transition=True)
+    else:
+        distribution.applications.select_runtime(
             webspace_id=webspace_id,
             application_id=application_id,
             source="stable_installation",
             release_digest=candidate.release_digest,
             runtime_root_ref="workspace",
-            expected_revision=selection.revision if selection is not None else 0,
+            expected_revision=0,
             actor_ref=actor_ref,
             subnet_ref=release.publisher_ref,
             capability="applications.apply",
+            expected_channel=cut.review_payload(),
         )
+    observed = store.read_application_runtime_channel(application_id)
+    edition = observed.selected_edition
+    if edition is None or (edition.source, edition.release_digest, edition.runtime_root_ref) != (
+            "stable_installation", candidate.release_digest, "workspace"):
+        raise ValueError("Exact completed Project edition is not reconciled")
+    selection = observed.placement(webspace_id) if webspace_id else None
     return {
         "status": "native_cbs_reconciled" if native_admission is not None else "reconciled",
         "candidate_id": candidate_id,
         "release_digest": candidate.release_digest,
         "workspace_lock_digest": observed_lock_digest,
         "installation_revision": installation.revision,
-        "runtime_selection_revision": selection.revision,
-        "webspace_id": webspace_id,
+        "runtime_selection_revision": selection.revision if selection else None,
+        "webspace_id": selection.webspace_id if selection else None,
+        "selected_edition": edition.to_dict(),
+        "runtime_channel_cut": observed.review_payload(),
         "native_cbs_activation": native_activation,
         "admission_digest": (
             native_admission.get("admission_digest")
@@ -2089,31 +2090,6 @@ def _carry_forward_unchanged_access_verification(
     }
 
 
-def _trial_runtime_selection(candidate_id: str, selections: Sequence[Any]):
-    """Resolve one Trial target from a channel projected to many Webspaces."""
-
-    exact = tuple(selections)
-    if len(exact) == 1:
-        return exact[0]
-    if not exact:
-        return None
-
-    from adaos.services.artifact_pipeline.trial_activation import (
-        TrialActivationStore,
-    )
-
-    activation = TrialActivationStore(
-        _state_dir() / "artifact_pipeline/trial-activations"
-    ).load(candidate_id)
-    target_webspace_id = str(
-        (activation.get("target") or {}).get("webspace_id") or ""
-    ).strip()
-    matches = [
-        item for item in exact if item.webspace_id == target_webspace_id
-    ]
-    return matches[0] if len(matches) == 1 else None
-
-
 def _promote_stable_effect(
     application_id: str,
     candidate_id: str,
@@ -2146,18 +2122,28 @@ def _promote_stable_effect(
         project_release_is_current
         or _completed_project_promotion_is_current(candidate_id, candidate)
     )
-    selections = [
-        item
-        for item in distribution.applications.store.list_runtime_selections()
-        if item.application_id == application_id
-        and item.release_digest == candidate.release_digest
-        and item.source in {"local_trial", "stable_installation"}
-    ]
+    from adaos.services.applications.publication_attempts import current_publication_channel_review
+    from adaos.services.applications.publication_readiness import PublicationPreconditionFailed
+    store = distribution.applications.store
+    def exact_edition(snapshot):
+        edition = snapshot.selected_edition
+        return edition if (edition and edition.release_digest == candidate.release_digest
+            and (edition.source, edition.runtime_root_ref) in {
+                ("local_trial", f"trial:{candidate_id}"), ("stable_installation", "workspace")}) else None
+
+    cut = store.read_application_runtime_channel(application_id)
+    trial_selection = exact_edition(cut)
+    reviewed = current_publication_channel_review(application_id, candidate_id)
+    committed_exact = bool(project_promotion_is_current and trial_selection
+                           and trial_selection.source == "stable_installation")
+    if not committed_exact and (
+            reviewed is not None and not cut.matches_review(reviewed.placements, reviewed.review_payload())
+            or reviewed is None and cut.selected_edition is not None and not cut.placements):
+        raise PublicationPreconditionFailed("ReviewedApplicationChannelChanged")
     runtime_reconciliation = None
     access_verification_recovery = None
     recovery_publication_verification = None
     recovery_trial_publication = None
-    trial_selection = _trial_runtime_selection(candidate_id, selections)
     if trial_selection is None:
         runtime_reconciliation = _reconcile_promoted_project_runtime(
             distribution,
@@ -2166,14 +2152,7 @@ def _promote_stable_effect(
             candidate=candidate,
             actor_ref=actor_ref,
         )
-        selections = [
-            item
-            for item in distribution.applications.store.list_runtime_selections()
-            if item.application_id == application_id
-            and item.release_digest == candidate.release_digest
-            and item.source in {"local_trial", "stable_installation"}
-        ]
-        trial_selection = _trial_runtime_selection(candidate_id, selections)
+        trial_selection = exact_edition(store.read_application_runtime_channel(application_id))
     if trial_selection is None and project_promotion_is_current:
         from adaos.services.artifact_pipeline.trial_activation import (
             TrialActivationStore,
@@ -2216,7 +2195,7 @@ def _promote_stable_effect(
             _promote_local_trial_final_verification(
                 management,
                 application_id=application_id,
-                webspace_id=recovery_webspace_id,
+                webspace_id=None,
                 candidate_id=candidate_id,
                 candidate_digest=candidate.package_digest,
                 release_digest=candidate.release_digest,
@@ -2241,25 +2220,17 @@ def _promote_stable_effect(
             candidate=candidate,
             actor_ref=actor_ref,
         )
-        selections = [
-            item
-            for item in distribution.applications.store.list_runtime_selections()
-            if item.application_id == application_id
-            and item.release_digest == candidate.release_digest
-            and item.source in {"local_trial", "stable_installation"}
-        ]
-        trial_selection = _trial_runtime_selection(candidate_id, selections)
+        trial_selection = exact_edition(store.read_application_runtime_channel(application_id))
     if trial_selection is None:
         raise ValueError(
-            "Application stable promotion requires one unambiguous exact Trial "
-            "RuntimeSelection"
+            "Application stable promotion requires an exact selected RuntimeEdition"
         )
     publication_verification = (
         recovery_publication_verification
         or _promote_local_trial_final_verification(
             management,
             application_id=application_id,
-            webspace_id=trial_selection.webspace_id,
+            webspace_id=None,
             candidate_id=candidate_id,
             candidate_digest=candidate.package_digest,
             release_digest=candidate.release_digest,

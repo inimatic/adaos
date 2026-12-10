@@ -4,12 +4,15 @@ import asyncio
 import inspect
 import time
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Mapping
+from typing import Any, Awaitable, Callable, Mapping, TYPE_CHECKING
 
 from adaos.domain.application import ApplicationContractError, ApplicationReleaseChanged, ApplicationReleaseExpectation
 from adaos.services.runtime_executor import run_runtime_interactive
 
 from .state import WebspaceTaskState
+
+if TYPE_CHECKING:
+    from adaos.services.applications.runtime_selection import RuntimeAuthorityObservation
 
 
 @dataclass(frozen=True)
@@ -55,7 +58,7 @@ class ScenarioSwitchOperations:
     prepare_scenario_runtime: Callable[..., bool] | None = None
     read_switch_snapshot: Callable[..., Any] | None = None
     home_navigation: bool = False
-    verify_scenario_release: Callable[..., bool] | None = None
+    verify_scenario_release: Callable[..., bool | RuntimeAuthorityObservation] | None = None
 
 
 class WebspaceScenarioSwitchingService:
@@ -372,6 +375,7 @@ class WebspaceScenarioSwitchingService:
             operations.record_timing(timings_ms, "resolve_manifest_policy", stage_started)
         resolved_set_home = request.set_home
         from adaos.services.applications.runtime_channel import RuntimeChannelConflict
+        from adaos.services.applications.runtime_selection import RuntimeAuthorityObservation
         from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
 
         placement_changed = False
@@ -412,12 +416,14 @@ class WebspaceScenarioSwitchingService:
             return reject_preflight("application_registry_" + registry_readiness)
 
         expectation = request.release_expectation
+        open_observation: RuntimeAuthorityObservation | None = None
         if expectation is not None:
             stage_started = time.perf_counter()
             verify = operations.verify_scenario_release
-            matches = bool(verify is not None and await run_runtime_interactive(
-                verify, webspace_id, scenario_id, expectation,
-            ))
+            verified = await run_runtime_interactive(verify, webspace_id, scenario_id, expectation) if verify is not None else False
+            matches = bool(verified)
+            if isinstance(verified, RuntimeAuthorityObservation):
+                open_observation = verified
             assert_current_navigation()
             operations.record_timing(timings_ms, "verify_application_release", stage_started)
             if not matches:
@@ -430,6 +436,7 @@ class WebspaceScenarioSwitchingService:
                 placement_changed = await run_runtime_interactive(
                     prepare_runtime, webspace_id, scenario_id, workspace=row,
                     **({"release_expectation": expectation} if expectation is not None else {}),
+                    **({"open_observation": open_observation} if open_observation is not None else {}),
                 )
             except ApplicationReleaseChanged:
                 assert_current_navigation()
@@ -616,11 +623,19 @@ class WebspaceScenarioSwitchingService:
         try:
             if placement_error is not None:
                 raise placement_error
-            scenario_exists = await run_runtime_interactive(
-                operations.scenario_exists_for_switch,
-                scenario_id,
-                space=loader_space,
-            )
+            if (open_observation is not None and open_observation.release.member
+                    and open_observation.authority.runtime_root_ref == "workspace"):
+                # The current exact Workspace authority already verified
+                # this component and installation before attachment. The
+                # old existence check repeated that same owner lookup.
+                # Trial package/source verification remains separate.
+                scenario_exists = True
+            else:
+                scenario_exists = await run_runtime_interactive(
+                    operations.scenario_exists_for_switch,
+                    scenario_id,
+                    space=loader_space,
+                )
         except (TrialRuntimeUnavailable, RuntimeChannelConflict) as exc:
             scenario_exists = False
             validation_error = "scenario_runtime_unavailable"

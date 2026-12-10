@@ -12,10 +12,10 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Mapping
 
-from adaos.domain.application import ApplicationRelease, RuntimeSelection
+from adaos.domain.application import ApplicationRelease, RuntimeSelection, SelectedRuntimeEdition
 from adaos.domain.artifact_release import ArtifactPackageRef, canonical_payload_digest
 from adaos.domain.invocation import (
-    ApplicationExecutionIdentity, InvocationAdmissionError, RuntimeClosureProviderIdentity,
+    ApplicationEditionExecutionIdentity, ApplicationExecutionIdentity, InvocationAdmissionError, RuntimeClosureProviderIdentity,
 )
 from adaos.services.application_registry_projection import ApplicationRegistryProjectionError
 from .lifecycle import observe_runtime_admission
@@ -49,9 +49,18 @@ class ClosureAuthority:
 
 
 @dataclass(frozen=True, slots=True)
+class SelectedEditionAuthority:
+    """Verified logical provider facts; never the invoking principal/scope."""
+    identity: ApplicationEditionExecutionIdentity
+    edition: SelectedRuntimeEdition
+    release: ApplicationRelease
+    interface: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class ComponentRequirement:
     package: ArtifactPackageRef
-    provider: SelectedAuthority | ClosureAuthority
+    provider: SelectedAuthority | SelectedEditionAuthority | ClosureAuthority
 
     @property
     def component_ref(self) -> str:
@@ -86,64 +95,83 @@ class ApplicationInvocationAuthority:
         try:
             # A selected runtime must have a transaction-owning channel. The
             # migration-only JSON/installed fallback cannot provide this lease.
-            values = ApplicationRuntimeChannel(self.state_dir, application_id).read()
-            selection = next((item for item in values or () if item.webspace_id == webspace_id), None)
+            snapshot = ApplicationRuntimeChannel(self.state_dir, application_id).read_snapshot()
+            selection = snapshot.placement(webspace_id) if snapshot is not None else None
             if selection is None:
                 raise InvocationAdmissionError("context_stale", "selection_missing")
             if release_digest is not None and selection.release_digest != release_digest:
                 raise InvocationAdmissionError("context_stale", "selection_release_changed")
-            if self.store.get_application(application_id).application_id != application_id:
-                raise InvocationAdmissionError("authority_invalid", "application_identity_mismatch")
-            release = self.store.get_release(application_id, selection.release_digest)
-            interface = self.navigation.release_interface(
-                application_id, selection.release_digest, current_source=True, require_ready=True,
-            )
-            if interface is None:
-                raise InvocationAdmissionError("authority_invalid", "release_interface_unavailable")
-            # The source store verifies exact bytes; a projection's stat or
-            # self-digest alone cannot prove current authority. This also
-            # catches a stale interface with an unchanged filesystem stat.
-            if (
-                interface["application_id"] != application_id
-                or interface["release_digest"] != selection.release_digest
-                or interface["source_record_digest"] != canonical_payload_digest(release.to_dict())
-                or interface["permission_profile_digest"] != release.permission_profile_digest
-            ):
-                raise InvocationAdmissionError("authority_invalid", "release_interface_mismatch")
-            if interface["entrypoint_status"] == "invalid":
-                raise InvocationAdmissionError("authority_invalid", "release_interface_invalid")
-            if (
-                selection.runtime_root_ref != "workspace"
-                and selection.runtime_root_ref != f"trial:{release.accepted_candidate_id}"
-            ):
-                raise InvocationAdmissionError("authority_invalid", "trial_candidate_mismatch")
-            try:
-                installation = self.store.get_installation(application_id)
-            except FileNotFoundError:
-                installation = None
-            exact_installation = (
-                installation if installation is not None and installation.status == "active"
-                and installation.installed_release_digest == selection.release_digest else None
-            )
-            if selection.source == "stable_installation" and exact_installation is None:
-                raise InvocationAdmissionError("context_stale", "installation_changed")
-            if observe_runtime_admission(
-                self.state_dir, selection, store=self.store,
-            ).get("admission") not in {"admitted", "expiring"}:
-                raise InvocationAdmissionError("authority_invalid", "runtime_admission_unavailable")
+            release, interface, facts = self._verified_release_facts(selection)
             identity = ApplicationExecutionIdentity(
-                application_id=application_id,
-                release_digest=selection.release_digest,
-                permission_profile_digest=release.permission_profile_digest,
-                release_interface_digest=str(interface["descriptor_digest"]),
+                **facts,
                 webspace_id=selection.webspace_id,
-                runtime_root_ref=selection.runtime_root_ref,
-                runtime_source=selection.source,
                 selection_revision=selection.revision,
-                installation_id=exact_installation.installation_id if exact_installation else None,
-                installation_revision=exact_installation.revision if exact_installation else None,
             )
             return SelectedAuthority(identity, selection, release, interface)
+        except InvocationAdmissionError:
+            raise
+        except _OWNER_ERRORS as exc:
+            raise InvocationAdmissionError("authority_invalid", "owner_read_unavailable") from exc
+
+    def _verified_release_facts(self, selection: RuntimeSelection | SelectedRuntimeEdition):
+        """The same exact release/admission law for scoped and logical owner identities."""
+        application_id = selection.application_id
+        if self.store.get_application(application_id).application_id != application_id:
+            raise InvocationAdmissionError("authority_invalid", "application_identity_mismatch")
+        release = self.store.get_release(application_id, selection.release_digest)
+        interface = self.navigation.release_interface(
+            application_id, selection.release_digest, current_source=True, require_ready=True,
+        )
+        if interface is None:
+            raise InvocationAdmissionError("authority_invalid", "release_interface_unavailable")
+        # A prepared stat or self-digest is not the source's byte witness.
+        if (
+            interface["application_id"] != application_id
+            or interface["release_digest"] != selection.release_digest
+            or interface["source_record_digest"] != canonical_payload_digest(release.to_dict())
+            or interface["permission_profile_digest"] != release.permission_profile_digest
+        ):
+            raise InvocationAdmissionError("authority_invalid", "release_interface_mismatch")
+        if interface["entrypoint_status"] == "invalid":
+            raise InvocationAdmissionError("authority_invalid", "release_interface_invalid")
+        if (selection.runtime_root_ref != "workspace"
+                and selection.runtime_root_ref != f"trial:{release.accepted_candidate_id}"):
+            raise InvocationAdmissionError("authority_invalid", "trial_candidate_mismatch")
+        try:
+            installation = self.store.get_installation(application_id)
+        except FileNotFoundError:
+            installation = None
+        exact_installation = (
+            installation if installation is not None and installation.status == "active"
+            and installation.installed_release_digest == selection.release_digest else None
+        )
+        if selection.source == "stable_installation" and exact_installation is None:
+            raise InvocationAdmissionError("context_stale", "installation_changed")
+        if observe_runtime_admission(
+            self.state_dir, selection, store=self.store, installation=installation,
+        ).get("admission") not in {"admitted", "expiring"}:
+            raise InvocationAdmissionError("authority_invalid", "runtime_admission_unavailable")
+        return release, interface, {
+            "application_id": application_id, "release_digest": selection.release_digest,
+            "permission_profile_digest": release.permission_profile_digest,
+            "release_interface_digest": str(interface["descriptor_digest"]),
+            "runtime_root_ref": selection.runtime_root_ref, "runtime_source": selection.source,
+            "installation_id": exact_installation.installation_id if exact_installation else None,
+            "installation_revision": exact_installation.revision if exact_installation else None,
+        }
+
+    def selected_edition(self, application_id: str, *, release_digest: str | None = None) -> SelectedEditionAuthority:
+        """Read one current native logical provider, not a presentation launch."""
+        try:
+            snapshot = ApplicationRuntimeChannel(self.state_dir, application_id).read_snapshot()
+            edition = snapshot.selected_edition if snapshot is not None else None
+            if edition is None:
+                raise InvocationAdmissionError("binding_unavailable", "selected_edition_missing")
+            if release_digest is not None and edition.release_digest != release_digest:
+                raise InvocationAdmissionError("context_stale", "edition_release_changed")
+            release, interface, facts = self._verified_release_facts(edition)
+            identity = ApplicationEditionExecutionIdentity(**facts, edition_revision=edition.revision)
+            return SelectedEditionAuthority(identity, edition, release, interface)
         except InvocationAdmissionError:
             raise
         except _OWNER_ERRORS as exc:
@@ -153,6 +181,12 @@ class ApplicationInvocationAuthority:
         current = self.selected(identity.webspace_id, identity.application_id, release_digest=identity.release_digest)
         if current.identity != identity:
             raise InvocationAdmissionError("context_stale", "application_runtime_changed")
+        return current
+
+    def recheck_edition(self, identity: ApplicationEditionExecutionIdentity) -> SelectedEditionAuthority:
+        current = self.selected_edition(identity.application_id, release_digest=identity.release_digest)
+        if current.identity != identity:
+            raise InvocationAdmissionError("context_stale", "application_edition_changed")
         return current
 
     @staticmethod
@@ -210,7 +244,8 @@ class ApplicationInvocationAuthority:
         return candidates[0]
 
     @staticmethod
-    def _owned_requirement(provider: SelectedAuthority, component_ref: str, expected: Mapping[str, Any]) -> ComponentRequirement:
+    def _owned_requirement(provider: SelectedAuthority | SelectedEditionAuthority, component_ref: str,
+                           expected: Mapping[str, Any]) -> ComponentRequirement:
         packages = [
             package for package in provider.release.project_release.components
             if package.key == component_ref and package.digest == expected["package_digest"]
@@ -225,9 +260,9 @@ class ApplicationInvocationAuthority:
     ) -> ComponentRequirement:
         """Resolve an exact package from the invoking release closure.
 
-        Shared provider selection is Application-wide (not a requirement that
-        the caller has pinned the provider to this Desktop). The provider's
-        chosen placement is kept only as an address for its execution fence.
+        Shared provider selection is Application-wide, not a requirement
+        that the caller or provider has any particular desktop placement.
+        The exact native edition revision is its execution fence.
         """
         owned = [item for item in selected.interface["components"] if item["component_ref"] == component_ref]
         dependencies = [item for item in selected.interface["dependencies"] if item["component_ref"] == component_ref]
@@ -250,32 +285,20 @@ class ApplicationInvocationAuthority:
             # production or other Trial copy just because it has the same id.
             raise InvocationAdmissionError("binding_unavailable", "trial_dependency_binding_missing")
         try:
-            indexed = self.navigation.component_candidates(component_ref, installed_compatibility=False)
+            indexed = self.navigation.component_candidates(component_ref, installed_compatibility=False,
+                                                           include_placements=False)
         except _OWNER_ERRORS as exc:
             raise InvocationAdmissionError("binding_unavailable", "provider_index_unavailable") from exc
         if indexed is None:
             raise InvocationAdmissionError("binding_unavailable", "provider_index_unprepared")
-        # A single edition is coherent across all placements of one owner.
-        # Recheck only one actual addressed selection per matching owner,
-        # preferring the caller's Webspace as the physical address.
-        representatives: dict[str, RuntimeSelection] = {}
-        for candidate in indexed.selections:
-            if candidate.runtime_root_ref != "workspace":
-                continue
-            if (
-                candidate.application_id not in representatives
-                or candidate.webspace_id == selected.identity.webspace_id
-            ):
-                representatives[candidate.application_id] = candidate
-        if len(representatives) > 128:
+        candidates = tuple(item for item in indexed.selected_editions if item.runtime_root_ref == "workspace")
+        if len(candidates) > 128:
             raise InvocationAdmissionError("binding_unavailable", "provider_candidates_exceeded")
-        providers: list[SelectedAuthority] = []
-        for candidate in representatives.values():
-            provider = self.selected(
-                candidate.webspace_id, candidate.application_id, release_digest=candidate.release_digest,
-            )
-            if provider.selection != candidate:
-                raise InvocationAdmissionError("binding_unavailable", "provider_selection_changed")
+        providers: list[SelectedEditionAuthority] = []
+        for candidate in candidates:
+            provider = self.selected_edition(candidate.application_id, release_digest=candidate.release_digest)
+            if provider.edition != candidate:
+                raise InvocationAdmissionError("binding_unavailable", "provider_edition_changed")
             if any(
                 item["component_ref"] == component_ref
                 and item["package_digest"] == expected["package_digest"]
@@ -283,6 +306,8 @@ class ApplicationInvocationAuthority:
                 for item in provider.interface["components"]
             ):
                 providers.append(provider)
+        if not self.navigation.catalog_cut_current(indexed.generation, epoch_id=indexed.epoch_id):
+            raise InvocationAdmissionError("binding_unavailable", "provider_index_changed")
         if len(providers) != 1:
             # The historical no-lock profile still requires a selected
             # exact Workspace owner; an arbitrary unplaced slot is not proof.

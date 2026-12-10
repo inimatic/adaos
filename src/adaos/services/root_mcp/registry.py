@@ -788,6 +788,8 @@ def _application_contracts() -> dict[str, Any]:
         "application.installation.v1.schema.json",
         "application.subscription.v1.schema.json",
         "application.runtime-selection.v1.schema.json",
+        "application.selected-runtime-edition.v1.schema.json",
+        "application.runtime-channel-cut.v1.schema.json",
         "application.trial-access-grant.v1.schema.json",
         "application.operation.v1.schema.json",
         "application.prerelease-rollout.v1.schema.json",

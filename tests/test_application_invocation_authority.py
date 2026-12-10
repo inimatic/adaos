@@ -8,7 +8,7 @@ from adaos.domain.artifact_release import DependencyBinding, ResolvedDependency,
 from adaos.domain import Event, normalize_event_envelope
 from adaos.domain.event_envelope import InvocationRef
 from adaos.domain.invocation import (
-    ComponentBinding, InvocationAdmissionError, InvocationContractError,
+    ApplicationEditionExecutionIdentity, ComponentBinding, InvocationAdmissionError, InvocationContractError,
     InvocationControl, InvocationEnvelope, InvocationLaunch, InvocationOrigin,
     InvocationPrincipal, RuntimeClosureProviderIdentity,
 )
@@ -59,7 +59,7 @@ def prohibit_scan(*args, **kwargs):
 def test_exact_launch_and_shared_binding_are_different_identities(graph, monkeypatch):
     store, authority, app, value, provider, provider_release = graph
     for name in ("list_applications", "list_installations", "list_runtime_selections",
-                 "runtime_selection_snapshot", "list_releases"):
+                 "runtime_selection_snapshot", "runtime_channel_catalog_snapshot", "list_releases"):
         monkeypatch.setattr(store, name, prohibit_scan)
     host = authority.presentation("desktop", "scenario:page")
     assert host.identity.application_id == app.application_id
@@ -70,7 +70,9 @@ def test_exact_launch_and_shared_binding_are_different_identities(graph, monkeyp
     shared = authority.component(host, "skill:worker")
     assert shared.provider.identity.application_id == provider.application_id
     assert shared.provider.identity.release_digest == provider_release.release_digest
-    assert shared.provider.identity.webspace_id == "provider-room"
+    assert isinstance(shared.provider.identity, ApplicationEditionExecutionIdentity)
+    assert not hasattr(shared.provider.identity, "webspace_id")
+    assert shared.provider.identity.edition_revision == store.read_application_runtime_channel(provider.application_id).edition_revision
     assert shared.package_digest == digest("skill:worker:1.0.0")
     with pytest.raises(InvocationAdmissionError, match="component_outside_release") as denied:
         authority.component(host, "skill:unrelated")
@@ -144,6 +146,35 @@ def test_committed_dependency_binding_does_not_depend_on_provider_placement(grap
     atomic_write_json(path, replace(revision, lock_revision=3, previous_lock_revision=2, bindings=()).to_dict())
     with pytest.raises(InvocationAdmissionError, match="runtime_closure_dependency_unbound"):
         authority.component(host, "skill:worker", workspace_root=root)
+
+
+def test_logical_provider_can_be_unplaced_without_changing_caller_authority(graph):
+    store, authority, app, _, provider, provider_release = graph
+    host = authority.selected("desktop", app.application_id)
+    original = authority.component(host, "skill:worker")
+    channel = ApplicationRuntimeChannel(store.state_dir, provider.application_id)
+    snapshot = channel.read_snapshot()
+    assert channel.detach_placement(snapshot.placements[0], expected_channel=snapshot.review_payload()) == "detached"
+    assert authority.component(host, "skill:worker") == original
+    assert authority.recheck_edition(original.provider.identity) == original.provider
+    assert authority.recheck(host.identity).identity == host.identity
+    assert host.identity.webspace_id == "desktop"
+    with pytest.raises(InvocationAdmissionError, match="selection_missing"):
+        authority.selected("desktop", provider.application_id, release_digest=provider_release.release_digest)
+    assert channel.read() == ()
+
+
+def test_logical_provider_revision_rejects_same_identity_cutover_aba(graph):
+    store, authority, app, _, provider, _ = graph
+    host = authority.selected("desktop", app.application_id)
+    identity = authority.component(host, "skill:worker").provider.identity
+    channel = ApplicationRuntimeChannel(store.state_dir, provider.application_id)
+    old = channel.read()[0]
+    intermediate = replace(old, source="local_trial", runtime_root_ref="trial:other", revision=old.revision+1)
+    channel.select(intermediate, expected_revision=old.revision)
+    channel.select(replace(old, revision=old.revision+2), expected_revision=intermediate.revision)
+    with pytest.raises(InvocationAdmissionError, match="application_edition_changed"):
+        authority.recheck_edition(identity)
 
 
 def test_committed_closure_never_falls_back_to_other_provider_on_package_change(graph, tmp_path):
@@ -223,7 +254,7 @@ def envelope_for(graph):
         approval_ref=None, binding=ComponentBinding(
             "skill:worker", provider.package_digest, provider.version, "worker.read",
             digest("contract"), "slot:one", provider.provider.identity,
-            digest("package-manifest"), digest("resolved-manifest"),
+            provider.package.manifest_digest, digest("resolved-manifest"),
         ), input_digest=digest("input"), effect="read_only",
         control=InvocationControl("request:1", "idempotency:1", time.time() + 30), admitted_by="node:one",
         grant_revision=1, grant_set_digest=digest("grants"),
@@ -247,6 +278,43 @@ def test_envelope_is_immutable_and_projection_has_no_authority_secrets(graph):
     assert "binding" not in projection and "input_digest" not in projection
     with pytest.raises(InvocationContractError, match="scope mismatch"):
         replace(envelope, effective_scope=ScopeRef("webspace", "different"))
+
+
+def test_logical_binding_wire_roundtrip_preserves_historical_scoped_provider_evidence(graph):
+    envelope = envelope_for(graph)
+    document = envelope.to_dict()
+    assert document["binding"]["provider"]["kind"] == "selected_application_edition"
+    assert "webspace_id" not in document["binding"]["provider"]
+    assert document["authority"]["webspace_id"] == "desktop"
+    assert InvocationEnvelope.from_mapping(document) == envelope
+    assert InvocationEnvelope.from_mapping(document).digest == envelope.digest
+    _, authority, _, _, provider, _ = graph
+    old = authority.selected("provider-room", provider.application_id).identity
+    historical = replace(envelope, binding=replace(envelope.binding, provider=old))
+    assert InvocationEnvelope.from_mapping(historical.to_dict()) == historical
+    assert historical.binding.provider_kind == "selected_application"
+
+
+def test_execution_holds_logical_provider_lease_without_creating_placement(graph, tmp_path):
+    from types import SimpleNamespace
+    from adaos.services.applications.runtime_selection import application_execution
+    from adaos.services.applications.runtime_channel import RuntimeChannelConflict
+    store, _, _, _, provider, _ = graph
+    channel = ApplicationRuntimeChannel(store.state_dir, provider.application_id)
+    snapshot = channel.read_snapshot()
+    assert channel.detach_placement(snapshot.placements[0], expected_channel=snapshot.review_payload()) == "detached"
+    envelope = envelope_for(graph)
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: store.state_dir,
+        workspace_dir=lambda: tmp_path/"workspace", runtime_channel_ref="workspace"))
+    actor = envelope.principal.actor
+    with verified_caller(actor), verified_invocation(request_id="request:1", idempotency_key="idempotency:1",
+                                                    webspace_id="desktop"):
+        with admitted_invocation(envelope), application_execution(ctx, "worker"):
+            assert current_caller_scope() == ScopeRef("webspace", "desktop")
+            with pytest.raises(RuntimeChannelConflict, match="executing"):
+                channel.retire()
+    assert channel.read() == ()
+    assert channel.read_edition() == snapshot.selected_edition
 
 
 def test_existing_policy_stack_projects_and_resets_admitted_identity(graph):

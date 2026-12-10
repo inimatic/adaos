@@ -136,10 +136,13 @@ def _prepare_local_trial(
         ),
         prepare_runtime_state=preserve_runtime_state if data.beta_source_runtime_root else None,
         prepare_core_state=(lambda _key: adopt_desktop_downloads(owner, data)) if application_id == "web_desktop" else None)
-    selection = service.store.get_runtime_selection(webspace_id, application_id)
-    if selection.runtime_root_ref != f"trial:{candidate_id}" or selection.release_digest != candidate.release_digest:
+    cut = service.store.read_application_runtime_channel(application_id)
+    selection = cut.placement(webspace_id)
+    edition = cut.selected_edition
+    if edition is None or edition.runtime_root_ref != f"trial:{candidate_id}" or edition.release_digest != candidate.release_digest:
         return {"ok": True, "status": "superseded_runtime_selection", "data_transition": transition,
-                "runtime_selection": selection.to_dict()}
+                "runtime_selection": selection.to_dict() if selection else None,
+                "selected_edition": edition.to_dict() if edition else None}
     activation = activations.load(candidate_id)
     proof = {"operation_id": transition.get("operation_id"), "contract_digest": data._contract(),
              "completed": bool(transition.get("completed"))}
@@ -153,10 +156,14 @@ def _prepare_local_trial(
         "data_transition_selection": data_transition_selection,
         **({"beta_source": {"runtime_root_ref": data.beta_source_ref[0], "release_digest": data.beta_source_ref[1]}}
            if migrated_from_beta else {})})
-    refresh = request_materialization(owner, application_id, webspace_ids=(webspace_id,))
+    # An acknowledged preparation can outlive its room. Finish its admission
+    # evidence without reattaching or rerunning the data intent.
+    refresh = request_materialization(owner, application_id, webspace_ids=(webspace_id,) if selection else ())
     from .trial_retention import cleanup_superseded_trials
     retention = cleanup_superseded_trials(owner, application_id)
-    return {"ok": True, "runtime_selection": selection.to_dict(), "trial_activation": activation,
+    return {"ok": True, **({"status": "selected_edition_unplaced"} if selection is None else {}),
+            "runtime_selection": selection.to_dict() if selection else None, "selected_edition": edition.to_dict(),
+            "runtime_channel_cut": cut.review_payload(), "trial_activation": activation,
             "runtime_refresh": refresh, "data_transition": transition, "verification": verification,
             "data_transition_selection": data_transition_selection,
             "publisher_owner_access": owner_access, "trial_retention": retention}

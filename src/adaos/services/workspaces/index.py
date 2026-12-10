@@ -1529,6 +1529,7 @@ def _set_workspace_current_scenario_overlay(
     busy_timeout_ms: int | None = None,
     home_scenario: Any = _UNSET,
     require_existing: bool = False,
+    timing_sink: dict[str, float] | None = None,
 ) -> WebspaceManifest:
     fast_write_started = time.perf_counter() if busy_timeout_ms is not None else None
     fast_write_locked = False
@@ -1536,25 +1537,44 @@ def _set_workspace_current_scenario_overlay(
     if not require_existing:
         ensure_workspace(workspace_id)
 
+    def observe(name: str, started: float) -> None:
+        if timing_sink is not None:
+            timing_sink[name] = round((time.perf_counter() - started) * 1000, 3)
+
     try:
+        started = time.perf_counter()
         sql = get_ctx().sql
+        observe("resolve_sql", started)
+        started = time.perf_counter()
         with sql.connect() as con:
+            observe("sqlite_connect", started)
+            started = time.perf_counter()
             if busy_timeout_ms is not None:
                 bounded_timeout_ms = max(25, min(1_000, int(busy_timeout_ms)))
                 con.execute(f"PRAGMA busy_timeout={bounded_timeout_ms}")
                 set_gate_timeout = getattr(con, "set_write_gate_timeout", None)
                 if callable(set_gate_timeout):
                     set_gate_timeout(bounded_timeout_ms / 1000.0)
+            observe("connection_config", started)
+            started = time.perf_counter()
             _ensure_schema(con)
+            observe("schema", started)
             # Merge into the current row at the actual writer boundary. A
             # concurrent pin/overlay edit must not disappear behind an older
             # navigation's manifest snapshot.
-            con.execute("BEGIN IMMEDIATE")
+            started = time.perf_counter()
+            try:
+                con.execute("BEGIN IMMEDIATE")
+            finally:
+                observe("writer_admission", started)
+            started = time.perf_counter()
             row = con.execute(
                 f"SELECT {_ROW_SELECT} FROM y_workspaces WHERE workspace_id=?", (workspace_id,),
             ).fetchone()
+            observe("manifest_row_read", started)
             if row is None:
                 raise WorkspaceDeletedError(f"workspace_deleted:{workspace_id}")
+            started = time.perf_counter()
             current = _row_from_db(row)
             overlay = current.ui_overlay
             workspace = dict(overlay.get("workspace")) if isinstance(overlay.get("workspace"), dict) else {}
@@ -1571,15 +1591,26 @@ def _set_workspace_current_scenario_overlay(
                     overlay.pop("workspace", None)
             encoded_overlay = _encode_ui_overlay_json(overlay)
             next_home = current.home_scenario if home_scenario is _UNSET else _normalize_optional_text(home_scenario)
+            observe("overlay_merge", started)
             if encoded_overlay == current.ui_overlay_json and next_home == current.home_scenario:
+                started = time.perf_counter()
                 con.commit()
+                observe("commit", started)
                 return current
+            started = time.perf_counter()
             con.execute(
                 "UPDATE y_workspaces SET ui_overlay_json=?, home_scenario=? WHERE workspace_id=?",
                 (encoded_overlay, next_home, workspace_id),
             )
+            observe("manifest_update", started)
+            started = time.perf_counter()
             catalog_version = _bump_workspace_catalog_version(con)
+            observe("catalog_version", started)
+            started = time.perf_counter()
             con.commit()
+            observe("commit", started)
+            started = time.perf_counter()
+        observe("connection_exit", started)
     except sqlite3.OperationalError as exc:
         fast_write_locked = "locked" in str(exc).lower()
         raise
@@ -1606,11 +1637,13 @@ def _set_workspace_current_scenario_overlay(
                 )
 
     updated = replace(current, ui_overlay_json=encoded_overlay, home_scenario=next_home)
+    started = time.perf_counter()
     _emit_workspace_event(
         "workspace.manifest.changed",
         updated,
         catalog_version=catalog_version,
     )
+    observe("event_emit", started)
     return updated
 
 
@@ -1628,15 +1661,29 @@ def _persist_navigation_selector(receipt: NavigationSelectorReceipt) -> None:
         mark_navigation_selector_persistence, navigation_selector_write,
     )
 
-    with navigation_selector_write(receipt):
-        _set_workspace_current_scenario_overlay(
-            receipt.webspace_id,
-            receipt.overlay_scenario_id,
-            home_scenario=receipt.target.scenario_id if receipt.target.set_home else _UNSET,
-            busy_timeout_ms=_scenario_overlay_busy_timeout_ms(),
-            require_existing=True,
-        )
-        mark_navigation_selector_persistence(receipt, "ready")
+    started = time.perf_counter()
+    phases: dict[str, float] = {}
+    failed = True
+    try:
+        with navigation_selector_write(receipt):
+            phases["navigation_fence"] = round((time.perf_counter() - started) * 1000, 3)
+            _set_workspace_current_scenario_overlay(
+                receipt.webspace_id,
+                receipt.overlay_scenario_id,
+                home_scenario=receipt.target.scenario_id if receipt.target.set_home else _UNSET,
+                busy_timeout_ms=_scenario_overlay_busy_timeout_ms(),
+                require_existing=True,
+                timing_sink=phases,
+            )
+            receipt_started = time.perf_counter()
+            mark_navigation_selector_persistence(receipt, "ready")
+            phases["receipt_mark"] = round((time.perf_counter() - receipt_started) * 1000, 3)
+        failed = False
+    finally:
+        elapsed = (time.perf_counter() - started) * 1000
+        log = _log.info if failed or elapsed >= 100 else _log.debug
+        log("workspace navigation selector observation webspace=%s request_id=%s total_ms=%.3f failed=%s phases_ms=%s",
+            receipt.webspace_id, receipt.request_id, elapsed, failed, phases)
 
 
 def apply_navigation_selector_receipt(receipt: NavigationSelectorReceipt) -> dict[str, Any]:

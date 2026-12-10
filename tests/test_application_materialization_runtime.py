@@ -9,7 +9,35 @@ from types import SimpleNamespace
 
 from adaos.domain.application import RuntimeSelection
 from adaos.services.applications import materialization
+from adaos.services.applications.runtime_channel import RuntimeChannelSnapshot
 from adaos.services.artifact_pipeline.storage import atomic_write_json
+
+
+def _channel_catalog(selections):
+    grouped = {}
+    for selection in selections:
+        grouped.setdefault(selection.application_id, []).append(selection)
+    return tuple(RuntimeChannelSnapshot.from_legacy(app, values) for app, values in grouped.items()), ()
+
+
+def test_unplaced_materialization_identity_observes_edition_without_changing_placed_legacy_keys():
+    from adaos.domain.artifact_release import canonical_payload_digest
+    item = RuntimeSelection(application_id="sample", webspace_id="desktop", source="local_trial",
+                            runtime_root_ref="trial:sample", release_digest="sha256:" + "a"*64, revision=1)
+    snapshot = RuntimeChannelSnapshot.from_legacy("sample", (item,))
+    legacy = canonical_payload_digest({"application_id": "sample", "selections": [item.to_dict()],
+                                       "webspace_ids": ["desktop"]})
+    assert materialization._materialization_identity("sample", (item,), ["desktop"], [],
+        selected_edition=snapshot.selected_edition) == legacy
+    unplaced = snapshot.with_edition(snapshot.selected_edition, ())
+    first = materialization._materialization_identity("sample", (), ["desktop"], [],
+        selected_edition=unplaced.selected_edition)
+    retired = unplaced.with_edition(None, ())
+    restored = retired.with_edition(unplaced.selected_edition, ())
+    assert materialization._materialization_identity("sample", (), ["desktop"], [],
+        selected_edition=retired.selected_edition) != first
+    assert materialization._materialization_identity("sample", (), ["desktop"], [],
+        selected_edition=restored.selected_edition) != first
 
 
 def test_stable_startup_uses_durable_queue_without_reopening_completed_or_addressed_receipts(tmp_path, monkeypatch):
@@ -30,7 +58,10 @@ def test_stable_startup_uses_durable_queue_without_reopening_completed_or_addres
     ]
     store = SimpleNamespace(list_runtime_selections=lambda: tuple(selections),
                             list_application_runtime_selections=lambda app: tuple(
-                                item for item in selections if item.application_id == app))
+                                item for item in selections if item.application_id == app),
+                            read_application_runtime_channel=lambda app: RuntimeChannelSnapshot.from_legacy(
+                                app, tuple(item for item in selections if item.application_id == app)),
+                            runtime_channel_catalog_snapshot=lambda **_: _channel_catalog(selections))
     monkeypatch.setattr(materialization, "ApplicationStore", lambda _: store)
     monkeypatch.setattr(index, "deleted_workspace_ids", lambda: {"deleted"})
     monkeypatch.setattr(webspace_runtime, "rebuild_webspace_from_sources",
@@ -112,6 +143,13 @@ def setup_requests(tmp_path, monkeypatch, *, completed=False, total=2):
 
         def list_application_runtime_selections(self, application_id):
             return tuple(item for item in selections if item.application_id == application_id)
+
+        def read_application_runtime_channel(self, application_id):
+            return RuntimeChannelSnapshot.from_legacy(application_id,
+                                                       self.list_application_runtime_selections(application_id))
+
+        def runtime_channel_catalog_snapshot(self, **_kwargs):
+            return _channel_catalog(self.list_runtime_selections())
 
     monkeypatch.setattr(materialization, "ApplicationStore", Store)
     for selection in selections:

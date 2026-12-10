@@ -28,7 +28,7 @@ from adaos.apps.api.invocation_context import (
 )
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.invocation import (
-    InvocationAdmissionError, InvocationContractError, InvocationControl, InvocationEnvelope,
+    ApplicationEditionExecutionIdentity, InvocationAdmissionError, InvocationContractError, InvocationControl, InvocationEnvelope,
     InvocationPrincipal, InvocationRequest, RuntimeClosureProviderIdentity, normalize_idempotency_key,
     valid_invocation_context_ref,
 )
@@ -3775,6 +3775,11 @@ async def _call_tool_from_launch(
                     NativeTrialRuntime.resolve, ctx, provider.runtime_root_ref.removeprefix("trial:"),
                     provider.consumer_release_digest,
                 )
+            elif isinstance(provider, ApplicationEditionExecutionIdentity):
+                # The current cross-Application dependency profile admits
+                # only exact Workspace editions. Trials use their own
+                # committed closure; never invent a provider placement.
+                raise InvocationAdmissionError("binding_unavailable", "logical_trial_provider_not_admitted")
             else:
                 trial_runtime = await asyncio.to_thread(
                     selected_trial_exact, ctx, provider.webspace_id, provider.application_id,

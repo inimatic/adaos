@@ -219,6 +219,26 @@ class InvocationPrincipal:
             raise InvocationContractError("invalid principal trust flags")
 
 
+def _validate_application_execution_edition(value: Any) -> None:
+    for name in ("application_id", "runtime_root_ref"):
+        _text(getattr(value, name), name, 200)
+    for name in ("release_digest", "permission_profile_digest", "release_interface_digest"):
+        _digest(getattr(value, name), name)
+    if value.runtime_source not in {"stable_installation", "local_trial", "prerelease_trial"}:
+        raise InvocationContractError("invalid runtime source")
+    if (
+        value.runtime_source == "stable_installation" and value.runtime_root_ref != "workspace"
+        or value.runtime_source != "stable_installation" and not value.runtime_root_ref.startswith("trial:")
+    ):
+        raise InvocationContractError("runtime source/root mismatch")
+    _optional(value.installation_id, "installation")
+    _revision(value.installation_revision, "installation")
+    if (value.installation_id is None) != (value.installation_revision is None):
+        raise InvocationContractError("incomplete installation reference")
+    if value.runtime_source == "stable_installation" and value.installation_id is None:
+        raise InvocationContractError("Stable selection requires installation")
+
+
 @dataclass(frozen=True, slots=True)
 class ApplicationExecutionIdentity:
     """Exact release and selected runtime, not a component owner's identity."""
@@ -234,26 +254,36 @@ class ApplicationExecutionIdentity:
     installation_revision: int | None = None
 
     def __post_init__(self) -> None:
-        for name in ("application_id", "webspace_id", "runtime_root_ref"):
-            _text(getattr(self, name), name, 200)
-        for name in ("release_digest", "permission_profile_digest", "release_interface_digest"):
-            _digest(getattr(self, name), name)
-        if self.runtime_source not in {"stable_installation", "local_trial", "prerelease_trial"}:
-            raise InvocationContractError("invalid runtime source")
-        if (
-            self.runtime_source == "stable_installation" and self.runtime_root_ref != "workspace"
-            or self.runtime_source != "stable_installation" and not self.runtime_root_ref.startswith("trial:")
-        ):
-            raise InvocationContractError("runtime source/root mismatch")
+        _validate_application_execution_edition(self)
+        _text(self.webspace_id, "webspace_id", 200)
         _revision(self.selection_revision, "selection")
         if self.selection_revision is None:
             raise InvocationContractError("exact selection required")
-        _optional(self.installation_id, "installation")
-        _revision(self.installation_revision, "installation")
-        if (self.installation_id is None) != (self.installation_revision is None):
-            raise InvocationContractError("incomplete installation reference")
-        if self.runtime_source == "stable_installation" and self.installation_id is None:
-            raise InvocationContractError("Stable selection requires installation")
+
+    @property
+    def application_ref(self) -> str:
+        return f"application:{self.application_id}"
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationEditionExecutionIdentity:
+    """Exact logical provider edition, not a caller, grant or room placement."""
+    application_id: str
+    release_digest: str
+    permission_profile_digest: str
+    release_interface_digest: str
+    runtime_root_ref: str
+    runtime_source: str
+    edition_revision: int
+    installation_id: str | None = None
+    installation_revision: int | None = None
+    kind: Literal["selected_application_edition"] = "selected_application_edition"
+
+    def __post_init__(self) -> None:
+        _validate_application_execution_edition(self)
+        _revision(self.edition_revision, "edition")
+        if self.edition_revision is None or self.kind != "selected_application_edition":
+            raise InvocationContractError("exact selected edition required")
 
     @property
     def application_ref(self) -> str:
@@ -342,7 +372,7 @@ class ComponentBinding:
     entry_point: str
     contract_digest: str
     runtime_slot_ref: str
-    provider: ApplicationExecutionIdentity | RuntimeClosureProviderIdentity
+    provider: ApplicationExecutionIdentity | ApplicationEditionExecutionIdentity | RuntimeClosureProviderIdentity
     package_manifest_digest: str
     resolved_manifest_digest: str
 
@@ -355,7 +385,8 @@ class ComponentBinding:
             _text(getattr(self, name), name)
         if not self.entry_point.startswith(self.component_ref.removeprefix("skill:") + "."):
             raise InvocationContractError("entry point/component mismatch")
-        if not isinstance(self.provider, (ApplicationExecutionIdentity, RuntimeClosureProviderIdentity)):
+        if not isinstance(self.provider, (ApplicationExecutionIdentity, ApplicationEditionExecutionIdentity,
+                                          RuntimeClosureProviderIdentity)):
             raise InvocationContractError("invalid provider identity")
 
     @property
@@ -364,11 +395,11 @@ class ComponentBinding:
 
     @property
     def provider_application_id(self) -> str | None:
-        return self.provider.application_id if isinstance(self.provider, ApplicationExecutionIdentity) else None
+        return self.provider.application_id if isinstance(self.provider, (ApplicationExecutionIdentity, ApplicationEditionExecutionIdentity)) else None
 
     @property
     def provider_release_digest(self) -> str | None:
-        return self.provider.release_digest if isinstance(self.provider, ApplicationExecutionIdentity) else None
+        return self.provider.release_digest if isinstance(self.provider, (ApplicationExecutionIdentity, ApplicationEditionExecutionIdentity)) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -452,8 +483,9 @@ class InvocationEnvelope:
             or provider.runtime_root_ref != self.application.runtime_root_ref
         ):
             raise InvocationContractError("dependency consumer authority mismatch")
-        # A provider's Application-wide edition may be selected in a
-        # different Webspace. That placement is not the caller's scope.
+        # Logical provider identity does not carry a caller's Workspace.
+        # Historical scoped provider evidence remains decodable, but its
+        # placement is likewise not the invoking Application's scope.
         if self.control.deadline_at is not None and self.control.deadline_at <= self.created_at:
             raise InvocationContractError("deadline precedes admission")
 
@@ -514,6 +546,10 @@ class InvocationEnvelope:
             if isinstance(provider, Mapping) and provider.get("kind") == "runtime_closure":
                 binding["provider"] = RuntimeClosureProviderIdentity(**_dataclass_fields(
                     provider, RuntimeClosureProviderIdentity, "closure provider",
+                ))
+            elif isinstance(provider, Mapping) and provider.get("kind") == "selected_application_edition":
+                binding["provider"] = ApplicationEditionExecutionIdentity(**_dataclass_fields(
+                    provider, ApplicationEditionExecutionIdentity, "selected edition provider",
                 ))
             else:
                 binding["provider"] = ApplicationExecutionIdentity(**_dataclass_fields(
