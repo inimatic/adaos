@@ -105,9 +105,13 @@ def test_prototype_create_receipt_is_correlated_and_replays_without_creating_aga
     recovery = {name: request[name] for name in ("resource_type", "operation_id", "idempotency_key")}
     recovery["resume_ref"] = "a" * 32
     caller = "local-owner"
+    owner_credential = True
 
     def authenticate(http_request: Request) -> None:
         http_request.state.adaos_verified_caller = SubjectRef("user", caller)
+        # This dependency double represents the facts supplied by the real
+        # authenticated owner-node credential, not just a verified identity.
+        http_request.state.adaos_owner_node_credential = owner_credential
 
     app = FastAPI()
     app.include_router(resources.router, prefix="/api/resources")
@@ -115,6 +119,11 @@ def test_prototype_create_receipt_is_correlated_and_replays_without_creating_aga
     app.dependency_overrides[resources._get_service] = lambda: ResourceWorkbenchService(state_dir=tmp_path)
     with TestClient(app) as client:
         assert client.post("/api/resources/operation-recovery", json=recovery).json() == {"ok": False, "status": "unknown"}
+        owner_credential = False
+        denied = client.post("/api/resources/operate", json={**request, "resume_ref": recovery["resume_ref"]})
+        assert denied.status_code == 403
+        assert denied.json()["detail"] == "resource_workbench_owner_required"
+        owner_credential = True
         committed = client.post("/api/resources/operate", json={**request, "resume_ref": recovery["resume_ref"]})
         assert committed.status_code == 200
         first = committed.json()["result"]
@@ -126,7 +135,12 @@ def test_prototype_create_receipt_is_correlated_and_replays_without_creating_aga
         }
         caller = "another-owner"
         assert client.post("/api/resources/operation-recovery", json=recovery).json() == {"ok": False, "status": "unknown"}
-    assert workbench.operate(request)["result"] == first
+        # Idempotency belongs to the verified caller. A direct invocation
+        # with the unrelated actor in the untrusted request body is not a
+        # replay of the admitted HTTP operation.
+        caller = "local-owner"
+        replay = client.post("/api/resources/operate", json={**request, "resume_ref": recovery["resume_ref"]})
+        assert replay.status_code == 200 and replay.json()["result"] == first
     rows = workbench.query({"resource_type": state["resource_type"]})["items"]
     assert [row["id"] for row in rows if row["title"] == "One new card"] == [first["record_id"]]
 

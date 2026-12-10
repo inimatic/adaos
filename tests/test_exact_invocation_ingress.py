@@ -1,4 +1,4 @@
-﻿"""Joined local vertical slice: real owner stores, slot, handler, HTTP and SDK."""
+"""Joined local vertical slice: real owner stores, slot, handler, HTTP and SDK."""
 from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 import json
