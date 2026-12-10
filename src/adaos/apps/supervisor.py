@@ -9007,6 +9007,111 @@ class SupervisorManager:
                     self._monitor_last_failure = "RuntimeError: monitor loop returned unexpectedly"
                     await asyncio.sleep(1.0)
 
+    def _root_promotion_retiring_children(self, status: dict[str, Any], previous: dict[str, Any]) -> tuple[int, ...] | None:
+        """Recognize a completed root promotion's *retiring* owner, not an owner to adopt."""
+        if self.uses_checkout or psutil is None or not _is_root_restart_pending_status(status):
+            return None
+        if not _root_restart_crossed_supervisor_generation(status):
+            return None
+        promotion = status.get("root_promotion") or {}
+        identity = previous.get("managed_runtime_api_identity") or {}
+        manifest = active_slot_manifest() or {}
+        previous_manifest = previous.get("active_manifest") or {}
+        if not all(isinstance(value, dict) for value in (promotion, identity, manifest, previous_manifest)):
+            return None
+        slot = str(active_slot() or "").upper()
+        target = str(status.get("target_version") or "")
+        try:
+            retiring_supervisor = int(status.get("restart_requested_by_pid") or 0)
+            retiring_runtime = int(previous.get("managed_pid") or 0)
+            requested_at = float(status.get("restart_requested_at") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        if (
+            promotion.get("ok") is not True or promotion.get("transaction_state") != "committed"
+            or retiring_supervisor <= 0 or retiring_supervisor == os.getpid()
+            or previous.get("supervisor_pid") != retiring_supervisor
+            or retiring_runtime <= 0 or previous.get("desired_running") is not True
+            or previous.get("preserve_children_on_supervisor_restart") is not True
+            or previous.get("candidate_managed_pid") or previous.get("retired_runtime_drain_pending")
+            or not target or slot not in {"A", "B"}
+            or str(status.get("target_slot") or "").upper() != slot
+            or str(previous.get("active_slot") or "").upper() != slot
+            or manifest.get("git_commit") != target or previous_manifest.get("git_commit") != target
+            or identity.get("verified") is not True
+            or not previous.get("runtime_instance_id")
+            or identity.get("runtime_instance_id") != previous.get("runtime_instance_id")
+            or str(identity.get("slot") or "").upper() != slot
+            or identity.get("transition_role") != "active" or identity.get("shared_state_write_authorized") is not True
+            or requested_at <= 0.0 or not -5.0 <= time.time() - requested_at <= 300.0
+        ):
+            return None
+        profile = previous.get("source_profile")
+        if profile is not None and not same_node_source_profile(self.source_profile(), profile):
+            return None
+        previous_sidecar = previous.get("sidecar") or {}
+        if not isinstance(previous_sidecar, dict):
+            return None
+        sidecar = previous_sidecar.get("process") or {}
+        if not isinstance(sidecar, dict):
+            return None
+        pids = {retiring_supervisor, retiring_runtime}
+        for name in ("managed_pid", "listener_pid"):
+            try:
+                pid = int(sidecar.get(name) or 0)
+            except (TypeError, ValueError):
+                return None
+            if pid > 0:
+                pids.add(pid)
+        return tuple(sorted(pids))
+
+    def _root_promotion_children_retired(self, pids: tuple[int, ...]) -> bool:
+        """Only authority-free observations; never terminate or relabel a process."""
+        try:
+            if psutil is None or any(psutil.pid_exists(pid) for pid in pids):
+                return False
+            if any(_listener_owner_pid(self.runtime_host, port) is not None
+                   or _listener_running(self.runtime_host, port) for port in {
+                self.slot_runtime_port("A"), self.slot_runtime_port("B"),
+            }):
+                return False
+            sidecar = realtime_sidecar_listener_snapshot(role=self._sidecar_role())
+            return not sidecar.get("snapshot_error") and sidecar.get("listener_running") is False
+        except Exception:
+            return False
+
+    async def _resume_retired_root_promotion_handoff(self, error: RuntimeOwnershipConflict, *, timeout_s: float = 36.0) -> bool:
+        # An older serving controller did not publish the current source-profile
+        # receipt. Never adopt its unverified listener. For an exact, committed
+        # root-promotion restart, allow the previous service's existing reaper/
+        # service manager time to retire its recorded children, then perform
+        # one ordinary fenced cold start. This is not generic listener recovery.
+        if str(error) != "runtime_listener_owner_receipt_mismatch":
+            return False
+        if _operator_stop_intent_path().exists() or _yjs_authority_handoff_guard_path().exists():
+            return False
+        status = read_core_update_status() or {}
+        previous = _read_json(_supervisor_runtime_state_path()) or {}
+        pids = self._root_promotion_retiring_children(status, previous)
+        if not pids:
+            return False
+        listener_pid = await asyncio.to_thread(_listener_owner_pid, self.runtime_host, self.active_runtime_port)
+        if isinstance(listener_pid, int) and listener_pid > 0:
+            pids = tuple(sorted({*pids, listener_pid}))
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
+            if _operator_stop_intent_path().exists() or _yjs_authority_handoff_guard_path().exists():
+                return False
+            if await asyncio.to_thread(self._root_promotion_children_retired, pids):
+                if _operator_stop_intent_path().exists() or _yjs_authority_handoff_guard_path().exists():
+                    return False
+                _LOG.info("root promotion predecessor retired; starting active slot under the new Supervisor")
+                await self.start_node(reason="supervisor.root_promotion.retired_handoff")
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+
     async def start(self, *, explicit_start: bool = False) -> None:
         self._runtime_event_publisher.start()
         _register_core_update_status_sink(self._publish_core_update_status)
@@ -9035,6 +9140,15 @@ class SupervisorManager:
             else:
                 await self.start_node(reason="supervisor.start")
         except Exception as exc:
+            if not explicit_start and isinstance(exc, RuntimeOwnershipConflict):
+                try:
+                    if await self._resume_retired_root_promotion_handoff(exc):
+                        self._publish_core_update_status(read_core_update_status())
+                        return
+                except RuntimeOwnershipConflict as recovery_error:
+                    # Another listener appeared before the ordinary start.
+                    # Preserve fail-closed behavior; never promote its identity.
+                    exc = recovery_error
             if not self.uses_checkout and not isinstance(exc, RuntimeOwnershipConflict):
                 raise
             # Keep the actual control owner reachable after preflight or
