@@ -358,6 +358,7 @@ def canonical_materialization_identity(
     dependencies_fingerprint: str | None = None,
     application_id: str | None = None,
     application_release_digest: str | None = None,
+    runtime_authority_digest: str | None = None,
     data_binding: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
@@ -388,6 +389,7 @@ def canonical_materialization_identity(
     dependencies_token = _normalize_materialization_token(dependencies_fingerprint, fallback="")
     application_token = str(application_id or "").strip()
     application_release_token = str(application_release_digest or "").strip()
+    authority_token = str(runtime_authority_digest or "").strip()
     binding = dict(data_binding) if isinstance(data_binding, Mapping) else {}
     binding_profile = str(binding.get("profile_id") or "").strip()
     binding_mode = str(binding.get("mode") or "").strip()
@@ -402,6 +404,10 @@ def canonical_materialization_identity(
         raise ValueError(
             "Application materialization identity requires both id and release digest"
         )
+    if authority_token and (not application_token or not authority_token.startswith("sha256:")
+                            or len(authority_token) != 71
+                            or any(char not in "0123456789abcdef" for char in authority_token[7:])):
+        raise ValueError("Application runtime authority requires an exact observation digest")
     key = f"{webspace_token}:{scenario_token}:{version_token}:{user_token}:roles-{roles_hash}"
     if policy_token:
         policy_hash = hashlib.sha256(policy_token.encode("utf-8")).hexdigest()[:16]
@@ -413,6 +419,8 @@ def canonical_materialization_identity(
             f"{application_token}:{application_release_token}".encode("utf-8")
         ).hexdigest()[:12]
         key = f"{key}:application-{application_hash}"
+    if authority_token:
+        key = f"{key}:runtime-{authority_token[7:23]}"
     if binding_fingerprint:
         binding_hash = hashlib.sha1(
             f"{binding_profile}:{binding_mode}:{binding_fingerprint}".encode("utf-8")
@@ -452,6 +460,7 @@ def canonical_materialization_identity(
             if application_token
             else {}
         ),
+        **({"runtime_authority_digest": authority_token} if authority_token else {}),
     }
 
 
@@ -2881,6 +2890,7 @@ def _resolver_core_fingerprint(inputs: WebspaceResolverInputs) -> str:
         "application_release_digest": str(
             identity.get("application_release_digest") or ""
         ),
+        "runtime_authority_digest": str(identity.get("runtime_authority_digest") or ""),
     }
     return _fingerprint_json_like(
         {
@@ -4159,6 +4169,7 @@ def _scenario_switch_materialization_identity(
     trial_authority = None
     shared_projection_context = None
     open_observations: list[Any] = []
+    owner_observations: list[Any] = []
     if is_dev_source:
         runtime_authority_source = "dev_source"
         selected = None
@@ -4206,6 +4217,7 @@ def _scenario_switch_materialization_identity(
             workspace_is_dev=False,
             **({"require_addressed": True} if require_addressed else {}),
             **({"component_observation": open_observations} if require_addressed and authority_sink is not None else {}),
+            **({"authority_observation": owner_observations} if addressed else {}),
         )
         if open_observations and open_observations[0].generation != current_generation:
             return None
@@ -4229,6 +4241,7 @@ def _scenario_switch_materialization_identity(
             else:
                 indexed_trial = indexed_trial_resolution(
                     ctx, target_webspace, "scenario", target_scenario,
+                    authority_observation=owner_observations,
                 ) if addressed else None
                 if indexed_trial is not None:
                     selected, trial_authority = indexed_trial
@@ -4243,6 +4256,7 @@ def _scenario_switch_materialization_identity(
         runtime_authority = addressed_runtime_authority_fingerprint(
             state_dir, application, selected, trial_authority=trial_authority,
             prepared_generation=current_generation if require_addressed else None,
+            observation=owner_observations[0] if owner_observations else None,
         ) if addressed else None
         if runtime_authority is None:
             if require_addressed:
@@ -4320,6 +4334,7 @@ def _scenario_switch_materialization_identity(
         revision=selected.candidate_id if selected is not None else None,
         application_id=application_id,
         application_release_digest=application_release_digest,
+        runtime_authority_digest=owner_observations[0].digest if owner_observations else None,
     )
     phases_ms["canonical_identity"] = _elapsed_ms(phase_started)
     effective_authority = trial_authority or application
@@ -4327,13 +4342,15 @@ def _scenario_switch_materialization_identity(
         isinstance(effective_authority, RuntimeSelection) and effective_authority.webspace_id == target_webspace
     )
     intended_authority = None
+    intended_observations = list(owner_observations)
     if authority_sink is not None and require_addressed and not is_dev_source and not selected_placement:
         open_started = time.perf_counter()
         # The explicit Open owner starts with the selected application, not
         # a global Trial inferred from a component dependency. Keep the same
         # destination resolution as addressed_scenario_release_authority.
         intended_authority = observed_scenario_open_authority(ctx, target_webspace, target_scenario, application,
-            indexed_application_ids=open_observations[0].runtime_entrypoint_ids if open_observations else None)
+            indexed_application_ids=open_observations[0].runtime_entrypoint_ids if open_observations else None,
+            authority_observation=intended_observations)
         phases_ms["open_authority"] = _elapsed_ms(open_started)
     cut_started = time.perf_counter()
     if require_addressed and (is_dev_source or (basis is None and not navigation.catalog_cut_current(current_generation))):
@@ -4354,6 +4371,10 @@ def _scenario_switch_materialization_identity(
             runtime_root_ref=getattr(effective_authority, "runtime_root_ref", None),
             selected_placement=selected_placement,
             open_authority=intended_authority,
+            authority_observation=owner_observations[0] if owner_observations else None,
+            open_authority_observation=(intended_observations[0] if intended_authority is not None
+                                       and intended_observations and intended_observations[0].authority == intended_authority
+                                       else None),
             runtime_authority_source=runtime_authority_source,
         )
     total_ms = _elapsed_ms(started)
@@ -5589,24 +5610,34 @@ def validate_materialization_publication(
     return publication
 
 
+_UNBOUND_RUNTIME_AUTHORITY = object()
+
+
 def _verify_expected_scenario_release(
     webspace_id: str, scenario_id: str, expectation: ApplicationReleaseExpectation,
+    runtime_authority_digest: Any = _UNBOUND_RUNTIME_AUTHORITY,
 ) -> bool:
-    from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
-    from adaos.services.applications.runtime_selection import addressed_scenario_release_authority
+    from adaos.services.applications.lifecycle import trial_launcher_blocker
+    from adaos.services.applications.runtime_selection import addressed_scenario_release_observation
+    from adaos.services.applications.store import ApplicationStoreError
     from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.applications.runtime_channel import RuntimeChannelConflict
     from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
 
     ctx = get_ctx()
     try:
-        authority = addressed_scenario_release_authority(ctx, webspace_id, scenario_id)
-        if authority is None or not expectation.matches(authority.application_id, authority.release_digest):
+        observed = addressed_scenario_release_observation(ctx, webspace_id, scenario_id, observe_admission=True)
+        if observed is None or not expectation.matches(observed.authority.application_id, observed.authority.release_digest):
             return False
-        if isinstance(authority, (RuntimeSelection, SelectedRuntimeEdition)):
-            return trial_launcher_blocker(observe_runtime_admission(Path(ctx.paths.state_dir()), authority)) is None
-        return True
-    except (NavigationProjectionUnavailable, RuntimeChannelConflict, TrialRuntimeUnavailable, OSError, ValueError):
+        # A preflight before placement attachment binds the requested
+        # release. Publication of an actual materialization additionally
+        # requires the exact native/installation/source witness used by its
+        # resolver; a missing witness is not the current-format proof.
+        if runtime_authority_digest is not _UNBOUND_RUNTIME_AUTHORITY and observed.digest != runtime_authority_digest:
+            return False
+        return observed.admission_fact is not None and trial_launcher_blocker(observed.admission_fact) is None
+    except (NavigationProjectionUnavailable, RuntimeChannelConflict, TrialRuntimeUnavailable,
+            ApplicationStoreError, OSError, ValueError, KeyError, TypeError):
         return False
 
 
@@ -5620,7 +5651,8 @@ async def require_current_navigation_release(
     if target is None or target.release_expectation is None:
         return
     require_navigation_release_identity(webspace_id, request_id, scenario_id, identity)
-    if not await run_runtime_interactive(_verify_expected_scenario_release, webspace_id, scenario_id, target.release_expectation):
+    if not await run_runtime_interactive(_verify_expected_scenario_release, webspace_id, scenario_id,
+                                         target.release_expectation, identity.get("runtime_authority_digest")):
         raise ApplicationReleaseChanged()
     _raise_if_rebuild_request_superseded(webspace_id, request_id)
 

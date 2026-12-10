@@ -15,11 +15,15 @@ from .trial_runtime import TrialRuntimeUnavailable
 def scenario_runtime_channel(
     store: ApplicationStore, scenario_id: str, *, require_addressed: bool = False,
     candidate_application_ids: tuple[str, ...] | None = None,
+    observation_sink: list | None = None,
 ):
     """Observe the exact channel that explicit Open can attach; no placement write."""
     from .registry_navigation import NavigationProjectionUnavailable
 
     owners = []
+    witnesses = []
+    if observation_sink is not None:
+        observation_sink.clear()
     # An exact Open can supply candidates from its already observed combined
     # component/entrypoint cut. They are only discovery hints: each matching
     # actual channel and immutable entrypoint still has to be verified.
@@ -29,18 +33,31 @@ def scenario_runtime_channel(
                   ))
     for application_id in candidates:
         try:
-            snapshot = store.read_application_runtime_channel(
-                application_id, **({"require_addressed": True} if require_addressed else {}),
-            )
+            options = {"require_addressed": True} if require_addressed else {}
+            if observation_sink is not None:
+                observed = store.observe_application_runtime_channel(application_id, **options)
+                snapshot = observed.snapshot
+            else:
+                snapshot = store.read_application_runtime_channel(application_id, **options)
         except NavigationProjectionUnavailable as exc:
             raise RuntimeChannelConflict(str(exc)) from exc
         edition = snapshot.selected_edition
-        if edition is not None and store.release_has_runtime_entrypoint(
-            application_id, edition.release_digest, f"scenario:{scenario_id}",
-        ):
+        if edition is None:
+            continue
+        if observation_sink is not None:
+            fact = store.observe_release_component(application_id, edition.release_digest, kind="scenario",
+                                                  artifact_id=scenario_id, runtime_entrypoint=True)
+            matches = fact.runtime_entrypoint is True
+        else:
+            matches = store.release_has_runtime_entrypoint(application_id, edition.release_digest, f"scenario:{scenario_id}")
+        if matches:
             owners.append(snapshot)
+            if observation_sink is not None:
+                witnesses.append((observed, fact))
     if len(owners) > 1:
         raise RuntimeChannelConflict("Ambiguous Application owner for scenario")
+    if observation_sink is not None:
+        observation_sink.extend(witnesses)
     return owners[0] if owners else None
 
 

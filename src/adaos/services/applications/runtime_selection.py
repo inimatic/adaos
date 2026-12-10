@@ -1,7 +1,9 @@
 """Resolve product execution and launcher identity from persisted selections."""
 
+from __future__ import annotations
+
 from contextlib import contextmanager, ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -11,11 +13,14 @@ import threading
 import time
 from typing import Any, Mapping
 
-from adaos.domain.application import SelectedRuntimeEdition
+from adaos.domain.application import ApplicationInstallation, RuntimeSelection, SelectedRuntimeEdition
+from adaos.domain.application_access import canonical_payload_digest
 from adaos.services.agent_context import AgentContext
-from adaos.services.applications.store import ApplicationStore
+from adaos.services.applications.store import ApplicationStore, ReleaseComponentObservation
 from adaos.services.applications.trial_runtime import NativeTrialRuntime, TrialRuntimeUnavailable
 from adaos.services.applications.operation_flights import keyed_operation_flight
+from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelObservation
+from .read_observation import observe_read, read_phase
 
 
 _SELECTED_TRIAL_CACHE_LOCK = threading.Lock()
@@ -162,6 +167,7 @@ def runtime_authority_fingerprint(state_dir: Path) -> str:
 def addressed_runtime_authority_fingerprint(
     state_dir: Path, application, trial, *, trial_authority=None,
     prepared_generation: int | None = None,
+    observation: RuntimeAuthorityObservation | None = None,
 ) -> str | None:
     """Current materialization authority, not a collection-wide TTL stamp.
 
@@ -206,15 +212,23 @@ def addressed_runtime_authority_fingerprint(
         }
         if isinstance(authority, SelectedRuntimeEdition):
             facts["authority"]["scope"] = "application_edition"
-        channel = ApplicationRuntimeChannel(state, app_id).path
-        observe("channel", channel)
-        observe("channel_wal", channel.with_name(channel.name + "-wal"))
-        observe("installation", store._current_path("installations", app_id))
-        observe("release", store._release_path(app_id, release_digest))
-        if authority_room:
-            observe("legacy_selection", store._current_path(
-                "runtime_selections", store._selection_identity(authority_room, app_id),
-            ))
+        if observation is not None:
+            if observation.authority != authority:
+                raise TrialRuntimeUnavailable("Materialized runtime authority observation changed")
+            # A native semantic witness is stronger than file timestamps.
+            # Keep the placement-set revision until a per-room incarnation
+            # can independently fence a detach/reattach ABA.
+            facts["native_authority_digest"] = observation.digest
+        else:
+            channel = ApplicationRuntimeChannel(state, app_id).path
+            observe("channel", channel)
+            observe("channel_wal", channel.with_name(channel.name + "-wal"))
+            observe("installation", store._current_path("installations", app_id))
+            observe("release", store._release_path(app_id, release_digest))
+            if authority_room:
+                observe("legacy_selection", store._current_path(
+                    "runtime_selections", store._selection_identity(authority_room, app_id),
+                ))
     if trial is not None:
         candidate_id = str(trial.candidate_id)
         facts["trial"] = {"candidate_id": candidate_id, "release_digest": trial.release_digest}
@@ -234,6 +248,95 @@ class InstalledApplicationAuthority:
     release_digest: str
     webspace_id: str
     runtime_root_ref: str = "workspace"
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeAuthorityObservation:
+    """Exact addressed component authority; not an execution or access lease."""
+
+    authority: RuntimeSelection | SelectedRuntimeEdition | InstalledApplicationAuthority
+    channel: RuntimeChannelObservation
+    release: ReleaseComponentObservation
+    installation: ApplicationInstallation | None
+    webspace_id: str
+    admission_fact: Mapping[str, Any] | None = None
+
+    @property
+    def digest(self) -> str:
+        snapshot = self.channel.snapshot
+        authority = self.authority
+        installation = self.installation
+        return canonical_payload_digest({
+            "schema": "adaos.application.runtime_authority_observation.v1",
+            "webspace_id": self.webspace_id,
+            "component_ref": self.release.component_ref,
+            "source_bytes_digest": self.release.source_bytes_digest,
+            "authority": (authority.to_dict() if isinstance(authority, (RuntimeSelection, SelectedRuntimeEdition))
+                          else {"source": "implicit_installation", "application_id": authority.application_id,
+                                "release_digest": authority.release_digest, "runtime_root_ref": authority.runtime_root_ref}),
+            "channel": ({"edition_revision": snapshot.edition_revision,
+                         "placements_revision": snapshot.placements_revision,
+                         "selected_edition": snapshot.selected_edition.to_dict() if snapshot.selected_edition else None}
+                        if snapshot is not None else None),
+            "installation": ({"installation_id": installation.installation_id,
+                              "revision": installation.revision, "status": installation.status,
+                              "release_digest": installation.installed_release_digest}
+                             if installation is not None else None),
+            "pending": sorted(str(item["operation_id"]) for item in self.channel.pending_transitions),
+        })
+
+    def admission(self, state: Path, store: ApplicationStore) -> dict[str, Any]:
+        """Recheck current dynamic admission using this native read cut."""
+        from .lifecycle import observe_effective_runtime_admission, observe_runtime_admission, workspace_release_kind
+
+        authority = self.authority
+        workspace_kind = (workspace_release_kind(store, authority.application_id, authority.release_digest,
+                                                 verified_lifecycle=self.release.lifecycle)
+                          if authority.runtime_root_ref == "workspace" else None)
+        if isinstance(authority, InstalledApplicationAuthority):
+            snapshot = self.channel.snapshot
+            placed = snapshot.placement(self.webspace_id) if snapshot is not None else None
+            if placed is not None:
+                # An implicit installation is not a substitute for a real
+                # selected placement omitted from component discovery.
+                return {"admission": "unavailable", "reason": "SelectedRuntimeChanged"}
+            return observe_effective_runtime_admission(state, authority.application_id, None, self.installation,
+                store=store, baseline_kind=workspace_kind, transition_pending=self.channel.transition_pending)
+        return observe_runtime_admission(state, authority, store=store, installation=self.installation,
+            workspace_kind=workspace_kind, transition_pending=self.channel.transition_pending)
+
+
+def _runtime_authority_observation(store, authority, channel, release, webspace_id, *, installation=None):
+    if not release.member or (release.application_id, release.release_digest) != (
+            authority.application_id, authority.release_digest):
+        raise TrialRuntimeUnavailable("Selected Application release membership changed")
+    if authority.runtime_root_ref != "workspace" and authority.runtime_root_ref != f"trial:{release.accepted_candidate_id}":
+        raise TrialRuntimeUnavailable("Selected Application release Candidate changed")
+    if authority.runtime_root_ref == "workspace" and installation is None:
+        with read_phase("authority_installation"):
+            try:
+                installation = store.get_installation(authority.application_id)
+            except FileNotFoundError:
+                installation = None
+    return RuntimeAuthorityObservation(authority, channel, release, installation, webspace_id)
+
+
+def _observe_implicit_installation_channel(store, candidate, webspace_id):
+    """A native fence or actual compatibility-scope absence, never a fake channel."""
+    channel = ApplicationRuntimeChannel(store.state_dir, candidate.application_id)
+    with read_phase("native_channel"):
+        observed = channel.observe_snapshot()
+        if observed.snapshot is None and webspace_id:
+            try:
+                placed = store.get_runtime_selection(webspace_id, candidate.application_id)
+            except FileNotFoundError:
+                placed = None
+            # A native initializer may have won during the compatibility
+            # lookup. Observe that actual cut (including its recovery fence).
+            observed = channel.observe_snapshot()
+            if observed.snapshot is None and placed is not None:
+                raise TrialRuntimeUnavailable("Application runtime placement changed during lookup")
+        return observed
 
 
 def presentation_metadata(ctx: AgentContext, webspace_id: str, kind: str,
@@ -325,23 +428,16 @@ def _indexed_component_candidates(
         raise TrialRuntimeUnavailable(str(exc)) from exc
 
 
-def _verify_indexed_selection(store: ApplicationStore, candidate):
-    try:
-        actual = store.get_runtime_selection(candidate.webspace_id, candidate.application_id)
-    except FileNotFoundError as exc:
-        raise TrialRuntimeUnavailable("Application runtime selection changed during lookup") from exc
-    if actual != candidate:
-        raise TrialRuntimeUnavailable("Application runtime selection changed during lookup")
-    return actual
-
-
-def _verify_indexed_edition(store: ApplicationStore, candidate: SelectedRuntimeEdition):
-    actual = store.read_application_runtime_channel(
-        candidate.application_id, require_addressed=True,
-    ).selected_edition
-    if actual != candidate:
-        raise TrialRuntimeUnavailable("Application runtime edition changed during lookup")
-    return actual
+def _verify_indexed_channel(store: ApplicationStore, candidate, *, expected_edition=None,
+                            include_pending: bool = False) -> RuntimeChannelObservation:
+    with read_phase("native_channel"):
+        observed = store.observe_application_runtime_channel(candidate.application_id,
+            require_addressed=True, include_pending=include_pending)
+    snapshot = observed.snapshot
+    actual = snapshot.placement(candidate.webspace_id) if isinstance(candidate, RuntimeSelection) else snapshot.selected_edition
+    if actual != candidate or (expected_edition is not None and snapshot.selected_edition != expected_edition):
+        raise TrialRuntimeUnavailable("Application runtime selection or edition changed during lookup")
+    return observed
 
 
 def selected_application(
@@ -353,23 +449,27 @@ def selected_application(
     workspace_is_dev: bool | None = None,
     require_addressed: bool = False,
     component_observation: list[Any] | None = None,
+    authority_observation: list[RuntimeAuthorityObservation] | None = None,
 ):
     """Resolve one selected Application which delivers a materialized component."""
 
     target_webspace = str(webspace_id or "").strip()
     if component_observation is not None:
         component_observation.clear()
+    if authority_observation is not None:
+        authority_observation.clear()
     if workspace_is_dev is None:
         workspace_is_dev = application_workspace_is_dev(ctx, target_webspace)
     if workspace_is_dev:
         return None
     state_dir = Path(os.path.abspath(os.fspath(Path(ctx.paths.state_dir()).expanduser())))
-    indexed = _indexed_component_candidates(
-        state_dir, kind, component_id, webspace_id=target_webspace,
-        installed_compatibility=installed_compatibility,
-        include_runtime_entrypoints=component_observation is not None,
-        include_placements=bool(target_webspace),
-    )
+    with read_phase("component_candidates"):
+        indexed = _indexed_component_candidates(
+            state_dir, kind, component_id, webspace_id=target_webspace,
+            installed_compatibility=installed_compatibility,
+            include_runtime_entrypoints=component_observation is not None,
+            include_placements=bool(target_webspace),
+        )
     if indexed is not None:
         if component_observation is not None:
             component_observation.append(indexed)
@@ -378,30 +478,49 @@ def selected_application(
         if len(candidates) > 1:
             raise TrialRuntimeUnavailable("Ambiguous Application runtime selection for component")
         if candidates:
-            selection = (_verify_indexed_selection(store, candidates[0]) if target_webspace
-                         else _verify_indexed_edition(store, candidates[0]))
-            if not store.release_has_component(selection.application_id, selection.release_digest,
-                                               kind=kind, artifact_id=component_id):
-                raise TrialRuntimeUnavailable("Selected Application release membership changed")
+            selection = candidates[0]
+            expected_edition = next((item for item in indexed.selected_editions
+                                     if item.application_id == selection.application_id), None)
+            observed = _verify_indexed_channel(store, selection, expected_edition=expected_edition,
+                                               include_pending=authority_observation is not None)
+            with read_phase("exact_release"):
+                if authority_observation is not None:
+                    fact = store.observe_release_component(selection.application_id, selection.release_digest,
+                                                           kind=kind, artifact_id=component_id)
+                elif not store.release_has_component(selection.application_id, selection.release_digest,
+                                                     kind=kind, artifact_id=component_id):
+                    raise TrialRuntimeUnavailable("Selected Application release membership changed")
+            if authority_observation is not None:
+                authority_observation.append(_runtime_authority_observation(
+                    store, selection, observed, fact, target_webspace))
             return selection
         if len(indexed.installations) > 1:
             raise TrialRuntimeUnavailable("Ambiguous installed Application authority for component")
         if indexed.installations:
             candidate = indexed.installations[0]
-            try:
-                installation = store.get_installation(candidate.application_id)
-            except FileNotFoundError as exc:
-                raise TrialRuntimeUnavailable("Application installation changed during lookup") from exc
+            with read_phase("authority_installation"):
+                try:
+                    installation = store.get_installation(candidate.application_id)
+                except FileNotFoundError as exc:
+                    raise TrialRuntimeUnavailable("Application installation changed during lookup") from exc
             if (installation.status != "active" or installation.revision != candidate.revision
                     or installation.installed_release_digest != candidate.release_digest
                     or not any(item.get("component_ref") == f"{kind}:{component_id}"
                                for item in installation.component_refs)):
                 raise TrialRuntimeUnavailable("Application installation changed during lookup")
-            return InstalledApplicationAuthority(
+            authority = InstalledApplicationAuthority(
                 application_id=candidate.application_id,
                 release_digest=candidate.release_digest,
                 webspace_id=target_webspace,
             )
+            if authority_observation is not None:
+                observed = _observe_implicit_installation_channel(store, candidate, target_webspace)
+                with read_phase("exact_release"):
+                    fact = store.observe_release_component(candidate.application_id, candidate.release_digest,
+                                                           kind=kind, artifact_id=component_id)
+                authority_observation.append(_runtime_authority_observation(
+                    store, authority, observed, fact, target_webspace, installation=installation))
+            return authority
         return None
     if require_addressed:
         raise TrialRuntimeUnavailable("Application component projection is not prepared")
@@ -584,7 +703,8 @@ def _selected_trial_uncached(ctx: AgentContext, webspace_id: str, kind: str, com
     return NativeTrialRuntime.resolve(ctx, *matches[0]) if matches else None
 
 
-def _indexed_trial_selection_witness(ctx: AgentContext, webspace_id: str, kind: str, component_id: str):
+def _indexed_trial_selection_witness(ctx: AgentContext, webspace_id: str, kind: str, component_id: str, *,
+                                     authority_observation: list[RuntimeAuthorityObservation] | None = None):
     """Verify the selected Candidate/release without resolving its executor."""
     state_dir = Path(os.path.abspath(os.fspath(Path(ctx.paths.state_dir()).expanduser())))
     indexed = _indexed_component_candidates(
@@ -606,20 +726,30 @@ def _indexed_trial_selection_witness(ctx: AgentContext, webspace_id: str, kind: 
         if workspace is not None and workspace.is_dev:
             return (None, None)
     store = ApplicationStore(state_dir)
-    selection = _verify_indexed_edition(store, candidates[0])
-    release = store.get_release(selection.application_id, selection.release_digest)
-    if not any(item.kind == kind and item.artifact_id == component_id
-               for item in release.project_release.components):
-        raise TrialRuntimeUnavailable("Selected Application release membership changed")
+    selection = candidates[0]
+    observed = _verify_indexed_channel(store, selection, include_pending=authority_observation is not None)
+    if authority_observation is not None:
+        fact = store.observe_release_component(selection.application_id, selection.release_digest,
+                                               kind=kind, artifact_id=component_id)
+        authority_observation.append(_runtime_authority_observation(store, selection, observed, fact, webspace_id))
+        accepted_candidate_id = fact.accepted_candidate_id
+    else:
+        release = store.get_release(selection.application_id, selection.release_digest)
+        if not any(item.kind == kind and item.artifact_id == component_id
+                   for item in release.project_release.components):
+            raise TrialRuntimeUnavailable("Selected Application release membership changed")
+        accepted_candidate_id = release.accepted_candidate_id
     candidate = selection.runtime_root_ref.removeprefix("trial:")
-    if not candidate or release.accepted_candidate_id != candidate:
+    if not candidate or accepted_candidate_id != candidate:
         raise TrialRuntimeUnavailable("RuntimeSelection does not match its release Candidate")
     return (selection, candidate)
 
 
-def indexed_trial_resolution(ctx: AgentContext, webspace_id: str, kind: str, component_id: str):
+def indexed_trial_resolution(ctx: AgentContext, webspace_id: str, kind: str, component_id: str, *,
+                             authority_observation: list[RuntimeAuthorityObservation] | None = None):
     """Return the verified Trial and its actual Application selection, if prepared."""
-    witness = _indexed_trial_selection_witness(ctx, webspace_id, kind, component_id)
+    witness = _indexed_trial_selection_witness(ctx, webspace_id, kind, component_id,
+                                              authority_observation=authority_observation)
     if witness is None:
         return None
     selection, candidate = witness
@@ -629,6 +759,7 @@ def indexed_trial_resolution(ctx: AgentContext, webspace_id: str, kind: str, com
 def observed_scenario_open_authority(
     ctx: AgentContext, webspace_id: str, scenario_id: str, authority, *,
     indexed_application_ids: tuple[str, ...] | None = None,
+    authority_observation: list[RuntimeAuthorityObservation] | None = None,
 ):
     """Resolve explicit Open from a materialized authority in one read cut.
 
@@ -639,15 +770,23 @@ def observed_scenario_open_authority(
     if authority is None or isinstance(authority, InstalledApplicationAuthority):
         from .runtime_placement import scenario_runtime_channel
 
-        snapshot = scenario_runtime_channel(ApplicationStore(Path(ctx.paths.state_dir())), scenario_id,
-            require_addressed=True, candidate_application_ids=indexed_application_ids)
+        store = ApplicationStore(Path(ctx.paths.state_dir()))
+        observed = [] if authority_observation is not None else None
+        snapshot = scenario_runtime_channel(store, scenario_id,
+            require_addressed=True, candidate_application_ids=indexed_application_ids, observation_sink=observed)
         if snapshot is not None and snapshot.selected_edition is not None:
-            return snapshot.placement(webspace_id) or snapshot.selected_edition
+            authority = snapshot.placement(webspace_id) or snapshot.selected_edition
+            if authority_observation is not None:
+                channel, release = observed[0]
+                authority_observation[:] = [_runtime_authority_observation(store, authority, channel, release, webspace_id)]
+            return authority
     return authority
 
 
-def addressed_scenario_release_authority(ctx: AgentContext, webspace_id: str, scenario_id: str,
-                                         *, workspace_is_dev: bool | None = None):
+@observe_read("application.scenario_open_authority")
+def addressed_scenario_release_observation(ctx: AgentContext, webspace_id: str, scenario_id: str,
+                                           *, workspace_is_dev: bool | None = None,
+                                           observe_admission: bool = False) -> RuntimeAuthorityObservation | None:
     """Read the current selected release witness; do not warm or attach a runtime.
 
     Explicit Open follows the admitted Application channel even before its
@@ -658,23 +797,43 @@ def addressed_scenario_release_authority(ctx: AgentContext, webspace_id: str, sc
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
     if workspace_is_dev is None:
-        workspace_is_dev = application_workspace_is_dev(ctx, webspace_id)
+        with read_phase("workspace_classification"):
+            workspace_is_dev = application_workspace_is_dev(ctx, webspace_id)
     if workspace_is_dev is not False:
         return None
     navigation = ApplicationRegistryProjection(Path(ctx.paths.state_dir())).navigation
     observations: list[Any] = []
+    authority_observations: list[RuntimeAuthorityObservation] = []
     authority = selected_application(
         ctx, webspace_id, "scenario", scenario_id,
         workspace_is_dev=False, require_addressed=True, component_observation=observations,
+        authority_observation=authority_observations,
     )
     if not observations:
         raise TrialRuntimeUnavailable("Application component projection is not prepared")
     cut = observations[0]
-    authority = observed_scenario_open_authority(ctx, webspace_id, scenario_id, authority,
-        indexed_application_ids=cut.runtime_entrypoint_ids)
-    if not navigation.catalog_cut_current(cut.generation, epoch_id=cut.epoch_id):
-        raise TrialRuntimeUnavailable("Application component projection changed")
-    return authority
+    with read_phase("open_destination"):
+        authority = observed_scenario_open_authority(ctx, webspace_id, scenario_id, authority,
+            indexed_application_ids=cut.runtime_entrypoint_ids, authority_observation=authority_observations)
+    result = None
+    if authority is not None:
+        if len(authority_observations) != 1 or authority_observations[0].authority != authority:
+            raise TrialRuntimeUnavailable("Application Open authority observation is incomplete")
+        result = authority_observations[0]
+        if observe_admission:
+            with read_phase("runtime_admission"):
+                state = Path(ctx.paths.state_dir())
+                result = replace(result, admission_fact=result.admission(state, ApplicationStore(state)))
+    with read_phase("component_cut_recheck"):
+        if not navigation.catalog_cut_current(cut.generation, epoch_id=cut.epoch_id):
+            raise TrialRuntimeUnavailable("Application component projection changed")
+    return result
+
+
+def addressed_scenario_release_authority(ctx: AgentContext, webspace_id: str, scenario_id: str,
+                                         *, workspace_is_dev: bool | None = None):
+    observed = addressed_scenario_release_observation(ctx, webspace_id, scenario_id, workspace_is_dev=workspace_is_dev)
+    return observed.authority if observed is not None else None
 
 
 def selected_trial(ctx: AgentContext, webspace_id: str, kind: str, component_id: str):

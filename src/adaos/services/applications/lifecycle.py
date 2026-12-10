@@ -66,7 +66,7 @@ def _recovery_candidate_id(*, operation: Any, transition: Mapping[str, Any] | No
     return str(selected_candidate_id or "")
 
 
-def workspace_release_kind(store, application_id: str, digest: str) -> str:
+def workspace_release_kind(store, application_id: str, digest: str, *, verified_lifecycle: str | None = None) -> str:
     """The legacy stable_installation source means Workspace, not stability."""
     channels = store.get_channels(application_id).get("channels", {}) if hasattr(store, "get_channels") else {}
     if channels.get("stable") == digest:
@@ -77,8 +77,9 @@ def workspace_release_kind(store, application_id: str, digest: str) -> str:
         stage = store.get_release_link_stage(application_id, digest)
         if stage is not None:
             return "stable" if stage == "stable" else "prerelease"
-    release = store.get_release(application_id, digest)
-    return "stable" if getattr(release, "lifecycle", "stable") == "stable" else "prerelease"
+    lifecycle = verified_lifecycle if verified_lifecycle is not None else getattr(
+        store.get_release(application_id, digest), "lifecycle", "stable")
+    return "stable" if lifecycle == "stable" else "prerelease"
 
 
 _INSTALLATION_UNOBSERVED = object()
@@ -86,10 +87,11 @@ _INSTALLATION_UNOBSERVED = object()
 
 def observe_runtime_admission(state: Path, selected: Any, *, now: datetime | None = None,
                               store=None, transition_pending: bool | None = None,
-                              installation: Any = _INSTALLATION_UNOBSERVED) -> dict[str, Any]:
+                              installation: Any = _INSTALLATION_UNOBSERVED,
+                              workspace_kind: str | None = None) -> dict[str, Any]:
     """One cheap admission projection shared by inventory, detail and clock observer."""
     fact = _observe_selected_runtime_admission(state, selected, now=now, store=store,
-                                               installation=installation)
+                                               installation=installation, workspace_kind=workspace_kind)
     if selected is not None and (transition_pending if transition_pending is not None
                                  else bool(ApplicationRuntimeChannel(state, selected.application_id).pending_transitions())):
         fact.update(admission="recovery_required", reason="RuntimeTransitionPending")
@@ -136,7 +138,8 @@ def trial_launcher_blocker(admission: dict[str, Any]) -> str | None:
 
 
 def _observe_selected_runtime_admission(state: Path, selected: Any, *, now: datetime | None = None,
-                                        store=None, installation: Any = _INSTALLATION_UNOBSERVED) -> dict[str, Any]:
+                                        store=None, installation: Any = _INSTALLATION_UNOBSERVED,
+                                        workspace_kind: str | None = None) -> dict[str, Any]:
     observed = now or datetime.now(timezone.utc)
     if selected is None:
         return {"admission": "not_selected", "reason": "NoSelectedRuntime", "expires_at": None,
@@ -153,7 +156,7 @@ def _observe_selected_runtime_admission(state: Path, selected: Any, *, now: date
             return {"admission": "unavailable", "reason": "SelectedInstallationChanged",
                     "expires_at": None, "remaining_seconds": None, "admission_kind": None,
                     "trial_expires_at": None}
-        kind = workspace_release_kind(actual_store, selected.application_id, selected.release_digest)
+        kind = workspace_kind or workspace_release_kind(actual_store, selected.application_id, selected.release_digest)
         return _workspace_admission(kind)
     from .local_beta_admission import read_local_beta_admission
     candidate_id = selected.runtime_root_ref.removeprefix("trial:")

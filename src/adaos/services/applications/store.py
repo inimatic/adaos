@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 import copy
+from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
 import json
@@ -55,6 +56,20 @@ class ApplicationChannelConflict(ApplicationStoreError):
         )
         self.expected = expected
         self.observed = observed
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseComponentObservation:
+    """Exact immutable component membership and the verified source bytes."""
+
+    application_id: str
+    release_digest: str
+    component_ref: str
+    source_bytes_digest: str
+    lifecycle: str
+    accepted_candidate_id: str
+    member: bool
+    runtime_entrypoint: bool | None = None
 
 
 _T = TypeVar("_T")
@@ -824,9 +839,12 @@ class ApplicationStore:
         historical releases without declarations preserve the old definition
         and delivered-component intersection, never broaden to all members.
         """
+        release = self._verified_release(application_id, release_digest)
+        return self._release_has_runtime_entrypoint(release, presentation_ref)
+
+    def _release_has_runtime_entrypoint(self, release: ApplicationRelease, presentation_ref: str) -> bool:
         from .release_interface import declared_release_entrypoints
 
-        release = self._verified_release(application_id, release_digest)
         project = release.project_release
         if not any(item.key == presentation_ref for item in project.components):
             return False
@@ -836,7 +854,17 @@ class ApplicationStore:
         if status == "exact":
             return any(item["presentation_ref"] == presentation_ref for item in entries)
         return any(item["presentation_ref"] == presentation_ref
-                   for item in self.get_application(application_id).entrypoints)
+                   for item in self.get_application(release.application_id).entrypoints)
+
+    def observe_release_component(self, application_id: str, release_digest: str, *, kind: str, artifact_id: str,
+                                  runtime_entrypoint: bool = False) -> ReleaseComponentObservation:
+        """Read/verify immutable source once; expose no release or grant body."""
+        release, source_digest = self._verified_release_record(application_id, release_digest)
+        component_ref = f"{kind}:{artifact_id}"
+        member = any(item.key == component_ref for item in release.project_release.components)
+        entrypoint = self._release_has_runtime_entrypoint(release, component_ref) if runtime_entrypoint else None
+        return ReleaseComponentObservation(application_id, release_digest, component_ref, source_digest,
+                                           release.lifecycle, release.accepted_candidate_id, member, entrypoint)
 
     def release_owns_source(self, application_id: str, release_digest: str, source_ref: str) -> bool:
         """Verified declared ownership, without copying a full release contract."""
@@ -845,6 +873,9 @@ class ApplicationStore:
                                  for member in lock.members))
 
     def _verified_release(self, application_id: str, release_digest: str) -> ApplicationRelease:
+        return self._verified_release_record(application_id, release_digest)[0]
+
+    def _verified_release_record(self, application_id: str, release_digest: str) -> tuple[ApplicationRelease, str]:
         path = self._release_path(application_id, release_digest)
         if not path.is_file():
             raise FileNotFoundError(f"ApplicationRelease not found: {application_id}@{release_digest}")
@@ -862,7 +893,7 @@ class ApplicationStore:
                 if cached[0].application_id != application_id or cached[0].release_digest != release_digest:
                     raise ApplicationStoreError("ApplicationRelease path identity mismatch")
                 _VERIFIED_RELEASE_CACHE.move_to_end(key)
-                return cached[0]
+                return cached[0], "sha256:" + key[1].hex()
         try:
             payload = json.loads(content)
         except json.JSONDecodeError as exc:
@@ -880,7 +911,7 @@ class ApplicationStore:
                 item[1] for item in _VERIFIED_RELEASE_CACHE.values()
             ) > _VERIFIED_RELEASE_CACHE_BYTES:
                 _VERIFIED_RELEASE_CACHE.popitem(last=False)
-        return value
+        return value, "sha256:" + key[1].hex()
 
     def get_release_summary(self, application_id: str, release_digest: str) -> dict[str, Any]:
         """Read only immutable release fields required by catalog projections."""
