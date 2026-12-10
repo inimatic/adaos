@@ -4614,6 +4614,9 @@ def test_desktop_launcher_caches_admitted_trial_metadata_on_each_desktop(
         def list_runtime_selections(self):
             return tuple(selections)
 
+        def runtime_channel_catalog_snapshot(self, **_kwargs):
+            return tuple(SimpleNamespace(placements=(item,), selected_edition=item) for item in selections), ()
+
         def get_verified_release_projection(self, application_id: str, release_digest: str, *, include_components=False):
             release_reads.append((application_id, release_digest))
             assert (application_id, release_digest) == (

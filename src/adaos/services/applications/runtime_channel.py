@@ -16,6 +16,7 @@ import sqlite3
 from typing import Iterator, Mapping, Sequence
 
 from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition, utc_now
+from adaos.domain.application_access import canonical_payload_digest
 
 
 class RuntimeChannelConflict(RuntimeError):
@@ -88,6 +89,16 @@ class RuntimeChannelSnapshot:
     def placement(self, webspace_id: str) -> RuntimeSelection | None:
         return next((item for item in self.placements if item.webspace_id == webspace_id), None)
 
+    def observation_digest(self) -> str:
+        """Retain the edition and placement cuts, including an empty set."""
+        return canonical_payload_digest({
+            "application_id": self.application_id,
+            "edition_revision": self.edition_revision,
+            "selected_edition": self.selected_edition.to_dict() if self.selected_edition else None,
+            "placements_revision": self.placements_revision,
+            "placements": [item.to_dict() for item in sorted(self.placements, key=lambda item: item.webspace_id)],
+        })
+
     def with_placements(self, placements: Sequence[RuntimeSelection]) -> RuntimeChannelSnapshot:
         """Compatibility writer until zero-placement consumers are qualified."""
         values = tuple(placements)
@@ -113,13 +124,16 @@ class ApplicationRuntimeChannel:
             hashlib.sha256(application_id.encode("utf-8")).hexdigest() + ".sqlite3")
 
     def _decode_snapshot(self, raw: str | Mapping) -> RuntimeChannelSnapshot:
-        document = json.loads(raw) if isinstance(raw, str) else raw
-        if (not isinstance(document, Mapping)
-                or document.get("schema") not in {RUNTIME_CHANNEL_SCHEMA, UNPLACED_RUNTIME_CHANNEL_SCHEMA}
-                or document.get("application_id") != self.application_id):
-            raise RuntimeChannelConflict("Application channel identity mismatch")
         try:
-            values = tuple(RuntimeSelection.from_mapping(item) for item in document["selections"])
+            document = json.loads(raw) if isinstance(raw, str) else raw
+            if (not isinstance(document, Mapping)
+                    or document.get("schema") not in {RUNTIME_CHANNEL_SCHEMA, UNPLACED_RUNTIME_CHANNEL_SCHEMA}
+                    or document.get("application_id") != self.application_id):
+                raise RuntimeChannelConflict("Application channel identity mismatch")
+            placements = document["selections"]
+            if not isinstance(placements, list):
+                raise RuntimeChannelConflict("Application channel placements must be an array")
+            values = tuple(RuntimeSelection.from_mapping(item) for item in placements)
             header_fields = {"selected_edition", "edition_revision", "placements_revision"}
             if document["schema"] == RUNTIME_CHANNEL_SCHEMA and not header_fields.intersection(document):
                 return RuntimeChannelSnapshot.from_legacy(self.application_id, values)
@@ -206,14 +220,14 @@ class ApplicationRuntimeChannel:
         snapshot = current.with_placements(values) if write_document else current
         projection = ApplicationRegistryProjection(self.state_dir).navigation
         try:
-            descriptor = projection.prepare_selection_interface(self.application_id, values)
-            intent = projection.begin_selection(self.application_id, descriptor, selections=values)
+            descriptor = projection.prepare_selection_interface(snapshot)
+            intent = projection.begin_selection(snapshot, descriptor)
         except NavigationProjectionUnavailable as exc:
             raise RuntimeChannelConflict("Application registry update obligation unavailable") from exc
         if write_document:
             connection.execute("UPDATE channel SET document=? WHERE id=1", (self._encode_snapshot(snapshot),))
         connection.commit()
-        projection.finish_selection(intent, values, descriptor)
+        projection.finish_selection(intent, snapshot, descriptor)
 
     def read_snapshot(self) -> RuntimeChannelSnapshot | None:
         if not self.path.is_file():
@@ -271,8 +285,13 @@ class ApplicationRuntimeChannel:
                     row = connection.execute("SELECT document FROM channel WHERE id=1").fetchone()
                     if row is None:
                         raise RuntimeChannelConflict("Application channel record is missing")
-                    document = json.loads(row[0])
-                    identity = document.get("application_id")
+                    try:
+                        document = json.loads(row[0])
+                        identity = document["application_id"]
+                        if not isinstance(identity, str) or not identity:
+                            raise ValueError("missing channel identity")
+                    except (ValueError, KeyError, TypeError) as exc:
+                        raise RuntimeChannelConflict("Application channel document is invalid") from exc
                     channel = cls(state_dir, identity)
                     if channel.path.name != path.name:
                         raise RuntimeChannelConflict("Application channel path identity mismatch")

@@ -277,7 +277,7 @@ def test_cold_desktop_uses_prepared_static_release_and_definition_facts(tmp_path
     assert runtime._list_desktop_scenarios("workspace", webspace_id="another-cold-room", require_addressed=True) == entries
 
 
-def test_desktop_inventory_hydrates_one_edition_witness_and_matching_room(tmp_path, monkeypatch):
+def test_desktop_inventory_hydrates_only_actual_matching_placements(tmp_path, monkeypatch):
     from adaos.domain.application import RuntimeSelection
 
     store = ApplicationStore(tmp_path/"state")
@@ -302,11 +302,13 @@ def test_desktop_inventory_hydrates_one_edition_witness_and_matching_room(tmp_pa
     monkeypatch.setattr(RuntimeSelection, "from_mapping", classmethod(read))
     inventory = nav.desktop_inventory(space="workspace", webspace_id="target")
     assert set(inventory.channel_application_ids) == {"trial_app", "stable_app"}
+    assert tuple(item.application_id for item in inventory.selected_editions) == ("trial_app",)
     assert {(item.application_id, item.webspace_id) for item in inventory.selections} == {
-        ("trial_app", "unrelated-11"), ("trial_app", "target"), ("stable_app", "target"),
+        ("trial_app", "target"), ("stable_app", "target"),
     }
-    # Two global edition witnesses plus only the two exact placements.
-    assert len(hydrated) == 4
+    # Native edition headers have no synthetic room. No unrelated
+    # RuntimeSelection object is hydrated, even for the Trial owner.
+    assert sorted(hydrated) == [("stable_app", "target"), ("trial_app", "target")]
     hydrated.clear()
     assert {item.application_id for item in nav.selections_for_webspace("target")} == {"trial_app", "stable_app"}
     assert sorted(hydrated) == [("stable_app", "target"), ("trial_app", "target")]

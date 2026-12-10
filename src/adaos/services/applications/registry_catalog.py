@@ -20,7 +20,8 @@ from adaos.services.application_registry_projection import (
     WORKSPACE_PROJECT_SOURCE_KIND,
     _source_identity,
 )
-from adaos.domain.application import RuntimeSelection, utc_now
+from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition, utc_now
+from .runtime_channel import RuntimeChannelSnapshot
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +61,7 @@ class DesktopInventory:
     """One prepared launcher cut, not a replication of all placements."""
     installations: tuple[DesktopInstallationFact, ...]
     selections: tuple[RuntimeSelection, ...]
+    selected_editions: tuple[SelectedRuntimeEdition, ...]
     channel_application_ids: tuple[str, ...]
     definitions: dict[str, DesktopDefinitionFact]
     releases: dict[tuple[str, str], dict[str, Any]]
@@ -179,6 +181,9 @@ def write_catalog_header(
     registry, con: sqlite3.Connection, definition: Mapping[str, Any], *,
     installation: Mapping[str, Any] | None = None,
     selections: Sequence[Mapping[str, Any]] = (),
+    selected_edition: Mapping[str, Any] | None = None,
+    edition_revision: int = 0,
+    placements_revision: int = 0,
     channels: Mapping[str, Any] | None = None,
 ) -> None:
     from .store import application_definition_record_path
@@ -202,12 +207,15 @@ def write_catalog_header(
         "visibility": definition.get("visibility"),
         "lifecycle": definition.get("lifecycle"),
         "installed": installation is not None,
-        "local_beta_active": any(item.get("source") == "local_trial" for item in selections),
+        "local_beta_active": bool(selected_edition and selected_edition.get("source") == "local_trial"),
         "release_digest": installation.get("installed_release_digest") if installation else None,
         "channels": {key: channel_values.get(key) for key in ("stable", "prerelease")},
         "application": dict(definition),
         "installation": dict(installation) if installation else None,
-        "runtime_selections": list(selections),
+        "runtime_selections": sorted(selections, key=lambda item: item["webspace_id"]),
+        "selected_edition": dict(selected_edition) if selected_edition else None,
+        "edition_revision": edition_revision,
+        "placements_revision": placements_revision,
         # Historical release payloads are not a catalog header dependency.
         "releases": [],
     }
@@ -252,6 +260,9 @@ def update_catalog_definition(registry, con: sqlite3.Connection, application_id:
     previous = _existing(con, application_id) or {}
     write_catalog_header(registry, con, definition, installation=previous.get("installation"),
                          selections=previous.get("runtime_selections") or (),
+                         selected_edition=previous.get("selected_edition"),
+                         edition_revision=previous.get("edition_revision", 0),
+                         placements_revision=previous.get("placements_revision", 0),
                          channels=previous.get("channels"))
 
 
@@ -271,6 +282,26 @@ def update_catalog_fact(registry, con: sqlite3.Connection, application_id: str, 
     previous[fact] = value
     write_catalog_header(registry, con, previous["application"], installation=previous.get("installation"),
                          selections=previous.get("runtime_selections") or (),
+                         selected_edition=previous.get("selected_edition"),
+                         edition_revision=previous.get("edition_revision", 0),
+                         placements_revision=previous.get("placements_revision", 0),
+                         channels=previous.get("channels"))
+
+
+def update_catalog_selection(registry, con: sqlite3.Connection, snapshot: RuntimeChannelSnapshot) -> None:
+    previous = _existing(con, snapshot.application_id)
+    edition = snapshot.selected_edition
+    if previous is None:
+        state = con.execute("SELECT ready FROM application_navigation_state WHERE singleton=1").fetchone()
+        if edition is not None and state is not None and state[0] == 1:
+            from .registry_navigation import NavigationProjectionUnavailable
+            raise NavigationProjectionUnavailable("catalog_definition_unresolved")
+        return
+    write_catalog_header(registry, con, previous["application"], installation=previous.get("installation"),
+                         selections=[item.to_dict() for item in sorted(snapshot.placements, key=lambda item: item.webspace_id)],
+                         selected_edition=edition.to_dict() if edition is not None else None,
+                         edition_revision=snapshot.edition_revision,
+                         placements_revision=snapshot.placements_revision,
                          channels=previous.get("channels"))
 
 
@@ -347,7 +378,7 @@ def catalog_candidates(
         header = json.loads(raw)
         digests = set((header.get("channels") or {}).values())
         digests.add((header.get("installation") or {}).get("installed_release_digest"))
-        digests.update(item.get("release_digest") for item in header.get("runtime_selections") or ())
+        digests.add((header.get("selected_edition") or {}).get("release_digest"))
         release_refs.update((app_id, str(digest)) for digest in digests if digest)
     projects: tuple[dict[str, Any], ...] = ()
     local_definition = None
@@ -418,7 +449,9 @@ def desktop_projection_pending(con: sqlite3.Connection) -> bool:
     ).fetchone() is not None
 
 
-def workspace_selection_records(con: sqlite3.Connection, webspace_id: str) -> tuple[RuntimeSelection, ...]:
+def workspace_selection_records(
+    con: sqlite3.Connection, webspace_id: str, *, known_editions: Mapping[str, SelectedRuntimeEdition] | None = None,
+) -> tuple[RuntimeSelection, ...]:
     """Hydrate only the matching row from each addressed current channel."""
     from .registry_navigation import NavigationProjectionUnavailable
     result = []
@@ -426,21 +459,40 @@ def workspace_selection_records(con: sqlite3.Connection, webspace_id: str) -> tu
     # Keep the placement edge's revision as a witness, but let SQLite select
     # the one matching JSON record. A channel's other rooms are not decoded
     # into RuntimeSelection objects by a read of this Workspace.
-    for row in con.execute("""SELECT p.application_id,p.revision,s.release_digest,j.value AS record
+    for row in con.execute("""SELECT p.application_id,p.revision,s.release_digest,j.value AS record,
+        e.edition_revision,e.payload_json AS edition_json
         FROM application_selected_placement_index p
         LEFT JOIN application_selected_release_index s ON s.application_id=p.application_id
+        LEFT JOIN application_selected_edition_index e ON e.application_id=p.application_id
         LEFT JOIN json_each(s.selections_json) j ON json_extract(j.value,'$.webspace_id')=p.webspace_id
         WHERE p.webspace_id=? ORDER BY p.application_id""", (webspace_id,)):
         if row["record"] is None:
             raise NavigationProjectionUnavailable("workspace_selection_projection_incomplete")
         value = RuntimeSelection.from_mapping(json.loads(row["record"]))
+        edition = (selected_edition_from_row(row) if known_editions is None
+                   else known_editions.get(row["application_id"]))
+        if edition is None or (edition.release_digest, edition.revision) != (row["release_digest"], row["edition_revision"]):
+            raise NavigationProjectionUnavailable("workspace_selection_projection_inconsistent")
         if (value.application_id in seen or value.application_id != row["application_id"]
                 or value.webspace_id != webspace_id or value.revision != row["revision"]
-                or value.release_digest != row["release_digest"]):
+                or not edition.matches(value)):
             raise NavigationProjectionUnavailable("workspace_selection_projection_inconsistent")
         seen.add(value.application_id)
         result.append(value)
     return tuple(result)
+
+
+def selected_edition_from_row(row: sqlite3.Row) -> SelectedRuntimeEdition:
+    """Validate the derived header against the addressed release relation."""
+    from .registry_navigation import NavigationProjectionUnavailable
+
+    if row["edition_json"] is None:
+        raise NavigationProjectionUnavailable("selected_edition_projection_incomplete")
+    edition = SelectedRuntimeEdition.from_mapping(json.loads(row["edition_json"]))
+    if (edition.application_id != row["application_id"] or edition.release_digest != row["release_digest"]
+            or edition.revision != row["edition_revision"]):
+        raise NavigationProjectionUnavailable("selected_edition_projection_inconsistent")
+    return edition
 
 
 def _desktop_definitions(con: sqlite3.Connection, application_ids: set[str]) -> dict[str, DesktopDefinitionFact]:
@@ -523,33 +575,21 @@ def desktop_inventory(con: sqlite3.Connection, *, space: str, webspace_id: str, 
     installations = tuple(DesktopInstallationFact(
         row["application_id"], row["release_digest"], row["revision"], row["status"],
     ) for row in con.execute("SELECT * FROM application_installation_index ORDER BY application_id"))
-    # A RuntimeChannel already has one effective edition. For the desktop
-    # catalog, Trial admission is Application-wide, not one check for each
-    # placement. The last canonical placement is just its existing witness.
-    # Independent selected-edition authority (including zero placements) is
-    # a separate native-channel migration, not inferred from this projection.
-    channel_ids = []
-    witnesses: dict[tuple[str, str], RuntimeSelection] = {}
-    for row in con.execute("""SELECT application_id,release_digest,
-        CASE WHEN json_array_length(selections_json)>0
-         THEN json_extract(selections_json,'$['||(json_array_length(selections_json)-1)||']')
-         ELSE NULL END AS representative
-        FROM application_selected_release_index ORDER BY application_id"""):
-        channel_ids.append(row["application_id"])
-        if row["representative"] is None:
-            raise ValueError("selected edition has no placement witness")
-        selected = RuntimeSelection.from_mapping(json.loads(row["representative"]))
-        if selected.application_id != row["application_id"] or selected.release_digest != row["release_digest"]:
-            raise ValueError("selected edition witness differs from current channel")
-        if not webspace_id or (space != "dev" and selected.source == "local_trial"):
-            witnesses[(selected.application_id, selected.webspace_id)] = selected
-    if webspace_id:
-        for selected in workspace_selection_records(con, webspace_id):
-            witnesses[(selected.application_id, selected.webspace_id)] = selected
-    selections = tuple(witnesses[key] for key in sorted(witnesses))
-    application_ids = {item.application_id for item in installations} | {item.application_id for item in selections}
+    # Trial admission is Application-wide. Only an actual addressed placement
+    # is decoded as RuntimeSelection; no representative room is needed.
+    editions = tuple(selected_edition_from_row(row) for row in con.execute("""
+        SELECT s.application_id,s.release_digest,e.edition_revision,e.payload_json AS edition_json
+        FROM application_selected_release_index s LEFT JOIN application_selected_edition_index e
+          ON e.application_id=s.application_id ORDER BY s.application_id"""))
+    selections = (workspace_selection_records(con, webspace_id,
+                   known_editions={item.application_id: item for item in editions}) if webspace_id else ())
+    visible_editions = tuple(item for item in editions
+                             if not webspace_id or (space != "dev" and item.source == "local_trial"))
+    channel_ids = tuple(item.application_id for item in editions)
+    application_ids = ({item.application_id for item in installations}
+                       | {item.application_id for item in (*visible_editions, *selections)})
     refs = {(item.application_id, item.installed_release_digest) for item in installations if item.status == "active"}
-    refs.update((item.application_id, item.release_digest) for item in selections)
+    refs.update((item.application_id, item.release_digest) for item in (*visible_editions, *selections))
     workspace_projects = tuple(json.loads(row[0]) for row in con.execute(
         """SELECT payload_json FROM application_index WHERE source_kind=? AND validation_status='valid'
            AND visibility!='hidden' ORDER BY application_id COLLATE NOCASE LIMIT 5000""",
@@ -559,7 +599,7 @@ def desktop_inventory(con: sqlite3.Connection, *, space: str, webspace_id: str, 
            WHERE ai.source_kind=? AND ai.validation_status='valid'
            ORDER BY COALESCE(ps.mtime_ns,0) DESC,ai.application_id COLLATE NOCASE LIMIT 5000""",
         (DEVELOPMENT_PROJECT_SOURCE_KIND,))) if space == "dev" else ()
-    return DesktopInventory(installations, selections, tuple(channel_ids),
+    return DesktopInventory(installations, selections, visible_editions, channel_ids,
                             _desktop_definitions(con, application_ids), _desktop_releases(con, refs),
                             workspace_projects, development_projects, cut)
 

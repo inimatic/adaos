@@ -320,7 +320,6 @@ class ApplicationStore:
 
     def _delivery_authority_owns_source(self, candidate, ref: str) -> bool:
         """Check one exact selected/installed witness and its owned members."""
-        from adaos.domain.application_access import canonical_payload_digest
         from .registry_navigation import NavigationProjectionUnavailable
 
         app_id = candidate.application_id
@@ -334,13 +333,13 @@ class ApplicationStore:
         )
         if installed != (candidate.installed_digest, candidate.installation_revision, candidate.installation_status):
             raise NavigationProjectionUnavailable("source_installation_authority_changed")
-        selections = self.list_application_runtime_selections(app_id, require_addressed=True)
-        selected_digest = selections[0].release_digest if selections else None
-        selection_digest = canonical_payload_digest([value.to_dict() for value in selections]) if selections else None
-        if ((selected_digest, selection_digest) != (candidate.selected_digest, candidate.selection_digest)
-                or any(item.release_digest != selected_digest for item in selections)):
+        snapshot = self.read_application_runtime_channel(app_id, require_addressed=True)
+        edition = snapshot.selected_edition
+        selected_digest = edition.release_digest if edition is not None else None
+        selection_digest = snapshot.observation_digest() if edition is not None else None
+        if (selected_digest, selection_digest) != (candidate.selected_digest, candidate.selection_digest):
             raise NavigationProjectionUnavailable("source_selection_authority_changed")
-        releases = {item.release_digest for item in selections}
+        releases = {selected_digest} if selected_digest else set()
         if baseline is not None and baseline.status == "active":
             releases.add(baseline.installed_release_digest)
         return any(self.release_owns_source(app_id, release_digest, ref) for release_digest in sorted(releases))
@@ -350,8 +349,10 @@ class ApplicationStore:
             return tuple(item for item in self.list_applications() if item.legacy_project_id == source_id)
         ref = f"{source_kind}:{source_id}"
         releases: dict[str, set[str]] = {}
-        for item in self.list_runtime_selections():
-            releases.setdefault(item.application_id, set()).add(item.release_digest)
+        snapshots, _ = self.runtime_channel_catalog_snapshot(include_pending=False)
+        for snapshot in snapshots:
+            if snapshot.selected_edition is not None:
+                releases.setdefault(snapshot.application_id, set()).add(snapshot.selected_edition.release_digest)
         for item in self.list_installations():
             if item.status == "active":
                 releases.setdefault(item.application_id, set()).add(item.installed_release_digest)

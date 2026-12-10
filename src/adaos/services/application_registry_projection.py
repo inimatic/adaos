@@ -1716,11 +1716,20 @@ class ApplicationRegistryProjection:
         }
         installation_list_ms = round((time.perf_counter() - phase_started) * 1000.0, 3)
         runtime_selections: dict[str, list[Any]] = {}
+        runtime_channels = {}
         phase_started = time.perf_counter()
-        for selection in store.list_runtime_selections():
-            runtime_selections.setdefault(
-                str(_field(selection, "application_id") or ""), []
-            ).append(selection)
+        read_channels = getattr(store, "runtime_channel_catalog_snapshot", None)
+        if callable(read_channels):
+            snapshots, _ = read_channels(include_pending=False)
+            runtime_channels = {item.application_id: item for item in snapshots}
+            runtime_selections = {item.application_id: list(item.placements) for item in snapshots}
+        else:
+            # Historical importer adapters expose only actual placements.
+            # The native store never infers current edition from this path.
+            for selection in store.list_runtime_selections():
+                runtime_selections.setdefault(
+                    str(_field(selection, "application_id") or ""), []
+                ).append(selection)
         runtime_selection_list_ms = round((time.perf_counter() - phase_started) * 1000.0, 3)
         rows: list[dict[str, Any]] = []
         source_rows: list[dict[str, Any]] = []
@@ -1748,6 +1757,9 @@ class ApplicationRegistryProjection:
                 )
                 if payload is not None
             ]
+            snapshot = runtime_channels.get(application_id)
+            edition = (snapshot.selected_edition.to_dict()
+                       if snapshot is not None and snapshot.selected_edition is not None else None)
             phase_started = time.perf_counter()
             try:
                 channels_payload = store.get_channels(application_id)
@@ -1799,7 +1811,7 @@ class ApplicationRegistryProjection:
                 "visibility": application_payload.get("visibility"),
                 "lifecycle": application_payload.get("lifecycle"),
                 "installed": installation_payload is not None,
-                "local_beta_active": any(
+                "local_beta_active": bool(edition and edition.get("source") == "local_trial") if callable(read_channels) else any(
                     str(item.get("source") or "") == "local_trial"
                     for item in selections
                 ),
@@ -1813,6 +1825,9 @@ class ApplicationRegistryProjection:
                 "runtime_selections": selections,
                 "releases": releases_payload,
             }
+            if callable(read_channels):
+                payload.update(selected_edition=edition, edition_revision=snapshot.edition_revision if snapshot else 0,
+                               placements_revision=snapshot.placements_revision if snapshot else 0)
             payload_digest = _digest(payload)
             source_digest = _digest(
                 {
@@ -1820,6 +1835,9 @@ class ApplicationRegistryProjection:
                     "installation": installation_payload,
                     "channels": payload["channels"],
                     "runtime_selections": selections,
+                    "selected_edition": edition,
+                    "edition_revision": snapshot.edition_revision if snapshot else 0,
+                    "placements_revision": snapshot.placements_revision if snapshot else 0,
                     "releases": releases_payload,
                 }
             )

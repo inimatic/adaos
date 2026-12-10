@@ -6157,13 +6157,17 @@ class WebspaceScenarioRuntime:
                     if require_addressed:
                         raise NavigationProjectionUnavailable("desktop_inventory_unprepared")
                     installations = application_store.list_installations()
-                    runtime_selections = application_store.list_runtime_selections()
+                    snapshots, _ = application_store.runtime_channel_catalog_snapshot(include_pending=False)
+                    runtime_selections = tuple(item for snapshot in snapshots for item in snapshot.placements)
+                    selected_editions = tuple(snapshot.selected_edition for snapshot in snapshots
+                                              if snapshot.selected_edition is not None)
                     shared_admission_qualified = False
                 else:
                     if current_cut != "apreg:desktop:" + indexed_inventory.cut:
                         raise NavigationProjectionUnavailable("desktop_catalog_changed_during_read")
                     installations = indexed_inventory.installations
                     runtime_selections = indexed_inventory.selections
+                    selected_editions = indexed_inventory.selected_editions
                     # Pending transition fences are still channel-authority
                     # facts, not selection revisions. Retain exact matching
                     # channel dependencies until their own projection lands.
@@ -6179,6 +6183,7 @@ class WebspaceScenarioRuntime:
                     raise NavigationProjectionUnavailable("desktop_inventory_unavailable")
                 installations = ()
                 runtime_selections = ()
+                selected_editions = ()
                 application_store = None
                 cacheable = False
                 _log.debug(
@@ -6274,7 +6279,7 @@ class WebspaceScenarioRuntime:
                     )
 
             trials_by_application = {
-                item.application_id: item for item in runtime_selections
+                item.application_id: item for item in selected_editions
                 if item.source == "local_trial"
             } if space != "dev" else {}
             phase_started = time.perf_counter()
@@ -6335,7 +6340,7 @@ class WebspaceScenarioRuntime:
                     continue
                 if installation.application_id not in trials_by_application:
                     selected_releases.append((installation.application_id, installation.installed_release_digest, 2))
-            for selection in runtime_selections:
+            for selection in (runtime_selections if target_webspace else selected_editions):
                 if target_webspace and selection.webspace_id != target_webspace:
                     continue
                 if selection.source not in {"local_trial", "stable_installation"}:

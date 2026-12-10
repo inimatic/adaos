@@ -140,9 +140,9 @@ def test_prepared_service_resolution_checks_only_the_exact_selected_owner(prepar
 
 def test_prepared_service_does_not_fall_back_when_its_owner_projection_is_pending(prepared_services, monkeypatch):
     world = prepared_services
-    selections = world.store.list_application_runtime_selections(world.app.application_id)
+    snapshot = world.store.read_application_runtime_channel(world.app.application_id)
     descriptor = world.nav.release_interface(world.app.application_id, world.release.release_digest)
-    world.nav.begin_selection(world.app.application_id, descriptor, selections=selections)
+    world.nav.begin_selection(snapshot, descriptor)
     monkeypatch.setattr(application_store.ApplicationStore, 'list_runtime_selections',
                         lambda *_: pytest.fail('pending service route enumerated runtime channels'))
     with pytest.raises(runtime_channel.RuntimeChannelConflict, match='projection unavailable'):

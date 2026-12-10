@@ -118,7 +118,7 @@ def test_legacy_native_document_is_observed_then_migrated_at_owner_write(tmp_pat
 
 
 @pytest.mark.parametrize("mutation", ["missing_header", "revision", "owner", "root", "retired_with_placement",
-                                     "extra_webspace", "missing_placement_cut", "unplaced_v1"])
+                                     "extra_webspace", "missing_placement_cut", "unplaced_v1", "non_array"])
 def test_explicit_edition_header_never_falls_back_to_conflicting_placements(tmp_path, mutation):
     channel = ApplicationRuntimeChannel(tmp_path, "sample")
     channel.select(selection(beta=True), expected_revision=0)
@@ -138,8 +138,10 @@ def test_explicit_edition_header_never_falls_back_to_conflicting_placements(tmp_
             doc["selected_edition"]["webspace_id"] = "desktop"
         elif mutation == "missing_placement_cut":
             del doc["placements_revision"]
-        else:
+        elif mutation == "unplaced_v1":
             doc["selections"] = []
+        else:
+            doc["selections"] = {}
         con.execute("UPDATE channel SET document=?", (json.dumps(doc),))
     with pytest.raises(RuntimeChannelConflict):
         channel.read()
