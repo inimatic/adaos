@@ -4126,6 +4126,7 @@ def _scenario_switch_materialization_identity(
     is_dev_source = _scenario_loader_space(source_mode) == "dev"
     trial_authority = None
     shared_projection_context = None
+    open_observations: list[Any] = []
     if is_dev_source:
         runtime_authority_source = "dev_source"
         selected = None
@@ -4172,7 +4173,10 @@ def _scenario_switch_materialization_identity(
             target_scenario,
             workspace_is_dev=False,
             **({"require_addressed": True} if require_addressed else {}),
+            **({"component_observation": open_observations} if require_addressed and authority_sink is not None else {}),
         )
+        if open_observations and open_observations[0].generation != current_generation:
+            return None
         phases_ms["selected_application"] = _elapsed_ms(phase_started)
         runtime_root_ref = str(
             getattr(application, "runtime_root_ref", "") or ""
@@ -4296,7 +4300,8 @@ def _scenario_switch_materialization_identity(
         # The explicit Open owner starts with the selected application, not
         # a global Trial inferred from a component dependency. Keep the same
         # destination resolution as addressed_scenario_release_authority.
-        intended_authority = observed_scenario_open_authority(ctx, target_webspace, target_scenario, application)
+        intended_authority = observed_scenario_open_authority(ctx, target_webspace, target_scenario, application,
+            indexed_application_ids=open_observations[0].runtime_entrypoint_ids if open_observations else None)
         phases_ms["open_authority"] = _elapsed_ms(open_started)
     cut_started = time.perf_counter()
     if require_addressed and (is_dev_source or (basis is None and not navigation.catalog_cut_current(current_generation))):
@@ -6059,14 +6064,16 @@ class WebspaceScenarioRuntime:
             shared_admission_expiry: float | None = None
             trial_admissions: list[tuple[Any, ...]] = []
             dependencies: dict[str, tuple[str, int, int, int]] = {}
+            prepared_metadata_dependencies: dict[str, tuple[str, int, int, int]] = {}
 
-            def observe_dependency(path: Path) -> None:
+            def observe_dependency(path: Path, *, owner_prepared: bool = False) -> None:
                 # Register the first observation before reading any bytes.
                 # Re-check after building so concurrent changes never publish
                 # an old projection under a newer dependency stamp.
                 key = str(path)
-                if key not in dependencies:
-                    dependencies[key] = self._desktop_catalog_dependency_stamp(path)
+                target = prepared_metadata_dependencies if current_cut is not None and owner_prepared else dependencies
+                if key not in target:
+                    target[key] = self._desktop_catalog_dependency_stamp(path)
 
             project_rows: list[tuple[int, dict[str, Any]]] = []
             selected_releases: list[tuple[str, str, int]] = []
@@ -6122,7 +6129,11 @@ class WebspaceScenarioRuntime:
                 if application_id in application_records or application_store is None:
                     return
                 try:
-                    observe_dependency(application_definition_record_path(state_dir, application_id))
+                    # Definition and immutable release metadata participate
+                    # in the owner's committed desktop checkpoint. Keep the
+                    # construction witness, but do not re-stat every installed
+                    # definition/release on a prepared current read.
+                    observe_dependency(application_definition_record_path(state_dir, application_id), owner_prepared=True)
                     application = application_store.get_application(application_id)
                     application_records[application_id] = application
                     authoritative_applications.add(str(getattr(application, "legacy_project_id", "")))
@@ -6145,7 +6156,7 @@ class WebspaceScenarioRuntime:
                         return
                     from adaos.services.applications.presentation import effective_release_entrypoints, primary_scenario_entrypoint
 
-                    observe_dependency(application_release_record_path(state_dir, application_id, release_digest))
+                    observe_dependency(application_release_record_path(state_dir, application_id, release_digest), owner_prepared=True)
                     release = application_store.get_verified_release_projection(
                         application_id, release_digest, include_components=True
                     )
@@ -6360,7 +6371,7 @@ class WebspaceScenarioRuntime:
                 cacheable
                 and stamp == final_stamp
                 and all(self._desktop_catalog_dependency_stamp(row[0]) == row
-                        for row in dependencies.values())
+                        for row in (*dependencies.values(), *prepared_metadata_dependencies.values()))
             ):
                 admission_fingerprint = (
                     _fingerprint_json_like(sorted(trial_admissions))
@@ -6368,6 +6379,9 @@ class WebspaceScenarioRuntime:
                 )
                 stored = _RUNTIME.cache.put_desktop_scenarios(
                     cache_key, now, expires_at, stamp, entries,
+                    # The committed checkpoint covers prepared owner metadata.
+                    # Unprojected Trial admission/transition and mutable
+                    # compatibility manifests retain their actual witnesses.
                     dependencies=tuple(sorted(dependencies.values())),
                     expected_generation=catalog_generation,
                     admission_fingerprint=admission_fingerprint,

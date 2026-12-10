@@ -13,14 +13,22 @@ from .store import ApplicationRevisionConflict, ApplicationStore
 from .trial_runtime import TrialRuntimeUnavailable
 
 
-def scenario_runtime_channel(store: ApplicationStore, scenario_id: str, *, require_addressed: bool = False):
+def scenario_runtime_channel(
+    store: ApplicationStore, scenario_id: str, *, require_addressed: bool = False,
+    candidate_application_ids: tuple[str, ...] | None = None,
+):
     """Observe the exact channel that explicit Open can attach; no placement write."""
     from .registry_navigation import NavigationProjectionUnavailable
 
     owners = []
-    for application_id in store.runtime_application_ids_for_entrypoint(
-        f"scenario:{scenario_id}", **({"require_addressed": True} if require_addressed else {}),
-    ):
+    # An exact Open can supply candidates from its already observed combined
+    # component/entrypoint cut. They are only discovery hints: each matching
+    # actual channel and immutable entrypoint still has to be verified.
+    candidates = (candidate_application_ids if candidate_application_ids is not None
+                  else store.runtime_application_ids_for_entrypoint(
+                      f"scenario:{scenario_id}", **({"require_addressed": True} if require_addressed else {}),
+                  ))
+    for application_id in candidates:
         try:
             placements = store.list_application_runtime_selections(
                 application_id, **({"require_addressed": True} if require_addressed else {}),

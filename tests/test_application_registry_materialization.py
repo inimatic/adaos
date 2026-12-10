@@ -223,6 +223,88 @@ def test_desktop_catalog_reads_current_inventory_and_keeps_exact_release_launche
     assert runtime._list_desktop_scenarios("workspace", webspace_id="desktop") == entries
 
 
+def test_prepared_desktop_metadata_uses_owner_checkpoint_not_installed_file_stats(tmp_path, monkeypatch):
+    from adaos.services.applications.store import application_definition_record_path, application_release_record_path
+    from adaos.services.scenario.webspace_components.cache import WebspaceCacheState
+
+    store, nav, ctx, app, value = fixture_state(tmp_path)
+    cache = WebspaceCacheState()
+    monkeypatch.setattr(webspace_runtime, "_RUNTIME", replace(webspace_runtime._RUNTIME, cache=cache))
+    runtime = webspace_runtime.WebspaceScenarioRuntime(ctx)
+    first = runtime._list_desktop_scenarios("workspace", webspace_id="desktop", require_addressed=True)
+    assert [entry[0] for entry in first] == ["editor"]
+    owner_paths = {str(application_definition_record_path(store.state_dir, app.application_id)),
+                   str(application_release_record_path(store.state_dir, app.application_id, value.release_digest))}
+    original = runtime._desktop_catalog_dependency_stamp
+    with monkeypatch.context() as guard:
+        def checked(path):
+            assert str(path) not in owner_paths, "prepared launcher hit rediscovered owner metadata"
+            return original(path)
+        guard.setattr(runtime, "_desktop_catalog_dependency_stamp", checked)
+        assert runtime._list_desktop_scenarios("workspace", webspace_id="desktop", require_addressed=True) == first
+    before = nav.desktop_catalog_cut(space="workspace")
+    store.save_installation(installation(value, revision=2, status="removed"), expected_revision=1)
+    assert nav.desktop_catalog_cut(space="workspace") != before
+    assert runtime._list_desktop_scenarios("workspace", webspace_id="desktop", require_addressed=True) == []
+
+
+def test_current_desktop_still_observes_external_trial_admission_witness(tmp_path, monkeypatch):
+    from adaos.services.applications import lifecycle
+    from adaos.services.scenario.webspace_components.cache import WebspaceCacheState
+
+    store, nav, ctx, _, value = fixture_state(tmp_path, trial=True)
+    monkeypatch.setattr(webspace_runtime, "_RUNTIME", replace(webspace_runtime._RUNTIME, cache=WebspaceCacheState()))
+    path = admission_path(store.state_dir, value.accepted_candidate_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("admitted", encoding="utf-8")
+    monkeypatch.setattr(lifecycle, "observe_runtime_admission", lambda *_args, **_kwargs: {
+        "admission": path.read_text(encoding="utf-8"), "admission_kind": "installed_local_beta",
+    })
+    runtime = webspace_runtime.WebspaceScenarioRuntime(ctx)
+    assert [item[0] for item in runtime._list_desktop_scenarios("workspace", webspace_id="desktop")] == ["editor"]
+    before = nav.desktop_catalog_cut(space="workspace")
+    path.write_text("unavailable", encoding="utf-8")
+    assert nav.desktop_catalog_cut(space="workspace") == before
+    assert runtime._list_desktop_scenarios("workspace", webspace_id="desktop") == []
+
+
+def test_exact_stable_open_uses_one_discovery_cut_and_one_final_fence(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+    from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
+
+    store, nav, ctx, app, value = fixture_state(tmp_path)
+    reads = []
+    original = ApplicationNavigationProjection._read
+
+    @contextmanager
+    def tracked(self):
+        reads.append(True)
+        with original(self) as con:
+            yield con
+
+    monkeypatch.setattr(ApplicationNavigationProjection, "_read", tracked)
+    observed = runtime_selection.addressed_scenario_release_authority(ctx, "desktop", "editor", workspace_is_dev=False)
+    assert (observed.application_id, observed.release_digest) == (app.application_id, value.release_digest)
+    assert reads == [True, True]
+
+    # A change after authoritative hydration cannot certify the earlier cut.
+    get_installation = ApplicationStore.get_installation
+    changed = False
+
+    def concurrent_change(self, application_id):
+        nonlocal changed
+        result = get_installation(self, application_id)
+        if not changed:
+            changed = True
+            nav.begin_installation(installation(value, revision=2, status="removed"))
+        return result
+
+    monkeypatch.setattr(ApplicationStore, "get_installation", concurrent_change)
+    with pytest.raises(TrialRuntimeUnavailable, match="projection changed"):
+        runtime_selection.addressed_scenario_release_authority(ctx, "desktop", "editor", workspace_is_dev=False)
+
+
 def test_dirty_current_catalog_is_not_an_empty_desktop(tmp_path):
     store, nav, ctx, _, value = fixture_state(tmp_path)
     nav.begin_installation(installation(value, revision=2, status="removed"))

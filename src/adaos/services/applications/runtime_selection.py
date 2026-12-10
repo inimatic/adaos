@@ -302,6 +302,7 @@ def application_workspace_is_dev(ctx: AgentContext, webspace_id: str) -> bool | 
 def _indexed_component_candidates(
     state_dir: Path, kind: str, component_id: str, *,
     webspace_id: str = "", installed_compatibility: bool, trial_only: bool = False,
+    include_runtime_entrypoints: bool = False,
 ):
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from .registry_navigation import NavigationProjectionUnavailable
@@ -310,7 +311,7 @@ def _indexed_component_candidates(
         return ApplicationRegistryProjection(state_dir).navigation.component_candidates(
             f"{str(kind or '').strip()}:{str(component_id or '').strip()}",
             webspace_id=webspace_id, installed_compatibility=installed_compatibility,
-            trial_only=trial_only,
+            trial_only=trial_only, include_runtime_entrypoints=include_runtime_entrypoints,
         )
     except NavigationProjectionUnavailable as exc:
         # A dirty or unresolved current observation is not absence, and must
@@ -336,10 +337,13 @@ def selected_application(
     *, installed_compatibility: bool = True,
     workspace_is_dev: bool | None = None,
     require_addressed: bool = False,
+    component_observation: list[Any] | None = None,
 ):
     """Resolve one selected Application which delivers a materialized component."""
 
     target_webspace = str(webspace_id or "").strip()
+    if component_observation is not None:
+        component_observation.clear()
     if workspace_is_dev is None:
         workspace_is_dev = application_workspace_is_dev(ctx, target_webspace)
     if workspace_is_dev:
@@ -348,8 +352,11 @@ def selected_application(
     indexed = _indexed_component_candidates(
         state_dir, kind, component_id, webspace_id=target_webspace,
         installed_compatibility=installed_compatibility,
+        include_runtime_entrypoints=component_observation is not None,
     )
     if indexed is not None:
+        if component_observation is not None:
+            component_observation.append(indexed)
         store = ApplicationStore(state_dir)
         if len(indexed.selections) > 1:
             raise TrialRuntimeUnavailable("Ambiguous Application runtime selection for component")
@@ -604,7 +611,10 @@ def indexed_trial_resolution(ctx: AgentContext, webspace_id: str, kind: str, com
     return (NativeTrialRuntime.resolve(ctx, candidate, selection.release_digest), selection) if selection else (None, None)
 
 
-def observed_scenario_open_authority(ctx: AgentContext, webspace_id: str, scenario_id: str, authority):
+def observed_scenario_open_authority(
+    ctx: AgentContext, webspace_id: str, scenario_id: str, authority, *,
+    indexed_application_ids: tuple[str, ...] | None = None,
+):
     """Resolve explicit Open from a materialized authority in one read cut.
 
     The input must have been verified by the current owner lookup, and the
@@ -614,7 +624,8 @@ def observed_scenario_open_authority(ctx: AgentContext, webspace_id: str, scenar
     if authority is None or isinstance(authority, InstalledApplicationAuthority):
         from .runtime_placement import scenario_runtime_channel
 
-        placements = scenario_runtime_channel(ApplicationStore(Path(ctx.paths.state_dir())), scenario_id, require_addressed=True)
+        placements = scenario_runtime_channel(ApplicationStore(Path(ctx.paths.state_dir())), scenario_id,
+            require_addressed=True, candidate_application_ids=indexed_application_ids)
         if placements and placements[0].runtime_root_ref != "workspace":
             return next((item for item in placements if item.webspace_id == webspace_id), placements[0])
     return authority
@@ -636,15 +647,17 @@ def addressed_scenario_release_authority(ctx: AgentContext, webspace_id: str, sc
     if workspace_is_dev is not False:
         return None
     navigation = ApplicationRegistryProjection(Path(ctx.paths.state_dir())).navigation
-    generation = navigation.current_generation()
-    if generation is None:
-        raise TrialRuntimeUnavailable("Application component projection is not prepared")
+    observations: list[Any] = []
     authority = selected_application(
         ctx, webspace_id, "scenario", scenario_id,
-        workspace_is_dev=False, require_addressed=True,
+        workspace_is_dev=False, require_addressed=True, component_observation=observations,
     )
-    authority = observed_scenario_open_authority(ctx, webspace_id, scenario_id, authority)
-    if not navigation.catalog_cut_current(generation):
+    if not observations:
+        raise TrialRuntimeUnavailable("Application component projection is not prepared")
+    cut = observations[0]
+    authority = observed_scenario_open_authority(ctx, webspace_id, scenario_id, authority,
+        indexed_application_ids=cut.runtime_entrypoint_ids)
+    if not navigation.catalog_cut_current(cut.generation, epoch_id=cut.epoch_id):
         raise TrialRuntimeUnavailable("Application component projection changed")
     return authority
 

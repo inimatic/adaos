@@ -81,6 +81,10 @@ class ComponentCandidates:
     selections: tuple[RuntimeSelection, ...]
     installations: tuple[InstallationCandidate, ...]
     generation: int
+    epoch_id: str | None = None
+    # Optional expansion for exact scenario Open. None means unrequested;
+    # empty means the same owner cut contained no global selected channel.
+    runtime_entrypoint_ids: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1261,7 +1265,7 @@ class ApplicationNavigationProjection:
     @observe_read("application_registry.component_candidates")
     def component_candidates(
         self, component_ref: str, *, webspace_id: str = "", installed_compatibility: bool = True,
-        trial_only: bool = False,
+        trial_only: bool = False, include_runtime_entrypoints: bool = False,
     ) -> ComponentCandidates | None:
         """Addressed component discovery from one SQLite read cut.
 
@@ -1333,8 +1337,15 @@ class ApplicationNavigationProjection:
                            ORDER BY i.application_id""",
                         (APPLICATION_STORE_SOURCE_KIND, component_ref),
                     ))
+                runtime_ids = None
+                if include_runtime_entrypoints:
+                    # Open consults the existing global channel only when
+                    # there is no explicit placement in this room. Discover
+                    # both relevant relations in the same transaction.
+                    runtime_ids = () if selections else self._runtime_entrypoint_ids(con, component_ref)
                 outcome = "indexed"
-                return ComponentCandidates(selections, installations, int(state["generation"]))
+                return ComponentCandidates(selections, installations, int(state["generation"]),
+                                           state["epoch_id"], runtime_ids)
         except (sqlite3.DatabaseError, ValueError, KeyError) as exc:
             raise NavigationProjectionUnavailable("registry_read_failed") from exc
         finally:
@@ -1361,60 +1372,64 @@ class ApplicationNavigationProjection:
                     return None
                 if state["ready"] != 1:
                     raise NavigationProjectionUnavailable("registry_rebuilding")
+                if runtime:
+                    result = self._runtime_entrypoint_ids(con, presentation_ref)
+                    outcome = "indexed"
+                    return result
                 if con.execute(
                     """SELECT 1 FROM application_navigation_dirty_ref
                        WHERE view=? AND presentation_ref IN (?, '*') LIMIT 1""",
                     (view, presentation_ref),
                 ).fetchone():
                     raise NavigationProjectionUnavailable("addressed_projection_pending")
-                if not runtime:
-                    rows = con.execute(
-                        """SELECT DISTINCT application_id FROM application_entrypoint_index
-                           WHERE source_kind=? AND presentation_ref=? ORDER BY application_id""",
-                        (APPLICATION_STORE_SOURCE_KIND, presentation_ref),
-                    ).fetchall()
-                    outcome = "indexed"
-                    return tuple(row[0] for row in rows)
-                # A definition can change concurrently with a different fact
-                # family after its dirty refs were collected. Address the
-                # current matching definition rather than broaden the query
-                # to all pending Applications.
-                if con.execute(
-                    """SELECT 1 FROM application_entrypoint_index e
-                       JOIN application_navigation_intent i ON i.application_id=e.application_id
-                       WHERE e.source_kind=? AND e.presentation_ref=?
-                         AND (i.fact IN ('definition','selection') OR i.fact LIKE 'release:%') LIMIT 1""",
-                    (APPLICATION_STORE_SOURCE_KIND, presentation_ref),
-                ).fetchone():
-                    raise NavigationProjectionUnavailable("addressed_projection_pending")
-                # Exact selected edges contain no release history. Compatibility
-                # candidates start from the indexed matching definition refs;
-                # they must still pass the original exact-release verification.
                 rows = con.execute(
-                    """SELECT e.application_id AS application_id, s.entrypoint_status AS entrypoint_status
-                       FROM application_selected_entrypoint_index e
-                       JOIN application_selected_release_index s ON s.application_id=e.application_id
-                       WHERE e.presentation_ref=?
-                       UNION
-                       SELECT e.application_id AS application_id, s.entrypoint_status AS entrypoint_status
-                       FROM application_entrypoint_index e
-                       JOIN application_selected_release_index s ON s.application_id=e.application_id
-                       WHERE e.source_kind=? AND e.presentation_ref=?
-                         AND s.entrypoint_status IN ('legacy','unresolved','invalid')
-                       ORDER BY application_id""",
-                    (presentation_ref, APPLICATION_STORE_SOURCE_KIND, presentation_ref),
+                    """SELECT DISTINCT application_id FROM application_entrypoint_index
+                       WHERE source_kind=? AND presentation_ref=? ORDER BY application_id""",
+                    (APPLICATION_STORE_SOURCE_KIND, presentation_ref),
                 ).fetchall()
-                if any(row["entrypoint_status"] == "invalid" for row in rows):
-                    raise NavigationProjectionUnavailable("invalid_release_entrypoint")
-                if any(row["entrypoint_status"] == "unresolved" for row in rows):
-                    raise NavigationProjectionUnavailable("selected_release_unresolved")
                 outcome = "indexed"
-                return tuple(row["application_id"] for row in rows)
+                return tuple(row[0] for row in rows)
         except sqlite3.DatabaseError as exc:
             raise NavigationProjectionUnavailable("registry_read_failed") from exc
         finally:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), view, outcome)] += 1
+
+    @staticmethod
+    def _runtime_entrypoint_ids(con: sqlite3.Connection, presentation_ref: str) -> tuple[str, ...]:
+        if con.execute(
+            """SELECT 1 FROM application_navigation_dirty_ref
+               WHERE view='runtime' AND presentation_ref IN (?, '*') LIMIT 1""", (presentation_ref,),
+        ).fetchone():
+            raise NavigationProjectionUnavailable("addressed_projection_pending")
+        # A definition can change concurrently with a different fact family.
+        if con.execute(
+            """SELECT 1 FROM application_entrypoint_index e
+               JOIN application_navigation_intent i ON i.application_id=e.application_id
+               WHERE e.source_kind=? AND e.presentation_ref=?
+                 AND (i.fact IN ('definition','selection') OR i.fact LIKE 'release:%') LIMIT 1""",
+            (APPLICATION_STORE_SOURCE_KIND, presentation_ref),
+        ).fetchone():
+            raise NavigationProjectionUnavailable("addressed_projection_pending")
+        rows = con.execute(
+            """SELECT e.application_id AS application_id, s.entrypoint_status AS entrypoint_status
+               FROM application_selected_entrypoint_index e
+               JOIN application_selected_release_index s ON s.application_id=e.application_id
+               WHERE e.presentation_ref=?
+               UNION
+               SELECT e.application_id AS application_id, s.entrypoint_status AS entrypoint_status
+               FROM application_entrypoint_index e
+               JOIN application_selected_release_index s ON s.application_id=e.application_id
+               WHERE e.source_kind=? AND e.presentation_ref=?
+                 AND s.entrypoint_status IN ('legacy','unresolved','invalid')
+               ORDER BY application_id""",
+            (presentation_ref, APPLICATION_STORE_SOURCE_KIND, presentation_ref),
+        ).fetchall()
+        if any(row["entrypoint_status"] == "invalid" for row in rows):
+            raise NavigationProjectionUnavailable("invalid_release_entrypoint")
+        if any(row["entrypoint_status"] == "unresolved" for row in rows):
+            raise NavigationProjectionUnavailable("selected_release_unresolved")
+        return tuple(row["application_id"] for row in rows)
 
     def rebuild(self, store, *, cancelled: Callable[[], bool] = lambda: False) -> dict[str, Any]:
         """Explicit current-source reconciliation, never invoked by lookup.
