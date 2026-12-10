@@ -111,6 +111,14 @@ def test_standalone_toggle_preserves_supported_state_binding(value, valid):
     assert validator.is_valid({"value": value}) is valid
 
 
+@pytest.mark.parametrize("value,valid", [(True, True), (False, False), ("yes", False), (1, False)])
+def test_details_status_strip_is_explicit_presentation(value, valid):
+    schema = _load_schema()
+    validator = Draft202012Validator({"$ref": "#/$defs/detailsInputs", "$defs": schema["$defs"]})
+    assert validator.is_valid({"statusStrip": value, "stateBindings": {"phase": "phase"}}) is valid
+    assert validator.is_valid({"presentation": "header"})  # Existing raw details remain valid.
+
+
 def test_action_button_supports_client_localized_tooltip():
     schema = _load_schema()
     Draft202012Validator(

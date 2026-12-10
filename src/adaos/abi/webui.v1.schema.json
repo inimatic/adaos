@@ -2845,6 +2845,7 @@
       "type": "object",
       "additionalProperties": true,
       "properties": {
+        "statusStrip": { "const": true, "description": "Compact wrapping presentation of the same authorized Details fields, including owner state bindings; grants no selector, command or read authority." },
         "selectedStateKey": { "type": "string", "minLength": 1 },
         "selectionMatch": { "const": "exact", "description": "Resolve only the explicit scoped selection, never another row or the first keyed record." },
         "itemIdKey": { "$ref": "#/$defs/fieldPath" },
