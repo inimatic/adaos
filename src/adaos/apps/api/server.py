@@ -2205,6 +2205,13 @@ async def _runtime_context(app: FastAPI):
     except Exception:
         pass
 
+    # This explicit controller-adoption release serves the legacy format only.
+    # Never make a passive candidate export indexed authority or report ready
+    # against the wrong layout. The qualified Supervisor performs cold export.
+    from adaos.adapters.db.access_link_store_legacy_bridge import verify_legacy_access_link_storage
+    with _StartupTimer("verify_legacy_access_link_storage"):
+        await asyncio.to_thread(verify_legacy_access_link_storage)
+
     try:
         with _StartupTimer("application_registry_projection_epoch_open"):
             _start_application_registry_projection_epoch(app)

@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal, Mapping
 
 from adaos.adapters.db import sqlite as sqlite_db
-from adaos.adapters.db.access_link_store import AccessLinkTransaction, access_link_transaction
+from adaos.adapters.db.access_link_store_legacy_bridge import AccessLinkTransaction, access_link_transaction
 
 LinkKind = Literal["browser", "member", "redevice"]
 
