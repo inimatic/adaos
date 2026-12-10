@@ -5,6 +5,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from jsonschema import Draft202012Validator
@@ -16,7 +17,7 @@ from adaos.services.development_tickets import DevelopmentTicketService
 from adaos.services.development_feedback import DevelopmentFeedbackService
 from adaos.services.id_gen import new_id
 from adaos.services.runtime_paths import current_state_dir
-from adaos.services.resources.local import LocalCrudResourceService, LocalResourceConflict
+from adaos.services.resources.local import LocalCrudResourceService, LocalResourceConflict, LocalResourceReadObservation
 from adaos.services.resources.operation_receipts import OperationIntentConflict, operation_intent
 from adaos.services.resources.prototype import PrototypeResourceConflict, PrototypeResourceService
 from adaos.services.resources.storage import ResourceStorage
@@ -704,6 +705,15 @@ def _context_resource_definitions() -> list[dict[str, Any]]:
     ]
 
 
+# Immutable code declarations. Consumers receive detached effective views;
+# mutable skill/prototype owner data is never stored in this table.
+_BUILTIN_DEFINITIONS = MappingProxyType({item["resource_type"]: item for item in (
+    _dev_ticket_definition(), _development_feedback_definition(),
+    _demo_metric_definition(), _demo_metric_note_definition(), _demo_metric_event_definition(),
+    *_context_resource_definitions(),
+)})
+
+
 @dataclass(slots=True)
 class ResourceWorkbenchService:
     state_dir: Path | None = None
@@ -737,12 +747,7 @@ class ResourceWorkbenchService:
 
     def definitions(self) -> list[dict[str, Any]]:
         definitions = [
-            _dev_ticket_definition(),
-            _development_feedback_definition(),
-            _demo_metric_definition(),
-            _demo_metric_note_definition(),
-            _demo_metric_event_definition(),
-            *_context_resource_definitions(),
+            *_BUILTIN_DEFINITIONS.values(),
             *self._locals().definitions(),
             *self._prototypes().definitions(),
         ]
@@ -755,11 +760,14 @@ class ResourceWorkbenchService:
         token = _text(resource_type)
         if token.startswith("prototype."):
             definition = self._prototypes().definition(token)
-            return _effective_query_definition(definition) if definition else None
-        for definition in self.definitions():
-            if definition["resource_type"] == token:
-                return _clone(definition)
-        return None
+        elif token.startswith("skill."):
+            try:
+                definition = self._locals().definition(token)
+            except LocalResourceConflict as exc:
+                raise ResourceConflict(str(exc)) from exc
+        else:
+            definition = _BUILTIN_DEFINITIONS.get(token)
+        return _effective_query_definition(definition) if definition else None
 
     def query(self, query: Mapping[str, Any]) -> dict[str, Any]:
         request = {
@@ -781,7 +789,15 @@ class ResourceWorkbenchService:
             request["subject"] = {}
         _validate("resource.query.v1", request)
         resource_type = _text(request.get("resource_type"))
-        definition = self.definition(resource_type)
+        local_observation = None
+        if resource_type.startswith("skill."):
+            try:
+                local_observation = self._locals().observe_query(resource_type)
+            except LocalResourceConflict as exc:
+                raise ResourceConflict(str(exc)) from exc
+            definition = _effective_query_definition(local_observation.definition) if local_observation else None
+        else:
+            definition = self.definition(resource_type)
         if not definition:
             raise ValueError(f"unknown resource_type: {resource_type}")
         filters = _mapping(request.get("filters"))
@@ -866,8 +882,11 @@ class ResourceWorkbenchService:
                     sort=request.get("sort"),
                     limit=request.get("limit"),
                     search_fields=request.get("search_fields"),
+                    **({"local_observation": local_observation} if local_observation is not None else {}),
                 )
             )
+            if request.get("limit") == 0 and local_observation is not None:
+                self._locals().require_query_current(local_observation)
             trace = {
                 **trace_base,
                 "status": "completed",
@@ -886,6 +905,12 @@ class ResourceWorkbenchService:
                 "unsupported_filters": [],
                 "trace": trace,
             }
+        except LocalResourceConflict as exc:
+            self._append_trace({
+                **trace_base, "status": "conflict", "readiness": {"state": "conflict", "reason": str(exc)},
+                "result": {"error": str(exc)}, "completed_at": _now(),
+            })
+            raise ResourceConflict(str(exc)) from exc
         except Exception as exc:
             trace = {
                 **trace_base,
@@ -1052,7 +1077,7 @@ class ResourceWorkbenchService:
         if intent is None or not self._admit_operation_observation(resource_type, operation_id, request):
             return {"ok": False, "status": "unknown"}
         try:
-            if self._locals().definition(resource_type) is not None:
+            if resource_type.startswith("skill."):
                 result = self._locals().observe_operation(resource_type, intent)
             elif resource_type.startswith("prototype."):
                 result = self._prototypes().observe_operation(resource_type, intent)
@@ -1098,9 +1123,10 @@ class ResourceWorkbenchService:
         sort: Sequence[Any] | None,
         limit: Any,
         search_fields: Sequence[str] | None = None,
+        local_observation: LocalResourceReadObservation | None = None,
     ) -> list[dict[str, Any]]:
         max_items = int(limit) if isinstance(limit, int) else None
-        if self._locals().definition(resource_type) is not None:
+        if resource_type.startswith("skill."):
             return self._locals().query(
                 resource_type,
                 filters=filters,
@@ -1108,6 +1134,7 @@ class ResourceWorkbenchService:
                 sort=sort,
                 limit=max_items,
                 search_fields=search_fields,
+                observation=local_observation,
             )
         if resource_type.startswith("prototype."):
             return self._prototypes().query(
@@ -1222,7 +1249,7 @@ class ResourceWorkbenchService:
     def _operate(
         self, resource_type: str, operation_id: str, request: Mapping[str, Any], *, recovery_key: str | None = None,
     ) -> dict[str, Any]:
-        if self._locals().definition(resource_type) is not None:
+        if resource_type.startswith("skill."):
             try:
                 return self._locals().operate(
                     resource_type,

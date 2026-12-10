@@ -11,7 +11,7 @@ from typing import Any, Mapping, Sequence
 
 from jsonschema import Draft202012Validator, ValidationError
 
-from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from adaos.services.artifact_pipeline.storage import atomic_json_file_identity, atomic_write_json, mutation_lock, read_atomic_json
 from adaos.services.id_gen import new_id
 from adaos.services.runtime_paths import current_state_dir
 from adaos.services.resources.command_policy import enforce_command_policy, normalize_mutation_payload, validate_command_policy
@@ -171,6 +171,19 @@ def validate_local_resource_bundle(
     return value
 
 
+@dataclass(frozen=True, slots=True)
+class LocalResourceReadObservation:
+    """One actual local owner cut, not a second resource model."""
+    resource_type: str
+    registry_path: Path
+    file_identity: tuple[int, int, int, int, int]
+    state: Mapping[str, Any]
+
+    @property
+    def definition(self) -> Mapping[str, Any]:
+        return self.state["definition"]
+
+
 @dataclass(slots=True)
 class LocalCrudResourceService:
     """Persist typed resource data independently from skill package revisions."""
@@ -296,8 +309,38 @@ class LocalCrudResourceService:
         ]
 
     def definition(self, resource_type: str) -> dict[str, Any] | None:
-        state = self._state(resource_type)
-        return _clone(state["definition"]) if state else None
+        observed = self.observe_query(resource_type)
+        return _clone(observed.definition) if observed else None
+
+    def observe_query(self, resource_type: str) -> LocalResourceReadObservation | None:
+        """Read the declaration and records from the same atomic owner document."""
+        path = self.registry_path.absolute()
+        for _ in range(2):
+            try:
+                before = atomic_json_file_identity(path)
+            except FileNotFoundError:
+                return None
+            registry = self._read_registry()
+            try:
+                current = atomic_json_file_identity(path)
+            except FileNotFoundError:
+                continue
+            if current != before:
+                continue
+            state = registry["resources"].get(_text(resource_type))
+            if not isinstance(state, Mapping) or not isinstance(state.get("definition"), Mapping):
+                return None
+            return LocalResourceReadObservation(_text(resource_type), path, before, state)
+        raise LocalResourceConflict("resource_owner_changed_during_observation")
+
+    def require_query_current(self, observed: LocalResourceReadObservation) -> None:
+        path = self.registry_path.absolute()
+        try:
+            current = atomic_json_file_identity(path)
+        except FileNotFoundError as exc:
+            raise LocalResourceConflict("resource_owner_changed_during_observation") from exc
+        if observed.registry_path != path or observed.file_identity != current:
+            raise LocalResourceConflict("resource_owner_changed_during_observation")
 
     def snapshot(self, resource_type: str) -> dict[str, Any] | None:
         """Return one isolated legacy state snapshot for compatibility projection."""
@@ -313,8 +356,14 @@ class LocalCrudResourceService:
         sort: Sequence[Any] | None,
         limit: int | None,
         search_fields: Sequence[str] | None = None,
+        observation: LocalResourceReadObservation | None = None,
     ) -> list[dict[str, Any]]:
-        state = self._require_state(resource_type)
+        observed = observation or self.observe_query(resource_type)
+        if observed is None or observed.resource_type != _text(resource_type):
+            raise ValueError(f"unknown local resource_type: {resource_type}")
+        if observed.registry_path != self.registry_path.absolute():
+            raise LocalResourceConflict("resource_owner_changed_during_observation")
+        state = observed.state
         records = [dict(item) for item in state.get("records") or [] if isinstance(item, Mapping)]
         if search_fields is not None:
             properties = state["definition"]["record_schema"]["properties"]
@@ -351,7 +400,9 @@ class LocalCrudResourceService:
                     key=lambda item: (str(_read_path(item, field) or "").lower(), _record_id(item)),
                     reverse=descending,
                 )
-        return _clone(result[:limit] if limit is not None else result)
+        result = _clone(result[:limit] if limit is not None else result)
+        self.require_query_current(observed)
+        return result
 
     def operate(
         self,
@@ -518,16 +569,18 @@ class LocalCrudResourceService:
         return state
 
     def _read_registry(self) -> dict[str, Any]:
-        if not self.registry_path.is_file():
-            return {"schema": "adaos.resource.local_crud_registry.v1", "resources": {}}
         try:
-            value = json.loads(self.registry_path.read_text(encoding="utf-8"))
+            value = read_atomic_json(self.registry_path)
+        except FileNotFoundError:
+            return {"schema": "adaos.resource.local_crud_registry.v1", "resources": {}}
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"invalid local resource registry: {exc}") from exc
         resources = value.get("resources") if isinstance(value, Mapping) else None
+        if not isinstance(resources, Mapping):
+            raise ValueError("invalid local resource registry")
         return {
             "schema": "adaos.resource.local_crud_registry.v1",
-            "resources": dict(resources) if isinstance(resources, Mapping) else {},
+            "resources": dict(resources),
         }
 
     def _write_registry(self, registry: Mapping[str, Any]) -> None:

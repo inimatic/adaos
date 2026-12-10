@@ -145,6 +145,51 @@ def test_resolved_manifest_without_resource_declarations_is_a_noop() -> None:
         declaration_paths({"resource_runtime": {"declarations": None}})
 
 
+def test_addressed_local_query_uses_one_native_cut_without_inventory(tmp_path, monkeypatch):
+    from adaos.services.resources.prototype import PrototypeResourceService
+    owner = LocalCrudResourceService(state_dir=tmp_path)
+    owner.materialize(_bundle())
+    sibling = copy.deepcopy(_bundle(title="Another skill"))
+    sibling["owner_ref"] = "skill:another"
+    sibling["resource_definition"]["resource_type"] = "skill.another.work_items"
+    sibling["resource_definition"]["authority"]["binding"] = "another"
+    owner.materialize(sibling)
+    real_read = LocalCrudResourceService._read_registry
+    reads = []
+    def read(service):
+        reads.append(service.registry_path)
+        return real_read(service)
+    monkeypatch.setattr(LocalCrudResourceService, "_read_registry", read)
+    def forbidden(*_args):
+        pytest.fail("addressed lookup expanded unrelated definitions")
+    monkeypatch.setattr(LocalCrudResourceService, "definitions", forbidden)
+    monkeypatch.setattr(PrototypeResourceService, "definitions", forbidden)
+    service = ResourceWorkbenchService(state_dir=tmp_path, local_service=owner)
+    result = service.query({"resource_type": "skill.flowboard_skill.work_items",
+                            "filters": {"status": "planned"}, "sort": ["title"], "limit": 1})
+    assert [r["id"] for r in result["items"]] == ["one"]
+    assert len(reads) == 1
+    result["definition"]["title"] = "changed by consumer"
+    reads.clear()
+    assert service.definition("skill.flowboard_skill.work_items")["title"] == "Work items"
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize("limit", [0, 1])
+def test_current_local_query_rejects_a_changed_owner_cut(tmp_path, monkeypatch, limit):
+    owner = LocalCrudResourceService(state_dir=tmp_path)
+    owner.materialize(_bundle())
+    service = ResourceWorkbenchService(state_dir=tmp_path, local_service=owner)
+    real_current = LocalCrudResourceService.require_query_current
+    def replace_and_check(provider, observation):
+        owner.materialize(_bundle(title="A new current declaration"))
+        return real_current(provider, observation)
+    monkeypatch.setattr(LocalCrudResourceService, "require_query_current", replace_and_check)
+    with pytest.raises(ResourceConflict, match="resource_owner_changed_during_observation"):
+        service.query({"resource_type": "skill.flowboard_skill.work_items", "limit": limit})
+    assert service.traces(resource_type="skill.flowboard_skill.work_items", limit=1)[0]["status"] == "conflict"
+
+
 def test_local_resource_survives_declaration_refresh_and_supports_crud(tmp_path: Path) -> None:
     local = LocalCrudResourceService(state_dir=tmp_path)
     local.materialize(_bundle())

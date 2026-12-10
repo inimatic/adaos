@@ -118,16 +118,23 @@ def _verified_resource_identity(request: Request) -> dict[str, dict[str, str]]:
     }
 
 
+def _require_definition(service: ResourceWorkbenchService, resource_type: str) -> dict[str, Any]:
+    try:
+        definition = service.definition(resource_type)
+    except ResourceConflict as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    if not definition:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"resource_definition_not_found:{resource_type}")
+    return definition
+
+
 @router.get("/definitions")
 def list_resource_definitions(
     resource_type: str | None = None,
     service: ResourceWorkbenchService = Depends(_get_service),
 ) -> dict[str, Any]:
     if resource_type:
-        definition = service.definition(resource_type)
-        if not definition:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"resource_definition_not_found:{resource_type}")
-        definitions = [definition]
+        definitions = [_require_definition(service, resource_type)]
     else:
         definitions = service.definitions()
     return {"ok": True, "definitions": definitions, "items": definitions, "count": len(definitions)}
@@ -138,10 +145,7 @@ def get_resource_definition(
     resource_type: str,
     service: ResourceWorkbenchService = Depends(_get_service),
 ) -> dict[str, Any]:
-    definition = service.definition(resource_type)
-    if not definition:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"resource_definition_not_found:{resource_type}")
-    return {"ok": True, "definition": definition}
+    return {"ok": True, "definition": _require_definition(service, resource_type)}
 
 
 @router.post("/query")
@@ -154,6 +158,10 @@ def query_resources(
         payload = body.model_dump(by_alias=True)
         payload.update(_verified_resource_identity(request))
         return service.query(payload)
+    except ResourceAccessDenied as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ResourceConflict as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 

@@ -24,6 +24,22 @@ def _headers() -> dict[str, str]:
     return {"X-AdaOS-Token": "dev-local-token"}
 
 
+def test_addressed_builtin_query_does_not_read_any_mutable_provider_catalog(tmp_path, monkeypatch):
+    from adaos.services.resources.local import LocalCrudResourceService
+    from adaos.services.resources.prototype import PrototypeResourceService
+    def forbidden(*_args):
+        pytest.fail("immutable addressed definition enumerated unrelated provider state")
+    monkeypatch.setattr(LocalCrudResourceService, "_read_registry", forbidden)
+    monkeypatch.setattr(PrototypeResourceService, "_read_registry", forbidden)
+    service = ResourceWorkbenchService(state_dir=tmp_path)
+    definition = service.definition("demo.metric")
+    assert definition["resource_type"] == "demo.metric"
+    result = service.query({"resource_type": "demo.metric", "limit": 1})
+    assert result["count"] == 1 and result["definition"] == definition
+    definition["title"] = "consumer mutation"
+    assert service.definition("demo.metric")["title"] != definition["title"]
+
+
 def test_trace_append_preserves_existing_journal_retention_and_utf8(tmp_path: Path) -> None:
     service = ResourceWorkbenchService(state_dir=tmp_path)
     trace = {
