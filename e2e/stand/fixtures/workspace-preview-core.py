@@ -41,6 +41,8 @@ parser.add_argument("--native-model-replay-proof", type=Path,
                     help="Independently witnessed native renderer digest for the exact retained PM result")
 parser.add_argument("--installed-native-evolution", action="store_true",
                     help="Review an ordinary Builder chat edit of a retained native app without inference")
+parser.add_argument("--installed-native-model-review", type=Path,
+                    help="Exercise installed Builder against the exact closed provider response and an independent Core replay receipt")
 parser.add_argument("--bound-decision-witness", action="store_true",
                     help="Render the exact Automation-derived PM decision port through its production scoped read")
 parser.add_argument("--bound-preview-witness", action="store_true",
@@ -104,10 +106,15 @@ if args.installed_native_evolution and not (args.native_case == "independent_dir
         and args.builder_packages_dir and not args.decision_witness and not args.native_authoring_series
         and not args.activity_layout_experiment and not args.authorized_subscription and not args.automation_retry_witness):
     parser.error("Installed native evolution requires the retained independent directories and exact isolated Builder, without inference")
+if args.installed_native_model_review and not (args.native_case == "pm" and args.native_authority_case_dir
+        and args.builder_packages_dir and not args.decision_witness and not args.native_authoring_series
+        and not args.activity_layout_experiment and not args.authorized_subscription and not args.installed_native_evolution
+        and not args.automation_retry_witness and not args.studio_witness and not args.resume_native_authoring):
+    parser.error("Closed installed model review needs only the independent PM source, replay receipt and exact local Builder")
 if (bool(args.native_case_dir or args.native_authority_case_dir or args.native_activity_case_dir) != bool(args.native_case)
         or sum(bool(value) for value in (args.native_case_dir, args.native_authority_case_dir, args.native_activity_case_dir)) > 1
         or (args.builder_packages_dir and (args.native_case or args.decision_witness)
-            and not (args.activity_layout_installed or args.installed_native_evolution))):
+            and not (args.activity_layout_installed or args.installed_native_evolution or args.installed_native_model_review))):
     parser.error("Native/decision witness options belong to the separate ordinary host")
 if args.native_model_replay_proof and not (args.native_option_review_case and args.native_authority_case_dir
         and not args.native_authoring_series and not args.authorized_subscription and not args.builder_packages_dir):
@@ -189,13 +196,16 @@ os.environ.update(ADAOS_BASE_DIR=str(base), ADAOS_TOKEN=TOKEN, ADAOS_CREDENTIAL_
                   ADAOS_CONTROL_URL=local_api, ADAOS_CONTROL_BASE=local_api,
                   ADAOS_API_BASE=local_api, ADAOS_ROOT_LLM_BASE_URL=local_api, ADAOS_LLM_ROOT_BASE_URL=local_api,
                   PIP_NO_INDEX="1", UV_OFFLINE="1", NO_PROXY="127.0.0.1,localhost")
-if args.automation_retry_witness or args.installed_native_evolution or args.native_model_replay_proof:
+if args.automation_retry_witness or args.installed_native_evolution or args.native_model_replay_proof or args.installed_native_model_review:
     # A detached worker must fail closed rather than accidentally acquire a
     # real model if the deterministic adapter injection is lost.
     no_model=base/"qualification-model-execution-forbidden.exe"
     assert not no_model.exists()
     os.environ["ADAOS_CODEX_EXECUTABLE"]=str(no_model)
-if args.native_authoring_series or args.installed_native_evolution:
+if args.installed_native_model_review:
+    for key in ("ADAOS_AI_BRIDGE_URL", "ADAOS_AI_BRIDGE_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"):
+        os.environ.pop(key, None)
+if args.native_authoring_series or args.installed_native_evolution or args.installed_native_model_review:
     # Ordinary isolated private Application creation requires publisher
     # identity. Never read or reuse the workstation's actual signing key.
     key=base/"state/private_recovery/cw-qualification-signing-key"
@@ -505,7 +515,7 @@ if args.native_authority_case_dir:
     write_json(base / "authority-source-proof.json", authority_source_proofs[authority_projection["revision"]])
     if len(authority_source_proofs)>1:
         write_json(base / "authority-lineage-proof.json",authority_source_proofs)
-    if args.native_model_replay_proof:
+    if args.native_model_replay_proof or args.installed_native_model_review:
         from adaos.e2e.activity_design_conformance import proposed_activity_oracle, retained_compiler_payload
         from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
 
@@ -1172,7 +1182,14 @@ class InstalledBuilder:
 
 
 installed = InstalledBuilder(args.builder_packages_dir) if args.builder_packages_dir else None
-if args.installed_native_evolution:
+model_review = None
+if args.installed_native_model_review:
+    from installed_native_model_review import InstalledNativeModelReview
+
+    model_review = InstalledNativeModelReview(base, target_source, SCENARIO, authority_workflow, authority_projection,
+        authority_case_dir, args.installed_native_model_review, ctx)
+    evolution = model_review
+elif args.installed_native_evolution:
     from installed_native_evolution import InstalledNativeEvolution
 
     evolution = InstalledNativeEvolution(base, target_source, SCENARIO, authority_workflow, authority_projection)
@@ -1834,9 +1851,23 @@ def builder_delivery_receipts():
 
 @app.get('/fixture/installed-native-evolution', dependencies=[Depends(require_token)])
 def installed_native_evolution_receipt():
-    if evolution is None:
+    if evolution is None or model_review is not None:
         raise HTTPException(404)
     return evolution.receipt()
+
+
+@app.get('/fixture/installed-native-model-review', dependencies=[Depends(require_token)])
+def installed_native_model_review_receipt():
+    if model_review is None:
+        raise HTTPException(404)
+    return model_review.receipt()
+
+
+@app.get('/fixture/installed-native-model-review/parameters', dependencies=[Depends(require_token)])
+def installed_native_model_review_parameters():
+    if model_review is None:
+        raise HTTPException(404)
+    return model_review.parameters()
 
 @app.post('/fixture/native-authoring/{case}', dependencies=[Depends(require_token)])
 def submit_installed_native(case:str,request:Request):

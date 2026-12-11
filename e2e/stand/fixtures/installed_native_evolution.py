@@ -62,11 +62,20 @@ class InstalledNativeEvolution:
         return {"topic": self.topic, "application_id": self.scenario, "private": True,
                 "initial_ref": self.initial_ref, "model_attempts": self.model_attempts}
 
+    def source_evidence(self, admission):
+        from adaos.services import conversation_store
+        from adaos.services.builder.semantic_graph import _read
+
+        source_id = _read(admission)["source_request"]["source_message_id"]
+        message = conversation_store.get_message(source_id)
+        assert message is not None, "Review must originate in the ordinary durable chat"
+        return {**{key: message.get(key) for key in ("id", "text", "thread_id", "webspace_id")}, "role": message["from"]}
+
     def receipt(self):
         from adaos.services import conversation_store
         from adaos.services.builder.prototype_publications import PrototypePublications
         from adaos.services.builder.semantic_admission import SemanticAdmissionService
-        from adaos.services.builder.semantic_graph import SemanticGraphService, _read
+        from adaos.services.builder.semantic_graph import SemanticGraphService
         from adaos.services.builder.semantic_options import OWNER
         from adaos.services.resources.prototype import PrototypeResourceService
 
@@ -82,12 +91,8 @@ class InstalledNativeEvolution:
             dispatch = conversation_store.get_interaction_dispatch(response_id=response_id) if response_id else None
             response = conversation_store.get_interaction_response(response_id) if response_id else None
             _, admission = service._location(self.project_ref, meta["admission_id"])
-            source_id = _read(admission)["source_request"]["source_message_id"]
-            message = conversation_store.get_message(source_id)
-            assert message is not None, "Review must originate in the ordinary durable chat"
             rows.append({"interaction_id": interaction["interaction_id"], "status": interaction["status"],
-                "source": {**{key: message.get(key) for key in ("id", "text", "thread_id", "webspace_id")},
-                           "role": message["from"]},
+                "source": self.source_evidence(admission),
                 "dispatch": ({**{key: dispatch.get(key) for key in ("status", "attempt_count", "outcome")},
                               "actor_id": (response or {}).get("actor_id")}
                              if dispatch else None),
@@ -108,6 +113,7 @@ class InstalledNativeEvolution:
                 "semantic_digest": applied["compiled"]["semantic_digest"], "artifact_digest": applied["webui_digest"],
                 "same_runtime_records": records(applied) == records(previous),
                 "same_source_tree": self._source_snapshot() == self.source_digest,
+                "same_brief_and_scope": applied["brief"] == previous["brief"] and applied["seed"].get("source_scope") == previous["seed"].get("source_scope"),
                 "lineage": [entry["publication_ref"] for entry in owner.lineage(head, project_ref=self.project_ref)],
                 "stable": current["prototype"]["stable"], "automation_status": current["automation"]["status"],
                 "same_delivery": current["delivery"] == self.initial["delivery"],

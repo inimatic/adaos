@@ -34,6 +34,7 @@ const decisionWitness = process.env.ADAOS_CW_DECISION_WITNESS === '1'
 const nativeOptionReview = process.env.ADAOS_CW_NATIVE_OPTION_REVIEW === '1'
 const installedEvolution = process.env.ADAOS_CW_INSTALLED_NATIVE_EVOLUTION === '1'
 const installedReversal = process.env.ADAOS_CW_INSTALLED_NATIVE_REVERSAL === '1'
+const installedModelReview = process.env.ADAOS_CW_INSTALLED_NATIVE_MODEL_REVIEW === '1'
 const reviewEvidenceWitness = process.env.ADAOS_CW_OPTION_REVIEW_EVIDENCE === '1'
 const decisionOnly = process.env.ADAOS_CW_DECISION_ONLY === '1'
 const boundDecision = process.env.ADAOS_CW_BOUND_DECISION === '1'
@@ -51,6 +52,7 @@ assert.ok(!activityWorkerWitness||automationRetry)
 assert.ok(!nativeOptionReview||(decisionWitness&&nativeCase==='pm'&&!installed&&!boundDecision))
 assert.ok(!installedEvolution||(installed&&nativeCase==='independent_directories'&&authorityNative&&!installedNative&&!decisionWitness))
 assert.ok(!installedReversal||installedEvolution)
+assert.ok(!installedModelReview||(installed&&nativeCase==='pm'&&authorityNative&&!installedNative&&!decisionWitness&&!installedEvolution))
 assert.ok(!reviewEvidenceWitness||nativeOptionReview)
 assert.ok(!activityAdoption||(installed&&!nativeCase&&!installedNative&&!automationRetry&&!decisionWitness))
 assert.ok(!activityCopyAdoption || activityAdoption)
@@ -2236,7 +2238,10 @@ async function nativeResourceActivityDelivery(){
   }
 }
 try{
-  if(installedEvolution){
+  if(installedModelReview){
+    const {installedNativeModelReview}=await import('./installed-native-model-review.mjs')
+    await installedNativeModelReview({api,openPage,snapshot,output,checks})
+  }else if(installedEvolution){
     const {installedNativeEvolution}=await import('./installed-native-evolution.mjs')
     await installedNativeEvolution({api,openPage,snapshot,output,checks,checkReversal:installedReversal})
   }else if(nativeOptionReview){

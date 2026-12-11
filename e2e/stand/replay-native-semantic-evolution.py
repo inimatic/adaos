@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+from hashlib import sha256
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
@@ -101,7 +102,8 @@ def qualify(primary: Path, followup: Path, out: Path, *, stage_review: bool = Fa
     assert workflow.lifecycle_state("scenario", SCENARIO) == before and files() == before_bytes
 
     provenance = {"primary_job": primary_job["job_id"], "followup_job": wire["job_id"],
-                  "wire_request_digest": retained["request_digest"], "proposal_digest": digest(model_result["proposal"])}
+                  "wire_request_digest": retained["request_digest"], "proposal_digest": digest(model_result["proposal"]),
+                  "output_text_digest": "sha256:" + sha256(wire["output_text"].encode("utf-8")).hexdigest()}
     if stage_review:
         from adaos.services.builder.generation_authoring import generation_publication_projection
 
@@ -113,6 +115,16 @@ def qualify(primary: Path, followup: Path, out: Path, *, stage_review: bool = Fa
                             ("prepared.json", prepared), ("actual-candidate.json", raw), ("compiled.json", compiled),
                             ("primary-oracle.json", read(primary / "primary-oracle.json"))):
             helper.write(out / name, value)
+        # A local proof fixture may replay these exact retained response bytes
+        # through a closed AI transport. No credentials, original wire input
+        # or claimed usage are carried into the isolated browser stand.
+        helper.write(out / "provider-replay.json", {
+            "schema": "adaos.e2e.retained_semantic_provider_response.v1", "provenance": provenance,
+            "project_ref": PROJECT, "publication_ref": initial_ref, "semantic_digest": packet["base_hash"],
+            "statement": request["source_request"]["instruction"], "write_properties": masks,
+            "model": model_result["requested_model"], "reasoning_effort": model_result["reasoning_effort"],
+            "output_mode": model_result["output_mode"], "output_text": wire["output_text"],
+        })
         assert not (source / "semantic.webui.json").exists()
         return {"schema": "adaos.e2e.native_semantic_review_source.v1", "native_base_ref": initial_ref,
                 "native_base_digest": packet["base_hash"], "provenance": provenance, "admitted_properties": masks,
