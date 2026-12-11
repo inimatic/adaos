@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Exercise a bootstrap kit on Ubuntu 20.04 in a network without Internet access.
+"""Exercise a bootstrap kit with offline dependency installation.
 
-Uses the real backend resolver and durable event store in a separate container.
+Uses the real backend resolver and durable event store in an isolated stand.
 All test output belongs in a repository .tmp/ directory. No cloud credentials.
 """
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import subprocess
@@ -32,6 +33,72 @@ def command(*args: str, **options):
     return subprocess.run(args, check=True, **options)
 
 
+def qualify_windows_runtime(python: Path, destination: Path, case: Path, env: dict[str, str]) -> None:
+    """Boot the installed package through its own Supervisor."""
+    import urllib.request
+
+    with ExitStack() as stack:
+        sockets = [stack.enter_context(socket.socket()) for _ in range(4)]
+        for listener in sockets:
+            listener.bind(('127.0.0.1', 0))
+        api_port, supervisor_port, slot_a, slot_b = (listener.getsockname()[1] for listener in sockets)
+    runtime_env = dict(env, ADAOS_SUPERVISOR_HOST='127.0.0.1', ADAOS_SUPERVISOR_PORT=str(supervisor_port),
+                       ADAOS_SUPERVISOR_SLOT_A_PORT=str(slot_a), ADAOS_SUPERVISOR_SLOT_B_PORT=str(slot_b),
+                       ADAOS_REALTIME_ENABLE='0')
+    api_base = f'http://127.0.0.1:{api_port}'
+    controller = f'http://127.0.0.1:{supervisor_port}'
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    headers = {'X-AdaOS-Token': env['ADAOS_TOKEN']}
+    with (case / 'api.log').open('w', encoding='utf-8') as log:
+        process = subprocess.Popen([str(python), '-I', '-m', 'adaos.apps.supervisor', '--host', '127.0.0.1',
+                                    '--port', str(api_port), '--start-node'], cwd=destination, env=runtime_env,
+                                   stdout=log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
+        try:
+            for _ in range(180):
+                try:
+                    with opener.open(api_base + '/health/live', timeout=1) as response:
+                        live = response.read()
+                    with opener.open(api_base + '/health/ready', timeout=2) as response:
+                        ready = response.read()
+                    ping = urllib.request.Request(api_base + '/api/ping', headers=headers)
+                    with opener.open(ping, timeout=2) as response:
+                        identity = json.load(response)['runtime']
+                except OSError:
+                    if process.poll() is not None:
+                        raise RuntimeError('installed Windows Supervisor exited')
+                    time.sleep(1)
+                    continue
+                if identity['source']['mode'] not in {'package', 'managed_slot'} or identity['runtime_port'] != api_port:
+                    raise RuntimeError('installed Windows Core reported an unexpected runtime source')
+                (case / 'health-live.json').write_bytes(live)
+                (case / 'health-ready.json').write_bytes(ready)
+                (case / 'runtime-source.json').write_text(json.dumps(identity['source']), encoding='utf-8')
+                break
+            else:
+                raise RuntimeError('supervised Windows API did not become ready')
+        finally:
+            stop = urllib.request.Request(controller + '/api/supervisor/node/stop', method='POST',
+                                          data=b'{"reason":"bootstrap.qualification_complete"}',
+                                          headers={**headers, 'Content-Type': 'application/json'})
+            try:
+                with opener.open(stop, timeout=35):
+                    pass
+            except OSError:
+                pass
+            if process.poll() is None:
+                # The launch may fail before the private Supervisor can accept a stop.
+                subprocess.run(['taskkill.exe', '/PID', str(process.pid), '/T', '/F'],
+                               stdout=log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
+                               timeout=15, check=False)
+            process.wait(timeout=30)
+            for port in (api_port, supervisor_port):
+                try:
+                    with socket.create_connection(('127.0.0.1', port), timeout=.5):
+                        raise RuntimeError('supervised Windows qualification left a listener')
+                except ConnectionRefusedError:
+                    pass
+
+
 def qualify_windows(args, output: Path, record: dict) -> None:
     """Real PowerShell ingress and offline dependency installs in isolated dirs."""
     if sys.platform != 'win32':
@@ -51,7 +118,8 @@ def qualify_windows(args, output: Path, record: dict) -> None:
     # Inherited supervisor/developer paths or credentials must not attach this
     # qualification to the operator's actual node or development environment.
     for key in tuple(env):
-        if key.startswith(('ADAOS_', 'ROOT_', 'REG_RU_')) and key != 'ADAOS_BOOTSTRAP_ALLOW_HTTP_TEST':
+        if (key.startswith(('ADAOS_', 'ROOT_', 'REG_RU_')) and key != 'ADAOS_BOOTSTRAP_ALLOW_HTTP_TEST'
+                or key.upper() in {'PYTHONPATH', 'PYTHONHOME', 'PYTHONUSERBASE', 'VIRTUAL_ENV', 'CONDA_PREFIX'}):
             env.pop(key)
     dotenv = output / 'empty.env';dotenv.write_text('', encoding='utf-8')
     env['ADAOS_SHARED_DOTENV_PATH'] = str(dotenv)
@@ -88,34 +156,12 @@ def qualify_windows(args, output: Path, record: dict) -> None:
                     cwd=destination, env=case_env, stdout=log, stderr=subprocess.STDOUT)
                 command(str(python), '-I', str(destination / 'tools/install_patched_y_py.py'), '--check',
                     cwd=destination, env=case_env, stdout=log, stderr=subprocess.STDOUT)
-                command(str(python), '-m', 'adaos', '--help', cwd=destination, env=case_env, stdout=log, stderr=subprocess.STDOUT)
+                command(str(python), '-I', '-m', 'adaos', '--help', cwd=destination, env=case_env, stdout=log, stderr=subprocess.STDOUT)
             if name == 'uv':
                 with (case / 'managed-bootstrap.log').open('w', encoding='utf-8') as log:
                     command('powershell.exe', '-NoProfile', '-File', str(destination / 'tools/bootstrap.ps1'), '-RuntimeOnly',
                         cwd=destination, env=dict(case_env, ADAOS_BOOTSTRAP_RUNTIME_READY='1'), stdout=log, stderr=subprocess.STDOUT)
-                with socket.socket() as available:
-                    available.bind(('127.0.0.1', 0));api_port = available.getsockname()[1]
-                api_log = (case / 'api.log').open('w', encoding='utf-8')
-                api = subprocess.Popen([str(python), '-m', 'uvicorn', 'adaos.apps.api.server:app', '--host', '127.0.0.1', '--port', str(api_port)],
-                    cwd=destination, env=case_env, stdout=api_log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
-                try:
-                    import urllib.request
-                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                    for _ in range(180):
-                        try:
-                            with opener.open(f'http://127.0.0.1:{api_port}/health/live', timeout=1) as response:
-                                (case / 'health-live.json').write_bytes(response.read())
-                            with opener.open(f'http://127.0.0.1:{api_port}/health/ready', timeout=2) as response:
-                                (case / 'health-ready.json').write_bytes(response.read())
-                            break
-                        except OSError:
-                            if api.poll() is not None:
-                                raise RuntimeError('managed Windows API exited')
-                            time.sleep(1)
-                    else:
-                        raise RuntimeError('managed Windows API did not become ready')
-                finally:
-                    api.terminate();api.wait(timeout=30);api_log.close()
+                qualify_windows_runtime(python, destination, case, case_env)
             attempts = sorted((case / 'outbox').glob('attempt-*'))
             assert len(attempts) == 1
             events = [json.loads(path.read_text()) for path in attempts[0].glob('event-*.json')]
@@ -137,7 +183,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     output = args.output.resolve()
-    if not output.is_relative_to(ROOT / ".tmp"):
+    if not output.is_relative_to((ROOT / ".tmp").resolve()):
         parser.error("qualification output must stay under repository .tmp/")
     output.mkdir(parents=True, exist_ok=False)
     record = json.loads((args.release_dir / 'release.json').read_text())
