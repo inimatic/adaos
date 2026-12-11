@@ -209,17 +209,20 @@ _ORDER = re.compile(
     r'|поряд(?:ок|ке|ка)\s+(?:столбцов|колонок|полей)'
     r'|в\s+(?:(?:этом|таком|следующем|указанном|прежнем)\s+)?порядке)\b', re.I)
 
-_NONAUTHORITATIVE_DISPLAY_PREFIX = re.compile(
-    r"\b(?:not|never|don['’]t|cannot|if|when|unless|examples?|for\s+instance"
-    r"|не|нельзя|никогда|если|когда|пример\w*|например)\b", re.I)
+_GUARDED_DISPLAY_PREFIX = re.compile(
+    r"\b(?:not|never|don['’]t|cannot|if|when|unless|не|нельзя|никогда|если|когда)\b", re.I)
+_ILLUSTRATIVE_DISPLAY_PREFIX = re.compile(
+    r'\b(?:examples?|for\s+instance|optionally|пример\w*|например|необязательн\w*)\b'
+    r'|\bcould\s*$', re.I)
 _DISPLAY_EXAMPLE_ABBREVIATION = re.compile(r'\b(?:e\.g\.|напр\.)$', re.I)
 _DISPLAY_POSTCONDITION = re.compile(
-    r'^\s*,?\s*(?:(?:only\s+)?(?:if|when|unless)|(?:только\s+)?(?:если|когда)'
-    r'|(?:is\s+)?(?:optional|not\s+required)|не\s+обязательн\w*)\b', re.I)
+    r'^\s*,?\s*(?:(?:only\s+)?(?:if|when|unless)|(?:только\s+)?(?:если|когда))\b', re.I)
+_DISPLAY_OPTIONAL_SUFFIX = re.compile(
+    r'^\s*,?\s*(?:(?:is\s+)?(?:optional|not\s+required)|не\s*обязательн\w*)\b', re.I)
 
 
-def display_directive_scope(text, outside, start, end):
-    """License a bounded unquoted direct naming/ordering match in its sentence.
+def display_directive_context(text, outside, start, end):
+    """Classify a recognized display phrase without interpreting arbitrary prose.
 
     The match often starts at the verb: inspecting only an isolated prefix
     such as "Do not " lost its governing negation. Conversely, another
@@ -228,16 +231,24 @@ def display_directive_scope(text, outside, start, end):
     from .source_literals import _parts
 
     if not outside[start]:
-        return None
+        return "quoted", start, end
     begin, stop = next((a, b) for a, b in _parts(text, '.!?\n') if a <= start < b)
     if end > stop:
-        return None
+        return "guarded", begin, stop
     visible = ''.join(char if outside[i] else ' ' for i, char in enumerate(text))
-    if (_NONAUTHORITATIVE_DISPLAY_PREFIX.search(visible[begin:start])
-            or _DISPLAY_EXAMPLE_ABBREVIATION.search(visible[:begin])
-            or _DISPLAY_POSTCONDITION.match(visible[end:stop])):
-        return None
-    return begin, stop
+    prefix, suffix = visible[begin:start], visible[end:stop]
+    if abbreviation := _DISPLAY_EXAMPLE_ABBREVIATION.search(visible[:begin]):
+        return "illustrative", abbreviation.start(), stop
+    if _ILLUSTRATIVE_DISPLAY_PREFIX.search(prefix) or _DISPLAY_OPTIONAL_SUFFIX.match(suffix):
+        return "illustrative", begin, stop
+    if _GUARDED_DISPLAY_PREFIX.search(prefix) or _DISPLAY_POSTCONDITION.match(suffix):
+        return "guarded", begin, stop
+    return "direct", begin, stop
+
+
+def display_directive_scope(text, outside, start, end):
+    disposition, begin, stop = display_directive_context(text, outside, start, end)
+    return (begin, stop) if disposition == "direct" else None
 
 
 def contract():
