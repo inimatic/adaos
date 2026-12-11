@@ -4,13 +4,15 @@ import { setTimeout as sleep } from 'node:timers/promises'
 const knownErrors = new Set([
   'context_missing', 'context_stale', 'not_authorized', 'authority_invalid',
   'binding_unavailable', 'binding_mismatch', 'application_context_invalid',
-  'application_access_denied', 'browser_control_busy', 'tool_permission_denied',
+  'application_access_denied', 'browser_control_busy', 'tool_permission_denied', 'deadline_exceeded',
 ])
 const knownReasons = new Set([
   'materialization_rebuilding', 'materialization_changed', 'materialization_unpublished',
+  'materialization_origin_unqualified', 'materialized_application_missing', 'navigation_pending',
   'materialization_subject_mismatch', 'selection_missing', 'selection_release_changed',
   'launch_scope_mismatch', 'application_claim_mismatch', 'release_claim_mismatch',
   'runtime_activation_pending', 'runtime_activation_failed',
+  'deadline_before_dispatch', 'deadline_before_handler', 'invocation_deadline_exceeded',
 ])
 const timingFields = new Set([
   'runtime-selection', 'application-admission', 'application-decision', 'action-admission',
@@ -72,7 +74,7 @@ export function observeSwitchProviderWire(page, { origins, room, cases, maxRows 
       .map(([, label, value]) => [label, Number(value)]))
     if (Object.keys(timing).length) row.serverTimingMs = timing
     const length = Number(headers['content-length'])
-    if (![403, 409, 422, 429, 503].includes(row.status) || !(length > 0 && length <= 4096) ||
+    if (![403, 408, 409, 422, 429, 503].includes(row.status) || !(length > 0 && length <= 4096) ||
         !/^application\/json(?:;|$)/i.test(headers['content-type'] || '')) return
     const work = response.json().then(body => {
       const detail = body?.detail
