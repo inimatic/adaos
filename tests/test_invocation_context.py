@@ -351,6 +351,35 @@ def test_raw_room_publication_cannot_mint_or_replace_core_origin(world):
         issue_modal(world)
 
 
+def test_persisted_yjs_projection_retains_exact_resolver_origin_with_omitted_nulls(world):
+    from y_py import YDoc, apply_update, encode_state_as_update
+
+    from adaos.services.scenario.webspace_runtime import _set_map_value_if_changed
+    from adaos.services.yjs.gateway_ws import _room_branch_items
+
+    contract = {**world.contract, "identity": {**world.contract["identity"], "revision": None}}
+    convergence.publish("desktop", contract, launch_surfaces=[world.surface.to_dict()])
+    issued = issue_modal(world)
+    source = YDoc()
+    with source.begin_transaction() as transaction:
+        _set_map_value_if_changed(source.get_map("runtime"), transaction, "materialization", contract)
+    restored = YDoc()
+    apply_update(restored, encode_state_as_update(source))
+    projection = dict(_room_branch_items(restored.get_map("runtime").get("materialization")))
+    assert "revision" not in tuple(projection["identity"].keys())
+    convergence.publish("desktop", projection)
+
+    assert world.service.resolve(issued.ref, principal(), webspace_id="desktop")[0] == issued.launch
+    assert issue_modal(world).launch.origin.materialization_digest == issued.launch.origin.materialization_digest
+
+    # A missing non-null field describes a different resolver identity.
+    changed = {**contract, "identity": {**contract["identity"], "revision": "next"}}
+    convergence.publish("desktop", changed, launch_surfaces=[world.surface.to_dict()])
+    convergence.publish("desktop", projection)
+    with pytest.raises(InvocationAdmissionError, match="materialization_origin_unqualified"):
+        issue_modal(world)
+
+
 def test_navigation_fence_and_current_installation_invalidate_reference(world):
     issued = issue_modal(world)
     convergence.claim_navigation("desktop", "next")

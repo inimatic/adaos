@@ -36,6 +36,9 @@ _MAX_WEBSPACES = 256
 _MAX_CLIENTS = 32
 _navigation_gates: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _UNOBSERVED = object()
+_NULLABLE_IDENTITY_FINGERPRINT_FIELDS = frozenset({
+    "revision", "source_fingerprint", "policy_fingerprint", "dependencies_fingerprint",
+})
 _log = logging.getLogger(__name__)
 
 
@@ -194,6 +197,17 @@ def detach_projection_contract(contract: Mapping[str, Any]) -> dict[str, Any]:
     )}
     result["identity"] = _identity_snapshot(contract.get("identity"))
     return json.loads(json.dumps(result, allow_nan=False))
+
+
+def _matches_room_identity(expected: Mapping[str, Any], observed: Mapping[str, Any]) -> bool:
+    # The YMap reconciler skips absent entries whose expected value is null.
+    # Accept only those omissions from the private resolver identity.
+    omitted = expected.keys() - observed.keys()
+    return (
+        omitted <= _NULLABLE_IDENTITY_FINGERPRINT_FIELDS
+        and all(expected[key] is None for key in omitted)
+        and all(expected.get(key, _UNOBSERVED) == value for key, value in observed.items())
+    )
 
 
 def claim_navigation(
@@ -712,17 +726,21 @@ def publish(
             require_navigation_release_identity(webspace, navigation_id, contract.get("scenario_id"), identity)
         previous = _projections.get(webspace, {})
         clients = previous.get("clients", {}) if previous.get("generation") == generation else {}
-        same_receipt = (
-            previous.get("generation") == generation
+        prior_surfaces = previous.get("_launch_surfaces")
+        # A persisted room may re-observe the exact receipt. The private
+        # identity stays intact so existing launch references keep their digest.
+        if (
+            launch_surfaces is _UNOBSERVED
+            and prior_surfaces is not None
+            and contract.get("complete") is True
+            and previous.get("generation") == generation
             and previous.get("scenario_id") == contract.get("scenario_id")
             and previous.get("payload_hash") == contract.get("payload_hash")
             and previous.get("navigation_id") == contract.get("navigation_id")
-            and previous.get("identity") == identity
-        )
-        # Persisted/browser room bootstrap may report the same committed
-        # receipt, but cannot mint new launch evidence from its YDoc values.
-        if launch_surfaces is _UNOBSERVED and same_receipt and contract.get("complete") is True:
-            trusted_surfaces = previous.get("_launch_surfaces")
+            and _matches_room_identity(previous["identity"], identity)
+        ):
+            identity = previous["identity"]
+            trusted_surfaces = prior_surfaces
         _projections[webspace] = {
             "generation": generation,
             "scenario_id": contract.get("scenario_id"),
