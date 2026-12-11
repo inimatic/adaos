@@ -22,6 +22,7 @@ const activityNativeProposed = process.env.ADAOS_CW_ACTIVITY_NATIVE_PROPOSED ===
 const resumeInstalled = process.env.ADAOS_CW_BUILDER_DELIVERY_RESUME === '1'
 const installedNative = process.env.ADAOS_CW_INSTALLED_NATIVE === '1'
 const automationRetry = process.env.ADAOS_CW_AUTOMATION_RETRY === '1'
+const activityWorkerWitness = process.env.ADAOS_CW_ACTIVITY_WORKER_WITNESS === '1'
 const nativeCase = process.env.ADAOS_CW_NATIVE_CASE || ''
 const authorityNative = process.env.ADAOS_CW_NATIVE_AUTHORITY === '1'
 const structuralNative = process.env.ADAOS_CW_NATIVE_STRUCTURAL === '1'
@@ -41,6 +42,7 @@ assert.ok(!studioNative||(authorityNative&&['builder','pm'].includes(nativeCase)
 assert.ok(!activityLayoutExperiment||(authorityNative&&activityNativeProposed&&nativeCase==='builder_fields'&&!studioNative))
 assert.ok(!activityLayoutInstalled||(activityLayoutExperiment&&installed&&!activityAdoption))
 assert.ok(!installedNative||(!installed&&['builder','pm'].includes(nativeCase)))
+assert.ok(!activityWorkerWitness||automationRetry)
 assert.ok(!activityAdoption||(installed&&!nativeCase&&!installedNative&&!automationRetry&&!decisionWitness))
 assert.ok(!activityCopyAdoption || activityAdoption)
 assert.ok(!geometryAdoption || activityCopyAdoption)
@@ -430,14 +432,57 @@ async function installedAutomationRetry(){
   assert.equal(failed.offer.model_policy,'forbid');assert.equal(failed.offer.source_task_id,failed.source_task_id)
   assert.equal(failed.offer.timeout_seconds,60);assert.ok(failed.offer.next_timeout_seconds>60)
   assert.ok(failed.first_report.errors.every(error=>error.includes('packaged pytest timed out')))
+  if(activityWorkerWitness){
+    const narrow=await openPage(390,844,{lang:'ru',theme:'dark'})
+    const recovery=narrow.page.locator('[data-webui-widget-id="activity-builder-build-recovery"]')
+    await recovery.getByRole('heading',{name:'Новая версия ещё не готова',exact:true}).waitFor({timeout:45000})
+    await recovery.getByText('Builder остановился на проверках новой версии.',{exact:true}).waitFor({timeout:20000})
+    const action=recovery.getByRole('button',{name:'Посмотреть, как продолжить',exact:true})
+    await action.waitFor({timeout:15000})
+    const small=await action.boundingBox()
+    assert.ok(small&&small.x>=0&&small.x+small.width<=392,'Localized recovery action must fit at 390 px')
+    await narrow.page.screenshot({path:path.join(output,'automation-failed-recovery-compact-ru.png'),animations:'disabled'})
+    await narrow.context.close();active=undefined
+  }
   const {context,page}=await openPage(1440,960,{lang:'en',theme:'light'})
   const args={object_type:'scenario',object_id:'cw_retry_check',webspace_id:'desktop'}
   const displayed=await toolRead('builder_sdk_control_skill:get_automation',{...args,include_validation_retry:true})
   assert.equal(displayed.status,'failed');assert.deepEqual(displayed.validation_retry,failed.offer)
+  const workbench=()=>toolRead('builder_sdk_control_skill:get_workbench',args)
+  const steps=page.locator('[data-webui-widget-id="activity-builder-steps"]')
+  let command=page.locator('[data-webui-widget-id="design-primary-actions"] [data-command-id="implement"]')
+  let observedFailure
+  if(activityWorkerWitness){
+    observedFailure=await workbench()
+    assert.equal(observedFailure.activity.current_ref,'build')
+    assert.equal(observedFailure.activity.moments.build.status,'failed')
+    assert.equal(observedFailure.activity.moments.prototype.completed,true)
+    assert.equal(observedFailure.activity.moments.try.completed,false)
+    assert.equal(observedFailure.activity.moments.release.completed,false)
+    const current=steps.locator('[data-focus-ref="build"]')
+    await current.waitFor({timeout:45000});assert.equal(await current.getAttribute('aria-current'),'step')
+    const recovery=page.locator('[data-webui-widget-id="activity-builder-build-recovery"]')
+    await recovery.getByRole('heading',{name:'The new version isn’t ready',exact:true}).waitFor({timeout:30000})
+    await recovery.getByText('Builder stopped at the checks for the new version.',{exact:true}).waitFor({timeout:20000})
+    assert.doesNotMatch(await recovery.innerText(),/packaged pytest timed out|without new generation/)
+    const recoveryRect=await recovery.boundingBox()
+    const planRect=await page.locator('[data-webui-widget-id="activity-builder-build-plan"]').boundingBox()
+    assert.ok(recoveryRect&&planRect&&recoveryRect.y<planRect.y,'Put the recovery decision before the plan')
+    await page.locator('[data-webui-widget-id="activity-builder-build-observation"]').waitFor({state:'hidden',timeout:15000})
+    command=recovery.getByRole('button',{name:'See how to continue',exact:true})
+  }else{
     await page.locator('[data-webui-widget-id="design-result-automation"]').getByText(/packaged pytest timed out/).first().waitFor({timeout:45000})
+  }
   await page.screenshot({path:path.join(output,'automation-failed-result.png'),animations:'disabled'})
-  const command=page.locator('[data-webui-widget-id="design-primary-actions"] [data-command-id="implement"]')
-  await command.click({timeout:30000})
+  if(activityWorkerWitness){
+    const mode=page.locator('[data-webui-widget-id="activity-builder-mode"]')
+    await mode.locator('[data-command-id="detailed"]').click({timeout:15000})
+    const raw=page.locator('[data-webui-widget-id="design-result-automation"]')
+    await raw.getByText(/packaged pytest timed out/).first().waitFor({timeout:25000})
+    await page.screenshot({path:path.join(output,'automation-failed-pro-diagnostics.png'),animations:'disabled'})
+    await mode.locator('[data-command-id="basic"]').click({timeout:15000})
+    await command.press('Enter',{timeout:30000})
+  }else await command.click({timeout:30000})
   const repeat=page.locator('[data-webui-widget-id="automation-repeat-checks"] [data-command-id="repeat"]')
   await repeat.waitFor({timeout:45000})
   assert.match(await repeat.innerText(),/Repeat checks/i)
@@ -454,7 +499,8 @@ async function installedAutomationRetry(){
   const unchanged=await api('/fixture/automation-retry/receipt')
   assert.equal(unchanged.current_task_id,failed.source_task_id);assert.equal(unchanged.authoring_invocations,1)
   assert.deepEqual(unchanged.offer,failed.offer)
-  checks.push({check:'actual_installed_failed_result_and_exact_repeat_offer',failed,staleDenied:true})
+  checks.push({check:'actual_installed_failed_result_and_exact_repeat_offer',failed,staleDenied:true,
+    ...(observedFailure?{purposefulOwnerObservation:observedFailure.activity}:{})})
   await repeat.click({timeout:15000})
   let final
   for(let count=0;count<90;count++){
@@ -469,13 +515,15 @@ async function installedAutomationRetry(){
   assert.equal(final.continuation_checkpoint.source_task_id,failed.source_task_id)
   assert.equal(final.continuation_checkpoint.candidate_digest,failed.offer.candidate_digest)
   assert.equal(final.continuation_checkpoint.model_policy,'forbid')
-    assert.equal(final.continuation_checkpoint.preflight_digest,failed.offer.preflight_digest)
-    assert.equal(final.continuation_checkpoint.source_snapshot_digest,failed.offer.source_snapshot_digest)
-    assert.equal(final.continuation_checkpoint.validation_budget.packaged_pytest_wall_seconds,failed.offer.next_timeout_seconds)
-    assert.equal(final.retry_report.ok,true)
-    assert.equal(final.validation_usage.status,'not_applicable')
-    assert.equal(final.validation_usage.model_tokens,0)
-    assert.equal(final.validation_usage.execution_strategy,'preserved_candidate')
+  assert.equal(final.continuation_checkpoint.preflight_digest,failed.offer.preflight_digest)
+  assert.equal(final.continuation_checkpoint.source_snapshot_digest,failed.offer.source_snapshot_digest)
+  assert.equal(final.continuation_checkpoint.validation_budget.packaged_pytest_wall_seconds,failed.offer.next_timeout_seconds)
+  assert.equal(final.retry_report.ok,true)
+  assert.equal(final.validation_usage.status,'not_applicable')
+  assert.equal(final.validation_usage.model_tokens,0)
+  assert.equal(final.validation_usage.billable_tokens,0)
+  assert.equal(final.validation_usage.execution_strategy,'preserved_candidate')
+  assert.equal(final.production_publication,false)
   assert.equal(final.retained_source_digest,failed.retained_source_digest)
   assert.equal(final.prototype_revision,failed.prototype_revision)
   assert.deepEqual(final.original_failure,failed.original_failure)
@@ -483,8 +531,25 @@ async function installedAutomationRetry(){
   const observed=await toolRead('builder_sdk_control_skill:get_automation',{...args,include_validation_retry:true})
   assert.equal(observed.status,'completed');assert.equal(observed.validation_retry,null)
   await repeat.waitFor({state:'hidden',timeout:35000})
+  let observedCompletion
+  if(activityWorkerWitness){
+    observedCompletion=await workbench()
+    // This witness runs validation, not activation. Worker success must
+    // not advance the person's stage or imply a ready or released version.
+    assert.equal(observedCompletion.activity.current_ref,'build')
+    assert.equal(observedCompletion.activity.moments.build.status,'working')
+    assert.equal(observedCompletion.activity.moments.build.completed,false)
+    assert.equal(observedCompletion.activity.moments.try.completed,false)
+    assert.equal(observedCompletion.activity.moments.release.completed,false)
+    assert.equal(observedCompletion.activity.moments.prototype.completed,true)
+    await page.keyboard.press('Escape')
+    const current=steps.locator(`[data-focus-ref=${JSON.stringify(observedCompletion.activity.current_ref)}][aria-current="step"]`)
+    await current.waitFor({timeout:35000})
+    await page.locator('[data-webui-widget-id="activity-builder-build-recovery"]').waitFor({state:'hidden',timeout:35000})
+  }
   await page.screenshot({path:path.join(output,'automation-retained-checks-completed.png'),animations:'disabled'})
-  checks.push({check:'actual_browser_repeat_checks_reuses_candidate_without_authoring',final,owner:observed})
+  checks.push({check:'actual_browser_repeat_checks_reuses_candidate_without_authoring',final,owner:observed,
+    ...(observedCompletion?{purposefulOwnerObservation:observedCompletion.activity}:{})})
   await context.close();active=undefined
 }
 async function installedNativeDelivery(){
