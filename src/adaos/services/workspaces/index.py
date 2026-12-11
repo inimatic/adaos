@@ -413,11 +413,14 @@ def _normalize_ui_overlay_payload(value: Any) -> dict[str, Any]:
     return overlay
 
 
-def _encode_ui_overlay_json(value: Any) -> Optional[str]:
-    overlay = _normalize_ui_overlay_payload(value)
+def _encode_normalized_ui_overlay_json(overlay: dict[str, Any]) -> Optional[str]:
     if not overlay:
         return None
     return json.dumps(overlay, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+
+
+def _encode_ui_overlay_json(value: Any) -> Optional[str]:
+    return _encode_normalized_ui_overlay_json(_normalize_ui_overlay_payload(value))
 
 
 def _decode_ui_overlay_json(value: Any) -> dict[str, Any]:
@@ -519,6 +522,14 @@ class WebspaceManifest:
         return _default_display_name(self.workspace_id, kind=self.effective_kind)
 
     def with_defaults(self) -> "WebspaceManifest":
+        return self._with_normalized_overlay_defaults(
+            _encode_normalized_ui_overlay_json(self.ui_overlay)
+        )
+
+    def _with_normalized_overlay_defaults(self, canonical_json: Optional[str]) -> "WebspaceManifest":
+        # Owner rows already passed through the same canonical normalizer.
+        # Project defaults without decoding/deep-copying/encoding that tree
+        # a second time. Direct manifests still use with_defaults().
         return WebspaceManifest(
             workspace_id=self.workspace_id,
             path=str(ystore_path_for_webspace(self.workspace_id)),
@@ -530,7 +541,7 @@ class WebspaceManifest:
             owner_scope=_normalize_optional_text(self.owner_scope),
             profile_scope=_normalize_optional_text(self.profile_scope),
             device_binding=_normalize_optional_text(self.device_binding),
-            ui_overlay_json=_encode_ui_overlay_json(_decode_ui_overlay_json(self.ui_overlay_json)),
+            ui_overlay_json=canonical_json,
         )
 
     @property
@@ -539,97 +550,55 @@ class WebspaceManifest:
 
     @property
     def workspace_overlay(self) -> dict[str, Any]:
-        workspace = self.ui_overlay.get("workspace") if isinstance(self.ui_overlay.get("workspace"), dict) else {}
-        out: dict[str, Any] = {}
-        if "homeScenarioRef" in workspace:
-            normalized = _normalize_home_scenario_ref(workspace.get("homeScenarioRef"))
-            if normalized:
-                out["homeScenarioRef"] = normalized
-        if "currentScenario" in workspace or "current_scenario" in workspace:
-            out["currentScenario"] = _normalize_current_scenario(
-                workspace.get("currentScenario") if "currentScenario" in workspace else workspace.get("current_scenario")
-            ) or ""
-        return out
+        # ui_overlay returns a fresh normalized tree, so a second
+        # normalization or defensive copy of its sections is redundant.
+        return self.ui_overlay.get("workspace", {})
 
     @property
     def desktop_overlay(self) -> dict[str, Any]:
-        desktop = self.ui_overlay.get("desktop") if isinstance(self.ui_overlay.get("desktop"), dict) else {}
-        out: dict[str, Any] = {}
-        if "installed" in desktop:
-            installed = desktop.get("installed") if isinstance(desktop.get("installed"), dict) else {}
-            out["installed"] = {
-                "apps": _dedupe_text_list(installed.get("apps")),
-                "widgets": _dedupe_text_list(installed.get("widgets")),
-                "removedApps": _dedupe_text_list(installed.get("removedApps")),
-                "removedWidgets": _dedupe_text_list(installed.get("removedWidgets")),
-            }
-        if "pinnedWidgets" in desktop:
-            out["pinnedWidgets"] = _normalize_overlay_widget_list(desktop.get("pinnedWidgets"))
-        if "pinnedApplications" in desktop:
-            out["pinnedApplications"] = _clone_overlay_text_list(
-                desktop.get("pinnedApplications")
-            )
-        if "topbar" in desktop:
-            out["topbar"] = _clone_overlay_json_list(desktop.get("topbar"))
-        if "pageSchema" in desktop:
-            out["pageSchema"] = _clone_overlay_json_dict(desktop.get("pageSchema"))
-        if "iconOrder" in desktop:
-            out["iconOrder"] = _clone_overlay_text_list(desktop.get("iconOrder"))
-        if "widgetOrder" in desktop:
-            out["widgetOrder"] = _clone_overlay_text_list(desktop.get("widgetOrder"))
-        if "hiddenSections" in desktop:
-            out["hiddenSections"] = _clone_overlay_text_list(desktop.get("hiddenSections"))
-        if "iconMediaOverrides" in desktop:
-            out["iconMediaOverrides"] = _clone_overlay_json_dict(desktop["iconMediaOverrides"])
-        return out
+        return self.ui_overlay.get("desktop", {})
 
     @property
     def installed_overlay(self) -> dict[str, list[str]]:
-        installed = self.desktop_overlay.get("installed") if isinstance(self.desktop_overlay.get("installed"), dict) else {}
-        return {
-            "apps": _dedupe_text_list(installed.get("apps")),
-            "widgets": _dedupe_text_list(installed.get("widgets")),
-            "removedApps": _dedupe_text_list(installed.get("removedApps")),
-            "removedWidgets": _dedupe_text_list(installed.get("removedWidgets")),
-        }
+        return self.desktop_overlay.get("installed", {
+            "apps": [], "widgets": [], "removedApps": [], "removedWidgets": [],
+        })
 
     @property
     def pinned_widgets_overlay(self) -> list[dict[str, Any]]:
-        return _normalize_overlay_widget_list(self.desktop_overlay.get("pinnedWidgets"))
+        return self.desktop_overlay.get("pinnedWidgets", [])
 
     @property
     def pinned_applications_overlay(self) -> list[str]:
-        return _clone_overlay_text_list(self.desktop_overlay.get("pinnedApplications"))
+        return self.desktop_overlay.get("pinnedApplications", [])
 
     @property
     def topbar_overlay(self) -> list[Any]:
-        return _clone_overlay_json_list(self.desktop_overlay.get("topbar"))
+        return self.desktop_overlay.get("topbar", [])
 
     @property
     def page_schema_overlay(self) -> dict[str, Any]:
-        return _clone_overlay_json_dict(self.desktop_overlay.get("pageSchema"))
+        return self.desktop_overlay.get("pageSchema", {})
 
     @property
     def icon_order_overlay(self) -> list[str]:
-        return _clone_overlay_text_list(self.desktop_overlay.get("iconOrder"))
+        return self.desktop_overlay.get("iconOrder", [])
 
     @property
     def widget_order_overlay(self) -> list[str]:
-        return _clone_overlay_text_list(self.desktop_overlay.get("widgetOrder"))
+        return self.desktop_overlay.get("widgetOrder", [])
 
     @property
     def hidden_sections_overlay(self) -> list[str]:
-        return _clone_overlay_text_list(self.desktop_overlay.get("hiddenSections"))
+        return self.desktop_overlay.get("hiddenSections", [])
 
     @property
     def home_scenario_ref_overlay(self) -> dict[str, Any]:
-        return _normalize_home_scenario_ref(self.workspace_overlay.get("homeScenarioRef"))
+        return self.workspace_overlay.get("homeScenarioRef", {})
 
     @property
     def current_scenario_overlay(self) -> Optional[str]:
-        if "currentScenario" not in self.workspace_overlay:
-            return None
-        return _normalize_current_scenario(self.workspace_overlay.get("currentScenario"))
+        return self.workspace_overlay.get("currentScenario") or None
 
     @property
     def has_installed_overlay(self) -> bool:
@@ -692,25 +661,9 @@ def _row_from_db(row: tuple[Any, ...], *, apply_defaults: bool = True) -> Webspa
         owner_scope=_normalize_optional_text(row[7]),
         profile_scope=_normalize_optional_text(row[8]),
         device_binding=_normalize_optional_text(row[9]),
-        ui_overlay_json=_encode_ui_overlay_json(_decode_ui_overlay_json(row[10])),
+        ui_overlay_json=_encode_normalized_ui_overlay_json(_decode_ui_overlay_json(row[10])),
     )
-    return manifest.with_defaults() if apply_defaults else manifest
-
-
-def _manifest_needs_persisted_defaults(manifest: WebspaceManifest) -> bool:
-    normalized = manifest.with_defaults()
-    return any(
-        (
-            manifest.path != normalized.path,
-            manifest.display_name != normalized.display_name,
-            manifest.kind != normalized.kind,
-            manifest.source_mode != normalized.source_mode,
-            manifest.owner_scope != normalized.owner_scope,
-            manifest.profile_scope != normalized.profile_scope,
-            manifest.device_binding != normalized.device_binding,
-            manifest.ui_overlay_json != normalized.ui_overlay_json,
-        )
-    )
+    return manifest._with_normalized_overlay_defaults(manifest.ui_overlay_json) if apply_defaults else manifest
 
 
 def _persist_manifest_defaults(
@@ -1075,7 +1028,7 @@ def get_workspace(workspace_id: str) -> Optional[WebspaceManifest]:
         manifest = None
         if row:
             raw_manifest = _row_from_db(row, apply_defaults=False)
-            normalized = raw_manifest.with_defaults()
+            normalized = raw_manifest._with_normalized_overlay_defaults(raw_manifest.ui_overlay_json)
             dirty = _manifest_differs_from_normalized(raw_manifest, normalized)
             manifest = _persist_manifest_defaults(
                 con,
@@ -1101,7 +1054,7 @@ def list_workspaces() -> List[WebspaceManifest]:
         dirty = False
         for db_row in cur.fetchall():
             manifest = _row_from_db(db_row, apply_defaults=False)
-            normalized = manifest.with_defaults()
+            normalized = manifest._with_normalized_overlay_defaults(manifest.ui_overlay_json)
             if _manifest_differs_from_normalized(manifest, normalized):
                 dirty = True
             rows.append(
@@ -1251,7 +1204,7 @@ def normalize_workspaces() -> int:
         cur = con.execute(f"SELECT {_ROW_SELECT} FROM y_workspaces ORDER BY created_at")
         for db_row in cur.fetchall():
             manifest = _row_from_db(db_row, apply_defaults=False)
-            normalized = manifest.with_defaults()
+            normalized = manifest._with_normalized_overlay_defaults(manifest.ui_overlay_json)
             if not _manifest_differs_from_normalized(manifest, normalized):
                 continue
             _persist_manifest_defaults(con, manifest, normalized=normalized)
@@ -1292,7 +1245,7 @@ def ensure_workspace(workspace_id: str, *, _preview_reopen: tuple[str, int] | No
         row = cur.fetchone()
         if row:
             raw_manifest = _row_from_db(row, apply_defaults=False)
-            normalized = raw_manifest.with_defaults()
+            normalized = raw_manifest._with_normalized_overlay_defaults(raw_manifest.ui_overlay_json)
             dirty = _manifest_differs_from_normalized(raw_manifest, normalized)
             manifest = _persist_manifest_defaults(
                 con,

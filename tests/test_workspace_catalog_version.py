@@ -119,6 +119,87 @@ def test_addressed_manifest_observation_projects_defaults_without_writer_or_sche
     assert workspace_index.workspace_catalog_version() == version + 1
 
 
+def test_native_manifest_canonicalizes_owner_overlay_once_and_returns_detached_views(monkeypatch, tmp_path):
+    sql = _Sql(tmp_path / "canonical-manifest.db")
+    monkeypatch.setattr(workspace_index, "get_ctx", lambda: SimpleNamespace(sql=sql))
+    monkeypatch.setattr(workspace_index, "ystore_path_for_webspace", lambda target: tmp_path / f"{target}.yjs")
+    workspace_index.ensure_workspace("legacy")
+    raw = {
+        "installed": {"apps": [" app ", "app"], "removedWidgets": ["old"]},
+        "pinnedWidgets": [{"id": "chart", "props": {"values": [1]}}],
+        "desktop": {
+            "pinnedApplications": [],
+            "iconOrder": [" app ", "app"],
+            "hiddenSections": [" section "],
+            "iconMediaOverrides": {"app": {"kind": "icon"}},
+            "topbar": [{"id": "legacy-ignored"}],
+            "pageSchema": {"title": "legacy-ignored"},
+        },
+        "workspace": {"current_scenario": " ", "homeScenarioRef": {
+            "id": " home ", "application_id": " app ", "title": "home",
+        }},
+    }
+    expected = {
+        "desktop": {
+            "installed": {"apps": ["app"], "widgets": [], "removedApps": [], "removedWidgets": ["old"]},
+            "pinnedWidgets": [{"id": "chart", "props": {"values": [1]}}],
+            "pinnedApplications": [], "iconOrder": ["app"], "hiddenSections": ["section"],
+            "iconMediaOverrides": {"app": {"kind": "icon"}},
+        },
+        "workspace": {"homeScenarioRef": {"scenario_id": "home", "application_id": "app"}, "currentScenario": ""},
+    }
+    encoded = json.dumps(expected, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    with sql.connect() as con:
+        con.execute("UPDATE y_workspaces SET display_name=NULL, ui_overlay_json=? WHERE workspace_id='legacy'",
+                    (json.dumps(raw),))
+    version = workspace_index.workspace_catalog_version()
+    normalize = workspace_index._normalize_ui_overlay_payload
+    calls = []
+    def counted(value):
+        calls.append(value)
+        return normalize(value)
+    monkeypatch.setattr(workspace_index, "_normalize_ui_overlay_payload", counted)
+
+    observed = workspace_index.observe_workspace_manifest("legacy")
+    assert len(calls) == 1 and observed.ui_overlay_json == encoded
+    assert observed.title == "legacy" and observed.effective_kind == "workspace"
+    getters = {
+        "ui_overlay": expected, "desktop_overlay": expected["desktop"], "workspace_overlay": expected["workspace"],
+        "installed_overlay": expected["desktop"]["installed"],
+        "pinned_widgets_overlay": expected["desktop"]["pinnedWidgets"],
+        "pinned_applications_overlay": [], "topbar_overlay": [], "page_schema_overlay": {},
+        "icon_order_overlay": ["app"], "widget_order_overlay": [], "hidden_sections_overlay": ["section"],
+        "home_scenario_ref_overlay": expected["workspace"]["homeScenarioRef"], "current_scenario_overlay": None,
+        "has_current_scenario_overlay": True, "has_pinned_applications_overlay": True,
+        "has_topbar_overlay": False, "has_page_schema_overlay": False,
+    }
+    for name, value in getters.items():
+        calls.clear()
+        assert getattr(observed, name) == value, name
+        assert len(calls) == 1, name
+    observed.desktop_overlay["pinnedWidgets"][0]["props"]["values"].append(2)
+    observed.installed_overlay["apps"].append("consumer-change")
+    observed.home_scenario_ref_overlay["scenario_id"] = "consumer-change"
+    assert observed.ui_overlay == expected
+    # Observation did not repair raw legacy storage or advance its cut.
+    assert workspace_index.workspace_catalog_version() == version
+    with sql.connect(read_only=True) as con:
+        assert con.execute("SELECT display_name, ui_overlay_json FROM y_workspaces WHERE workspace_id='legacy'").fetchone() == (
+            None, json.dumps(raw))
+    # A direct supplied manifest still passes through canonical revalidation.
+    calls.clear()
+    direct = workspace_index.WebspaceManifest("legacy", "old.yjs", observed.created_at,
+        home_scenario=observed.home_scenario, ui_overlay_json=json.dumps(raw))
+    assert direct.with_defaults() == observed and len(calls) == 1
+    # Existing authorized native normalization uses one canonical owner pass,
+    # and retains the same revision and persistence semantics.
+    calls.clear()
+    assert workspace_index.get_workspace("legacy") == observed
+    assert len(calls) == 1 and workspace_index.workspace_catalog_version() == version + 1
+    with sql.connect(read_only=True) as con:
+        assert con.execute("SELECT ui_overlay_json FROM y_workspaces WHERE workspace_id='legacy'").fetchone() == (encoded,)
+
+
 @pytest.mark.parametrize("raw_overlay", [
     None,
     "not-json",
