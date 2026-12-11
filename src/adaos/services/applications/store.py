@@ -1339,7 +1339,8 @@ class ApplicationStore:
 
     def save_runtime_selection(self, value: RuntimeSelection, *, expected_revision: int,
                                join_existing: bool = False, expected_edition_revision: int | None = None,
-                               expected_channel: Mapping | None = None) -> RuntimeSelection:
+                               expected_channel: Mapping | None = None,
+                               authorize: Callable[[], None] | None = None) -> RuntimeSelection:
         from .runtime_channel import ApplicationRuntimeChannel
 
         self.get_application(value.application_id)
@@ -1349,7 +1350,8 @@ class ApplicationStore:
                 value.application_id, authority_only=True, require_addressed=False)
             return channel.select(value, expected_revision=expected_revision, legacy=legacy,
                                   join_existing=join_existing, expected_edition_revision=expected_edition_revision,
-                                  **({"expected_channel": expected_channel} if expected_channel is not None else {}))
+                                  **({"expected_channel": expected_channel} if expected_channel is not None else {}),
+                                  **({"authorize": authorize} if authorize is not None else {}))
 
     def save_installed_runtime_edition(self, value: SelectedRuntimeEdition, *, expected: RuntimeChannelSnapshot,
                                        expected_installation_revision: int) -> SelectedRuntimeEdition:

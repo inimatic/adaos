@@ -12,13 +12,16 @@ import time
 import weakref
 from contextlib import asynccontextmanager, contextmanager
 from collections import OrderedDict
-from dataclasses import dataclass, replace
-from typing import Any, Mapping
+from dataclasses import dataclass, field, replace
+from typing import Any, Mapping, TYPE_CHECKING
 
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation
 from adaos.domain.invocation import InvocationAdmissionError
 from adaos.services.scenario.invocation_surfaces import MaterializedLauncher, MAX_LAUNCH_SURFACES
+
+if TYPE_CHECKING:
+    from adaos.services.desktop_access import DesktopNavigationAccess
 
 _lock = threading.RLock()
 _projections: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -60,6 +63,9 @@ class NavigationTarget:
     home_navigation: bool = False
     set_home: bool = False
     release_expectation: ApplicationReleaseExpectation | None = None
+    # Trusted ingress binds this private current-subject witness. It neither
+    # enters the public projection nor substitutes for an effect-time check.
+    desktop_access: DesktopNavigationAccess | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +88,10 @@ class NavigationSelectorReceipt:
     webspace_id: str
     request_id: str
     target: NavigationTarget
+    # Actual resolved Application identity for a later secondary write.
+    # It is not a grant and is not emitted as a public selector status.
+    application_id: str | None = None
+    application_release_digest: str | None = None
 
     @property
     def overlay_scenario_id(self) -> str | None:
@@ -343,6 +353,7 @@ def navigation_can_commit(webspace: str, request_id: str) -> bool:
 
 def confirm_navigation_selection(
     webspace: str, request_id: str, scenario_id: str,
+    *, identity: Mapping[str, Any] | None = None,
 ) -> NavigationSelectorReceipt | None:
     """Record the selector only after confirmed owner commit or verified no-op."""
     with navigation_commit(webspace, request_id), _lock:
@@ -354,7 +365,18 @@ def confirm_navigation_selection(
             return None
         if record.target.scenario_id != scenario_id:
             raise NavigationIntentConflict()
-        receipt = NavigationSelectorReceipt(webspace, request_id, record.target)
+        expectation = record.target.release_expectation
+        application_id = (identity or {}).get("application_id")
+        release_digest = (identity or {}).get("application_release_digest")
+        if expectation is not None:
+            if identity is not None and not expectation.matches(application_id, release_digest):
+                raise ApplicationReleaseChanged()
+            application_id, release_digest = expectation.application_id, expectation.release_digest
+        if bool(application_id) != bool(release_digest):
+            raise ApplicationReleaseChanged()
+        receipt = NavigationSelectorReceipt(
+            webspace, request_id, record.target, application_id, release_digest,
+        )
         existing = _selector_commits.get(webspace)
         if existing is None or existing.receipt != receipt:
             _selector_commits[webspace] = _SelectorCommitState(receipt)

@@ -65,6 +65,15 @@ class DesktopPrincipal:
     expires_at: float | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class DesktopNavigationAccess:
+    """Private request binding, not a retained access decision or credential."""
+
+    principal: DesktopPrincipal
+    subjects: tuple[SubjectRef, ...]
+    administer: bool = False
+
+
 def _record_matches_desktop(record: Mapping[str, Any], desktop_id: str | None) -> bool:
     scope = record.get("scope") or {}
     if scope.get("kind") == "webspace" and (not desktop_id or scope.get("id") != desktop_id):

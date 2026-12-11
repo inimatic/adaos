@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Optional, Iterable, List, Any, TYPE_CHECKING
+from typing import Optional, Iterable, List, Any, Callable, TYPE_CHECKING
 import copy
 import json
 import logging
@@ -1687,6 +1687,7 @@ def _set_workspace_current_scenario_overlay(
     home_scenario: Any = _UNSET,
     require_existing: bool = False,
     timing_sink: dict[str, float] | None = None,
+    authorize: Callable[[], None] | None = None,
 ) -> WebspaceManifest:
     fast_write_started = time.perf_counter() if busy_timeout_ms is not None else None
     fast_write_locked = False
@@ -1744,6 +1745,15 @@ def _set_workspace_current_scenario_overlay(
                 if type(catalog_version_before) is not int or catalog_version_before < 0:
                     raise sqlite3.OperationalError("workspace_catalog_state_unavailable")
                 row = row[:-1]
+            if authorize is not None:
+                # This transaction has observed the actual existing Workspace
+                # and acquired its bounded writer. Recheck policy here, not
+                # before a potentially delayed writer admission.
+                started = time.perf_counter()
+                try:
+                    authorize()
+                finally:
+                    observe("desktop_access", started)
             started = time.perf_counter()
             current = _row_from_db(row)
             overlay = current.ui_overlay
@@ -1835,8 +1845,21 @@ def _persist_navigation_selector(receipt: NavigationSelectorReceipt) -> None:
     phases: dict[str, float] = {}
     failed = True
     try:
+        access = receipt.target.desktop_access
+        authorize = None
+        if access is not None:
+            from adaos.services.desktop_applications import require_desktop_navigation_policy
+
+            def authorize() -> None:
+                require_desktop_navigation_policy(
+                    receipt.webspace_id, access.principal, bound=access,
+                    application_id=receipt.application_id,
+                    release_digest=receipt.application_release_digest,
+                    administer=receipt.target.set_home,
+                )
+        fence_started = time.perf_counter()
         with navigation_selector_write(receipt):
-            phases["navigation_fence"] = round((time.perf_counter() - started) * 1000, 3)
+            phases["navigation_fence"] = round((time.perf_counter() - fence_started) * 1000, 3)
             _set_workspace_current_scenario_overlay(
                 receipt.webspace_id,
                 receipt.overlay_scenario_id,
@@ -1844,6 +1867,7 @@ def _persist_navigation_selector(receipt: NavigationSelectorReceipt) -> None:
                 busy_timeout_ms=_scenario_overlay_busy_timeout_ms(),
                 require_existing=True,
                 timing_sink=phases,
+                **({"authorize": authorize} if authorize is not None else {}),
             )
             receipt_started = time.perf_counter()
             mark_navigation_selector_persistence(receipt, "ready")
@@ -1862,11 +1886,17 @@ def apply_navigation_selector_receipt(receipt: NavigationSelectorReceipt) -> dic
         NavigationSuperseded, mark_navigation_selector_persistence,
         navigation_selector_persistence, navigation_selector_write,
     )
+    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.personalization_access import PersonalizationAccessError
 
     try:
         _persist_navigation_selector(receipt)
     except NavigationSuperseded:
         raise
+    except (CallerAccessDenied, PersonalizationAccessError) as exc:
+        mark_navigation_selector_persistence(receipt, "failed", reason=(
+            "desktop_access_denied" if isinstance(exc, CallerAccessDenied) else "desktop_access_unavailable"
+        ))
     except sqlite3.OperationalError as exc:
         if "locked" in str(exc).lower():
             with navigation_selector_write(receipt):
@@ -1897,6 +1927,8 @@ def _current_scenario_overlay_retry_worker() -> None:
     from adaos.services.yjs.projection_convergence import (
         NavigationSuperseded, mark_navigation_selector_persistence,
     )
+    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.personalization_access import PersonalizationAccessError
 
     retry_delay_s = 0.25
     while True:
@@ -1951,7 +1983,10 @@ def _current_scenario_overlay_retry_worker() -> None:
             continue
         except Exception as exc:
             if pending.selector_receipt is not None:
-                mark_navigation_selector_persistence(pending.selector_receipt, "failed", reason="selector_storage_error")
+                reason = ("desktop_access_denied" if isinstance(exc, CallerAccessDenied)
+                          else "desktop_access_unavailable" if isinstance(exc, PersonalizationAccessError)
+                          else "selector_storage_error")
+                mark_navigation_selector_persistence(pending.selector_receipt, "failed", reason=reason)
             with _WORKSPACE_SCHEMA_LOCK:
                 _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
                 diagnostics = _WORKSPACE_PERSISTENCE_DIAGNOSTICS

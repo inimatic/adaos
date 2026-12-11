@@ -11,6 +11,7 @@ from adaos.services.applications import get_application_service
 
 if TYPE_CHECKING:
     from adaos.domain.application import ApplicationRelease, RuntimeSelection, SelectedRuntimeEdition
+    from adaos.services.desktop_access import DesktopNavigationAccess, DesktopPrincipal
 
 
 def home_applications() -> list[dict]:
@@ -54,7 +55,7 @@ def resolve_home_application(application_id: str) -> dict:
     raise ValueError('home_application_unavailable')
 
 
-def application_launcher_access_allowed(store, release, principal, policy, webspace_id: str) -> bool:
+def application_launcher_access_allowed(store, release, principal, policy, webspace_id: str, *, require_addressed: bool = False) -> bool:
     """Observe existing Application grants; pinning never creates access."""
     from adaos.domain.application_access import evaluate_application_access
 
@@ -67,7 +68,8 @@ def application_launcher_access_allowed(store, release, principal, policy, websp
     chain = {'webspace_id': webspace_id, 'session_ref': 'session:' + principal.session_id if principal.session_id else '',
              'device_ref': 'device:' + str(session['device_id']) if session.get('device_id') else ''}
     for subject in subjects:
-        for grant in store.list_application_access_grants(release.application_id, subject_ref=subject.ref()):
+        for grant in store.list_application_access_grants(release.application_id, subject_ref=subject.ref(),
+                **({"require_addressed": True} if require_addressed else {})):
             if grant.status != 'active' or grant.reviewed_permission_profile_digest != profile.digest:
                 continue
             if grant.expires_at and datetime.fromisoformat(grant.expires_at.replace('Z', '+00:00')) <= datetime.now(timezone.utc):
@@ -83,6 +85,77 @@ def application_launcher_access_allowed(store, release, principal, policy, websp
                     if decision.decision == 'allow':
                         return True
     return False
+
+
+def require_desktop_navigation_policy(
+    webspace_id: str, principal: DesktopPrincipal, *,
+    administer: bool | None = None,
+    application_id: str | None = None,
+    release_digest: str | None = None,
+    bound: DesktopNavigationAccess | None = None,
+) -> DesktopNavigationAccess:
+    """Observe existing Desktop/Application policy, not Workspace existence.
+
+    The retained binding identifies the original authenticated actor and
+    effective subjects, not an allow token. Caller/body identities are not
+    inputs to this owner-side check. Native placement/release admission and
+    skill execution permission remain separate checks.
+    """
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.applications.store import ApplicationStore, ApplicationStoreError
+    from adaos.services.desktop_access import DesktopAccessService, DesktopNavigationAccess
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    if bound is not None and (bound.principal != principal or (administer is not None and administer != bound.administer)):
+        raise CallerAccessDenied("desktop_access_denied")
+    administer = bound.administer if bound is not None else bool(administer)
+    policy = DesktopAccessService()
+    with policy.access.read_batch():
+        current = policy.observe_catalog_policy(principal)
+        if (bound is not None and current.subjects != bound.subjects) or not current.permits(
+            webspace_id, administer=administer,
+        ):
+            raise CallerAccessDenied("desktop_system_access_denied" if administer else "desktop_access_denied")
+        if bool(application_id) != bool(release_digest):
+            raise CallerAccessDenied("desktop_application_unavailable")
+        if application_id and not current.owner:
+            try:
+                ctx = get_ctx()
+                store = ApplicationStore(Path(ctx.paths.state_dir()))
+                release, _ = store._verified_release_record(application_id, release_digest)
+                allowed = application_launcher_access_allowed(store, release, principal, policy, webspace_id,
+                                                              require_addressed=True)
+            except (NavigationProjectionUnavailable, ApplicationStoreError, OSError, ValueError) as exc:
+                raise CallerAccessDenied("desktop_application_unavailable") from exc
+            if not allowed:
+                raise CallerAccessDenied("desktop_application_unavailable")
+    return bound or DesktopNavigationAccess(principal, current.subjects, administer)
+
+
+def require_desktop_navigation_access(
+    webspace_id: str, principal: DesktopPrincipal, *, administer: bool | None = None,
+    application_id: str | None = None, release_digest: str | None = None,
+    bound: DesktopNavigationAccess | None = None,
+) -> DesktopNavigationAccess:
+    """Current policy plus a separate current native Workspace observation."""
+    import sqlite3
+    from adaos.services.personalization_access import PersonalizationAccessError
+    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.workspaces.index import workspace_exists
+
+    binding = require_desktop_navigation_policy(
+        webspace_id, principal, administer=administer, application_id=application_id,
+        release_digest=release_digest, bound=bound,
+    )
+    # The Workspace catalog has its own owner/lock hierarchy. Never carry the
+    # access-facts transaction across that separate owner observation.
+    try:
+        present = workspace_exists(webspace_id)
+    except (sqlite3.Error, OSError) as exc:
+        raise PersonalizationAccessError("workspace_catalog_unavailable") from exc
+    if not present:
+        raise CallerAccessDenied("desktop_access_denied")
+    return binding
 
 
 class DesktopPinChoicesUnavailable(RuntimeError):

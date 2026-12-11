@@ -13,7 +13,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
-from typing import Iterator, Mapping, Sequence
+from typing import Callable, Iterator, Mapping, Sequence
 
 from adaos.domain.application import (
     RuntimeSelection, SelectedRuntimeEdition, SELECTED_RUNTIME_EDITION_SCHEMA, utc_now,
@@ -428,7 +428,8 @@ class ApplicationRuntimeChannel:
     def select(self, value: RuntimeSelection, *, expected_revision: int,
                legacy: Sequence[RuntimeSelection] = (), join_existing: bool = False,
                expected_edition_revision: int | None = None,
-               expected_channel: Mapping | None = None) -> RuntimeSelection:
+               expected_channel: Mapping | None = None,
+               authorize: Callable[[], None] | None = None) -> RuntimeSelection:
         from adaos.services.applications.store import ApplicationRevisionConflict
 
         with self._connection() as connection:
@@ -455,6 +456,12 @@ class ApplicationRuntimeChannel:
             target = (value.source, value.release_digest, value.runtime_root_ref)
             if current is None and edition is not None and not edition.matches(value):
                 raise RuntimeChannelConflict("Another Webspace selected this Application channel; review it before switching")
+            if authorize is not None:
+                # Existing store/channel writer and all exact owner fences
+                # have been acquired. A delayed attachment must re-observe
+                # its actor's current policy here, before any projection
+                # obligation or native placement effect.
+                authorize()
             projected = []
             for item in values:
                 if item.webspace_id == value.webspace_id:

@@ -13,6 +13,7 @@ from .state import WebspaceTaskState
 
 if TYPE_CHECKING:
     from adaos.services.applications.runtime_selection import RuntimeAuthorityObservation
+    from adaos.services.desktop_access import DesktopNavigationAccess, DesktopPrincipal
 
 
 @dataclass(frozen=True)
@@ -65,7 +66,7 @@ class WebspaceScenarioSwitchingService:
     """Own request normalization and transition policy for scenario switches."""
 
     def __init__(self) -> None:
-        self._admissions: dict[tuple[str, str], tuple[tuple[str, bool, bool, ApplicationReleaseExpectation | None], asyncio.Task]] = {}
+        self._admissions: dict[tuple[str, str], tuple[tuple[str, bool, bool, ApplicationReleaseExpectation | None, DesktopNavigationAccess | None], asyncio.Task]] = {}
 
     @staticmethod
     def mode() -> str:
@@ -249,6 +250,7 @@ class WebspaceScenarioSwitchingService:
         expected_application_id: str | None = None,
         expected_release_digest: str | None = None,
         expected_runtime_authority_digest: str | None = None,
+        desktop_principal: DesktopPrincipal | None = None,
     ) -> dict[str, Any]:
         if not request_id:
             from uuid import uuid4
@@ -262,10 +264,28 @@ class WebspaceScenarioSwitchingService:
         except ApplicationContractError as exc:
             return {"ok": False, "accepted": False, "error": str(exc), "request_id": request_id,
                     "webspace_id": webspace_id, "scenario_id": scenario_id}
+        desktop_access = None
+        access_started = None
+        access_admission_ms = None
+        if desktop_principal is not None:
+            from adaos.services.desktop_applications import require_desktop_navigation_access
+
+            expectation = request.release_expectation
+            access_started = time.perf_counter()
+            desktop_access = await run_runtime_interactive(
+                require_desktop_navigation_access, request.webspace_id, desktop_principal,
+                administer=request.set_home,
+                application_id=expectation.application_id if expectation else None,
+                release_digest=expectation.release_digest if expectation else None,
+            )
+            access_admission_ms = round((time.perf_counter() - access_started) * 1000, 3)
         options = dict(set_home=set_home, wait_for_rebuild=wait_for_rebuild,
             request_id=request_id, request_source=request_source, request_client=request_client,
             expected_application_id=expected_application_id, expected_release_digest=expected_release_digest,
             expected_runtime_authority_digest=expected_runtime_authority_digest)
+        if desktop_access is not None:
+            options.update(desktop_access=desktop_access, access_started=access_started,
+                           access_admission_ms=access_admission_ms)
 
         async def admitted() -> dict[str, Any]:
             from adaos.services.yjs.projection_convergence import (
@@ -296,12 +316,27 @@ class WebspaceScenarioSwitchingService:
             return await admitted()
         key = (request.webspace_id, request.request_id)
         intent = (request.scenario_id, request.set_home, bool(getattr(operations, "home_navigation", False)),
-                  request.release_expectation)
+                  request.release_expectation, desktop_access)
         existing = self._admissions.get(key)
         if existing is not None:
             if existing[0] != intent:
                 raise ValueError("navigation_request_identity_conflict")
-            return await asyncio.shield(existing[1])
+            result = await asyncio.shield(existing[1])
+            if desktop_access is not None:
+                # A coalesced waiter is a fresh disclosure, not a retained
+                # allow decision from the first request's policy cut.
+                expectation = request.release_expectation
+                from adaos.services.yjs.projection_convergence import snapshot
+                projected = snapshot(request.webspace_id)
+                identity = projected.get("identity") if projected.get("scenario_id") == request.scenario_id else None
+                identity = identity if isinstance(identity, Mapping) else {}
+                await run_runtime_interactive(
+                    require_desktop_navigation_access, request.webspace_id, desktop_access.principal,
+                    administer=request.set_home, bound=desktop_access,
+                    application_id=expectation.application_id if expectation else identity.get("application_id"),
+                    release_digest=expectation.release_digest if expectation else identity.get("application_release_digest"),
+                )
+            return result
         if len(self._admissions) >= 256:
             raise RuntimeError("navigation_admission_busy")
         task = asyncio.create_task(admitted())
@@ -330,6 +365,9 @@ class WebspaceScenarioSwitchingService:
         expected_application_id: str | None = None,
         expected_release_digest: str | None = None,
         expected_runtime_authority_digest: str | None = None,
+        desktop_access: DesktopNavigationAccess | None = None,
+        access_started: float | None = None,
+        access_admission_ms: float | None = None,
     ) -> dict[str, Any]:
         request = self.normalize_request(
             webspace_id,
@@ -356,6 +394,7 @@ class WebspaceScenarioSwitchingService:
             navigation_can_commit, navigation_commit_async, navigation_fenced_call, navigation_selector_persistence,
             committed_navigation_contract, navigation_request_projected,
             reject_navigation_before_materialization, require_navigation_release_identity,
+            snapshot as projection_snapshot,
         )
 
         home_navigation = bool(getattr(operations, "home_navigation", False))
@@ -363,6 +402,7 @@ class WebspaceScenarioSwitchingService:
             scenario_id, home_navigation=home_navigation,
             set_home=request.set_home,
             release_expectation=request.release_expectation,
+            desktop_access=desktop_access,
         )):
             raise NavigationSuperseded()
 
@@ -370,13 +410,37 @@ class WebspaceScenarioSwitchingService:
             if request_id and not navigation_can_commit(webspace_id, request_id):
                 raise NavigationSuperseded()
 
+        async def recheck_navigation_access(identity: Mapping[str, Any] | None = None) -> None:
+            if desktop_access is None:
+                return
+            from adaos.services.desktop_applications import require_desktop_navigation_access
+
+            expectation = request.release_expectation
+            # Unbound compatibility can disclose an actual retained
+            # Application only under that actual release's current law.
+            started = time.perf_counter()
+            try:
+                await run_runtime_interactive(
+                    require_desktop_navigation_access, webspace_id, desktop_access.principal,
+                    administer=request.set_home, bound=desktop_access,
+                    application_id=(expectation.application_id if expectation else (identity or {}).get("application_id")),
+                    release_digest=(expectation.release_digest if expectation else (identity or {}).get("application_release_digest")),
+                )
+            finally:
+                timings_ms["desktop_access_recheck"] = round(
+                    timings_ms.get("desktop_access_recheck", 0.0) + (time.perf_counter() - started) * 1000, 3,
+                )
+            assert_current_navigation()
+
         overlay_persistence: dict[str, Any] = {
             "state": "awaiting_materialization", "pending": True, "request_id": request_id,
             "scenario_id": scenario_id, "home_navigation": home_navigation, "set_home": request.set_home,
         }
 
-        switch_started = time.perf_counter()
+        switch_started = access_started if access_started is not None else time.perf_counter()
         timings_ms: dict[str, float] = {}
+        if access_admission_ms is not None:
+            timings_ms["desktop_access_admission"] = access_admission_ms
         stage_started = time.perf_counter()
         snapshot_reader = getattr(operations, "read_switch_snapshot", None)
         if snapshot_reader is not None:
@@ -500,11 +564,19 @@ class WebspaceScenarioSwitchingService:
                 "phase_timings_ms": operations.derive_phase_timings(switch_timings_ms=finalized, switch_mode="noop"),
             }
 
-        if request_id:
+        async def observe_committed_current() -> dict[str, Any] | None:
+            if not request_id:
+                return None
             async with navigation_commit_async(webspace_id, request_id):
                 observed = observe_committed_request()
-                if observed is not None:
-                    return observed
+                retained = committed_navigation_contract(webspace_id, request_id, scenario_id) if observed is not None else None
+            if observed is not None:
+                await recheck_navigation_access(retained.get("identity") if retained else None)
+            return observed
+
+        observed = await observe_committed_current()
+        if observed is not None:
+            return observed
 
         prepare_runtime = getattr(operations, "prepare_scenario_runtime", None)
         if prepare_runtime is not None and self.loader_space(row) != "dev":
@@ -516,6 +588,7 @@ class WebspaceScenarioSwitchingService:
                     prepare_runtime, webspace_id, scenario_id, workspace=row,
                     **({"release_expectation": effect_expectation} if effect_expectation is not None else {}),
                     **({"open_observation": open_observation} if open_observation is not None else {}),
+                    **({"desktop_access": desktop_access} if desktop_access is not None else {}),
                 )
             except ApplicationReleaseChanged:
                 assert_current_navigation()
@@ -630,11 +703,9 @@ class WebspaceScenarioSwitchingService:
                 "phase_timings_ms": phase_timings,
             }
 
-        if request_id:
-            async with navigation_commit_async(webspace_id, request_id):
-                observed = observe_committed_request()
-                if observed is not None:
-                    return observed
+        observed = await observe_committed_current()
+        if observed is not None:
+            return observed
 
         switch_decision = self.decide(
             current_scenario=state_before.current_scenario,
@@ -653,6 +724,8 @@ class WebspaceScenarioSwitchingService:
             # payload reuse) rather than marking an old release ready.
             switch_decision = ScenarioSwitchDecision(action="switch")
         if switch_decision.action == "skip":
+            current_projection = projection_snapshot(webspace_id)
+            await recheck_navigation_access(current_projection.get("identity") if current_projection.get("scenario_id") == scenario_id else None)
             if request_id and not await navigation_fenced_call(
                 webspace_id, complete_retained_navigation, webspace_id, request_id, scenario_id,
             ):
@@ -660,6 +733,9 @@ class WebspaceScenarioSwitchingService:
             if request_id:
                 receipt = await navigation_fenced_call(
                     webspace_id, confirm_navigation_selection, webspace_id, request_id, scenario_id,
+                    **({"identity": current_projection["identity"]}
+                       if current_projection.get("scenario_id") == scenario_id and isinstance(current_projection.get("identity"), Mapping)
+                       else {}),
                 )
                 if receipt is not None:
                     home_changed = resolved_set_home and row.effective_home_scenario != scenario_id
@@ -710,6 +786,8 @@ class WebspaceScenarioSwitchingService:
                 if await self.await_existing_rebuild(operations.task_state, webspace_id):
                     operations.record_timing(timings_ms, "wait_existing_rebuild", stage_started)
                     rebuild_state_before = operations.describe_rebuild_state(webspace_id)
+            current_projection = projection_snapshot(webspace_id)
+            await recheck_navigation_access(current_projection.get("identity") if current_projection.get("scenario_id") == scenario_id else None)
             overlay_persistence = navigation_selector_persistence(webspace_id, request_id) or overlay_persistence
             if rebuild_state_before.get("status") in {"failed", "cancelled"}:
                 return {
@@ -772,19 +850,22 @@ class WebspaceScenarioSwitchingService:
             stage_started = time.perf_counter()
             async with navigation_commit_async(webspace_id, request_id):
                 observed = observe_committed_request()
-                if observed is not None:
-                    return observed
-                operations.schedule_scenario_switch_rebuild(
-                    webspace_id,
-                    scenario_id=scenario_id,
-                    scenario_resolution="explicit",
-                    skill_source_mode=loader_space,
-                    switch_mode=switch_mode,
-                    switch_timings_ms=scheduled_switch_timings,
-                    request_id=request_id,
-                    request_source=request_source,
-                    request_client=request_client,
-                )
+                if observed is None:
+                    operations.schedule_scenario_switch_rebuild(
+                        webspace_id,
+                        scenario_id=scenario_id,
+                        scenario_resolution="explicit",
+                        skill_source_mode=loader_space,
+                        switch_mode=switch_mode,
+                        switch_timings_ms=scheduled_switch_timings,
+                        request_id=request_id,
+                        request_source=request_source,
+                        request_client=request_client,
+                    )
+            if observed is not None:
+                retained = committed_navigation_contract(webspace_id, request_id, scenario_id)
+                await recheck_navigation_access(retained.get("identity") if retained else None)
+                return observed
             operations.record_timing(timings_ms, "schedule_background_rebuild", stage_started)
             finalized_timings = operations.finalize_timing_map(timings_ms, started_at=switch_started)
             current_status = operations.describe_rebuild_state(webspace_id)

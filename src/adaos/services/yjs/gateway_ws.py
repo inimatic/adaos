@@ -8267,7 +8267,7 @@ async def _republish_committed_navigation(
         if ydoc is None:
             return failure("missing_ydoc")
         stage = time.perf_counter()
-        await require_current_navigation_release(webspace_id, navigation_id, scenario_id, receipt["identity"])
+        await require_current_navigation_release(webspace_id, navigation_id, scenario_id, receipt["identity"], transport_only=True)
         phases["current_release_check"] = _elapsed_ms_since(stage)
         stage = time.perf_counter()
         async with navigation_commit_async(webspace_id, navigation_id):
@@ -11875,10 +11875,13 @@ async def _process_events_command_impl(
                 wait_for_rebuild=wait_for_rebuild,
                 request_id=str(payload.get("navigation_id") or payload.get("request_id") or "").strip() or None,
                 request_source="ws.desktop.webspace.go_home",
+                **({"desktop_principal": principal} if principal is not None else {}),
             )
             await _ack(bool(result.get("accepted", result.get("ok", True))), data=result)
         except NavigationSuperseded as exc:
             await _ack(False, error=exc.code)
+        except CallerAccessDenied as exc:
+            await _ack(False, error=str(exc))
         except Exception as exc:
             _log.warning("desktop.webspace.go_home direct switch failed webspace=%s", target_webspace, exc_info=True)
             await _ack(False, error=f"{type(exc).__name__}: {exc}")
@@ -11940,6 +11943,7 @@ async def _process_events_command_impl(
                     wait_for_rebuild=True,
                     request_source="gateway_ws.desktop.webspace.use",
                     request_client=str(client_label or "").strip() or None,
+                    **({"desktop_principal": principal} if principal is not None else {}),
                 )
                 if not bool(switch_result.get("accepted", switch_result.get("ok", True))):
                     await _ack(False, error=str(switch_result.get("error") or "scenario_unavailable"))
@@ -12436,6 +12440,7 @@ async def _process_events_command_impl(
                         or "gateway_ws.desktop.scenario.set"
                     ),
                     request_client=str(client_label or "").strip() or None,
+                    **({"desktop_principal": principal} if principal is not None else {}),
                     **({"request_id": str(payload["navigation_id"])[:256]} if payload.get("navigation_id") else {}),
                     **({"expected_application_id": payload.get("expected_application_id"),
                         "expected_release_digest": payload.get("expected_release_digest")}
@@ -12452,6 +12457,8 @@ async def _process_events_command_impl(
                 await _ack(accepted, data=result)
             except NavigationSuperseded as exc:
                 await _ack(False, error=exc.code)
+            except CallerAccessDenied as exc:
+                await _ack(False, error=str(exc))
             except Exception as exc:
                 _log.warning(
                     "desktop.scenario.set direct switch failed webspace=%s scenario=%s",

@@ -22,6 +22,7 @@ import y_py as Y
 if TYPE_CHECKING:
     from adaos.services.applications.registry_navigation import ComponentCandidates, MaterializationReadCut
     from adaos.services.applications.runtime_selection import RuntimeAuthorityObservation
+    from adaos.services.desktop_access import DesktopPrincipal
 
 from adaos.domain.project_events import (
     BUILDER_CONTEXT_SELECTED,
@@ -5822,18 +5823,27 @@ async def require_current_navigation_release(
     *,
     launch_surfaces: list[dict[str, str]] | None = None,
     launch_profile_state: Path | None = None,
+    transport_only: bool = False,
 ) -> dict[str, Any] | None:
-    """Recheck the exact intended release at the asynchronous owner boundary."""
+    """Recheck the current intended release and external access at the owner boundary."""
     from adaos.services.yjs.projection_convergence import (
         navigation_target, require_navigation_release_identity, navigation_runtime_authority_component_cut,
+        navigation_request_projected,
     )
 
     target = navigation_target(webspace_id, request_id)
+    if transport_only and not navigation_request_projected(webspace_id, request_id):
+        raise ApplicationReleaseChanged()
     expectation = target.release_expectation if target is not None else None
+    # A transport-only republication has no new navigation/selector effect.
+    # Its independently admitted repairing peer must not inherit (or depend
+    # on) the historical navigator's credential. The exact release fence
+    # remains mandatory; all effect paths use the default origin recheck.
+    desktop_access = target.desktop_access if target is not None and not transport_only else None
     prepare_launch_profile = (launch_profile_state is not None and isinstance(launch_surfaces, list)
                               and isinstance(identity, Mapping)
                               and (launch_surfaces or (identity.get("application_id") and identity.get("application_release_digest"))))
-    if expectation is None and not prepare_launch_profile:
+    if expectation is None and not prepare_launch_profile and desktop_access is None:
         return
     if expectation is not None:
         require_navigation_release_identity(webspace_id, request_id, scenario_id, identity)
@@ -5842,9 +5852,30 @@ async def require_current_navigation_release(
     def verify_options():
         return {"component_cut": component_cut} if component_cut is not None else {}
 
+    def verify_desktop_access() -> None:
+        if desktop_access is not None:
+            from adaos.services.desktop_applications import require_desktop_navigation_access
+
+            actual_identity = identity if isinstance(identity, Mapping) else {}
+            require_desktop_navigation_access(
+                webspace_id, desktop_access.principal, bound=desktop_access,
+                administer=target.set_home,
+                application_id=actual_identity.get("application_id"),
+                release_digest=actual_identity.get("application_release_digest"),
+            )
+
     if not prepare_launch_profile:
-        if not await run_runtime_interactive(_verify_expected_scenario_release, webspace_id, scenario_id,
-                                             expectation, identity.get("runtime_authority_digest"), **verify_options()):
+        if desktop_access is None:
+            allowed = await run_runtime_interactive(_verify_expected_scenario_release, webspace_id, scenario_id,
+                                                    expectation, identity.get("runtime_authority_digest"), **verify_options())
+        else:
+            def verify_current():
+                verify_desktop_access()
+                return expectation is None or _verify_expected_scenario_release(
+                    webspace_id, scenario_id, expectation, identity.get("runtime_authority_digest"), **verify_options(),
+                )
+            allowed = await run_runtime_interactive(verify_current)
+        if not allowed:
             raise ApplicationReleaseChanged()
         _raise_if_rebuild_request_superseded(webspace_id, request_id)
         return None
@@ -5854,6 +5885,7 @@ async def require_current_navigation_release(
         # second synchronous APREG read on the YDoc owner. A bound Open
         # discloses it only if the exact following native admission observes
         # the same prepared discovery cut.
+        verify_desktop_access()
         profile, cut = None, None
         try:
             from adaos.services.application_registry_projection import ApplicationRegistryProjection
@@ -5881,11 +5913,13 @@ async def require_current_navigation_release(
 
 async def persist_confirmed_navigation_selector(
     webspace_id: str, request_id: str, scenario_id: str,
+    *, identity: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     from adaos.services.yjs.projection_convergence import confirm_navigation_selection, navigation_fenced_call
 
     receipt = await navigation_fenced_call(
         webspace_id, confirm_navigation_selection, webspace_id, request_id, scenario_id,
+        **({"identity": identity} if identity is not None else {}),
     )
     if receipt is None:
         return None
@@ -5917,7 +5951,9 @@ async def commit_materialization_publication(
         observed("post_append_release_check", started)
     started = time.perf_counter()
     try:
-        overlay = await persist_confirmed_navigation_selector(webspace_id, request_id, scenario_id)
+        overlay = await persist_confirmed_navigation_selector(
+            webspace_id, request_id, scenario_id, identity=publication.contract.get("identity"),
+        )
     finally:
         observed("navigation_selector_receipt", started)
     if overlay is not None and overlay.get("state") == "failed":
@@ -10132,10 +10168,11 @@ def _scenario_switch_operations(
         sync_webspace_listing_target=_sync_webspace_listing_target,
         schedule_scenario_switch_rebuild=_schedule_scenario_switch_rebuild,
         complete_scenario_switch_rebuild=_complete_scenario_switch_rebuild,
-        prepare_scenario_runtime=lambda target, scenario, *, workspace, release_expectation=None, open_observation=None: attach_scenario_runtime(
+        prepare_scenario_runtime=lambda target, scenario, *, workspace, release_expectation=None, open_observation=None, desktop_access=None: attach_scenario_runtime(
             get_ctx(), target, scenario, home_navigation=home_navigation, workspace=workspace,
             **({"release_expectation": release_expectation} if release_expectation is not None else {}),
             **({"open_observation": open_observation} if open_observation is not None else {}),
+            **({"desktop_access": desktop_access} if desktop_access is not None else {}),
         ),
         read_switch_snapshot=_read_webspace_switch_snapshot,
         home_navigation=home_navigation,
@@ -10158,6 +10195,7 @@ async def switch_webspace_scenario(
     expected_application_id: str | None = None,
     expected_release_digest: str | None = None,
     expected_runtime_authority_digest: str | None = None,
+    desktop_principal: DesktopPrincipal | None = None,
 ) -> dict[str, Any]:
     return await _RUNTIME.scenario_switching.switch(
         _scenario_switch_operations(webspace_id, home_navigation=home_navigation),
@@ -10171,6 +10209,7 @@ async def switch_webspace_scenario(
         expected_application_id=expected_application_id,
         expected_release_digest=expected_release_digest,
         expected_runtime_authority_digest=expected_runtime_authority_digest,
+        **({"desktop_principal": desktop_principal} if desktop_principal is not None else {}),
     )
 
 
@@ -10180,6 +10219,7 @@ async def go_home_webspace(
     wait_for_rebuild: bool = False,
     request_id: str | None = None,
     request_source: str | None = None,
+    desktop_principal: DesktopPrincipal | None = None,
 ) -> dict[str, Any]:
     from uuid import uuid4
 
@@ -10237,6 +10277,7 @@ async def go_home_webspace(
         request_id=request_id,
         request_source=request_source,
         home_navigation=True,
+        **({"desktop_principal": desktop_principal} if desktop_principal is not None else {}),
     )
     overlay = result.get("overlay_persistence")
     if isinstance(overlay, Mapping):

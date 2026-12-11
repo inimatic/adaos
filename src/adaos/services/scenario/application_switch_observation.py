@@ -99,7 +99,8 @@ def observe_application_launcher(webspace_id: str, scenario_id: str,
             except (OSError, ValueError, ApplicationStoreError) as exc:
                 raise CallerAccessDenied("desktop_application_unavailable") from exc
             try:
-                allowed = application_launcher_access_allowed(store, release, principal, policy, webspace_id)
+                allowed = application_launcher_access_allowed(store, release, principal, policy, webspace_id,
+                                                              require_addressed=True)
             except (NavigationProjectionUnavailable, ApplicationStoreError, OSError, ValueError) as exc:
                 raise CallerAccessDenied("desktop_application_unavailable") from exc
             if not allowed:
@@ -127,7 +128,8 @@ def observe_application_launcher(webspace_id: str, scenario_id: str,
             raise CallerAccessDenied("desktop_application_unavailable")
         if release is not None:
             try:
-                allowed = application_launcher_access_allowed(store, release, principal, policy, webspace_id)
+                allowed = application_launcher_access_allowed(store, release, principal, policy, webspace_id,
+                                                              require_addressed=True)
             except (NavigationProjectionUnavailable, ApplicationStoreError, OSError, ValueError):
                 return status("unavailable", "launcher_access_unavailable")
             if not allowed:

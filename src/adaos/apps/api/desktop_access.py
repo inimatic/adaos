@@ -153,3 +153,8 @@ def current_desktop_principal() -> DesktopPrincipal:
         return _PRINCIPAL.get()
     actor = current_caller() or SubjectRef('user', current_user_id())
     return DesktopPrincipal(actor, actor.id if actor.kind == 'session' else None)
+
+
+def current_verified_desktop_principal() -> DesktopPrincipal | None:
+    """Actual HTTP ingress binding, without the trusted internal owner fallback."""
+    return _PRINCIPAL.get()

@@ -14,6 +14,7 @@ from .trial_runtime import TrialRuntimeUnavailable
 
 if TYPE_CHECKING:
     from .runtime_selection import RuntimeAuthorityObservation
+    from adaos.services.desktop_access import DesktopNavigationAccess
 
 
 def scenario_runtime_channel(
@@ -74,6 +75,7 @@ def attach_scenario_runtime(
     workspace: WebspaceManifest | None = None,
     release_expectation: ApplicationReleaseExpectation | None = None,
     open_observation: "RuntimeAuthorityObservation | None" = None,
+    desktop_access: "DesktopNavigationAccess | None" = None,
 ) -> bool:
     """Join the same admitted edition; never select another or copy data.
 
@@ -134,7 +136,20 @@ def attach_scenario_runtime(
         # A stale observation may not attach a desktop to a different release
         # even if the channel cutover occurred after navigation preflight.
         release_expectation.require(selected.application_id, selected.release_digest)
+    def verify_desktop_application_access(*, native_workspace_observed: bool = False) -> None:
+        if desktop_access is not None:
+            from adaos.services.desktop_applications import require_desktop_navigation_access, require_desktop_navigation_policy
+
+            with use_ctx(ctx):
+                verify = require_desktop_navigation_policy if native_workspace_observed else require_desktop_navigation_access
+                verify(
+                    webspace_id, desktop_access.principal, bound=desktop_access,
+                    application_id=selected.application_id, release_digest=selected.release_digest,
+                )
+
     if snapshot.placement(webspace_id) is not None:
+        if release_expectation is None:
+            verify_desktop_application_access()
         return False
     admission = observe_runtime_admission(state, selected, store=store)
     if (home_navigation and scenario_id == "web_desktop" and selected.application_id == "web_desktop"
@@ -149,6 +164,15 @@ def attach_scenario_runtime(
     if blocker := trial_launcher_blocker(admission):
         raise TrialRuntimeUnavailable(blocker)
     target = selected.place(webspace_id)
+    def verify_attachment_effect() -> None:
+        # The channel writer has already checked its pending-transition fence.
+        # Recheck dynamic Trial/installation admission without reopening that
+        # exclusively held channel, then the original actor's current policy.
+        current_admission = observe_runtime_admission(state, selected, store=store, transition_pending=False)
+        if current_blocker := trial_launcher_blocker(current_admission):
+            raise TrialRuntimeUnavailable(current_blocker)
+        verify_desktop_application_access(native_workspace_observed=True)
+
     with use_ctx(ctx), workspace_lifecycle_lock(webspace_id):
         # Deletion and placement attachment share the existing Workspace
         # lifecycle fence. A stale caller's earlier row cannot resurrect a
@@ -161,7 +185,9 @@ def attach_scenario_runtime(
             # joining a desktop cannot switch another desktop's edition.
             store.save_runtime_selection(target, expected_revision=0, join_existing=True,
                                          expected_edition_revision=snapshot.edition_revision,
-                                         **({"expected_channel": snapshot.review_payload()} if open_observation is not None else {}))
+                                         **({"expected_channel": snapshot.review_payload()} if open_observation is not None else {}),
+                                         **({"authorize": verify_attachment_effect}
+                                            if desktop_access is not None else {}))
         except RuntimeChannelConflict as exc:
             if open_observation is not None:
                 raise ApplicationReleaseChanged() from exc

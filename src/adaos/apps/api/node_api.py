@@ -38,7 +38,7 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_RESOURCE_REF_LENGTH,
 )
 from adaos.apps.api.auth import ensure_token, require_token, resolve_presented_token
-from adaos.apps.api.desktop_access import current_desktop_principal, require_desktop_caller
+from adaos.apps.api.desktop_access import current_desktop_principal, current_verified_desktop_principal, require_desktop_caller
 from adaos.apps.api.invocation_context import (
     BrowserInvocationContextRequest, BrowserInvocationObservationRequest,
     issue_browser_invocation_context, observe_browser_invocation,
@@ -7994,6 +7994,7 @@ async def node_yjs_switch_scenario(
         target_webspace_id, scenario_id, request_id or "-", requested_wait_for_rebuild,
     )
     try:
+        principal = current_verified_desktop_principal()
         result = await switch_webspace_scenario(
             target_webspace_id,
             scenario_id,
@@ -8002,6 +8003,7 @@ async def node_yjs_switch_scenario(
             request_id=request_id,
             request_source=request_source,
             request_client=request_client,
+            **({"desktop_principal": principal} if principal is not None else {}),
             **({"expected_application_id": payload.expected_application_id,
                 "expected_release_digest": payload.expected_release_digest}
                if payload.expected_application_id is not None or payload.expected_release_digest is not None else {}),
@@ -8069,11 +8071,13 @@ async def node_yjs_go_home(
     effective_wait_for_rebuild = False
     request_id = str((payload.navigation_id or payload.request_id or "") if payload else "").strip() or None
     try:
+        principal = current_verified_desktop_principal()
         result = await go_home_webspace(
             target_webspace_id,
             wait_for_rebuild=effective_wait_for_rebuild,
             request_id=request_id,
             request_source="api.node.yjs.go_home",
+            **({"desktop_principal": principal} if principal is not None else {}),
         )
     except NavigationSuperseded as exc:
         return {"ok": False, "accepted": False, "webspace_id": target_webspace_id,

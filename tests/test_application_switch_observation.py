@@ -60,7 +60,7 @@ def native_launcher(monkeypatch, tmp_path):
         owner=SubjectRef("user", "launcher-owner")))
     owner = DesktopPrincipal(policy.access.owner)
     visitor = DesktopPrincipal(SubjectRef("user", "launcher-visitor"))
-    policy.share(owner, room, visitor.actor)
+    desktop_grant = policy.share(owner, room, visitor.actor)
     monkeypatch.setattr(personalization_runtime, "personalization_access_service", lambda *_: policy.access)
     access = ApplicationAccessService(service)
     grant = access.grant_access(beta.application_id, release_digest=beta.release_digest,
@@ -69,8 +69,329 @@ def native_launcher(monkeypatch, tmp_path):
     nav = ApplicationRegistryProjection(state).navigation
     nav.rebuild(store)
     return SimpleNamespace(ctx=ctx, store=store, nav=nav, room=room, owner=owner, visitor=visitor,
-        policy=policy, beta=beta, stable=stable, grant=grant, access=access, activation=activation, fact=fact,
+        policy=policy, beta=beta, stable=stable, grant=grant, desktop_grant=desktop_grant,
+        access=access, activation=activation, fact=fact,
         expectation=ApplicationReleaseExpectation(beta.application_id, beta.release_digest))
+
+
+@pytest.mark.parametrize("changed", ["application", "desktop", "session", "credential_expiry", "subject"])
+def test_navigation_access_is_an_original_subject_binding_not_a_retained_allow(native_launcher, changed):
+    import time
+    from adaos.domain.personalization_access import SessionKey, SubjectRef
+    from adaos.services.desktop_access import DesktopPrincipal
+    from adaos.services.desktop_applications import require_desktop_navigation_access
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    r = native_launcher
+    session_id = "navigation-current-session"
+    r.policy.access.put_session(SessionKey(session_id=session_id, key_id="navigation-fixture",
+        subject=r.visitor.actor, expires_at=time.time() + 3600))
+    session = DesktopPrincipal(SubjectRef("session", session_id), session_id)
+    principal = r.policy.authenticate(r.policy.issue_credential(session)["access_token"])
+    options = {"application_id": r.beta.application_id, "release_digest": r.beta.release_digest}
+    before = r.store.read_application_runtime_channel(r.beta.application_id)
+    binding = require_desktop_navigation_access(r.room, principal, **options)
+    assert binding.subjects == (session.actor, r.visitor.actor)
+    assert require_desktop_navigation_access(r.room, principal, bound=binding, **options) == binding
+    with pytest.raises(CallerAccessDenied):
+        require_desktop_navigation_access(r.room, principal, administer=True, **options)
+
+    if changed == "application":
+        r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision, issuer_ref=r.owner.actor.ref())
+    elif changed == "desktop":
+        r.policy.revoke(r.owner, r.room, r.desktop_grant["grant_id"])
+    elif changed == "session":
+        r.policy.access.revoke_session(session_id, actor=r.owner.actor)
+    elif changed == "credential_expiry":
+        # Re-observe the admitted credential's own deadline, not another
+        # subject or a renewed credential with different authority.
+        from adaos.services import desktop_access
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(desktop_access.time, "time", lambda: principal.expires_at + 1)
+            with pytest.raises(CallerAccessDenied):
+                require_desktop_navigation_access(r.room, principal, bound=binding, **options)
+        assert r.store.read_application_runtime_channel(r.beta.application_id) == before
+        return
+    else:
+        other = SubjectRef("user", "different-navigation-subject")
+        r.policy.share(r.owner, r.room, other)
+        r.access.grant_access(r.beta.application_id, release_digest=r.beta.release_digest,
+            subject_ref=other.ref(), application_roles=("viewer",), permission_ceiling=("workspace.read",),
+            issuer_ref=r.owner.actor.ref(), idempotency_key="different-navigation-subject-grant")
+        r.policy.access.store.update_session(session_id, {"subject": {"kind": other.kind, "id": other.id}})
+        # New authorization can be independently valid, but cannot retarget
+        # the already accepted actor/subject binding.
+        assert require_desktop_navigation_access(r.room, principal, **options).subjects[-1] == other
+    with pytest.raises(CallerAccessDenied):
+        require_desktop_navigation_access(r.room, principal, bound=binding, **options)
+    assert r.store.read_application_runtime_channel(r.beta.application_id) == before
+
+
+def test_current_application_access_is_required_at_actual_native_first_placement(native_launcher):
+    from adaos.domain.application import ApplicationReleaseExpectation
+    from adaos.services.applications.runtime_placement import attach_scenario_runtime
+    from adaos.services.applications.runtime_selection import addressed_scenario_release_observation
+    from adaos.services.desktop_applications import require_desktop_navigation_access
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    r = native_launcher
+    before = r.store.read_application_runtime_channel(r.beta.application_id)
+    bound = require_desktop_navigation_access(r.room, r.visitor,
+        application_id=r.beta.application_id, release_digest=r.beta.release_digest)
+    observed = addressed_scenario_release_observation(r.ctx, r.room, "family_tasks", observe_admission=True)
+    expected = ApplicationReleaseExpectation(r.beta.application_id, r.beta.release_digest, observed.digest)
+    r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision, issuer_ref=r.owner.actor.ref())
+    with pytest.raises(CallerAccessDenied, match="desktop_application_unavailable"):
+        attach_scenario_runtime(r.ctx, r.room, "family_tasks", release_expectation=expected,
+            open_observation=observed, desktop_access=bound)
+    assert r.store.read_application_runtime_channel(r.beta.application_id) == before
+    owner = require_desktop_navigation_access(r.room, r.owner,
+        application_id=r.beta.application_id, release_digest=r.beta.release_digest)
+    assert attach_scenario_runtime(r.ctx, r.room, "family_tasks", release_expectation=expected,
+        open_observation=observed, desktop_access=owner)
+    assert r.store.read_application_runtime_channel(r.beta.application_id).placement(r.room) is not None
+
+
+def test_native_placement_writer_rechecks_desktop_after_preflight(native_launcher, monkeypatch):
+    from adaos.domain.application import ApplicationReleaseExpectation
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from adaos.services.applications.runtime_placement import attach_scenario_runtime
+    from adaos.services.applications.runtime_selection import addressed_scenario_release_observation
+    from adaos.services.desktop_applications import require_desktop_navigation_access
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    r = native_launcher
+    before = r.store.read_application_runtime_channel(r.beta.application_id)
+    bound = require_desktop_navigation_access(r.room, r.visitor,
+        application_id=r.beta.application_id, release_digest=r.beta.release_digest)
+    observed = addressed_scenario_release_observation(r.ctx, r.room, "family_tasks", observe_admission=True)
+    expected = ApplicationReleaseExpectation(r.beta.application_id, r.beta.release_digest, observed.digest)
+    select = ApplicationRuntimeChannel.select
+    checks = []
+    def delayed(self, *args, **kwargs):
+        assert kwargs.get("authorize") is not None
+        checks.append(True)
+        r.policy.revoke(r.owner, r.room, r.desktop_grant["grant_id"])
+        return select(self, *args, **kwargs)
+
+    monkeypatch.setattr(ApplicationRuntimeChannel, "select", delayed)
+    with pytest.raises(CallerAccessDenied, match="desktop_access_denied"):
+        attach_scenario_runtime(r.ctx, r.room, "family_tasks", release_expectation=expected,
+            open_observation=observed, desktop_access=bound)
+    assert checks == [True]
+    assert r.store.read_application_runtime_channel(r.beta.application_id) == before
+
+
+@pytest.mark.parametrize("transport", ["http", "events"])
+def test_verified_navigation_ingress_rechecks_current_application_grant(native_launcher, monkeypatch, transport):
+    import asyncio
+    import time
+    import uuid
+    from fastapi import Depends, FastAPI
+    from fastapi.testclient import TestClient
+    from adaos.apps.api import node_api
+    from adaos.apps.api.desktop_access import require_desktop_caller
+    from adaos.domain.personalization_access import SessionKey, SubjectRef
+    from adaos.services.desktop_access import DesktopPrincipal
+    from adaos.services.scenario.application_switch_observation import observe_application_launcher
+    from adaos.services.yjs.gateway_ws import process_events_command
+
+    r = native_launcher
+    session_id = "navigation-ingress-" + transport
+    r.policy.access.put_session(SessionKey(session_id=session_id, key_id="ingress-fixture", subject=r.visitor.actor,
+        expires_at=time.time() + 3600))
+    session = DesktopPrincipal(SubjectRef("session", session_id), session_id)
+    token = r.policy.issue_credential(session)["access_token"]
+    principal = r.policy.authenticate(token)
+    launcher = observe_application_launcher(r.room, "family_tasks", r.expectation, principal)
+    assert launcher["state"] == "ready" and launcher["placement_state"] == "logical"
+    before = r.store.read_application_runtime_channel(r.beta.application_id)
+    fence_before = convergence.current_navigation_fence(r.room)
+    r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision, issuer_ref=r.owner.actor.ref())
+    payload = {"scenario_id": "family_tasks", "navigation_id": "nav:ingress-policy-" + uuid.uuid4().hex,
+        "expected_application_id": r.beta.application_id, "expected_release_digest": r.beta.release_digest,
+        "expected_runtime_authority_digest": launcher["runtime_authority_digest"], "wait_for_rebuild": False}
+    if transport == "http":
+        monkeypatch.setattr(node_api, "load_config", lambda: SimpleNamespace(role="hub"))
+        app = FastAPI()
+        app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/scenario", node_api.node_yjs_switch_scenario,
+            methods=["POST"], dependencies=[Depends(require_desktop_caller)])
+        with TestClient(app) as client:
+            response = client.post(f"/api/node/yjs/webspaces/{r.room}/scenario", json=payload,
+                headers={"X-AdaOS-Desktop-Credential": token})
+        assert response.status_code == 403 and response.json()["detail"] == "desktop_application_unavailable"
+    else:
+        replies = []
+        async def reply(message):
+            replies.append(message)
+        asyncio.run(process_events_command("desktop.scenario.set", "fixture-command", payload,
+            "fixture-device", r.room, reply, desktop_principal=principal))
+        assert replies[-1]["ok"] is False and replies[-1]["error"] == "desktop_application_unavailable"
+    assert r.store.read_application_runtime_channel(r.beta.application_id) == before
+    assert convergence.current_navigation_fence(r.room) == fence_before
+
+
+def _placed_navigation_access(r, request_id):
+    from adaos.domain.application import ApplicationReleaseExpectation
+    from adaos.services.applications.runtime_placement import attach_scenario_runtime
+    from adaos.services.applications.runtime_selection import addressed_scenario_release_observation
+    from adaos.services.desktop_applications import require_desktop_navigation_access
+
+    binding = require_desktop_navigation_access(r.room, r.visitor,
+        application_id=r.beta.application_id, release_digest=r.beta.release_digest)
+    before = addressed_scenario_release_observation(r.ctx, r.room, "family_tasks", observe_admission=True)
+    expectation = ApplicationReleaseExpectation(r.beta.application_id, r.beta.release_digest, before.digest)
+    assert attach_scenario_runtime(r.ctx, r.room, "family_tasks", release_expectation=expectation,
+        open_observation=before, desktop_access=binding)
+    placed = addressed_scenario_release_observation(r.ctx, r.room, "family_tasks", observe_admission=True)
+    assert before.matches_attachment(placed)
+    assert convergence.claim_navigation(r.room, request_id, target=convergence.NavigationTarget(
+        "family_tasks", release_expectation=expectation, desktop_access=binding))
+    convergence.bind_navigation_runtime_authority(r.room, request_id, "family_tasks", placed.digest,
+        component_cut=placed.component_cut)
+    identity = runtime.canonical_materialization_identity(webspace_id=r.room, scenario_id="family_tasks",
+        application_id=r.beta.application_id, application_release_digest=r.beta.release_digest,
+        runtime_authority_digest=placed.digest)
+    return binding, identity
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoked_at", ["before_owner_apply", "after_owner_apply", "after_publication"])
+async def test_navigation_rechecks_actual_origin_before_effect_and_publication_not_transport(native_launcher, revoked_at):
+    import uuid
+    import y_py as Y
+    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.workspaces import index
+
+    r = native_launcher
+    request_id = "nav:origin-access-" + uuid.uuid4().hex
+    binding, identity = _placed_navigation_access(r, request_id)
+    desktop = {"pageSchema": {"id": "family_tasks", "widgets": []}}
+    payload = runtime._resolved_outputs_to_materialized_payload(runtime.WebspaceResolverOutputs(
+        webspace_id=r.room, scenario_id="family_tasks", source_mode="workspace",
+        application={"desktop": desktop}, desktop=desktop,
+        scenario_ydoc_defaults={"data/family_fixture_value": 7},
+    ), inputs=runtime.WebspaceResolverInputs(webspace_id=r.room, scenario_id="family_tasks", source_mode="workspace",
+        metadata={"application": {"id": r.beta.application_id, "release_digest": r.beta.release_digest},
+                  "materialization": {"identity": identity}}))
+    doc = Y.YDoc()
+    runtime_instance = runtime.WebspaceScenarioRuntime(r.ctx)
+    before = Y.encode_state_vector(doc)
+    manifest = index.observe_workspace_manifest(r.room)
+    def revoke():
+        r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision, issuer_ref=r.owner.actor.ref())
+
+    if revoked_at == "before_owner_apply":
+        revoke()
+        with pytest.raises(CallerAccessDenied):
+            await runtime.require_current_navigation_release(r.room, request_id, "family_tasks", identity)
+        assert Y.encode_state_vector(doc) == before
+        assert not convergence.current_navigation_projection(r.room)["ready"]
+        assert index.observe_workspace_manifest(r.room) == manifest
+        return
+
+    await runtime.require_current_navigation_release(r.room, request_id, "family_tasks", identity)
+    runtime_instance.apply_materialized_payload_to_doc(doc, r.room, payload, expected_request_id=request_id,
+        materialization_identity=identity, defer_publication=True)
+    publication = runtime_instance._last_projection_publication
+    assert doc.get_map("data").get("family_fixture_value") == 7
+    committed_vector = Y.encode_state_vector(doc)
+    if revoked_at == "after_owner_apply":
+        revoke()
+        with pytest.raises(CallerAccessDenied):
+            await runtime.commit_materialization_publication(r.room, publication, request_id=request_id, scenario_id="family_tasks")
+        assert not convergence.current_navigation_projection(r.room)["ready"]
+        assert index.observe_workspace_manifest(r.room) == manifest
+        assert Y.encode_state_vector(doc) == committed_vector
+        return
+
+    await runtime.commit_materialization_publication(r.room, publication, request_id=request_id, scenario_id="family_tasks")
+    assert convergence.current_navigation_projection(r.room)["ready"]
+    revoke()
+    with pytest.raises(CallerAccessDenied):
+        await runtime.require_current_navigation_release(r.room, request_id, "family_tasks", identity)
+    # A separately admitted transport-only repair is not another navigation
+    # effect by the historical navigator. It still verifies current release.
+    await runtime.require_current_navigation_release(r.room, request_id, "family_tasks", identity, transport_only=True)
+    assert Y.encode_state_vector(doc) == committed_vector
+
+
+def test_locked_selector_retry_rechecks_current_application_access(native_launcher, monkeypatch):
+    import time
+    import uuid
+    from adaos.services.workspaces import index
+
+    r = native_launcher
+    request_id = "nav:selector-current-access-" + uuid.uuid4().hex
+    _, identity = _placed_navigation_access(r, request_id)
+    receipt = convergence.confirm_navigation_selection(r.room, request_id, "family_tasks", identity=identity)
+    before = index.observe_workspace_manifest(r.room)
+    actual_enqueue = index._enqueue_current_scenario_overlay
+    queued = []
+    def capture(room, pending):
+        queued.append((room, pending))
+        return {"accepted": True, "pending": True}
+
+    monkeypatch.setenv("ADAOS_SCENARIO_OVERLAY_BUSY_TIMEOUT_MS", "25")
+    with monkeypatch.context() as mp:
+        mp.setattr(index, "_enqueue_current_scenario_overlay", capture)
+        with r.ctx.sql.connect() as locker:
+            locker.execute("BEGIN IMMEDIATE")
+            try:
+                result = index.apply_navigation_selector_receipt(receipt)
+                assert result["state"] == "deferred" and result["reason"] == "sqlite_locked"
+            finally:
+                locker.rollback()
+    assert len(queued) == 1 and queued[0][1].selector_receipt == receipt
+    r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision, issuer_ref=r.owner.actor.ref())
+    actual_enqueue(*queued[0])
+    end = time.monotonic() + 5
+    while time.monotonic() < end:
+        observed = convergence.navigation_selector_persistence(r.room, request_id)
+        with index._WORKSPACE_SCHEMA_LOCK:
+            worker_done = index._CURRENT_SCENARIO_OVERLAY_WORKER is None
+        if observed["state"] == "failed" and worker_done:
+            break
+        time.sleep(.02)
+    assert observed["state"] == "failed" and observed["reason"] == "desktop_access_denied"
+    assert worker_done
+    assert index.observe_workspace_manifest(r.room) == before
+
+
+def test_selector_rechecks_after_actual_writer_admission(native_launcher, monkeypatch):
+    import threading
+    import uuid
+    from adaos.services.workspaces import index
+
+    r = native_launcher
+    request_id = "nav:selector-after-writer-" + uuid.uuid4().hex
+    _, identity = _placed_navigation_access(r, request_id)
+    receipt = convergence.confirm_navigation_selection(r.room, request_id, "family_tasks", identity=identity)
+    before = index.observe_workspace_manifest(r.room)
+    started = threading.Event()
+    results = []
+    errors = []
+    def apply():
+        started.set()
+        try:
+            results.append(index.apply_navigation_selector_receipt(receipt))
+        except Exception as exc:
+            errors.append(exc)
+
+    monkeypatch.setenv("ADAOS_SCENARIO_OVERLAY_BUSY_TIMEOUT_MS", "1000")
+    with r.ctx.sql.connect() as locker:
+        locker.execute("BEGIN IMMEDIATE")
+        worker = threading.Thread(target=apply)
+        worker.start()
+        try:
+            assert started.wait(2)
+            r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision, issuer_ref=r.owner.actor.ref())
+        finally:
+            locker.rollback()
+    worker.join(timeout=5)
+    assert not worker.is_alive() and not errors
+    assert results[0]["state"] == "failed" and results[0]["reason"] == "desktop_access_denied"
+    assert index.observe_workspace_manifest(r.room) == before
 
 
 def test_addressed_launcher_observes_logical_and_placed_owner_without_effect(native_launcher):

@@ -139,6 +139,7 @@ const recordOpenIntent = (payload, transport) => {
   return {row,navigationId:payload.navigation_id}
 }
 const switchTimingKeys=['describe_state_before','resolve_manifest_policy','verify_application_release',
+  'desktop_access_admission','desktop_access_recheck',
   'prepare_scenario_runtime','verify_attached_runtime_authority','describe_rebuild_before',
   'read_materialization_scenario_before','persist_current_scenario','sync_listing','wait_existing_rebuild',
   'validate_scenario','schedule_background_rebuild','wait_rebuild','total']
@@ -149,6 +150,8 @@ const recordOpenAck = (witness, ok, data) => {
   // credentials or identifiers from a different admitted request.
   witness.row.ack={observedAtMs:performance.now(),ok:ok===true,
     accepted:data?.accepted===true,exactRequest:data?.request_id===witness.navigationId,
+    runtimeAuthorityDigest:typeof data?.runtime_authority_digest==='string' &&
+      /^sha256:[0-9a-f]{64}$/.test(data.runtime_authority_digest)?data.runtime_authority_digest:null,
     exactRuntimeAuthority:typeof witness.row.expected_runtime_authority_digest==='string' &&
       data?.runtime_authority_digest===witness.row.expected_runtime_authority_digest,
     coreSwitchTimings:Object.fromEntries(switchTimingKeys.filter(key=>Number.isFinite(timing?.[key])&&timing[key]>=0)
