@@ -99,7 +99,7 @@ def observation_fixture(monkeypatch, tmp_path):
             },
             "_cache_size_bytes": 100, "created_at": 1.0,
         }, max_entries=16, max_bytes=10240)
-    return SimpleNamespace(webspace=webspace, cache=cache, basis=basis, identity=identity, status=status, cut=cut,
+    return SimpleNamespace(webspace=webspace, cache=cache, basis=basis, identity=identity, status=status, cut=cut, row=row,
                            workspace_reads=workspace_reads, batch=batch)
 
 
@@ -138,7 +138,70 @@ def test_changed_authority_cut_never_returns_obsolete_warm_entries(observation_f
     fixture.cut["current"] = False
     result = observe_application_switches(fixture.webspace)
     assert result["state"] == "changing"
+    assert result["reason"] == "observation_changed"
+    assert result["condition"] == "registry_cut_changed"
     assert result["entries"] == []
+
+
+@pytest.mark.parametrize("condition", [
+    "workspace_scope_changed", "desktop_overlay_changed", "navigation_fence_changed",
+    "projection_changed", "rebuild_changed", "owner_observation_unavailable",
+])
+def test_observes_first_changed_owner_condition_without_stale_entries(observation_fixture, monkeypatch, condition):
+    from adaos.services.workspaces import index
+
+    fixture = observation_fixture
+    resolve = runtime._scenario_switch_materialization_identity
+    changed = False
+
+    def unavailable(*args, **kwargs):
+        raise OSError("private owner diagnostic")
+
+    def resolve_during_change(**kwargs):
+        nonlocal changed
+        result = resolve(**kwargs)
+        if changed:
+            return result
+        changed = True
+        if condition == "workspace_scope_changed":
+            monkeypatch.setattr(index, "get_workspace", lambda _: None)
+            monkeypatch.setattr(runtime, "_scenario_identity_desktop_overlay",
+                                lambda *_, **__: pytest.fail("read after changed workspace scope"))
+        elif condition == "desktop_overlay_changed":
+            monkeypatch.setattr(runtime, "_scenario_identity_desktop_overlay", lambda *_, **__: {"changed": True})
+        elif condition == "navigation_fence_changed":
+            monkeypatch.setattr(convergence, "current_navigation_fence", lambda _: "nav:new")
+        elif condition == "projection_changed":
+            projected = convergence.snapshot(fixture.webspace)
+            monkeypatch.setattr(convergence, "snapshot", lambda _: {**projected, "generation": "new"})
+        elif condition == "rebuild_changed":
+            fixture.status.update(status="running", pending=True)
+        else:
+            monkeypatch.setattr(index, "get_workspace", unavailable)
+        return result
+
+    monkeypatch.setattr(runtime, "_scenario_switch_materialization_identity", resolve_during_change)
+    result = observe_application_switches(fixture.webspace)
+    assert result["state"] == "changing"
+    assert result["reason"] == "observation_changed"
+    assert result["condition"] == condition
+    assert result["entries"] == []
+    assert "private owner diagnostic" not in repr(result)
+
+
+def test_candidate_cut_unavailable_is_diagnosed_without_expansion(observation_fixture, monkeypatch):
+    from adaos.services import application_registry_projection as registry_module
+
+    fixture = observation_fixture
+    def candidates(*_, **__):
+        raise RuntimeError("candidate cut replaced")
+    monkeypatch.setattr(registry_module, "ApplicationRegistryProjection", lambda _:
+        SimpleNamespace(navigation=SimpleNamespace(scenario_open_candidates=candidates)))
+    monkeypatch.setattr(runtime, "_scenario_switch_materialization_identity",
+                        lambda **_: pytest.fail("failed cut expanded candidate"))
+    result = observe_application_switches(fixture.webspace)
+    assert result["state"] == "changing" and result["entries"] == []
+    assert result["condition"] == "candidate_cut_unavailable"
 
 
 def test_current_cache_envelope_cannot_certify_a_different_release_payload(observation_fixture):
@@ -196,6 +259,8 @@ def test_empty_switcher_qualifies_owner_cut_without_shared_content_expansion(
     assert len(observed) == service_reads
     if state == "ready":
         assert timings["shared_basis"] == 0.0 and result["truncated"] is False
+    if state == "changing":
+        assert result["condition"] == "registry_cut_changed"
 
 
 def test_running_service_without_resident_view_still_uses_exact_basis(observation_fixture, monkeypatch):

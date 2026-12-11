@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 import time
 
 
@@ -16,9 +16,21 @@ SCHEMA = "adaos.webspace.application_switches.v1"
 MAX_ENTRIES = 16
 
 
-def unavailable_application_switches(webspace_id: str, reason: str, *, state: str = "unavailable") -> dict[str, Any]:
+SwitchObservationCondition = Literal[
+    "workspace_scope_changed", "registry_cut_changed", "desktop_overlay_changed",
+    "navigation_fence_changed", "projection_changed", "rebuild_changed",
+    "recent_targets_changed", "residency_changed", "candidate_cut_unavailable",
+    "owner_observation_unavailable",
+]
+
+
+def unavailable_application_switches(
+    webspace_id: str, reason: str, *, state: str = "unavailable",
+    condition: SwitchObservationCondition | None = None,
+) -> dict[str, Any]:
     return {
         "schema": SCHEMA, "webspace_id": webspace_id, "state": state, "reason": reason,
+        **({"condition": condition} if condition is not None else {}),
         "observed_at": time.time(), "entries": [],
     }
 
@@ -54,6 +66,23 @@ def _projection_marker(snapshot: Mapping[str, Any]) -> tuple[Any, ...]:
 
 def _status_marker(status: Mapping[str, Any]) -> tuple[Any, ...]:
     return tuple(status.get(key) for key in ("request_id", "scenario_id", "status", "pending"))
+
+
+def _navigation_change_condition(
+    webspace_id: str, *, fence: str | None, projected: Mapping[str, Any], status: Mapping[str, Any],
+) -> SwitchObservationCondition | None:
+    from adaos.services.scenario import webspace_runtime as runtime
+    from adaos.services.yjs import projection_convergence as convergence
+
+    # Same short-circuit current checks as the original boolean conjunction.
+    # Report only the first failed witness, never owner records or extra reads.
+    if convergence.current_navigation_fence(webspace_id) != fence:
+        return "navigation_fence_changed"
+    if _projection_marker(convergence.snapshot(webspace_id)) != _projection_marker(projected):
+        return "projection_changed"
+    if _status_marker(runtime.describe_webspace_rebuild_state(webspace_id)) != _status_marker(status):
+        return "rebuild_changed"
+    return None
 
 
 def observe_application_switches(
@@ -134,25 +163,32 @@ def observe_application_switches(
         mark("service_execution", stage_started)
         if not any(item.state in {"running", "listener_ready"} for item in services):
             stage_started = time.perf_counter()
+            changed: SwitchObservationCondition | None
             try:
                 current_workspace = workspaces.get_workspace(webspace_id)
-                current = (
-                    current_workspace is not None and not current_workspace.is_dev
-                    and current_workspace.effective_source_mode == row.effective_source_mode
-                    and registry.desktop_catalog_cut(space=row.effective_source_mode) == empty_cut
-                    and convergence.current_navigation_fence(webspace_id) == fence
-                    and _projection_marker(convergence.snapshot(webspace_id)) == _projection_marker(projected)
-                    and _status_marker(runtime.describe_webspace_rebuild_state(webspace_id)) == _status_marker(status)
-                    and convergence.recent_confirmed_navigation_targets(webspace_id, limit=8) == recent
-                    and not any(_guest_shared(item.identity, webspace_id) for item in
-                                cache.resident_payload_identities(webspace_id, limit=MAX_ENTRIES))
-                )
+                if (current_workspace is None or current_workspace.is_dev
+                        or current_workspace.effective_source_mode != row.effective_source_mode):
+                    changed = "workspace_scope_changed"
+                elif registry.desktop_catalog_cut(space=row.effective_source_mode) != empty_cut:
+                    changed = "registry_cut_changed"
+                else:
+                    changed = _navigation_change_condition(
+                        webspace_id, fence=fence, projected=projected, status=status,
+                    )
+                    if changed is None:
+                        if convergence.recent_confirmed_navigation_targets(webspace_id, limit=8) != recent:
+                            changed = "recent_targets_changed"
+                        elif any(_guest_shared(item.identity, webspace_id) for item in
+                                 cache.resident_payload_identities(webspace_id, limit=MAX_ENTRIES)):
+                            changed = "residency_changed"
             except (NavigationProjectionUnavailable, OSError, RuntimeError, ValueError):
-                current = False
+                changed = "owner_observation_unavailable"
             mark("current_cut_recheck", stage_started)
             timings["shared_basis"] = 0.0
-            if not current:
-                return unavailable_application_switches(webspace_id, "observation_changed", state="changing")
+            if changed is not None:
+                return unavailable_application_switches(
+                    webspace_id, "observation_changed", state="changing", condition=changed,
+                )
             return _ready_application_switches(webspace_id, [],
                 truncated=bool(service_truncated or len(resident) == MAX_ENTRIES))
 
@@ -215,7 +251,9 @@ def observe_application_switches(
             )
             candidate_reads = {item.component_ref: item for item in batch.records}
         except (NavigationProjectionUnavailable, OSError, RuntimeError, ValueError):
-            return unavailable_application_switches(webspace_id, "observation_changed", state="changing")
+            return unavailable_application_switches(
+                webspace_id, "observation_changed", state="changing", condition="candidate_cut_unavailable",
+            )
         finally:
             mark("candidate_discovery_batch", stage_started)
     unqualified = 0
@@ -356,20 +394,26 @@ def observe_application_switches(
     stage_started = time.perf_counter()
     try:
         current_workspace = workspaces.get_workspace(webspace_id)
-        current = (
-            current_workspace is not None and not current_workspace.is_dev
-            and current_workspace.effective_source_mode == basis.source_mode
-            and registry.materialization_cut_current(basis.registry_cut, space=basis.source_mode)
-            and runtime._scenario_identity_desktop_overlay(webspace_id, workspace_row=current_workspace) == basis.desktop_overlay
-            and convergence.current_navigation_fence(webspace_id) == fence
-            and _projection_marker(convergence.snapshot(webspace_id)) == _projection_marker(projected)
-            and _status_marker(runtime.describe_webspace_rebuild_state(webspace_id)) == _status_marker(status)
-        )
+        if (current_workspace is None or current_workspace.is_dev
+                or current_workspace.effective_source_mode != basis.source_mode):
+            changed = "workspace_scope_changed"
+        elif not registry.materialization_cut_current(basis.registry_cut, space=basis.source_mode):
+            changed = "registry_cut_changed"
+        elif runtime._scenario_identity_desktop_overlay(
+            webspace_id, workspace_row=current_workspace,
+        ) != basis.desktop_overlay:
+            changed = "desktop_overlay_changed"
+        else:
+            changed = _navigation_change_condition(
+                webspace_id, fence=fence, projected=projected, status=status,
+            )
     except (OSError, RuntimeError, ValueError):
-        current = False
+        changed = "owner_observation_unavailable"
     mark("current_cut_recheck", stage_started)
-    if not current:
-        return unavailable_application_switches(webspace_id, "observation_changed", state="changing")
+    if changed is not None:
+        return unavailable_application_switches(
+            webspace_id, "observation_changed", state="changing", condition=changed,
+        )
 
     for entry in entries[:]:
         witness = warm_witnesses.get(entry["scenario_id"])

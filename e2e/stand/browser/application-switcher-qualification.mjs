@@ -178,6 +178,7 @@ page.on('requestfinished', async request => {
     const body=await response?.json()
     row.state=body?.state
     row.reason=body?.reason
+    row.condition=body?.condition
     row.entryCount=Array.isArray(body?.entries) ? body.entries.length : null
   } catch { row.outcome='response_unavailable' }
 })
@@ -210,8 +211,13 @@ async function switchTo(target, warmup, index) {
     assert.notEqual(oldScenario,target.scenario_id,'no-op is not a switch')
     await menu.waitFor({state:'hidden',timeout:10000})
     const menuStarted=performance.now()
-    const menuResponse = requireBoundRuntime ? page.waitForResponse(response=>isSwitchRead(response.request()),{timeout:20000}) : null
-    // Observe the same request as the Client, without an additional Core read.
+    const menuResponse = requireBoundRuntime ? page.waitForResponse(async response=>{
+      if (!isSwitchRead(response.request()) || !response.ok()) return false
+      const body=await response.json().catch(()=>null)
+      return body?.state==='ready' && body?.webspace_id===room
+    },{timeout:20000}) : null
+    // Observe the actual ready response rendered by the Client, without an
+    // extra Core read. Retained changing responses stay in switchReads.
     menuResponse?.catch(()=>{})
     await badge.click()
     const entry=menu.locator('.switch-entry[data-scenario-id='+cssId(target.scenario_id)+']')

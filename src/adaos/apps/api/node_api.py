@@ -6719,10 +6719,11 @@ async def node_yjs_application_switches(webspace_id: str) -> dict[str, Any]:
         # Includes dependency authentication, attachment and handler work.
         # Does not include HTTP carrier/server scheduling before ingress.
         timings["authenticated_core_total"] = round((time.perf_counter() - ingress.started) * 1000, 3)
-    if max(elapsed, timings.get("authenticated_core_total", 0.0)) >= 250:
+    if result.get("state") == "changing" or max(elapsed, timings.get("authenticated_core_total", 0.0)) >= 250:
         _log.info(
-            "application switch observation slow webspace=%s state=%s entries=%d total_ms=%.3f phases_ms=%s",
-            target, result.get("state"), len(result.get("entries", ())), elapsed, timings,
+            "application switch observation slow webspace=%s state=%s entries=%d total_ms=%.3f reason=%s condition=%s phases_ms=%s",
+            target, result.get("state"), len(result.get("entries", ())), elapsed,
+            result.get("reason"), result.get("condition"), timings,
         )
     return result
 
