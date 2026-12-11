@@ -217,6 +217,52 @@ def parameterized_activity_reference(root: Path, name: str) -> tuple[dict[str, A
     return candidate, compile_prototype_brief(capture_intent(previous["problem"]["value"]), interface_context=interface)
 
 
+def advisory_activity_reference(root: Path, name: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Reviewed reference slices, not an actual native model output.
+
+    Keep the same essential instruction and existing fixture values while
+    adding one explicitly optional contextual tip. The independent witness
+    computes the text from the original planned values, not from the DOM.
+    """
+    candidate, previous = parameterized_activity_reference(root,name)
+    activity=candidate["layout"]["activity"]
+    for moment in activity["moments"]:moment["advice"]=None
+    if name=="builder":
+        selected=next(row for row in activity["moments"] if row["id"]=="prototype")
+        selected["advice"]={"kind":"message","translations":tr(
+            "You can inspect {sample} again without changing the current moment.",
+            "Можно снова посмотреть {sample}, не меняя текущий этап."),
+            "parameters":[{"name":"sample","surface_ref":"surface:sample-menu","field":"title"}]}
+    else:
+        selected=activity["moments"][0]
+        selected["advice"]={"kind":"message","translations":tr(
+            "You can return to {work} evidence without accepting the decision.",
+            "Можно вернуться к сведениям о {work}, не принимая решение."),
+            "parameters":[{"name":"work","surface_ref":"surface:pm-operation","field":"title"}]}
+    # An adjustable independent companion lets a real viewport test vary only
+    # the focal group's available width without changing semantic content.
+    companion=next(row for row in candidate["capability_surfaces"] if "surface:"+row["id"]==activity["companion_ref"])
+    region=next(row for row in candidate["layout"]["regions"] if row["id"]==companion["region_role"])
+    region.update(min_px=280,preferred_px=360,max_px=680)
+    activity["geometry"]={"region_refs":[region["id"]],"viewport_refs":[]}
+    interface=copy.deepcopy(previous["interface_context"]);interface["layout"]=copy.deepcopy(candidate["layout"])
+    brief=compile_prototype_brief(capture_intent(previous["problem"]["value"]),interface_context=interface)
+    surfaces={"surface:"+row["id"]:row for row in candidate["capability_surfaces"]}
+    def render(value,locale):
+        if value.get("kind")!="message":return value[locale]
+        text=value["translations"][locale]
+        for parameter in value["parameters"]:
+            assert parameter["field"]=="title"
+            text=text.replace("{"+parameter["name"]+"}",surfaces[parameter["surface_ref"]]["title"][locale])
+        return text
+    proof={"case":name,"activity_id":activity["id"],"moment":selected["id"],
+        "heading":"activity-"+activity["id"]+"-"+selected["id"]+"-heading","companion_region":region["id"],
+        "companion":companion["id"],"expected":{locale:{field:render(selected[field],locale)
+            for field in ("purpose","guidance","advice")} for locale in ("en","ru")},
+        "synthetic_reviewed_reference":True,"native_model_called":False,"human_acceptance":False,"external_effects":False}
+    return candidate,brief,proof
+
+
 def reviewed_activity_native_task(root: Path, name: str, project_ref: str, *, parameterized=False):
     """Only reviewed design and task facts enter the native authoring input.
 

@@ -28,7 +28,7 @@ def activity_text_slots(activity: Mapping[str, Any]):
     yield None, ".goal", activity["goal"]
     for index, moment in enumerate(activity["moments"]):
         prefix = f".moments[{index}]"
-        for key in ("label", "caption", "purpose", "guidance"):
+        for key in ("label", "caption", "purpose", "guidance", "advice"):
             if moment.get(key) is not None:
                 yield moment["id"], prefix + "." + key, moment[key]
         if moment.get("decision"):
@@ -46,6 +46,12 @@ def activity_uses_messages(activity: Mapping[str, Any]) -> bool:
 
 def activity_uses_geometry(activity: Mapping[str, Any]) -> bool:
     return isinstance(activity.get("geometry"), Mapping)
+
+
+def activity_uses_advice(activity: Mapping[str, Any]) -> bool:
+    # An explicitly selected nullable slot is the newer grammar even when
+    # a particular moment has no extra advice. Older source is unchanged.
+    return any("advice" in moment for moment in activity.get("moments") or [])
 
 
 _FIELD_VALUE = re.compile(r"^fixture\.fields\.([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\.value$")
@@ -69,7 +75,8 @@ def _legacy_parameter_field(message: dict[str, Any]) -> None:
 
 
 def activity_definition_shapes(definitions: Mapping[str, Any], *, geometry: bool = False,
-                               deferred_content: bool = False, field_values: bool = False) -> dict[str, Any]:
+                               deferred_content: bool = False, field_values: bool = False,
+                               advice: bool = False) -> dict[str, Any]:
     """The new optional projection may not change the retained 1.3/1.4 pins."""
     shapes = {name: copy.deepcopy(definitions[name]) for name in ACTIVITY_DEFINITIONS}
     if not geometry:
@@ -80,6 +87,10 @@ def activity_definition_shapes(definitions: Mapping[str, Any], *, geometry: bool
         shapes["activityMoment"]["properties"]["focal_refs"]["minItems"]=1
     if not field_values:
         _legacy_parameter_field(shapes["activityText"]["anyOf"][1])
+    if not advice:
+        shapes["activityMoment"]["properties"].pop("advice", None)
+    else:
+        shapes["activityMoment"]["required"].append("advice")
     return shapes
 
 
@@ -245,6 +256,10 @@ def activity_provider_profile(
     else:
         contract["$defs"]["activityExperience"]["properties"].pop("deferred_content",None)
         contract["$defs"]["activityMoment"]["properties"]["focal_refs"]["minItems"]=1
+    if activity_uses_advice(activity):
+        contract["$defs"]["activityMoment"]["required"].append("advice")
+    else:
+        contract["$defs"]["activityMoment"]["properties"].pop("advice",None)
     # Reviewed localized slots must survive strict wire admission unchanged.
     def text_signatures(value: Any) -> Iterator[tuple[str, ...]]:
         if isinstance(value, Mapping):
@@ -444,6 +459,8 @@ def activity_layout_findings(
     ids = [moment["id"] for moment in moments]
     if len(set(ids)) != len(ids):
         report("moment_identity_invalid", ".moments", "Moment IDs must be unique")
+    if activity_uses_advice(activity) and not all("advice" in moment for moment in moments):
+        report("advice_shape_invalid", ".moments", "The opt-in supplemental advice slot must be explicit (null if absent) on each moment")
     observation = activity["observation"]
     states = {}
     if activity["kind"] == "journey":
@@ -458,6 +475,11 @@ def activity_layout_findings(
                     report("inspection_unreachable", ".observation." + key, "Current and initially inspected moments must be explicitly reachable")
     elif len(ids) != 1 or observation is not None:
         report("focus_invalid", "", "An independent focus has exactly one moment and no invented journey state")
+
+    if observation:
+        for moment in moments:
+            if moment.get("advice") is not None and states.get(moment["id"],{}).get("eligible") is False:
+                report("advice_unreachable", ".moments", "An unavailable moment cannot own supplemental body advice", f"moment:{moment['id']}")
 
     empty=[moment for moment in moments if not moment["focal_refs"]]
     navigation_only=activity.get("deferred_content")=="navigation_only"
@@ -655,6 +677,8 @@ def compile_activity_experience(
             moment_paths.append(path(context["id"]))
         heading = group(base + "-heading", focus, moment["purpose"], moment["guidance"],
                         surface="plain", heading="page", visible=visible)
+        if moment.get("advice") is not None:
+            heading["inputs"]["advice"], heading["inputs"]["advice_i18n"] = text(moment["advice"], heading["id"]+".advice")
         widgets.append(heading)
         moment_paths.append(path(heading["id"]))
         for role, refs in moment_members(moment):

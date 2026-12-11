@@ -437,15 +437,15 @@ def structural_oracle(before, after, expected_layout):
     return {"exact_protected_source":True,"changed_layout":True,"only_provenance_and_reviewed_layout_changed":True}
 
 
-def generate(name, directory, project_ref, native, metadata, provider, model, effort, *, authority=None, structural=None, activity_profile=False, activity_copy_profile=False, activity_proposal_profile=False, activity_proposal_version="v2"):
+def generate(name, directory, project_ref, native, metadata, provider, model, effort, *, authority=None, structural=None, activity_profile=False, activity_copy_profile=False, activity_proposal_profile=False, activity_proposal_version="v2",interpretation_only=False):
     from adaos.services.builder.task_pipeline import prepare_generation_request
     from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
     from adaos.services.builder_context import canonical as message_json, digest
     from adaos.services.builder.model_controls import reasoning_for_model
     if activity_proposal_profile:
-        from adaos.e2e.activity_design_conformance import raw_activity_task, PROFILE, PROFILE_V1, PROFILE_V3, PROFILE_RESOURCE, PROFILE_RESOURCE_V2, PROFILE_AUTO
+        from adaos.e2e.activity_design_conformance import raw_activity_task, PROFILE, PROFILE_V1, PROFILE_V3, PROFILE_V4, PROFILE_RESOURCE, PROFILE_RESOURCE_V2, PROFILE_AUTO
         intent, brief = raw_activity_task(name, project_ref)
-        metadata = {**metadata, "builder_activity_design_profile": {"v1":PROFILE_V1,"v2":PROFILE,"v3":PROFILE_V3,
+        metadata = {**metadata, "builder_activity_design_profile": {"v1":PROFILE_V1,"v2":PROFILE,"v3":PROFILE_V3,"v4":PROFILE_V4,
                     "resource-v1":PROFILE_RESOURCE,"resource-v2":PROFILE_RESOURCE_V2,"auto-v1":PROFILE_AUTO}[activity_proposal_version]}
         if authority is not None:
             from adaos.services.builder.generation_profiles import profile_metadata
@@ -511,6 +511,12 @@ def generate(name, directory, project_ref, native, metadata, provider, model, ef
     else:
         require(prepared["prototype_brief"]["interface_context"] == brief["interface_context"], "Native task lost reviewed interface")
     write(directory / "prepared.json", prepared)
+    if interpretation_only:
+        from adaos.e2e.activity_design_conformance import advisory_interpretation_oracle
+        verdict=advisory_interpretation_oracle(prepared["prototype_brief"])
+        write(directory/"interpretation-oracle.json",verdict)
+        return None,prepared,{"oracle":verdict,"generation_plan":prepared["generation_plan"]["digest"],
+            "candidate_wire_digest":digest(prepared["provider_output_schema"]),"candidate_submitted":False}
     messages, purposes = native._builder_llm_messages(prepared, prepared["user_prompt"])
     text = {"verbosity": "low", "format": {"type": "json_schema", "name": "adaos_builder_semantic_prototype_candidate",
                                           "strict": True, "schema": prepared["provider_output_schema"]}}
@@ -739,9 +745,10 @@ def main():
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--reasoning", default="low", choices=("low", "medium", "high"))
-    parser.add_argument("--case", action="append", choices=(*TASKS,"workshop","builder_content","builder_fields","loan_returns","loan_returns_context","independent_directories"), required=True)
+    parser.add_argument("--case", action="append", choices=(*TASKS,"workshop","builder_content","builder_fields","builder_advice","loan_returns","loan_returns_context","independent_directories"), required=True)
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--primary-only", action="store_true")
+    parser.add_argument("--interpretation-only",action="store_true",help="Witness only the actual initial advisory TaskSpec; do not submit a candidate")
     parser.add_argument("--followup-from", help="Run a new bounded follow-up using a prior exact retained primary, not new generation")
     parser.add_argument("--structural-from", help="Create a reviewed structural PM successor of an exact prior v1 authority run")
     parser.add_argument("--authority-run", action="store_true",
@@ -752,7 +759,7 @@ def main():
                         help="Use the opt-in typed localized message/data parameter design")
     parser.add_argument("--activity-proposal-profile", action="store_true",
                         help="Generate the activity design from ordinary raw source in the existing interpretation turn")
-    parser.add_argument("--activity-proposal-version",choices=("v1","v2","v3","resource-v1","resource-v2","auto-v1"),default="v2",
+    parser.add_argument("--activity-proposal-version",choices=("v1","v2","v3","v4","resource-v1","resource-v2","auto-v1"),default="v2",
                         help="v2 binds exact layout in Core; v3 adds stable field values; resource profiles plan record views/contexts; auto-v1 selects within interpretation")
     parser.add_argument("--recheck-primary-from",
                         help="Recompile and independently recheck an exact retained raw activity primary, without new inference")
@@ -769,8 +776,12 @@ def main():
     require(not args.activity_proposal_profile or ((args.primary_only and not args.followup_from or
             args.case==["pm"] and args.followup_from and not args.primary_only) and not args.activity_profile
             and not args.structural_from and (not args.authority_run or args.primary_only and args.activity_proposal_version in {"v3","resource-v1","resource-v2","auto-v1"})
-            and set(args.case) <= {"builder","pm","workshop","builder_content","builder_fields","loan_returns","loan_returns_context","independent_directories"}), "Raw-source activity requires its separate primary-only qualification")
-    require(not {"workshop","builder_content","builder_fields","loan_returns","loan_returns_context","independent_directories"}.intersection(args.case) or args.activity_proposal_profile, "These are raw-source activity cases")
+            and set(args.case) <= {"builder","pm","workshop","builder_content","builder_fields","builder_advice","loan_returns","loan_returns_context","independent_directories"}), "Raw-source activity requires its separate primary-only qualification")
+    require(not {"workshop","builder_content","builder_fields","builder_advice","loan_returns","loan_returns_context","independent_directories"}.intersection(args.case) or args.activity_proposal_profile, "These are raw-source activity cases")
+    if args.interpretation_only or args.activity_proposal_version=="v4" or "builder_advice" in args.case:
+        require(args.interpretation_only and args.activity_proposal_profile and args.activity_proposal_version=="v4"
+                and args.case==["builder_advice"] and args.primary_only and not args.authority_run and not args.recheck_primary_from,
+                "Advisory native witness is the explicit first-stage-only raw source case")
     require("builder_content" not in args.case or args.activity_proposal_version in {"v2","v3","auto-v1"}, "Structured authoring requires the Core-layout activity profile")
     require("builder_fields" not in args.case or args.activity_proposal_version in {"v3","auto-v1"}, "Field-valued native copy requires the v3 activity profile")
     if args.activity_proposal_version == "auto-v1":
@@ -806,7 +817,7 @@ def main():
         from adaos.services.builder.task_interpretation import admit_interpretation
         from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
         from adaos.services.builder.task_spec import verify_identity
-        from adaos.e2e.activity_design_conformance import proposed_activity_oracle, raw_activity_task
+        from adaos.e2e.activity_design_conformance import proposed_activity_oracle, raw_activity_task, retained_compiler_payload
         prior=(run.parent/args.recheck_primary_from).resolve()
         require(prior.parent==run.parent.resolve() and prior!=run.resolve(), "Retained primary must be in this managed series")
         prior_receipt=read(prior/"receipt.json")
@@ -860,7 +871,7 @@ def main():
             Draft202012Validator(prepared["provider_output_schema"]).validate(candidate)
             compiled=compile_semantic_prototype_candidate(candidate,brief=brief,project_ref="project:"+project_ref.partition(":")[2])
             prior_compiled=read(directory/"compiled.json")
-            require(compiled==prior_compiled, "Retained primary no longer recompiles exactly")
+            compatibility=retained_compiler_payload(prior_compiled,compiled)
             verdict=proposed_activity_oracle(name,compiled,brief)
             previous=next(row for row in prior_receipt["cases"] if row["case"]==name)
             for file,value in (("reviewed-intent.json",intent),("reviewed-brief.json",seed),("prepared.json",prepared),
@@ -870,7 +881,7 @@ def main():
                 "candidate_sha256":sha(canonical(candidate)),"oracle":verdict,"model_calls":0,"retained_from":prior.name,
                 "prior_status":previous["status"],"prior_failure":previous.get("error"),
                 "original_provider_result_sha256":sha((directory/"generation-job.json").read_bytes()),
-                "source_recompiled_exact":True,"interpretation_readmitted_exact":True}
+                "source_recompiled_exact":True,"interpretation_readmitted_exact":True,"compatibility":compatibility}
             if args.authority_run:
                 wires=[read(p) for p in journal.glob("wire-*.json")]
                 exact=[row for row in wires if row.get("job_id")==job["job_id"]]
@@ -914,9 +925,9 @@ def main():
         for name in args.case:
             design_options = {}
             if args.activity_proposal_profile:
-                from adaos.e2e.activity_design_conformance import raw_activity_task, PROFILE, PROFILE_V1, PROFILE_V3, PROFILE_RESOURCE, PROFILE_RESOURCE_V2, PROFILE_AUTO
+                from adaos.e2e.activity_design_conformance import raw_activity_task, PROFILE, PROFILE_V1, PROFILE_V3, PROFILE_V4, PROFILE_RESOURCE, PROFILE_RESOURCE_V2, PROFILE_AUTO
                 intent, brief = raw_activity_task(name, "scenario:cw_native_"+name)
-                design_options = {"builder_activity_design_profile": {"v1":PROFILE_V1,"v2":PROFILE,"v3":PROFILE_V3,
+                design_options = {"builder_activity_design_profile": {"v1":PROFILE_V1,"v2":PROFILE,"v3":PROFILE_V3,"v4":PROFILE_V4,
                     "resource-v1":PROFILE_RESOURCE,"resource-v2":PROFILE_RESOURCE_V2,"auto-v1":PROFILE_AUTO}[args.activity_proposal_version]}
             elif args.activity_profile:
                 from adaos.e2e.activity_experience_conformance import reviewed_activity_native_task
@@ -1004,8 +1015,8 @@ def main():
                         result, prepared, row["primary"] = generate(name, directory, project_ref, native, metadata, jobs, args.model, args.reasoning,
                                                                     authority=authority,structural=structural,activity_profile=args.activity_profile,
                                                                     activity_copy_profile=args.activity_copy_profile,activity_proposal_profile=args.activity_proposal_profile,
-                                                                    activity_proposal_version=args.activity_proposal_version)
-                row["status"] = "primary_passed"
+                                                                    activity_proposal_version=args.activity_proposal_version,interpretation_only=args.interpretation_only)
+                row["status"] = "interpretation_passed" if args.interpretation_only else "primary_passed"
                 if not args.primary_only:
                     request += ":followup"
                     with verified_invocation(request_id=request, idempotency_key=request, webspace_id="desktop"):
@@ -1021,7 +1032,7 @@ def main():
             print(json.dumps({"case": name, "status": row["status"], "error": row.get("error")}, ensure_ascii=False), flush=True)
             if any(item["status"] in {"subscription_limit", "timeout_unknown"} for item in receipt["budget"]["attempts"]):
                 break
-    if any(row["status"] not in {"passed", "primary_passed"} for row in receipt["cases"]): sys.exit(1)
+    if any(row["status"] not in {"passed", "primary_passed", "interpretation_passed"} for row in receipt["cases"]): sys.exit(1)
 
 if __name__ == "__main__":
     main()

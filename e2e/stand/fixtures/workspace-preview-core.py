@@ -60,12 +60,17 @@ parser.add_argument("--activity-adoption-witness", action="store_true",
                     help="Activate an exact isolated Builder activity candidate and a local recipe Preview")
 parser.add_argument("--activity-content-witness", action="store_true",
                     help="Read real retained dialogue and exercise the synthetic owner journey's review states")
+parser.add_argument("--advisory-reference",choices=("builder","pm"),
+                    help="Compile an independently reviewed synthetic semantic advice reference")
 args = parser.parse_args()
 if args.activity_content_witness and not args.activity_adoption_witness:
     parser.error("Activity content qualification is restricted to the isolated recipe Builder witness")
 if args.activity_adoption_witness and (not args.builder_packages_dir or args.native_authoring_series
         or args.native_case or args.decision_witness or args.automation_retry_witness):
     parser.error("Activity adoption requires its separate installed Builder conformance stand")
+if args.advisory_reference and (args.builder_packages_dir or args.native_case or args.decision_witness
+        or args.automation_retry_witness or args.studio_witness):
+    parser.error("Advisory-copy review is a separate deterministic semantic reference")
 if args.automation_retry_witness and (not args.builder_packages_dir or args.native_authoring_series
         or args.native_case or args.decision_witness):
     parser.error("Automation retry requires its separate isolated installed Builder")
@@ -129,7 +134,8 @@ if args.native_authority_case_dir:
 TOKEN = "fixture-workspace-preview"
 SUBNET = "cw-preview-subnet"
 SCENARIO = ("cw_retry_check" if args.automation_retry_witness else
-            "cw_native_" + args.native_case if args.native_case else "builder_reference")
+            "cw_native_" + args.native_case if args.native_case else
+            "cw_advice_" + args.advisory_reference if args.advisory_reference else "builder_reference")
 HOST = "builder" if args.builder_packages_dir else "pm_reference" if args.bound_decision_witness else "cw_preview_host"
 # The installed-source witness must not inherit a developer's model, proxy,
 # Root or remote-registry credentials. No outbound service is necessary.
@@ -300,10 +306,24 @@ native_activity_locales = None
 native_activity_verdict = None
 native_resource_binding = None
 native_directory_bindings = None
+advice_proof = None
 authority_projection = None
 authority_source_proofs = {}
 studio_source_proofs = {}
 studio = studio_experiment = None
+if args.advisory_reference:
+    from adaos.e2e.activity_experience_conformance import advisory_activity_reference
+    from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
+    from adaos.services.resources.prototype import prototype_webui_digest
+    candidate,brief,proof=advisory_activity_reference(ROOT,args.advisory_reference)
+    compiled=compile_semantic_prototype_candidate(candidate,brief=brief,project_ref="project:"+SCENARIO)
+    assert compiled["semantic_document"]["layout"]==brief["interface_context"]["layout"]
+    assert not compiled["semantic_document"]["automation_requirements"]
+    reference=compiled["webui"]
+    native_activity_locales=compiled["locale_dictionaries"]
+    advice_proof={**proof,"semantic_digest":compiled["semantic_digest"],"authored_ui_digest":prototype_webui_digest(reference),
+                  "revision":"001","project_ref":"scenario:"+SCENARIO}
+    write_json(base/"advisory-source-proof.json",advice_proof)
 if args.native_case_dir:
     case_dir = args.native_case_dir.resolve()
     managed = case_dir / "managed-scenarios" / SCENARIO
@@ -453,7 +473,7 @@ if args.native_authority_case_dir:
         # with the retained Core-owned generation publication, including the
         # real local resource bundles. Independently readmit the exact raw
         # result, then prove the already committed source matches it.
-        from adaos.e2e.activity_design_conformance import proposed_activity_oracle
+        from adaos.e2e.activity_design_conformance import proposed_activity_oracle, retained_compiler_payload
         from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
         from adaos.services.builder.prototype_publications import PrototypePublications
         prepared = json.loads((authority_case_dir / "prepared.json").read_text(encoding="utf-8"))
@@ -461,7 +481,7 @@ if args.native_authority_case_dir:
         independently_compiled = compile_semantic_prototype_candidate(candidate,
             brief=prepared["prototype_brief"],project_ref="project:" + SCENARIO)
         retained_compiled = json.loads((authority_case_dir / "compiled.json").read_text(encoding="utf-8"))
-        assert independently_compiled == retained_compiled
+        retained_compiler_payload(retained_compiled,independently_compiled)
         assert authority_projection["semantic_document"] == retained_compiled["semantic_document"]
         assert authority_projection["prototype_brief"] == prepared["prototype_brief"]
         verdict = proposed_activity_oracle(args.native_case, independently_compiled, prepared["prototype_brief"])
@@ -571,7 +591,7 @@ if args.automation_retry_witness:
 host_webui = plain_page(HOST,[{"id":"host-title","type":"static.markdown","area":"main","inputs":{"markdown":"# Isolated exact Preview witness"}},
     {"id":"host-preview","type":"visual.workspacePreview","area":"main","inputs":{"minHeight":640},
      "dataSource":{"kind":"api","url":"/fixture/preview-observation","method":"GET","cacheTtlMs":0}}])
-if native_activity_verdict and native_activity_verdict.get("authoring_profile"):
+if (native_activity_verdict and native_activity_verdict.get("authoring_profile")) or advice_proof:
     # Independent ordinary host geometry over the exact native child. The
     # child's authored Pro Preview remains explicitly unbound; this is the
     # existing host's ready observation, not a new destination in the model.
@@ -1193,7 +1213,7 @@ async def initialize():
             raise RuntimeError("Fixture host materialization failed: "+str(host))
         write_json(base / "host-reload-receipt.json",host)
     if not args.bound_decision_witness and not args.resume_native_authoring:
-        await materialize(authority_projection["revision"] if authority_projection else "001" if args.native_case else "002",advertise=True)
+        await materialize(authority_projection["revision"] if authority_projection else "001" if args.native_case or args.advisory_reference else "002",advertise=True)
     if installed:
         await service.publish_projection("desktop")
     if native_run:
@@ -1434,6 +1454,11 @@ def observation(): return copy.deepcopy(advertised)
 def native_activity_proof():
     if native_activity_verdict is None: raise HTTPException(404)
     return copy.deepcopy(native_activity_verdict)
+
+@app.get('/fixture/advisory-proof', dependencies=[Depends(require_token)])
+def advisory_proof():
+    if advice_proof is None: raise HTTPException(404)
+    return copy.deepcopy(advice_proof)
 
 @app.get('/fixture/native-resource-records', dependencies=[Depends(require_token)])
 def native_resource_records():

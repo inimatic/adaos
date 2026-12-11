@@ -1715,6 +1715,8 @@
         "headingSize": { "enum": ["compact", "section", "page"] },
         "description": { "type": "string", "maxLength": 1200 },
         "description_i18n": { "$ref": "#/$defs/i18nTextSpec" },
+        "advice": { "type": "string", "maxLength": 1200, "description": "Supplemental help, separate from essential description. The renderer may disclose it locally at constrained width." },
+        "advice_i18n": { "$ref": "#/$defs/i18nTextSpec" },
         "layout": {
           "enum": [
             "row",

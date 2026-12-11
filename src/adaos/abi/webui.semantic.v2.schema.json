@@ -442,6 +442,10 @@
             }
           ]
         },
+        "advice": {
+          "description": "Explicit supplemental help only; required guidance, status, verification and decision consequences remain essential.",
+          "anyOf": [{"$ref": "#/$defs/activityText"}, {"type": "null"}]
+        },
         "focal_refs": {
           "type": "array",
           "minItems": 0,

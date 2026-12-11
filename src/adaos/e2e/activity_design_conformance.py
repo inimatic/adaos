@@ -11,7 +11,7 @@ from typing import Any
 
 from adaos.services.builder_intent import capture_intent, compile_prototype_brief
 
-from adaos.services.builder.activity_design_proposal import PROFILE, PROFILE_V1, PROFILE_V3, PROFILE_RESOURCE, PROFILE_RESOURCE_V2, PROFILE_AUTO, core_owns_candidate_layout
+from adaos.services.builder.activity_design_proposal import PROFILE, PROFILE_V1, PROFILE_V3, PROFILE_V4, PROFILE_RESOURCE, PROFILE_RESOURCE_V2, PROFILE_AUTO, core_owns_candidate_layout
 from adaos.services.builder.semantic_activity import activity_text_slots, moment_members
 
 
@@ -55,6 +55,12 @@ TASK_STATEMENTS["builder_fields"] = TASK_STATEMENTS["builder_content"] + "\n" + 
     "from those labelled read-only facts, not repeat that value in the card heading or the instruction template. "
     "Use the stable identity of the displayed application-name value; no additional record or data source is needed."
 )
+TASK_STATEMENTS["builder_advice"] = TASK_STATEMENTS["builder_fields"] + "\n" + (
+    "In Prototype keep the essential instruction that this is a Prototype on test data visible. "
+    "Separately offer a supplemental tip that the person can revisit the Idea for the existing application name without changing current work. "
+    "Use the existing displayed Application name value as a named localized argument in the tip, not repeated literal data. "
+    "Do not put the essential test-data instruction in the tip, and give no optional advice for unavailable future moments."
+)
 TASK_STATEMENTS["loan_returns"] = "\n".join((
     "Create an English and Russian local Prototype for equipment returns. Volunteers need to review one loan and record its return.",
     "Show a collection of loans with title, borrower and status.",
@@ -96,6 +102,37 @@ def raw_activity_task(name: str, project_ref: str):
     return intent, compile_prototype_brief(intent)
 
 
+def advisory_interpretation_oracle(brief):
+    """Independent first-stage witness, not a generated candidate/owner effect."""
+    context=brief["interface_context"];design=context["design_candidate"]
+    activity=context["layout"]["activity"]
+    require(context["authority"]=="admitted_prototype_design" and design["source_digest"]==brief["intent_digest"],
+            "No exact source-bound advisory design")
+    require(activity["kind"]=="journey" and all("advice" in row for row in activity["moments"]),"No explicit advisory moment grammar")
+    current=next(row for row in activity["moments"] if row["id"]==activity["observation"]["current_ref"])
+    require(english(current["label"])=="Prototype","Advice displaced the source current moment")
+    require(current.get("guidance") and "test data" in english(current["guidance"]).casefold().replace("-"," "),
+            "Essential test-data instruction was lost or moved")
+    advice=current["advice"]
+    require(advice and advice.get("kind")=="message" and "test data" not in english(advice).casefold()
+            and "idea" in english(advice).casefold() and "recipes and shopping" not in english(advice).casefold(),
+            "Advice is not a distinct contextual message about revisiting Idea")
+    from adaos.services.builder.semantic_activity import field_value_identity
+    origins={"surface:"+row["id"]:row for row in design["surface_plan"]}
+    parameters=advice["parameters"]
+    require(len(parameters)==1 and field_value_identity(parameters[0]["field"]) is not None
+            and origins[parameters[0]["surface_ref"]]["capability_ref"]=="item.details",
+            "Advice did not reserve the exact existing displayed field value")
+    unavailable={row["moment_ref"] for row in activity["observation"]["states"] if not row["eligible"]}
+    require(all(row["advice"] is None for row in activity["moments"] if row["id"] in unavailable),"An unavailable moment gained advice")
+    require(not brief["task_contract"]["facts"] and not brief["task_contract"]["transitions"] and not brief["operations"],
+            "Supplemental advice added business facts or effects")
+    return {"status":"passed","authoring_profile":PROFILE_V4,"source_digest":design["source_digest"],
+            "proposal_digest":design["proposal_digest"],"current_moment":current["id"],"guidance":current["guidance"],
+            "advice":advice,"parameter_owner":origins[parameters[0]["surface_ref"]],"unavailable":sorted(unavailable),
+            "candidate_submitted":False,"human_acceptance":False,"production_publication":False}
+
+
 # These facts are not the admitted model's plan. The oracle is independent
 # of the names of semantic owners and checks their observed meaning instead.
 EXPECTATIONS = {
@@ -121,6 +158,28 @@ EXPECTATIONS["builder_fields"] = {**EXPECTATIONS["builder_content"],"field_copy"
 def require(condition, detail):
     if not condition:
         raise ValueError(detail)
+
+
+def retained_compiler_payload(previous, current):
+    """Compare exact artifacts/semantic receipts across an additive catalog.
+
+    Capability validation is independently re-run against the current catalog.
+    A new unrelated renderer port may change only that catalog's identity,
+    not a finding, semantic family, retained source or any compiled artifact.
+    Never rewrite either retained result to pretend they used one catalog.
+    """
+    catalog_digests=[]
+    stripped=[]
+    for result in (previous,current):
+        validation=dict(result["validation"])
+        catalog=validation.pop("catalog_digest",None)
+        require(validation.get("ok") is True and isinstance(catalog,str) and catalog.startswith("sha256:")
+                and len(catalog)==71,"Retained source lacks exact capability validation")
+        catalog_digests.append(catalog)
+        stripped.append({**result,"validation":validation})
+    require(stripped[0]==stripped[1],"Retained primary no longer recompiles to the exact authored payload and findings")
+    return {"authored_payload_exact":True,"validation_findings_exact":True,
+            "previous_catalog_digest":catalog_digests[0],"current_catalog_digest":catalog_digests[1]}
 
 
 def english(text):

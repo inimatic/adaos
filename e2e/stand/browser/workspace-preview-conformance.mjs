@@ -28,6 +28,7 @@ const decisionWitness = process.env.ADAOS_CW_DECISION_WITNESS === '1'
 const decisionOnly = process.env.ADAOS_CW_DECISION_ONLY === '1'
 const boundDecision = process.env.ADAOS_CW_BOUND_DECISION === '1'
 const boundPreview = process.env.ADAOS_CW_BOUND_PREVIEW === '1'
+const advisoryCase = process.env.ADAOS_CW_ADVISORY_REFERENCE || ''
 const nativeResourceCase=['loan_returns','loan_returns_context'].includes(nativeCase)
 const nativeOrdinaryCase=nativeCase==='independent_directories'
 assert.ok(['','builder','pm','museum','workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase))
@@ -45,9 +46,11 @@ assert.ok(!activityNativeCopy||(activityNative&&nativeCase==='builder'))
 assert.ok(!activityNativeProposed||(activityNative&&!activityNativeCopy&&['builder','pm','workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase)))
 assert.ok(!['workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase)||activityNativeProposed)
 assert.ok(!(nativeResourceCase||nativeOrdinaryCase)||authorityNative)
+assert.ok(['','builder','pm'].includes(advisoryCase))
+assert.ok(!advisoryCase||(!nativeCase&&!installed&&!installedNative&&!decisionWitness&&!automationRetry))
 const hostScenario = installed||installedNative||automationRetry?'builder':boundDecision?'pm_reference':'cw_preview_host'
 const previewWidget = installed||installedNative?'design-preview-inline':'host-preview'
-const targetScenario = nativeCase?'cw_native_'+nativeCase:'builder_reference'
+const targetScenario = nativeCase?'cw_native_'+nativeCase:advisoryCase?'cw_advice_'+advisoryCase:'builder_reference'
 const nativeSpecs={
   builder:{surface:'editions',current:'artifact-work-r2',other:'artifact-old-r1',unavailable:'artifact-future-r3',
     currentRef:'revision:work-r2',otherRef:'revision:old-r1',task:'operation-work-r2'},
@@ -1420,6 +1423,84 @@ async function proposedNativeActivityDelivery(){
   }
 }
 
+async function advisoryCopyDelivery(){
+  const proof=await api('/fixture/advisory-proof')
+  assert.equal(proof.case,advisoryCase)
+  assert.equal(proof.project_ref,'scenario:'+targetScenario)
+  assert.equal(proof.synthetic_reviewed_reference,true)
+  assert.equal(proof.native_model_called,false)
+  for(const width of [1100,390]){
+    const compact=width===390,lang=compact?'ru':'en',expected=proof.expected[lang]
+    const {context,page}=await openPage(width,compact?844:960,{lang,theme:compact?'dark':'light'})
+    const panel=page.locator('[data-webui-widget-id="host-preview"]'),iframe=panel.locator('iframe')
+    await panel.locator('[data-preview-status="ready"]').waitFor({timeout:75000})
+    const frame=await (await iframe.elementHandle()).contentFrame()
+    const widget=id=>frame.locator(`[data-webui-widget-id=${JSON.stringify(id)}]`)
+    const heading=widget(proof.heading),inline=heading.locator('.group-advice-inline'),details=heading.locator('.group-advice-disclosure')
+    const essential=heading.locator('.group-description'),summary=details.locator('summary')
+    const peer=frame.locator('[data-region-peer="result"]')
+    if(await peer.isVisible())await peer.click()
+    await heading.waitFor({timeout:30000})
+    await heading.getByRole('heading',{name:expected.purpose,exact:true}).waitFor({timeout:15000})
+    const checkEssential=async()=>{
+      assert.equal(await essential.isVisible(),true)
+      assert.equal((await essential.innerText()).trim(),expected.guidance)
+    }
+    await checkEssential()
+    const state=await snapshot(frame),initial=await api('/fixture/receipts'),exact=initial.receipts.at(-1).observed.destination
+    assert.equal(state.scenario,targetScenario)
+    assert.equal(state.fingerprint,'prototype_sha256_'+exact.expected_ui_digest.slice(7))
+    assert.equal(exact.expected_revision,proof.revision)
+    const open=()=>details.evaluate(el=>el.open)
+    const widthOf=async()=>Math.round((await heading.locator('section.group').boundingBox()).width)
+    const initialWidth=await widthOf()
+    let narrowedWidth=initialWidth
+    const assertDisclosure=async(opened)=>{
+      await summary.waitFor({timeout:15000});assert.equal(await inline.isVisible(),false)
+      assert.equal((await summary.innerText()).trim(),lang==='ru'?'Подсказка':'Helpful tip')
+      assert.equal(await open(),opened)
+      assert.equal(await details.locator('p').isVisible(),opened)
+      if(opened)assert.equal((await details.locator('p').innerText()).trim(),expected.advice)
+      await checkEssential()
+    }
+    if(!compact){
+      await inline.waitFor({timeout:15000});assert.equal(await details.isVisible(),false)
+      assert.ok((await inline.innerText()).endsWith(expected.advice));assert.ok(initialWidth>520)
+      await page.screenshot({path:path.join(output,`${advisoryCase}-advice-inline.png`),animations:'disabled'})
+      const separator=frame.locator('ada-workspace-layout .workspace-separator:enabled').first()
+      const companion=widget(proof.companion).locator('textarea')
+      await companion.fill('Unsent separate advice witness')
+      await separator.press('End')
+      await assertDisclosure(false);narrowedWidth=await widthOf()
+      assert.ok(narrowedWidth<=520&&narrowedWidth<initialWidth)
+      await summary.press('Enter');await assertDisclosure(true)
+      await page.screenshot({path:path.join(output,`${advisoryCase}-advice-narrowed-by-companion.png`),animations:'disabled'})
+      await separator.press('Home');await inline.waitFor({timeout:15000})
+      assert.equal(await details.isVisible(),false)
+      await separator.press('End');await assertDisclosure(true)
+      assert.equal(await companion.inputValue(),'Unsent separate advice witness')
+      await separator.press('Home');await inline.waitFor({timeout:15000})
+    }else{
+      assert.ok(initialWidth<=520)
+      await assertDisclosure(false)
+      await page.screenshot({path:path.join(output,`${advisoryCase}-advice-compact-closed.png`),animations:'disabled'})
+      await iframe.scrollIntoViewIfNeeded({timeout:15000})
+      await summary.press('Space');await assertDisclosure(true)
+      await page.screenshot({path:path.join(output,`${advisoryCase}-advice-compact-open.png`),animations:'disabled'})
+      await summary.press('Enter');await assertDisclosure(false)
+    }
+    assert.equal(await (await iframe.elementHandle()).contentFrame(),frame)
+    assert.equal((await snapshot(frame)).fingerprint,state.fingerprint)
+    const after=await api('/fixture/receipts')
+    assert.deepEqual(after.preview_target,initial.preview_target)
+    checks.push({check:'advisory_copy_actual_capacity_essential_preserved',case:advisoryCase,width,lang,
+      initialWidth,narrowedWidth,sameFrame:true,semanticDigest:proof.semantic_digest,authoredUiDigest:proof.authored_ui_digest,
+      exactTarget:exact,essentialGuidanceVisible:true,keyboardDisclosure:true,localOpenStatePreserved:!compact,
+      noOwnerEffects:true,nativeModelCalled:false,fixtureOnly:true,humanAcceptance:false})
+    await context.close();active=undefined
+  }
+}
+
 async function nativeOrdinaryDelivery(){
   const proof=await api('/fixture/native-activity-proof')
   assert.equal(proof.automatic_selection.kind,'ordinary')
@@ -1666,7 +1747,9 @@ async function nativeResourceActivityDelivery(){
   }
 }
 try{
-  if(automationRetry){
+  if(advisoryCase){
+    await advisoryCopyDelivery()
+  }else if(automationRetry){
     await installedAutomationRetry()
   }else if(installedNative){
     await installedNativeDelivery()

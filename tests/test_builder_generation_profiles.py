@@ -14,6 +14,7 @@ def test_existing_projects_keep_the_default_route(name):
 
 
 @pytest.mark.parametrize('name,design', [('s2-inline-activity-observation-v3','activity-observation-v3'),
+    ('s2-inline-activity-observation-v4','activity-observation-v4'),
     ('s2-inline-activity-resource-focus-v1','activity-resource-focus-v1'),
     ('s2-inline-activity-resource-focus-v2','activity-resource-focus-v2'),
     ('s2-inline-activity-auto-v1','activity-auto-v1')])
