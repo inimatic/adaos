@@ -496,6 +496,8 @@ def compile_activity_experience(
             row = {"id": identity, "title": title, "title_i18n": localized, "status": status, "status_i18n": status_i18n,
                    "completed": state["status"] == "completed", "current": identity == current, "disabled": not state["eligible"]}
             if moment["caption"] is not None:
+                # Advisory copy only. The shared steps renderer may omit the
+                # subtitle at reduced capacity; exact state/identity remains.
                 row["subtitle"], row["subtitle_i18n"] = text(moment["caption"], identity + ".caption")
             rows.append(row)
         label, localized = text({"en": "Activity · demonstration state", "ru": "Этапы работы · демонстрационные данные"}, "steps")

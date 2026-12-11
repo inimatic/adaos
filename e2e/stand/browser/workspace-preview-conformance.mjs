@@ -869,6 +869,18 @@ async function installedActivityDelivery(){
   await page.screenshot({path:path.join(output,'builder-activity-prototype-wide.png'),animations:'disabled'})
   await page.setViewportSize({width:1405,height:1227})
   await page.screenshot({path:path.join(output,'builder-activity-prototype-reference-scale.png'),animations:'disabled'})
+  // The same exact owner/navigation source adapts by container capacity:
+  // captions disappear first; then the stable inspection moves to a select.
+  await page.setViewportSize({width:975,height:960})
+  await step('prototype').waitFor({timeout:15000})
+  assert.equal(await step('prototype').locator('.step-caption').isVisible(),false)
+  assert.equal(await step('prototype').locator('.step-status').isVisible(),true)
+  await page.screenshot({path:path.join(output,'builder-activity-steps-medium.png'),animations:'disabled'})
+  await page.setViewportSize({width:740,height:960})
+  const narrow=page.locator('[data-webui-widget-id="activity-builder-steps"] .steps-selector')
+  await narrow.waitFor({timeout:15000})
+  assert.equal(await narrow.inputValue(),'prototype')
+  await page.screenshot({path:path.join(output,'builder-activity-steps-narrow.png'),animations:'disabled'})
   await page.setViewportSize({width:1440,height:960})
   await page.locator('[data-webui-widget-id="activity-builder-decision"]').scrollIntoViewIfNeeded()
   await page.screenshot({path:path.join(output,'builder-activity-decision-wide.png'),animations:'disabled'})
@@ -899,7 +911,16 @@ async function installedActivityDelivery(){
   await wide.context.close();active=undefined
 
   const compact=await openPage(390,844,{lang:'ru',theme:'dark'})
-  await compact.page.locator('[data-webui-widget-id="activity-builder-steps"] [aria-current="step"]').waitFor({timeout:90000})
+  const compactSteps=compact.page.locator('[data-webui-widget-id="activity-builder-steps"] .steps-selector')
+  await compactSteps.waitFor({timeout:90000})
+  assert.equal(await compactSteps.inputValue(),'prototype')
+  assert.equal(await compactSteps.locator('option[data-step-current=true]').getAttribute('value'),'prototype')
+  assert.equal(await compactSteps.locator('option[value=build]').isDisabled(),true)
+  await compactSteps.selectOption('idea')
+  await compact.page.locator('[data-webui-widget-id="activity-builder-idea-card"]:visible').waitFor({timeout:15000})
+  assert.equal(await compactSteps.locator('option[data-step-current=true]').getAttribute('value'),'prototype')
+  await compactSteps.selectOption('prototype')
+  await compact.page.locator('[data-webui-widget-id="activity-builder-moment-prototype"]:visible').waitFor({timeout:15000})
   await compact.page.locator('[data-region-peer="conversation"]').waitFor({timeout:15000})
   const controls=await compact.page.locator('[data-webui-widget-id="activity-builder-goal"] header.group-header > ada-page-widget-host').evaluateAll(nodes=>nodes.map(node=>node.getBoundingClientRect().width))
   if(activityCopyAdoption)assert.ok(controls.length>=3&&controls.every(width=>width>=149),'Compact page header controls have readable widths')
@@ -952,22 +973,37 @@ async function nativeActivityDelivery(){
     if(await peer('result').isVisible())await peer('result').click()
     if(builder){
       const step=id=>widget(root+'-steps').locator(`[data-focus-ref="${id}"]`)
-      await step('prototype').waitFor({timeout:15000})
-      assert.equal(await step('prototype').getAttribute('aria-current'),'step')
-      assert.equal(await step('build').isDisabled(),true)
+      const selector=widget(root+'-steps').locator('.steps-selector')
+      const compact=width===390
+      if(compact){
+        await selector.waitFor({timeout:15000})
+        assert.equal(await selector.inputValue(),'prototype')
+        assert.equal(await selector.locator('option[data-step-current=true]').getAttribute('value'),'prototype')
+        assert.equal(await selector.locator('option[value=build]').isDisabled(),true)
+      }else{
+        await step('prototype').waitFor({timeout:15000})
+        assert.equal(await step('prototype').getAttribute('aria-current'),'step')
+        assert.equal(await step('build').isDisabled(),true)
+      }
       if(activityNativeCopy)await widget(root+'-prototype-heading')
         .getByText('Проверьте: Меню на неделю, Список покупок. Это прототип на тестовых данных.',{exact:true}).waitFor({timeout:15000})
       if(activityNativeCopy){
-        await step('prototype').getByText('Прототип',{exact:true}).waitFor({timeout:15000})
+        if(!compact)await step('prototype').getByText('Прототип',{exact:true}).waitFor({timeout:15000})
         await widget('sample-menu').getByText('Рис с овощами',{exact:true}).waitFor({timeout:15000})
       }
       await widget('sample-menu').locator('[data-focus-ref="rice"]').click()
       await widget('sample-menu-inspection').getByText('sample:meal:rice',{exact:true}).waitFor({timeout:15000})
       await page.screenshot({path:path.join(output,`native-activity-${nativeCase}-prototype-${width}.png`),animations:'disabled'})
-      await step('idea').click()
+      if(compact)await selector.selectOption('idea')
+      else await step('idea').click()
       await widget(root+'-idea-focal').waitFor({timeout:15000})
-      assert.equal(await step('prototype').getAttribute('aria-current'),'step')
-      assert.equal(await step('idea').getAttribute('aria-pressed'),'true')
+      if(compact){
+        assert.equal(await selector.locator('option[data-step-current=true]').getAttribute('value'),'prototype')
+        assert.equal(await selector.inputValue(),'idea')
+      }else{
+        assert.equal(await step('prototype').getAttribute('aria-current'),'step')
+        assert.equal(await step('idea').getAttribute('aria-pressed'),'true')
+      }
       assert.equal(await widget(root+'-prototype-decision').isVisible(),false)
       await page.screenshot({path:path.join(output,`native-activity-${nativeCase}-idea-${width}.png`),animations:'disabled'})
       await widget(root+'-idea-return').locator('[data-command-id="return"]').click()
