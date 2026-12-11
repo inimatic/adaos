@@ -37,6 +37,8 @@ parser.add_argument("--decision-witness", action="store_true",
                     help="Expose an actual local semantic-option owner decision and a stale address")
 parser.add_argument("--native-option-review-case", type=Path,
                     help="Review the exact retained native PM follow-up through canonical human decisions")
+parser.add_argument("--installed-native-evolution", action="store_true",
+                    help="Review an ordinary Builder chat edit of a retained native app without inference")
 parser.add_argument("--bound-decision-witness", action="store_true",
                     help="Render the exact Automation-derived PM decision port through its production scoped read")
 parser.add_argument("--bound-preview-witness", action="store_true",
@@ -96,9 +98,14 @@ if args.bound_decision_witness:
         parser.error("Bound decision witness is a separate PM Desktop")
 if args.port in (8777, 8778, 3030):
     parser.error("Do not listen on the developer runtime/Client ports")
+if args.installed_native_evolution and not (args.native_case == "independent_directories" and args.native_authority_case_dir
+        and args.builder_packages_dir and not args.decision_witness and not args.native_authoring_series
+        and not args.activity_layout_experiment and not args.authorized_subscription and not args.automation_retry_witness):
+    parser.error("Installed native evolution requires the retained independent directories and exact isolated Builder, without inference")
 if (bool(args.native_case_dir or args.native_authority_case_dir or args.native_activity_case_dir) != bool(args.native_case)
         or sum(bool(value) for value in (args.native_case_dir, args.native_authority_case_dir, args.native_activity_case_dir)) > 1
-        or (args.builder_packages_dir and (args.native_case or args.decision_witness) and not args.activity_layout_installed)):
+        or (args.builder_packages_dir and (args.native_case or args.decision_witness)
+            and not (args.activity_layout_installed or args.installed_native_evolution))):
     parser.error("Native/decision witness options belong to the separate ordinary host")
 if args.native_option_review_case and not (args.native_case == "pm" and args.native_activity_case_dir
         and args.decision_witness and not args.bound_decision_witness and not args.studio_witness):
@@ -176,13 +183,13 @@ os.environ.update(ADAOS_BASE_DIR=str(base), ADAOS_TOKEN=TOKEN, ADAOS_CREDENTIAL_
                   ADAOS_CONTROL_URL=local_api, ADAOS_CONTROL_BASE=local_api,
                   ADAOS_API_BASE=local_api, ADAOS_ROOT_LLM_BASE_URL=local_api, ADAOS_LLM_ROOT_BASE_URL=local_api,
                   PIP_NO_INDEX="1", UV_OFFLINE="1", NO_PROXY="127.0.0.1,localhost")
-if args.automation_retry_witness:
+if args.automation_retry_witness or args.installed_native_evolution:
     # A detached worker must fail closed rather than accidentally acquire a
     # real model if the deterministic adapter injection is lost.
     no_model=base/"qualification-model-execution-forbidden.exe"
     assert not no_model.exists()
     os.environ["ADAOS_CODEX_EXECUTABLE"]=str(no_model)
-if args.native_authoring_series:
+if args.native_authoring_series or args.installed_native_evolution:
     # Ordinary isolated private Application creation requires publisher
     # identity. Never read or reuse the workstation's actual signing key.
     key=base/"state/private_recovery/cw-qualification-signing-key"
@@ -1082,6 +1089,12 @@ class InstalledBuilder:
 
 
 installed = InstalledBuilder(args.builder_packages_dir) if args.builder_packages_dir else None
+if args.installed_native_evolution:
+    from installed_native_evolution import InstalledNativeEvolution
+
+    evolution = InstalledNativeEvolution(base, target_source, SCENARIO, authority_workflow, authority_projection)
+else:
+    evolution = None
 
 
 class AutomationRetryWitness:
@@ -1220,7 +1233,7 @@ async def materialize(revision: str, *, advertise: bool):
     if revision not in revision_sources:
         raise ValueError("Unknown fixture revision")
     target={"schema":"adaos.builder.preview_target.v1","object_type":"scenario","object_id":SCENARIO,
-            "scenario_id":SCENARIO,"stage":"prototype","revision":revision,"follow_active":False}
+            "scenario_id":SCENARIO,"stage":"prototype","revision":revision,"follow_active":bool(evolution)}
     service.set_preview_target(source_webspace_id="desktop",target=target)
     operation,_=service.reconciler.request(source_webspace_id="desktop",preview_webspace_id=preview,
         project_kind="scenario",project_id=SCENARIO,desired_scenario=SCENARIO,target_stage="prototype",target_revision=revision)
@@ -1252,7 +1265,7 @@ async def materialize(revision: str, *, advertise: bool):
 async def initialize():
     global decision, router_service
     await gateway.start_y_server()
-    if args.bound_decision_witness or native_run or retry_witness or args.activity_content_witness or args.activity_layout_installed:
+    if args.bound_decision_witness or native_run or retry_witness or args.activity_content_witness or args.activity_layout_installed or evolution:
         from adaos.services.router.service import RouterService
         router_service = RouterService(ctx.bus,base)
         await router_service.start()
@@ -1279,13 +1292,17 @@ async def initialize():
             "source_scope":prior["source_scope"],"lock_digest":lock.to_dict()["lock_digest"],"host":host["materialization_identity"],
             "new_inference":False})
     elif installed:
+        title = authority_projection["semantic_document"]["title"]["en"] if evolution else None
+        if evolution:
+            registration = await asyncio.to_thread(evolution.register, preview=preview, title=title)
+            write_json(base / "installed-native-evolution-registration.json", registration)
         service.set_active_draft(source_webspace_id="desktop",active_draft_id=None,runtime_scenario_id=SCENARIO,persist_projection=False)
         service.set_selected_project(source_webspace_id="desktop",object_type="scenario",object_id=SCENARIO,
-                                     title="Isolated readiness check" if retry_witness else
+                                     title=title if evolution else "Isolated readiness check" if retry_witness else
                                      authority_projection["semantic_document"]["title"]["ru"] if args.activity_layout_installed else
                                      "Рецепты и покупки (изолированный образец)" if args.activity_adoption_witness else "Conference translation (isolated fixture)",
                                      persist_projection=False)
-        await installed.activate("current" if native_run or retry_witness or args.activity_layout_installed else "previous")
+        await installed.activate("current" if native_run or retry_witness or args.activity_layout_installed or evolution else "previous")
         if args.activity_adoption_witness:
             # Real owner transitions on the stand's synthetic project; no
             # approval, Automation or publication is simulated as success.
@@ -1341,7 +1358,7 @@ async def initialize():
         await materialize(authority_projection["revision"] if authority_projection else "001" if args.native_case or args.advisory_reference else "002",advertise=True)
     if installed:
         await service.publish_projection("desktop")
-    if native_run:
+    if native_run or evolution:
         from adaos.services.eventbus import emit
         emit(ctx.bus,"sys.ready",{},"cw.installed-native-witness")
 @asynccontextmanager
@@ -1401,7 +1418,7 @@ if native_resource_binding is not None or native_directory_bindings is not None:
 if installed:
     from adaos.apps.api import tool_bridge
     app.include_router(tool_bridge.router,prefix='/api')
-if args.activity_content_witness or args.activity_layout_installed:
+if args.activity_content_witness or args.activity_layout_installed or evolution:
     # The normal read/notification/subnet APIs are needed by the actual
     # conversation and edition widgets. The stand's network remains fenced.
     from adaos.apps.api import notifications, subnet_api, root_endpoints
@@ -1730,6 +1747,13 @@ async def builder_delivery(mode:str):
 def builder_delivery_receipts():
     if not installed: raise HTTPException(404)
     return {"records":installed.records,"current_lock":installed.manager.load_lock().to_dict()}
+
+
+@app.get('/fixture/installed-native-evolution', dependencies=[Depends(require_token)])
+def installed_native_evolution_receipt():
+    if evolution is None:
+        raise HTTPException(404)
+    return evolution.receipt()
 
 @app.post('/fixture/native-authoring/{case}', dependencies=[Depends(require_token)])
 def submit_installed_native(case:str,request:Request):

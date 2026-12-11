@@ -32,6 +32,7 @@ const activityLayoutExperiment = process.env.ADAOS_CW_ACTIVITY_LAYOUT_EXPERIMENT
 const activityLayoutInstalled = process.env.ADAOS_CW_ACTIVITY_LAYOUT_INSTALLED === '1'
 const decisionWitness = process.env.ADAOS_CW_DECISION_WITNESS === '1'
 const nativeOptionReview = process.env.ADAOS_CW_NATIVE_OPTION_REVIEW === '1'
+const installedEvolution = process.env.ADAOS_CW_INSTALLED_NATIVE_EVOLUTION === '1'
 const reviewEvidenceWitness = process.env.ADAOS_CW_OPTION_REVIEW_EVIDENCE === '1'
 const decisionOnly = process.env.ADAOS_CW_DECISION_ONLY === '1'
 const boundDecision = process.env.ADAOS_CW_BOUND_DECISION === '1'
@@ -47,6 +48,7 @@ assert.ok(!activityLayoutInstalled||(activityLayoutExperiment&&installed&&!activ
 assert.ok(!installedNative||(!installed&&['builder','pm'].includes(nativeCase)))
 assert.ok(!activityWorkerWitness||automationRetry)
 assert.ok(!nativeOptionReview||(decisionWitness&&nativeCase==='pm'&&!installed&&!boundDecision))
+assert.ok(!installedEvolution||(installed&&nativeCase==='independent_directories'&&authorityNative&&!installedNative&&!decisionWitness))
 assert.ok(!reviewEvidenceWitness||nativeOptionReview)
 assert.ok(!activityAdoption||(installed&&!nativeCase&&!installedNative&&!automationRetry&&!decisionWitness))
 assert.ok(!activityCopyAdoption || activityAdoption)
@@ -60,7 +62,7 @@ assert.ok(!activityNative||((!installed||activityLayoutInstalled)&&!installedNat
   &&(!authorityNative||activityNativeProposed&&(nativeCase==='builder_fields'||nativeResourceCase||nativeOrdinaryCase))))
 assert.ok(!activityNativeCopy||(activityNative&&nativeCase==='builder'))
 assert.ok(!activityNativeProposed||(activityNative&&!activityNativeCopy&&['builder','pm','workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase)))
-assert.ok(!['workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase)||activityNativeProposed)
+assert.ok(!['workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase)||activityNativeProposed||installedEvolution)
 assert.ok(!(nativeResourceCase||nativeOrdinaryCase)||authorityNative)
 assert.ok(['','builder','pm'].includes(advisoryCase))
 assert.ok(!advisoryCase||(!nativeCase&&!installed&&!installedNative&&!decisionWitness&&!automationRetry))
@@ -2220,7 +2222,10 @@ async function nativeResourceActivityDelivery(){
   }
 }
 try{
-  if(nativeOptionReview){
+  if(installedEvolution){
+    const {installedNativeEvolution}=await import('./installed-native-evolution.mjs')
+    await installedNativeEvolution({api,openPage,snapshot,output,checks})
+  }else if(nativeOptionReview){
     await reviewNativeEvolution()
   }else if(activityLayoutInstalled){
     await installedActivityLayoutDelivery()
