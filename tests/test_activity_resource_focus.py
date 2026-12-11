@@ -1,0 +1,243 @@
+"""Purpose-first placement is independent of the ordinary record/effect owner."""
+import copy
+
+import pytest
+from jsonschema import Draft202012Validator
+
+from adaos.services.builder.activity_design_proposal import (
+    PROFILE_RESOURCE, PROFILE_V3, PROPOSAL_SCHEMA, compile_design,
+    planned_view_findings, proposal_contract,
+)
+from adaos.services.builder.task_interpretation import (
+    TaskInterpretationRejected, admit_interpretation, interpretation_contract,
+)
+from adaos.services.builder.task_pipeline import admit_task_source
+from adaos.services.builder.task_spec import compile_task_spec, seal
+from adaos.services.builder.semantic_prototype import (
+    SemanticPrototypeValidationError, compile_semantic_prototype_candidate,
+    semantic_prototype_provider_contract,
+)
+from adaos.services.builder_intent import capture_intent, compile_prototype_brief
+from adaos.services.ui_widget_inputs import flatten_widgets
+
+
+RECORDS = [("L1", "Tripod", "Maya", "out"), ("L2", "Projector", "Leo", "out"),
+           ("L3", "Microphone", "Alex", "returned")]
+
+
+def tr(en, ru):
+    return {"en": en, "ru": ru}
+
+
+def prepared(*, chat=False, modal=False):
+    lines = ["Show a collection of loans with title, borrower and status.",
+             "Selecting a loan shows its details.",
+             *[f"Loan {identity}: title {title}, borrower {borrower}, status {status}."
+               for identity, title, borrower, status in RECORDS],
+             'Provide a "Mark returned" command that changes status from out to returned for the selected loan only; preserve every other field.',
+             "No external calls."]
+    if chat:
+        lines.append("Show an illustrative companion discussion.")
+    source = "\n".join(lines)
+    intent = capture_intent(source, locale="en", project_ref="project:equipment-return",
+                            authority={"external_effects": "denied", "destructive_effects": "denied"})
+    seed = compile_prototype_brief(intent)
+    task = admit_task_source(source, metadata={"prototype_intent": intent, "prototype_brief": seed,
+                 "builder_activity_design_profile": PROFILE_RESOURCE})["task_spec"]
+    def clause(index):
+        return f"clause:{index:03d}"
+    def requirement(identity, index, kind, operation, family):
+        return {"id": identity, "clause_ids": [clause(index)], "statement": lines[index-1],
+                "kind": kind, "operation": operation, "verification_family": family, "supersedes": []}
+    roles = [["product"], ["product"], ["fact"], ["fact"], ["fact"], ["product"], ["policy"]]
+    requirements = [requirement("list", 1, "behavior", "list", "runtime"),
+                    requirement("inspect", 2, "behavior", "inspect", "runtime"),
+                    requirement("return", 6, "behavior", "transition", "transition"),
+                    requirement("local", 7, "policy", None, "policy")]
+    if chat:
+        roles.append(["product"])
+        requirements.append(requirement("discussion", 8, "ui", None, "layout"))
+    base = {"schema": "adaos.builder.task_interpretation.v1", "source_digest": intent["digest"],
+            "clause_roles": [{"clause_id": clause(i), "roles": row} for i, row in enumerate(roles, 1)],
+            "requirements": requirements,
+            "facts": [{"clause_ids": [clause(index)], "subject": identity, "field": field, "source_field": field,
+                       "value": value, "record_evidence": lines[index-1], "field_evidence": f"{field} {value}"}
+                      for index, (identity, *values) in enumerate(RECORDS, 3)
+                      for field, value in zip(("title", "borrower", "status"), values)],
+            "transitions": [{"clause_ids": [clause(6)], "requirement_id": "return", "command_label": "Mark returned",
+                             "field": "status", "from_value": "out", "to_value": "returned", "preserve_other_fields": True}],
+            "constraints": [{"kind": "forbid_external", "clause_ids": [clause(7)], "subject": "", "values": []}],
+            "questions": [], "design_freedom": []}
+    plan = [{"id": owner, "role": role, "surface": surface, "source_clause_refs": [clause(index)], "purpose": purpose}
+            for owner, role, surface, index, purpose in (
+                ("loans", "collection", "inline", 1, "Find the loan"),
+                ("loan-details", "details", "inline", 2, "Review the selected loan"),
+                ("return-editor", "editor", "modal" if modal else "inline", 6, "Record only the requested transition"))]
+    design = {"schema": PROPOSAL_SCHEMA, "activity": {"id": "returns", "kind": "focus",
+        "goal": tr("Equipment returns", "Возврат оборудования"), "header_region_ref": "toolbar", "focus_region_ref": "result",
+        "companion_ref": "surface:discussion" if chat else None, "observation": None,
+        "moments": [{"id": "work", "label": tr("Return", "Возврат"), "caption": None,
+                     "purpose": tr("Review a loan", "Проверьте выдачу"), "guidance": None,
+                     "focal_refs": ["view:loans", "group:review"], "supporting_refs": [] if modal else ["view:return-editor"],
+                     "decision": None}]},
+        "surface_plan": ([{"id": "discussion", "capability_ref": "ui.chat", "region_role": "dialogue",
+                           "source_clause_refs": [clause(8)], "purpose": "Discuss the result"}] if chat else []),
+        "view_plan": plan, "groups": [{"id": "review", "title": tr("Selected loan", "Выбранная выдача"),
+            "layout": "stack", "columns": None, "expanded": None, "member_refs": ["view:loan-details"]}],
+        "audience": None, "outcome": None}
+    return intent, seed, task, base, design
+
+
+def admitted(*, chat=False, modal=False):
+    intent, _, task, base, design = prepared(chat=chat, modal=modal)
+    return admit_interpretation(task, {**base, "activity_design": design}, intent)[1]
+
+
+def candidate_for(brief):
+    ctx = brief["interface_context"]["design_candidate"]
+    def field(identity, en, ru, *, options=()):
+        return {"id": identity, "label": tr(en, ru), "value_type": "choice" if options else "short_text",
+                "required": True, "editable": bool(options), "visible_when": None, "help_text": None, "placeholder": None,
+                "fulfills": [], "options": [{"value": value, "label": tr(value, label)} for value, label in options]}
+    def view(plan):
+        collection = plan["role"] == "collection"
+        return {"id": plan["id"], "resource_ref": "loan-records", "role": plan["role"], "surface": plan["surface"],
+                "region_role": "result", "title": tr(plan["id"], plan["id"]), "fulfills": [], "section": None,
+                "presentation": "table" if collection else None, "compact_presentation": "cards" if collection else None,
+                "field_refs": ["title", "borrower", "status"], "filter": None, "query_controls": [], "empty_state": None,
+                "media": None, "presentation_options": None, "field_display": [], "preview_actions": [],
+                "scope_filters": [], "selection_filter": None, "initial_selection_id": "L1" if collection else None,
+                "selection": {"mode": "single", "indicator": "row_accent", "row_activation": "select"} if collection else None,
+                "activation_source_view_ref": None}
+    task = brief["task_contract"]
+    transition = task["transitions"][0]
+    modal = ctx["view_plan"][-1]["surface"] == "modal"
+    chat = ctx["surface_plan"]
+    bindings = []
+    for requirement in task["requirements"]:
+        if requirement.get("operation") == "list":
+            refs = [{"kind": "view", "id": "loans"}]
+        elif requirement.get("operation") == "inspect":
+            refs = [{"kind": "view", "id": "loans"}, {"kind": "view", "id": "loan-details"}]
+        elif requirement.get("kind") == "ui":
+            refs = [{"kind": "surface", "id": "discussion"}]
+        else:
+            continue
+        bindings.append({"requirement_ref": requirement["id"], "semantic_refs": refs})
+    return {"schema": "adaos.builder.semantic_prototype_candidate.v2", "document_id": "return-desk",
+            "title": tr("Equipment returns", "Возврат оборудования"), "resources": [{"id": "loan-records",
+                "item_semantics": "One row is one loan", "item_label": tr("Loan", "Выдача"), "fulfills": [],
+                "read_only_when": None, "fields": [field("title", "Title", "Название"), field("borrower", "Borrower", "Получатель"),
+                    field("status", "Status", "Статус", options=[("out", "Выдано"), ("returned", "Возвращено")])],
+                "records": [{"id": identity, "values": values} for identity, *values in RECORDS]}],
+            "relationships": [], "views": [view(row) for row in ctx["view_plan"]],
+            "commands": [{"id": "mark-returned", "kind": "source_transition_context", "view_ref": "return-editor",
+                "field_ref": "status", "transition_ref": transition["requirement_id"], "fulfills": [],
+                "exposure": {"placement": "row_action" if modal else "editor_primary", "presentation": "button",
+                             "collection_view_ref": "loans" if modal else None}}],
+            "representative_states": [], "capability_surfaces": ([{"id": "discussion", "capability_ref": "ui.chat",
+                "region_role": "dialogue", "title": tr("Discussion", "Диалог"), "binding_mode": "fixture",
+                "binding_contract": "adaos.ui.workspace_conversation_fixture.v1", "fulfills": [],
+                "fixture": {"conversation_id": "return-discussion", "agent_label": tr("Companion", "Помощник"), "messages": []},
+                "proof": {"kind": "conversation_history", "message_count": 0}}] if chat else []),
+            "requirement_bindings": bindings, "capability_gaps": [], "automation_requirements": []}
+
+
+@pytest.mark.parametrize("chat,modal", [(False, False), (True, False), (True, True)])
+def test_resource_focus_preserves_ordinary_task_facts_and_effects(chat, modal):
+    intent, seed, task, base, design = prepared(chat=chat, modal=modal)
+    _, plain = admit_interpretation(compile_task_spec(intent, seed), base, intent)
+    _, brief = admit_interpretation(task, {**base,"activity_design":design}, intent)
+    for key in ("requirements", "facts", "transitions", "constraints"):
+        assert brief["task_contract"][key] == plain["task_contract"][key]
+    ctx = brief["interface_context"]
+    assert "functional_only" not in ctx and ctx["design_candidate"]["view_plan"] == design["view_plan"]
+    assert ctx["layout"]["activity"]["kind"] == "focus"
+    assert ctx["layout"]["workspace"]["groups"][0]["members"] == [{"ref":"view:loan-details","slot":"body"}]
+    assert ctx.get("functional_surface_refs", []) == (["ui.chat"] if chat else [])
+    candidate = candidate_for(brief)
+    wire = semantic_prototype_provider_contract(version="v2", brief=brief)
+    Draft202012Validator.check_schema(wire)
+    Draft202012Validator(wire).validate(candidate)
+    original = copy.deepcopy((brief, candidate))
+    compiled = compile_semantic_prototype_candidate(candidate, brief=brief)
+    assert (brief, candidate) == original
+    doc = compiled["semantic_document"]
+    assert doc["layout"] == ctx["layout"] and not planned_view_findings(doc, ctx)
+    assert doc["commands"][0]["fixed_values"] == {"status": "returned"}
+    assert doc["resources"][0]["read_only_when"] == {"field_ref": "status", "operator": "not_equals", "value": "out"}
+    assert not doc["automation_requirements"] and not doc["capability_gaps"]
+    assert compiled["task_acceptance"]["static_status"] == "passed"
+    assert len(compiled["prototype_resources"]) == 1
+    widgets = list(flatten_widgets(compiled["webui"]["ui"]["application"]["desktop"]["pageSchema"]["widgets"]))
+    assert {"loans", "loan-details"} <= {row["id"] for row in widgets}
+    assert ("return-editor" in {row["id"] for row in widgets}) != modal
+
+
+def test_strict_resource_proposal_preserves_business_ports_and_only_one_focus():
+    intent, seed, task, base, design = prepared()
+    schema = interpretation_contract(task=task, provider=True)
+    Draft202012Validator.check_schema(schema)
+    assert schema["properties"]["facts"].get("maxItems") != 0
+    assert schema["properties"]["transitions"].get("maxItems") != 0
+    proposal={**base,"activity_design":design}
+    for row in proposal["requirements"]:
+        row["reaffirms"] = []
+    Draft202012Validator(schema).validate(proposal)
+    wrong = copy.deepcopy(design)
+    wrong["activity"]["kind"] = "journey"
+    assert not Draft202012Validator(proposal_contract(task)).is_valid(wrong)
+    wrong = copy.deepcopy(design)
+    wrong["view_plan"][0]["surface"] = "modal"
+    assert not Draft202012Validator(proposal_contract(task)).is_valid(wrong)
+    old = seal({**task,"activity_design_profile":PROFILE_V3})
+    old_schema = interpretation_contract(task=old)
+    assert old_schema["properties"]["facts"]["maxItems"] == 0
+    assert "view_plan" not in proposal_contract(old)["properties"]
+
+
+@pytest.mark.parametrize("fault", ["unknown-source", "duplicate-id", "unassigned", "modal-member", "no-collection", "no-editor"])
+def test_invalid_resource_plan_refuses_before_candidate_work(fault):
+    intent, _, task, base, design = prepared()
+    if fault == "unknown-source": design["view_plan"][0]["source_clause_refs"] = ["clause:999"]
+    elif fault == "duplicate-id": design["view_plan"].append(copy.deepcopy(design["view_plan"][0]))
+    elif fault == "unassigned": design["activity"]["moments"][0]["supporting_refs"] = []
+    elif fault == "modal-member": design["view_plan"][-1]["surface"] = "modal"
+    elif fault == "no-collection": design["view_plan"][0]["role"] = "details"
+    elif fault == "no-editor":
+        design["view_plan"].pop(); design["activity"]["moments"][0]["supporting_refs"] = []
+    with pytest.raises(TaskInterpretationRejected):
+        admit_interpretation(task, {**base,"activity_design":design}, intent)
+
+
+@pytest.mark.parametrize("fault", ["rename", "role", "region", "surface", "section", "missing", "duplicate", "extra", "constructor"])
+def test_wire_and_exact_candidate_reject_view_plan_drift(fault):
+    brief = admitted()
+    candidate = candidate_for(brief)
+    views = candidate["views"]
+    if fault == "rename": views[0]["id"] = "other"
+    elif fault == "role": views[0]["role"] = "details"
+    elif fault == "region": views[0]["region_role"] = "dialogue"
+    elif fault == "surface": views[-1]["surface"] = "modal"
+    elif fault == "section": views[0]["section"] = {"id": "extra", "kind": "tab", "title": tr("Extra", "Ещё")}
+    elif fault == "missing": views.pop()
+    elif fault == "duplicate": views[-1] = copy.deepcopy(views[0])
+    elif fault == "extra": views.append({**views[0],"id":"other"})
+    elif fault == "constructor": candidate["commands"][0]["view_ref"] = "loans"
+    with pytest.raises(SemanticPrototypeValidationError) as error:
+        compile_semantic_prototype_candidate(candidate, brief=brief)
+    assert error.value.findings[0]["code"] == ("semantic.activity_design_command_context_changed" if fault=="constructor"
+                                               else "semantic.activity_design_view_plan_changed")
+
+
+def test_presentation_plan_cannot_waive_exact_record_or_transition_checks():
+    brief = admitted()
+    candidate = candidate_for(brief)
+    candidate["resources"][0]["records"][0]["values"][1] = "Different borrower"
+    with pytest.raises(SemanticPrototypeValidationError) as error:
+        compile_semantic_prototype_candidate(candidate, brief=brief)
+    assert any(row["code"].startswith("task.fixture") for row in error.value.findings)
+    candidate = candidate_for(brief)
+    candidate["commands"] = []
+    with pytest.raises(SemanticPrototypeValidationError):
+        compile_semantic_prototype_candidate(candidate, brief=brief)

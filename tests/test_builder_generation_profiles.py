@@ -13,10 +13,11 @@ def test_existing_projects_keep_the_default_route(name):
     assert profile_metadata(name) == {}
 
 
-def test_activity_profile_is_explicit_first_prototype_choice_with_normal_owner_protocol():
-    name='s2-inline-activity-observation-v3'
+@pytest.mark.parametrize('name,design', [('s2-inline-activity-observation-v3','activity-observation-v3'),
+    ('s2-inline-activity-resource-focus-v1','activity-resource-focus-v1')])
+def test_activity_profile_is_explicit_first_prototype_choice_with_normal_owner_protocol(name,design):
     metadata=profile_metadata(name)
-    assert metadata['builder_activity_design_profile']=='activity-observation-v3'
+    assert metadata['builder_activity_design_profile']==design
     assert metadata['builder_generation_run_protocol']=='v1'
     assert metadata['builder_task_pipeline']=='1' and metadata['builder_provider_call_limit']==2
     assert metadata['builder_candidate_repair_limit']==0

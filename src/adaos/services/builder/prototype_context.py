@@ -440,6 +440,13 @@ def compile_prototype_model_context(brief: Mapping[str, Any], *, compact: bool =
                 "Do not emit layout or recopy/refine its captions, geometry or membership. Fill the exact planned "
                 "functional surface IDs/ports and target existing activity/moment/group refs in evidence. "
                 "This is an unreviewed Prototype design proposal, not human approval.")
+            if value["interface_context"]["design_candidate"].get("view_plan") is not None:
+                context["candidate_layout_policy"] += (
+                    " This is a resource-backed focus: preserve all and only the exact view_plan IDs, roles, inline/modal "
+                    "placements, region_role=result and section=null. Use ordinary resources and exact admitted source facts, "
+                    "requirements and commands. Commands (including source_transition_context) must target a planned editor; "
+                    "do not derive an additional technical editor from a collection/details context. "
+                    "The view plan is presentation only and does not add functional or Automation authority.")
         from adaos.services.ui_component_contracts import component_context_for_workspace
         workspace_context = component_context_for_workspace(value)
         if workspace_context:

@@ -649,13 +649,16 @@ def admit_interpretation(task, proposal, intent, *, previous_brief=None):
     design_context = task.get("reviewed_interface_context")
     design_knowledge = {}
     if task.get("activity_design_profile"):
-        from .activity_design_proposal import compile_design
+        from .activity_design_proposal import PROFILE_RESOURCE, compile_design
         from jsonschema import ValidationError
         try:
-            if any(row["operation"] in {"create", "update", "assign", "transition", "delete", "archive", "other"}
-                   for row in requirements):
+            mutation = any(row["operation"] in {"create", "update", "assign", "transition", "delete", "archive", "other"}
+                           for row in requirements)
+            if mutation and task["activity_design_profile"] != PROFILE_RESOURCE:
                 raise ValueError("Observation authoring cannot replace a requested mutation or unspecified operation")
             design_context, design_knowledge = compile_design(task, proposal["activity_design"])
+            if mutation and not any(row["role"] == "editor" for row in design_context["design_candidate"].get("view_plan", [])):
+                raise ValueError("A source-required resource operation needs its exact planned editor context")
         except (ValueError, TypeError, KeyError, ValidationError) as error:
             raise TaskInterpretationRejected([{"code":"task.activity_design_rejected", "gate":"G3", "owner":"task_interpretation",
                 "detail":str(error.message if isinstance(error, ValidationError) else error)}]) from error

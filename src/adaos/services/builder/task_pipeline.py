@@ -79,7 +79,7 @@ def admit_task_source(instruction, *, metadata=None):
                 or task["authority"]["external_effects"] == "allowed"
                 or task["authority"]["destructive_effects"] == "allowed"):
             raise TaskInterpretationRejected([{"code":"task.activity_design_scope_invalid","gate":"G0","owner":"source_admission",
-                "detail":"Activity design proposal requires a fresh unreviewed source and the explicit observation profile"}])
+                "detail":"Activity design proposal requires a fresh unreviewed source and an explicit supported activity profile"}])
         task = seal({**task,"activity_design_profile":design_profile})
     elif ((brief.get("interface_context") or {}).get("authority") == "admitted_prototype_design"
           and not brief.get("task_contract")):
@@ -385,7 +385,7 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
             or (request.get("dynamic_request") or {}).get("reviewed_prototype_plan")):
         raise TaskInterpretationRejected([{"code":"task.activity_design_scope_invalid","gate":"G0","owner":"source_admission",
             "detail":"A new activity proposal needs an explicitly enabled fresh semantic TaskSpec, not retained source or revision replacement"}])
-    from .activity_design_proposal import CORE_LAYOUT_PROFILES
+    from .activity_design_proposal import CORE_LAYOUT_PROFILES, OBSERVATION_ONLY_PROFILES
     if metadata.get("builder_activity_design_profile") in CORE_LAYOUT_PROFILES:
         # The first Core-layout wire is a fresh primary-only profile. A
         # repair route must not reintroduce model-authored layout authority.
@@ -449,7 +449,7 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     intent, seed, task = source["intent"], source["brief"], source["task_spec"]
     from .source_literals import source_preflight_findings
     source_findings = source_preflight_findings(task)
-    if task.get("activity_design_profile") in CORE_LAYOUT_PROFILES:
+    if task.get("activity_design_profile") in OBSERVATION_ONLY_PROFILES:
         from .source_literals import literal_inventory
         if literal_inventory(task)["atoms"]:
             source_findings.append({"code":"task.activity_record_profile_required","gate":"G0","owner":"source_admission",
