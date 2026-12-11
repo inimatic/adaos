@@ -385,8 +385,8 @@ class NativeApplicationCBSAdmissionService:
         Application admission and the accepted Prototype/Scenario admission.
         They protect different lifecycle boundaries while sharing the same
         package closure.  Callers that know their Application identity must
-        therefore select it explicitly; an unqualified ambiguous lookup stays
-        fail-closed for legacy callers.
+        therefore select it explicitly. A scoped historical lookup opens only
+        that owner's records. Unqualified lookups still check for ambiguity.
         """
 
         expected = str(project_release_digest or "").strip().lower()
@@ -402,7 +402,8 @@ class NativeApplicationCBSAdmissionService:
         matches: list[dict[str, Any]] = []
         if not self.root.is_dir():
             return None
-        for path in sorted(self.root.glob("*/records/*.json")):
+        owner_directory = _key(expected_application) if expected_application else "*"
+        for path in sorted(self.root.glob(f"{owner_directory}/records/*.json")):
             try:
                 value = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:

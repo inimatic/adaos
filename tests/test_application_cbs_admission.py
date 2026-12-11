@@ -1238,6 +1238,34 @@ def test_exact_release_selects_latest_admission_revision_for_one_identity(
     assert service.find_by_project_release(plan.release.release_digest) == latest
 
 
+def test_scoped_historical_admission_survives_an_unrelated_damaged_record(tmp_path: Path) -> None:
+    from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionError, _key
+
+    plan, store = _release(tmp_path)
+    application_ref = "scenario:mail_client"
+    service = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW)
+    admission = service.admit(
+        application_ref=application_ref,
+        compilation=_compilation(),
+        release_plan=plan,
+        package_store=store,
+        workspace_ref="trial:mail-client",
+    )
+    (service.root / _key(application_ref) / "latest.json").unlink()
+    unrelated = service.root / _key("application:unrelated") / "records" / "damaged.json"
+    unrelated.parent.mkdir(parents=True)
+    unrelated.write_text("{", encoding="utf-8")
+
+    assert service.find_by_project_release(
+        plan.release.release_digest, application_ref=application_ref,
+    ) == admission
+    assert service.find_by_project_release(
+        plan.release.release_digest, application_ref="application:missing",
+    ) is None
+    with pytest.raises(NativeApplicationCBSAdmissionError, match="cannot read CBS admission record"):
+        service.find_by_project_release(plan.release.release_digest)
+
+
 def test_public_application_catalog_imports_installable_aggregate_without_installing(
     tmp_path: Path,
 ) -> None:
