@@ -26,6 +26,7 @@ def validator_digest():
         folder / name
         for name in (
             "task_interpretation.py",
+            "activity_design_proposal.py",
             "interpretation_boundary.py",
             "semantic_reaffirmation.py",
             "semantic_graph_model.py",

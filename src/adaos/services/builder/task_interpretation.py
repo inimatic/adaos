@@ -226,6 +226,9 @@ def interpretation_contract(*, provider=False, task=None, previous_brief=None, s
         'UI labels belong to constraints, never to invented fixture attributes. policy means authoring/stage/authority constraints only. '
         'verification means instructions to check outcomes. viewport/layout is product+verification, not policy. '
         'formatting is only whitespace/list markers; design is an explicitly reversible choice, not a discarded requirement.')
+    if task and task.get("activity_design_profile"):
+        from .activity_design_proposal import project_interpretation_contract
+        project_interpretation_contract(value, task, provider=provider)
     if provider:
         def project(node):
             if isinstance(node, dict):
@@ -276,6 +279,8 @@ def interpretation_messages(task, *, previous_brief=None, source_references=Fals
             if key not in {'clause_ids', 'record_evidence', 'field_evidence'}},
         'source_digest': row['source_digest']}
         for row in prior_rows if row['status'] == 'active' and row['kind'] == 'assertion']
+    from .activity_design_proposal import PROFILE as ACTIVITY_DESIGN_PROFILE, design_guidance
+    activity_design_requested = task.get("activity_design_profile") == ACTIVITY_DESIGN_PROFILE
     return [
         {"role": "system", "content": (
             "Interpret the exact user evidence for an AdaOS local Prototype. Return only the typed proposal. "
@@ -410,6 +415,7 @@ def interpretation_messages(task, *, previous_brief=None, source_references=Fals
                 'unchanged_or_unmentioned': 'Keep active. Never supersede an unrelated assertion or a whole collection merely to alter one field.'
             } if prior_assertions else None,
             "allowed_families": ["value", "transition", "preservation", "query", "layout", "locale", "policy", "runtime"],
+            **({"activity_design_guidance": design_guidance()} if activity_design_requested else {}),
         }})},
     ]
 
@@ -454,7 +460,7 @@ def admit_interpretation(task, proposal, intent, *, previous_brief=None):
     verify_identity(task, id_key="task_spec_id", prefix="task:")
     verify_identity(intent, id_key="intent_id", prefix="intent:")
     try:
-        Draft202012Validator(interpretation_contract()).validate(proposal)
+        Draft202012Validator(interpretation_contract(task=task if task.get("activity_design_profile") else None)).validate(proposal)
     except Exception as exc:
         from jsonschema import ValidationError
         if not isinstance(exc, ValidationError):
@@ -640,7 +646,21 @@ def admit_interpretation(task, proposal, intent, *, previous_brief=None):
                         normalized_proposal_digest=digest(proposal))
     if reaffirmations:
         contract['reaffirmations'] = reaffirmations
-    brief = compile_prototype_brief(intent, interface_context=task.get("reviewed_interface_context"))
+    design_context = task.get("reviewed_interface_context")
+    design_knowledge = {}
+    if task.get("activity_design_profile"):
+        from .activity_design_proposal import compile_design
+        from jsonschema import ValidationError
+        try:
+            if any(row["operation"] in {"create", "update", "assign", "transition", "delete", "archive", "other"}
+                   for row in requirements):
+                raise ValueError("Observation authoring cannot replace a requested mutation or unspecified operation")
+            design_context, design_knowledge = compile_design(task, proposal["activity_design"])
+        except (ValueError, TypeError, KeyError, ValidationError) as error:
+            raise TaskInterpretationRejected([{"code":"task.activity_design_rejected", "gate":"G3", "owner":"task_interpretation",
+                "detail":str(error.message if isinstance(error, ValidationError) else error)}]) from error
+    brief = compile_prototype_brief(intent, interface_context=design_context)
+    brief.update(design_knowledge)
     for group in ("principal_jobs", "residual_requirements", "information_requirements", "collection_requirements", "operations", "exclusions"):
         brief[group] = []
     brief["representative_states"] = _knowledge("unknown")
@@ -673,5 +693,8 @@ def admit_interpretation(task, proposal, intent, *, previous_brief=None):
                               key: copy.deepcopy(contract[key]) for key in ("facts", "transitions", "constraints")},
                           "interpretation_status": "admitted", "proposal_digest": raw_proposal_digest,
                           "clauses": [{**row, "classification": role_map[row["id"]]} for row in task["clauses"]],
-                          "design_freedom": proposal["design_freedom"]})
+                          "design_freedom": proposal["design_freedom"],
+                          **({"reviewed_interface_context": copy.deepcopy(design_context),
+                              "knowledge": {**task["knowledge"], **{key:{"state":"known","value":copy.deepcopy(value["value"])} for key,value in design_knowledge.items()}}}
+                             if task.get("activity_design_profile") else {})})
     return admitted_task, brief

@@ -1024,6 +1024,9 @@ def _validated_interface_context(value: Mapping[str, Any]) -> dict[str, Any]:
         if any(ref.startswith("view:") for moment in context["layout"]["activity"]["moments"]
                for _, members in moment_members(moment) for ref in members):
             raise ValueError("Functional-only activity cannot reference resource views")
+    if context.get("authority") == "admitted_prototype_design":
+        from adaos.services.builder.activity_design_proposal import validate_admitted_context
+        validate_admitted_context(context)
     budgets = context.get("region_content_budgets") or []
     budget_refs = [str(item["region_ref"]) for item in budgets]
     if len(budget_refs) != len(set(budget_refs)):
@@ -1180,6 +1183,9 @@ def compile_prototype_brief(
         unsigned["interface_context"] = _validated_interface_context(
             interface_context
         )
+        if (unsigned["interface_context"].get("authority") == "admitted_prototype_design"
+                and unsigned["interface_context"]["design_candidate"]["source_digest"] != captured["digest"]):
+            raise ValueError("Activity design proposal belongs to a different source")
     digest = _digest(unsigned)
     result = {
         **unsigned,

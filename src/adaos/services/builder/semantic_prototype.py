@@ -4514,6 +4514,9 @@ def _validate_semantic_prototype_v2(
         _fail("semantic Prototype requires a resource view or admitted functional surface")
     from .semantic_surfaces import surface_fixture_findings
     surface_findings = surface_fixture_findings(document)
+    if interface_context and interface_context.get("authority") == "admitted_prototype_design":
+        from .activity_design_proposal import planned_surface_findings
+        surface_findings += planned_surface_findings(document, interface_context)
     if surface_findings:
         raise SemanticPrototypeValidationError(surface_findings)
     commands = _unique(document["commands"], "command")

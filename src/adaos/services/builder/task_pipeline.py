@@ -70,6 +70,21 @@ def admit_task_source(instruction, *, metadata=None):
             'owner': 'source_admission', 'detail': 'The supplied Intent belongs to a different selected target'}])
     brief = metadata.get("prototype_brief") or compile_prototype_brief(intent)
     task = compile_task_spec(intent, brief)
+    design_profile = metadata.get("builder_activity_design_profile")
+    if design_profile is not None:
+        from .activity_design_proposal import PROFILE
+        from .task_spec import seal
+        if (design_profile != PROFILE or brief.get("interface_context") or brief.get("task_contract")
+                or task["authority"]["runtime_scope"] != "prototype"
+                or task["authority"]["external_effects"] == "allowed"
+                or task["authority"]["destructive_effects"] == "allowed"):
+            raise TaskInterpretationRejected([{"code":"task.activity_design_scope_invalid","gate":"G0","owner":"source_admission",
+                "detail":"Activity design proposal requires a fresh unreviewed source and the explicit observation profile"}])
+        task = seal({**task,"activity_design_profile":design_profile})
+    elif ((brief.get("interface_context") or {}).get("authority") == "admitted_prototype_design"
+          and not brief.get("task_contract")):
+        raise TaskInterpretationRejected([{"code":"task.activity_design_admission_missing","gate":"G0","owner":"source_admission",
+            "detail":"A caller cannot substitute a claimed admitted activity design for a Core interpretation receipt"}])
     return {"intent": copy.deepcopy(intent), "brief": copy.deepcopy(brief), "task_spec": task}
 
 
@@ -96,6 +111,10 @@ def _retained_task(journal_dir, brief):
 def _exact_source_replay(intent, previous_brief, journal_dir, current_seed):
     contract = (previous_brief or {}).get('task_contract') or {}
     old_source = contract.get('source') or {}
+    # A fresh activity proposal has its own exact source digest and review
+    # state. Text equivalence does not authorize rebinding that design receipt.
+    if ((previous_brief or {}).get('interface_context') or {}).get('authority') == 'admitted_prototype_design':
+        return None
     if (any(old_source.get(key) != intent.get(key) for key in ('statement', 'scope', 'authority', 'locale', 'explicit_refs'))
             or current_seed.get('interface_context') != previous_brief.get('interface_context')):
         return None
@@ -359,6 +378,13 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
                                generation_run_observer=None):
     request = _with_first_prototype_plan(request, metadata)
     active=enabled(metadata)
+    if metadata.get("builder_activity_design_profile") is not None and (
+            not active or previous_brief or request.get("output_mode") != "semantic_v2"
+            or metadata.get("builder_task_interpretation_mode", "model_assisted") != "model_assisted"
+            or (request.get("dynamic_request") or {}).get("current_semantic")
+            or (request.get("dynamic_request") or {}).get("reviewed_prototype_plan")):
+        raise TaskInterpretationRejected([{"code":"task.activity_design_scope_invalid","gate":"G0","owner":"source_admission",
+            "detail":"A new activity proposal needs an explicitly enabled fresh semantic TaskSpec, not retained source or revision replacement"}])
     profile = metadata.get('builder_semantic_input_profile')
     interpretation_mode=metadata.get('builder_task_interpretation_mode','model_assisted')
     if interpretation_mode not in {'model_assisted','deterministic_facts'}:
@@ -471,7 +497,7 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     reviewed_plan = dynamic.get("reviewed_prototype_plan")
     # Repeating the same wording against a different approved plan is a new task.
     # The exact request still reuses its durable interpretation job in _interpret.
-    reuse_prior_source = reuse and not reviewed_plan
+    reuse_prior_source = reuse and not reviewed_plan and not task.get("activity_design_profile")
     replay = _exact_source_replay(intent, previous_brief, journal_dir, seed) if reuse_prior_source and previous_brief else None
     if reuse_prior_source and not replay:
         replay = _recover_admitted_interpretation(intent, previous_brief, journal_dir, seed)

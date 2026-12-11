@@ -69,6 +69,16 @@ def surface_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any] 
     for name in SURFACE_DEFINITIONS:
         if name not in closure:
             definitions.pop(name, None)
+    interface = (brief or {}).get("interface_context") or {}
+    if interface.get("authority") == "admitted_prototype_design":
+        plan = interface["design_candidate"]["surface_plan"]
+        for ref in selected:
+            planned = [row for row in plan if row["capability_ref"] == ref]
+            if not planned:
+                raise ValueError("Functional surface is outside the source-bound activity design")
+            properties = definitions[mappings[ref]["definition"]]["properties"]
+            properties["id"] = {"type":"string","enum":[row["id"] for row in planned]}
+            properties["region_role"] = {"type":"string","enum":sorted({row["region_role"] for row in planned})}
     if "surfaceText" in definitions:
         text = definitions["surfaceText"]
         text.pop("anyOf", None)

@@ -430,12 +430,16 @@ def structural_oracle(before, after, expected_layout):
     return {"exact_protected_source":True,"changed_layout":True,"only_provenance_and_reviewed_layout_changed":True}
 
 
-def generate(name, directory, project_ref, native, metadata, provider, model, effort, *, authority=None, structural=None, activity_profile=False, activity_copy_profile=False):
+def generate(name, directory, project_ref, native, metadata, provider, model, effort, *, authority=None, structural=None, activity_profile=False, activity_copy_profile=False, activity_proposal_profile=False):
     from adaos.services.builder.task_pipeline import prepare_generation_request
     from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
     from adaos.services.builder_context import canonical as message_json, digest
     from adaos.services.builder.model_controls import reasoning_for_model
-    if activity_profile:
+    if activity_proposal_profile:
+        from adaos.e2e.activity_design_conformance import raw_activity_task, PROFILE
+        intent, brief = raw_activity_task(name, project_ref)
+        metadata = {**metadata, "builder_activity_design_profile": PROFILE}
+    elif activity_profile:
         from adaos.e2e.activity_experience_conformance import reviewed_activity_native_task
         intent, brief = reviewed_activity_native_task(ROOT, name, project_ref, parameterized=activity_copy_profile)
     else:
@@ -475,7 +479,13 @@ def generate(name, directory, project_ref, native, metadata, provider, model, ef
         metadata = {**metadata, "builder_generation_run_protocol": "v1"}
     prepared = prepare_generation_request(request, metadata=metadata, model=model, reasoning=reasoning,
         provider=provider, journal_dir=journal, previous_brief=previous_brief, timeout=600, **run_options)
-    require(prepared["prototype_brief"]["interface_context"] == brief["interface_context"], "Native task lost reviewed interface")
+    if activity_proposal_profile:
+        design = prepared["prototype_brief"]["interface_context"]
+        require("interface_context" not in brief and design["authority"] == "admitted_prototype_design"
+                and design["design_candidate"]["source_digest"] == intent["digest"]
+                and design["design_candidate"]["review_state"] == "proposal", "Native task did not create a fresh source-bound proposal")
+    else:
+        require(prepared["prototype_brief"]["interface_context"] == brief["interface_context"], "Native task lost reviewed interface")
     write(directory / "prepared.json", prepared)
     messages, purposes = native._builder_llm_messages(prepared, prepared["user_prompt"])
     text = {"verbosity": "low", "format": {"type": "json_schema", "name": "adaos_builder_semantic_prototype_candidate",
@@ -497,7 +507,10 @@ def generate(name, directory, project_ref, native, metadata, provider, model, ef
     Draft202012Validator(prepared["provider_output_schema"]).validate(candidate)
     result = compile_semantic_prototype_candidate(candidate, brief=prepared["prototype_brief"], project_ref="project:"+project_ref.partition(":")[2])
     write(directory / "compiled.json", result)
-    if activity_profile:
+    if activity_proposal_profile:
+        from adaos.e2e.activity_design_conformance import proposed_activity_oracle
+        verdict = proposed_activity_oracle(name, result, prepared["prototype_brief"])
+    elif activity_profile:
         from adaos.e2e.activity_experience_conformance import native_activity_oracle
         verdict = native_activity_oracle(ROOT, name, result, prepared["prototype_brief"])
     else:
@@ -611,7 +624,7 @@ def main():
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--reasoning", default="low", choices=("low", "medium", "high"))
-    parser.add_argument("--case", action="append", choices=tuple(TASKS), required=True)
+    parser.add_argument("--case", action="append", choices=(*TASKS,"workshop"), required=True)
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--primary-only", action="store_true")
     parser.add_argument("--followup-from", help="Run a new bounded follow-up using a prior exact retained primary, not new generation")
@@ -622,6 +635,8 @@ def main():
                         help="Use the reviewed activity-experience Builder and PM designs; primary fixture authoring only")
     parser.add_argument("--activity-copy-profile", action="store_true",
                         help="Use the opt-in typed localized message/data parameter design")
+    parser.add_argument("--activity-proposal-profile", action="store_true",
+                        help="Generate the activity design from ordinary raw source in the existing interpretation turn")
     parser.add_argument("--authorized-subscription", action="store_true")
     args = parser.parse_args()
     require(args.run_id.isalnum() or all(part.isalnum() for part in args.run_id.split("-")), "Use a bounded run identity")
@@ -632,6 +647,10 @@ def main():
             and not args.authority_run and set(args.case) <= {"builder","pm"}),
             "Activity profile qualification is a separate primary-only fixture authoring series")
     require(not args.activity_copy_profile or args.activity_profile, "Typed copy is an opt-in activity profile")
+    require(not args.activity_proposal_profile or (args.primary_only and not args.activity_profile
+            and not args.followup_from and not args.structural_from and not args.authority_run
+            and set(args.case) <= {"builder","pm","workshop"}), "Raw-source activity requires its separate primary-only qualification")
+    require("workshop" not in args.case or args.activity_proposal_profile, "Workshop is the raw-source held-out case")
     series = args.series_dir.resolve()
     # The named series is a repository-managed scratch task, not user runtime.
     require(".tmp" in series.parts or "tmp" in series.parts, "Use a managed task scratch directory")
@@ -644,18 +663,24 @@ def main():
         "transport": "qualification_only_existing_signed_in_codex_subscription", "no_paid_api_or_owner_effects": True,
         "activity_profile": args.activity_profile,
         "activity_copy_profile": args.activity_copy_profile,
+        "activity_proposal_profile": args.activity_proposal_profile,
         "cases": []}
     write(run / "receipt.json", receipt)
     if args.plan_only:
         from adaos.services.builder.task_pipeline import admit_task_source
         from adaos.services.builder.source_literals import source_preflight_findings
         for name in args.case:
-            if args.activity_profile:
+            design_options = {}
+            if args.activity_proposal_profile:
+                from adaos.e2e.activity_design_conformance import raw_activity_task, PROFILE
+                intent, brief = raw_activity_task(name, "scenario:cw_native_"+name)
+                design_options = {"builder_activity_design_profile": PROFILE}
+            elif args.activity_profile:
                 from adaos.e2e.activity_experience_conformance import reviewed_activity_native_task
                 intent, brief = reviewed_activity_native_task(ROOT, name, "scenario:cw_native_" + name, parameterized=args.activity_copy_profile)
             else:
                 intent, brief = reviewed_task(name, "scenario:cw_native_" + name)
-            task = admit_task_source(intent["statement"], metadata={"prototype_intent": intent, "prototype_brief": brief})
+            task = admit_task_source(intent["statement"], metadata={"prototype_intent": intent, "prototype_brief": brief, **design_options})
             require(not source_preflight_findings(task["task_spec"]), "Source preflight rejected reviewed synthetic task")
             write(run / name / "reviewed-task.json", task)
         return
@@ -725,7 +750,7 @@ def main():
                             authority = authority_workflow(directory, project_ref, name) if args.authority_run else None
                         result, prepared, row["primary"] = generate(name, directory, project_ref, native, metadata, jobs, args.model, args.reasoning,
                                                                     authority=authority,structural=structural,activity_profile=args.activity_profile,
-                                                                    activity_copy_profile=args.activity_copy_profile)
+                                                                    activity_copy_profile=args.activity_copy_profile,activity_proposal_profile=args.activity_proposal_profile)
                 row["status"] = "primary_passed"
                 if not args.primary_only:
                     request += ":followup"

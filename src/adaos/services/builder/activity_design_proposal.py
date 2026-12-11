@@ -1,0 +1,252 @@
+"""Opt-in, source-bound activity design during ordinary TaskSpec interpretation.
+
+The model chooses the person's goal, moments and roles of the existing
+fixture capabilities. Core owns the responsive projection, identity/geometry
+bounds and strict candidate admission. This is a *prototype design proposal*,
+not human approval, a runtime binding, or a new requirement inventory.
+"""
+from __future__ import annotations
+
+import copy
+import json
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from jsonschema import Draft202012Validator
+
+from adaos.services.builder_context import digest
+
+
+PROFILE = "activity-observation-v1"
+PROPOSAL_SCHEMA = "adaos.builder.activity_design_proposal.v1"
+CANDIDATE_SCHEMA = "adaos.builder.activity_design_candidate.v1"
+
+
+def _definitions():
+    return json.loads((Path(__file__).resolve().parents[2] / "abi/builder.prototype_brief.v1.schema.json").read_text("utf-8"))["$defs"]
+
+
+def proposal_contract(task: Mapping[str, Any], *, provider: bool = False) -> dict[str, Any]:
+    """Reuse the actual Activity grammar, not another prose/layout checklist."""
+    from .semantic_activity import activity_definition_shapes
+    definitions = _definitions()
+    defs = activity_definition_shapes(definitions, geometry=False)
+    # Canonical JSON Schema permits an enum/const without an explicit type.
+    # The strict-output provider does not. Preserve the same string domain
+    # while projecting these reused definitions into its typed grammar.
+    def typed_strings(node):
+        if isinstance(node, dict):
+            if "type" not in node and (("const" in node and isinstance(node["const"], str))
+                    or (node.get("enum") and all(isinstance(value, str) for value in node["enum"]))):
+                node["type"] = "string"
+            for value in node.values():
+                typed_strings(value)
+        elif isinstance(node, list):
+            for value in node:
+                typed_strings(value)
+    typed_strings(defs)
+    activity = defs["activityExperience"]["properties"]
+    activity["header_region_ref"] = {"type": "string", "const": "toolbar"}
+    activity["focus_region_ref"] = {"type": "string", "const": "result"}
+    # Both locales are required in this bilingual authoring lane. The ordinary
+    # retained single-locale Activity profiles keep their original contract.
+    text = defs["activityText"]["anyOf"]
+    for branch in (text[0], text[1]["properties"]["translations"]):
+        branch.pop("anyOf", None)
+        branch["required"] = ["en", "ru"]
+    defs["activityDesignSurface"] = copy.deepcopy(definitions["activityDesignSurface"])
+    clause_ids = [row["id"] for row in task["clauses"]]
+    defs["activityDesignSurface"]["properties"]["source_clause_refs"]["items"]["enum"] = clause_ids
+    defs["activityDesignQuote"] = {"type": "object", "additionalProperties": False,
+        "required": ["clause_id", "quote"], "properties": {
+        "clause_id": {"type": "string", "enum": clause_ids},
+        "quote": {"type": "string", "minLength": 1, "maxLength": 500,
+                  "description": "An exact, unique, unchanged excerpt from that source clause; no inferred audience or outcome."}}}
+    defs["activityDesignGroup"] = {"type": "object", "additionalProperties": False,
+        "required": ["id", "title", "layout", "columns", "expanded", "surface_ids"], "properties": {
+            "id": {"$ref": "#/$defs/activityId"},
+            "title": {"type": "object", "additionalProperties": False, "required": ["en", "ru"],
+                      "properties": {locale: {"type": "string", "minLength": 1, "maxLength": 160} for locale in ("en", "ru")}},
+            "layout": {"type": "string", "enum": ["stack", "grid", "disclosure", "section"]},
+            "columns": {"type": ["integer", "null"], "minimum": 1, "maximum": 3},
+            "expanded": {"type": ["boolean", "null"]},
+            "surface_ids": {"type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": True,
+                            "items": {"$ref": "#/$defs/activityId"}}}}
+    return {"type": "object", "additionalProperties": False, "$defs": defs,
+        "description": "Separate reversible presentation proposal for the same source. No new product requirements, effects, owner decisions or data ports.",
+        "required": ["schema", "activity", "surface_plan", "groups", "audience", "outcome"], "properties": {
+            "schema": {"type": "string", "const": PROPOSAL_SCHEMA},
+            "activity": {"$ref": "#/$defs/activityExperience"},
+            "surface_plan": {"type": "array", "minItems": 1, "maxItems": 24,
+                             "items": {"$ref": "#/$defs/activityDesignSurface"}},
+            "groups": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/activityDesignGroup"}},
+            "audience": {"anyOf": [{"$ref": "#/$defs/activityDesignQuote"}, {"type": "null"}]},
+            "outcome": {"anyOf": [{"$ref": "#/$defs/activityDesignQuote"}, {"type": "null"}]}}}
+
+
+def project_interpretation_contract(contract: dict[str, Any], task: Mapping[str, Any], *, provider=False) -> None:
+    if task.get("activity_design_profile") != PROFILE:
+        return
+    design = proposal_contract(task, provider=provider)
+    definitions = design.pop("$defs")
+    if set(definitions).intersection(contract["$defs"]):
+        raise ValueError("Activity design grammar collides with interpretation grammar")
+    contract["$defs"].update(definitions)
+    contract["properties"]["activity_design"] = design
+    contract["required"].append("activity_design")
+
+
+def design_guidance() -> dict[str, Any]:
+    return {
+        "profile": PROFILE,
+        "role": "Design for the person's outcome, not a catalogue of tools. This approved authoring mode requests a reversible, fixture-only activity proposal alongside the separately grounded source interpretation.",
+        "meaning": "Use journey only for an explicit ordered human process with distinct inspectable moments and supplied illustrative stage facts. Use focus for one decision with parallel independent observations; do not invent a linear process. The proposal is not human acceptance. Status/eligibility/current/inspected facts are illustrative, never installation, permission or live approval.",
+        "surfaces": {"ui.chat": "Persistent project companion in dialogue, local unsent draft only.",
+                     "ui.list": "Exact collection inspection with fixture evidence, independent current and selected identity; no record edits.",
+                     "feedback.taskProgress": "Independent observed operation or explicitly unbound decision; no command.",
+                     "static.markdown": "Read-only explanation or summary. Source parameters are existing fixture values, not new data stores.",
+                     "visual.metricTile": "An observed source value, not inferred business success.",
+                     "visual.workspacePreview": "An unbound Preview placeholder only; no invented runtime destination."},
+        "composition": "Use header_region_ref=toolbar and focus_region_ref=result. Declare each surface exactly once. A single chat companion, if requested, belongs in dialogue; diagnostics may be inspector-only. Every result surface belongs to exactly one moment focal/support/decision role, directly or inside one result group. A group reference is group:<id>; other refs are surface:<id>. Do not repeat a grouped surface in a moment. Never add a resource view, command or other authority. Core chooses viewport bounds, adaptive modes and user-controlled geometry.",
+        "copy": "For fixed instructions return bilingual en/ru. For context-dependent display text use kind=message, bilingual translations with {name} placeholders, and parameters referencing already planned surface data (title; static.markdown fixture.text; visual.metricTile fixture.label or fixture.value). Separate reusable instructions from data and never turn a sample phrase into a requirement. Keep contextual values out of fixed language where practical.",
+        "source": "Each planned surface cites one or more exact source clause IDs, with a short purpose. Audience/outcome may be null; if explicit, use an exact source quote. Do not move presentation choices into requirements/facts/operations. Describe requested observation/inspection as information/UI as appropriate; do not invent a persisted business state or mutation merely because a preview includes a local cursor/draft. Distinct required source behaviors and verification remain in the ordinary grounded interpretation.",
+    }
+
+
+def _region(identity, role, priority, scroll, minimum=None, preferred=None, maximum=None, grow=0, compact="stack"):
+    return {"id": identity, "role": role, "priority": priority, "scroll": scroll,
+            "wide": "pane", "compact": compact, "min_px": minimum, "preferred_px": preferred, "max_px": maximum, "grow": grow}
+
+
+def _surface_plan_refs(context):
+    from .semantic_activity import activity_text_slots, moment_members
+    candidate = context["design_candidate"]
+    rows = candidate["surface_plan"]
+    surfaces = {"surface:" + row["id"]: row for row in rows}
+    if len(surfaces) != len(rows):
+        raise ValueError("Activity design surface identities must be distinct")
+    caps = {row["capability_ref"] for row in rows}
+    if caps != set(context["capability_refs"]) or caps != set(context["functional_surface_refs"]):
+        raise ValueError("Activity design capability projection differs from its declared surfaces")
+    activity = context["layout"].get("activity")
+    if not activity or activity["header_region_ref"] != "toolbar" or activity["focus_region_ref"] != "result":
+        raise ValueError("Activity design needs its exact goal and primary result")
+    chats = {ref for ref, row in surfaces.items() if row["capability_ref"] == "ui.chat"}
+    dialogue = {ref for ref, row in surfaces.items() if row["region_role"] == "dialogue"}
+    if chats != dialogue or len(chats) > 1 or (next(iter(chats), None) != activity["companion_ref"]):
+        raise ValueError("The single optional dialogue companion must be an exact planned chat")
+    result_refs = {ref for ref, row in surfaces.items() if row["region_role"] == "result"}
+    groups = (context["layout"].get("workspace") or {}).get("groups") or []
+    group_ids, grouped = set(), set()
+    for group in groups:
+        identity = "group:" + group["id"]
+        members = [entry["ref"] for entry in group["members"]]
+        if identity in group_ids or group["region_ref"] != "result" or not members or len(set(members)) != len(members) or not set(members) <= result_refs or grouped.intersection(members):
+            raise ValueError("Activity design group must own unique result surfaces")
+        group_ids.add(identity)
+        grouped.update(members)
+    assigned = [ref for moment in activity["moments"] for _, part in moment_members(moment) for ref in part]
+    expected = (result_refs - grouped) | group_ids
+    if len(set(assigned)) != len(assigned) or set(assigned) != expected:
+        raise ValueError("Every planned result owner needs exactly one activity moment role")
+    for _, _, text in activity_text_slots(activity):
+        for parameter in text.get("parameters") or ():
+            surface = surfaces.get(parameter["surface_ref"])
+            if surface is None:
+                raise ValueError("Activity message references an unplanned surface")
+            allowed = {"title"}
+            if surface["capability_ref"] == "static.markdown": allowed.add("fixture.text")
+            if surface["capability_ref"] == "visual.metricTile": allowed.update(("fixture.label", "fixture.value"))
+            if parameter["field"] not in allowed:
+                raise ValueError("Activity message parameter is not a planned scalar port")
+    expected_geometry = {"region_refs": ["dialogue"] if chats else [], "viewport_refs": [
+        ref for ref, row in surfaces.items() if row["capability_ref"] == "visual.workspacePreview"]}
+    actual_geometry = activity.get("geometry")
+    if any(expected_geometry.values()) and actual_geometry != expected_geometry:
+        raise ValueError("Activity design lost the Core-owned adjustable geometry projection")
+    if not any(expected_geometry.values()) and actual_geometry is not None:
+        raise ValueError("Activity design has geometry without an existing adjustable target")
+
+
+def validate_admitted_context(context):
+    candidate = context["design_candidate"]
+    if candidate["proposal_ref"] != "activity-design:" + candidate["proposal_digest"][7:31]:
+        raise ValueError("Activity design proposal identity does not match its digest")
+    if context.get("surface") != "workspace" or not context.get("functional_only") or context.get("initial_selection") is not None:
+        raise ValueError("Proposed activity design is restricted to a fixture observation workspace")
+    # Proposal copy is not a second source of accepted requirements.
+    if context.get("acceptance"):
+        raise ValueError("Activity proposal cannot manufacture acceptance criteria")
+    _surface_plan_refs(context)
+
+
+def compile_design(task: Mapping[str, Any], proposal: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Admit structure and evidence, then deterministically select the layout."""
+    Draft202012Validator(proposal_contract(task)).validate(proposal)
+    if task.get("activity_design_profile") != PROFILE or task.get("reviewed_interface_context"):
+        raise ValueError("Fresh activity design requires its explicit authoring profile")
+    authority = task.get("authority", {})
+    if (authority.get("runtime_scope") != "prototype" or authority.get("external_effects") == "allowed"
+            or authority.get("destructive_effects") == "allowed"):
+        raise ValueError("Activity design is restricted to the Prototype scope")
+    # The model's quote must remain the exact user's value. No actor inference
+    # is promoted to application knowledge by a successful composition.
+    text_by_ref = {row["id"]: row["text"] for row in task["clauses"]}
+    knowledge = {}
+    for field, target in (("audience", "actors"), ("outcome", "outcome")):
+        if row := proposal.get(field):
+            source = text_by_ref.get(row["clause_id"], "")
+            quote = row["quote"]
+            if not quote.strip() or source.count(quote) != 1:
+                raise ValueError("Activity knowledge must use an exact unique source quote")
+            knowledge[target] = {"state": "known", "value": quote, "evidence": [task["source"]["intent_ref"] + "/" + row["clause_id"]], "confidence": 1.0}
+    rows = copy.deepcopy(proposal["surface_plan"])
+    activity = copy.deepcopy(proposal["activity"])
+    companion = any(row["region_role"] == "dialogue" for row in rows)
+    inspector = any(row["region_role"] == "inspector" for row in rows)
+    regions = [_region("toolbar", "toolbar", 85, "none"), _region("result", "main", 100, "region", 300, 760, grow=1)]
+    if companion:
+        regions.append(_region("dialogue", "detail", 60, "region", 280, 360, 680))
+    if inspector:
+        regions.append(_region("inspector", "inspector", 45, "region", 240, 300, compact="sheet"))
+    default_regions = [row["id"] for row in regions if row["id"] != "inspector"]
+    mode = None
+    if inspector:
+        mode = {"region_ref": "toolbar", "initial_mode": "basic", "modes": [
+            {"id": "basic", "label": {"en": "Basic", "ru": "Основной"}, "region_refs": default_regions},
+            {"id": "pro", "label": {"en": "Pro", "ru": "Pro"}, "region_refs": [row["id"] for row in regions]}]}
+    peers = {"id": "activity-work", "default_region_ref": "result", "members": [
+        {"region_ref": "result", "label": {"en": "Your work", "ru": "Ваша работа"}},
+        {"region_ref": "dialogue", "label": {"en": "Discussion", "ru": "Диалог"}}]} if companion else None
+    groups = [{"id": row["id"], "region_ref": "result", "title": copy.deepcopy(row["title"]), "layout": row["layout"],
+               "gap": "md", "columns": row["columns"], "expanded": row["expanded"],
+               "members": [{"ref":"surface:" + ref, "slot":"body"} for ref in row["surface_ids"]]} for row in proposal["groups"]]
+    geometry = {"region_refs": ["dialogue"] if companion else [], "viewport_refs": [
+        "surface:" + row["id"] for row in rows if row["capability_ref"] == "visual.workspacePreview"]}
+    if any(geometry.values()): activity["geometry"] = geometry
+    proposal_digest = digest(proposal)
+    capabilities = sorted({row["capability_ref"] for row in rows})
+    context = {"schema": "adaos.builder.interface_context.v1", "authority": "admitted_prototype_design", "surface": "workspace",
+        "viewports": [{"id":"wide", "viewport_width_px":1440, "shell_reserved_px":0,"page_gutter_px":16,"usable_width_px":1408,"region_gap_px":8},
+                      {"id":"compact","viewport_width_px":390,"shell_reserved_px":0,"page_gutter_px":12,"usable_width_px":366,"region_gap_px":6}],
+        "layout": {"pattern":"workbench", "density":"comfortable", "content_width":"fluid", "scroll":"regions", "regions":regions,
+                   **({"workspace":{"mode_switcher":mode,"groups":groups,"compact_peers":peers}} if mode or groups or peers else {}),
+                   "activity":activity},
+        "initial_selection":None,"capability_refs":capabilities,"functional_only":True,"functional_surface_refs":capabilities,"acceptance":[],
+        "design_candidate": {"schema": CANDIDATE_SCHEMA,"source_digest":task["source"]["digest"],"proposal_digest":proposal_digest,
+                             "proposal_ref":"activity-design:"+proposal_digest[7:31],"review_state":"proposal","surface_plan":rows}}
+    from adaos.services.builder_intent import _validated_interface_context
+    return _validated_interface_context(context), knowledge
+
+
+def planned_surface_findings(document, context):
+    """The model may fill existing fixture ports, never change the plan's owners."""
+    if context.get("authority") != "admitted_prototype_design":
+        return []
+    expected = {row["id"]: (row["capability_ref"], row["region_role"], "fixture") for row in context["design_candidate"]["surface_plan"]}
+    actual = {row["id"]: (row["capability_ref"], row["region_role"], row.get("binding_mode")) for row in document.get("capability_surfaces") or ()}
+    if expected != actual:
+        return [{"code":"semantic.activity_design_surface_plan_changed","path":"$.capability_surfaces",
+                 "detail":"Candidate must preserve the exact source-bound activity proposal surface IDs, capability families and roles", "semantic_refs":[]}]
+    return []
