@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from test_builder_semantic_label_requests import native_label_builder  # noqa: F401
+from test_builder_semantic_label_requests import explicit_prototype_execution, native_label_builder  # noqa: F401
 from test_builder_semantic_inspector import graph_project  # noqa: F401
 from adaos.services.builder.semantic_admission import SemanticAdmissionService, PROPOSAL_SCHEMA
 from adaos.services.builder.semantic_proposer import SemanticProposer
@@ -23,7 +23,7 @@ def test_native_guard_policy_authoring_preserves_every_other_obligation(native_p
     proposer = SemanticProposer(admission, submit=lambda **kw: {'job_id': 'native.guard.job'},
         wait=lambda *a, **kw: {'job_id': 'native.guard.job', 'status': 'succeeded', 'output_text': json.dumps(output)})
     monkeypatch.setattr(module.sdk_builder_semantic_ui, 'propose', proposer.propose)
-    result = module.chat(text='Change only the complete guard value', webspace_id='builder-host', _meta={
+    result = explicit_prototype_execution(module, text='Change only the complete guard value', webspace_id='builder-host', _meta={
         'source_message_id': 'native.guard.user', 'builder_semantic_edit_mode': mode,
         'builder_semantic_write_ref': 'command:complete', 'builder_semantic_write_property': 'guard.when.value',
         'builder_llm_model': 'gpt-5'})
@@ -66,7 +66,7 @@ def test_explicit_model_route_commits_through_core_and_records_billing(native_pr
     scope = ({'builder_semantic_write_refs': ['view:work-list'],
               'builder_semantic_write_properties': {'view:work-list': ['title.en']}} if scope_style == 'sdk' else
              {'builder_semantic_write_ref': 'view:work-list', 'builder_semantic_write_property': 'title.en'})
-    result = module.chat(text='Rename view "Work" to "Work queue" in English', webspace_id='builder-host',
+    result = explicit_prototype_execution(module, text='Rename view "Work" to "Work queue" in English', webspace_id='builder-host',
         _meta={'source_message_id': 'native.model.user', 'builder_semantic_edit_mode': mode,
                **scope, 'builder_llm_model': 'gpt-5'})
     assert result['status'] == 'semantic_proposal_applied', result
@@ -88,7 +88,7 @@ def test_model_failure_never_falls_back_to_full_generation(native_proposer, monk
     def fail(**kwargs):
         raise TimeoutError('Root observer timeout')
     monkeypatch.setattr(module.sdk_builder_semantic_ui, 'propose', fail)
-    result = module.chat(text='Use a clearer heading', webspace_id='builder-host', _meta={
+    result = explicit_prototype_execution(module, text='Use a clearer heading', webspace_id='builder-host', _meta={
         'source_message_id': 'native.timeout.user', 'builder_semantic_edit_mode': 'bounded_ops',
         'builder_semantic_write_refs': ['view:work-list'], 'builder_llm_model': 'gpt-5'})
     assert result['status'] == 'semantic_proposal_rejected'
@@ -101,7 +101,7 @@ def test_bounded_ui_requires_explicit_scope_before_intake_or_paid_call(native_pr
     before = (root / 'semantic.webui.json').read_bytes()
     generation = workflow.describe('scenario', root.name)['generation']
     monkeypatch.setattr(module.sdk_builder_semantic_ui, 'propose', lambda **kw: pytest.fail('Missing scope must never bill'))
-    result = module.chat(text='Use a clearer heading', webspace_id='builder-host', _meta={
+    result = explicit_prototype_execution(module, text='Use a clearer heading', webspace_id='builder-host', _meta={
         'source_message_id': 'native.missing.scope', 'builder_semantic_edit_mode': 'bounded_ops',
         'builder_semantic_write_ref': '', 'builder_semantic_write_property': 'title.en'})
     assert result['status'] == 'semantic_proposal_rejected' and result['model_calls'] == 0
@@ -131,11 +131,11 @@ def test_personal_selection_uses_only_bounded_sdk_path_and_never_automation(nati
         'builder_semantic_write_property': 'title.en'}
     if selected_binding:
         metadata['builder_ai_expected_binding'] = selected_binding
-    result = module.chat(text='Rename this heading', webspace_id='builder-host', _meta=metadata)
+    result = explicit_prototype_execution(module, personal=True, text='Rename this heading', webspace_id='builder-host', _meta=metadata)
     assert result['status'] == 'semantic_proposal_applied' and len(calls) == 1, result
     assert calls[0]['expected_binding'] == (selected_binding or 'personal-binding')
     assert 'max_tokens' not in calls[0] and 'cost_usd' not in result['execution_metrics']
-    blocked = module.chat(text='Run Automation', _meta={'builder_ai_resource_ref': RESOURCE_REF,
+    blocked = explicit_prototype_execution(module, personal=True, text='Run Automation', _meta={'builder_ai_resource_ref': RESOURCE_REF,
         'builder_semantic_edit_mode': 'automation'})
     assert blocked['status'] == 'personal_chatgpt_requires_foreground_prototype' and len(calls) == 1
 
@@ -152,7 +152,7 @@ def test_saved_personal_selection_routes_full_prototype_without_automation(nativ
     monkeypatch.setattr(module, 'update_current_scenario', lambda **kw: calls.append(kw) or {
         'ok': True, 'status': 'llm_pending', 'message': 'Submitted'})
     monkeypatch.setattr(module, '_schedule_safe_emit_chat', lambda *a, **kw: None)
-    result = module.chat(text='Create a complete tracker prototype', webspace_id='builder-host')
+    result = explicit_prototype_execution(module, text='Create a complete tracker prototype', webspace_id='builder-host')
     assert result['status'] == 'llm_pending' and len(calls) == 1
     assert calls[0]['_meta']['builder_ai_resource_ref'] == RESOURCE_REF
     assert calls[0]['_meta']['builder_ai_expected_binding'] == 'saved-binding'
