@@ -110,7 +110,7 @@ def design_guidance() -> dict[str, Any]:
                      "visual.workspacePreview": "An unbound Preview placeholder only; no invented runtime destination."},
         "composition": "Use header_region_ref=toolbar and focus_region_ref=result. Declare each surface exactly once. A single chat companion, if requested, belongs in dialogue; diagnostics may be inspector-only. Every result surface belongs to exactly one moment focal/support/decision role, directly or inside one result group. A group reference is group:<id>; other refs are surface:<id>. Do not repeat a grouped surface in a moment. Never add a resource view, command or other authority. Core chooses viewport bounds, adaptive modes and user-controlled geometry.",
         "copy": "For fixed instructions return bilingual en/ru. For context-dependent display text use kind=message, bilingual translations with {name} placeholders, and parameters referencing already planned surface data (title; static.markdown fixture.text; visual.metricTile fixture.label or fixture.value). Separate reusable instructions from data and never turn a sample phrase into a requirement. Keep contextual values out of fixed language where practical.",
-        "source": "Each planned surface cites one or more exact source clause IDs, with a short purpose. Audience/outcome may be null; if explicit, use an exact source quote. Do not move presentation choices into requirements/facts/operations. Describe requested observation/inspection as information/UI as appropriate; do not invent a persisted business state or mutation merely because a preview includes a local cursor/draft. Distinct required source behaviors and verification remain in the ordinary grounded interpretation.",
+        "source": "Each planned surface cites one or more exact source clause IDs, with a short purpose. Audience/outcome may be null; if explicit, use an exact source quote. Do not move presentation choices into requirements/facts/operations. An explicit locale-qualified display_label_lists entry is literal presentation evidence: retain the exact list in a UI/collection requirement and cite it from one inspection collection, never invent record fields from its words. Describe requested observation/inspection as information/UI as appropriate; do not invent a persisted business state or mutation merely because a preview includes a local cursor/draft. Distinct required source behaviors and verification remain in the ordinary grounded interpretation.",
     }
 
 
@@ -167,6 +167,35 @@ def _surface_plan_refs(context):
         raise ValueError("Activity design lost the Core-owned adjustable geometry projection")
     if not any(expected_geometry.values()) and actual_geometry is not None:
         raise ValueError("Activity design has geometry without an existing adjustable target")
+    literals = candidate.get("display_literals") or []
+    if len({row["source_ref"] for row in literals}) != len(literals):
+        raise ValueError("Activity display literals need distinct source identities")
+    for literal in literals:
+        surface = surfaces.get(literal["surface_ref"]) or {}
+        if (surface.get("capability_ref") != "ui.list" or surface.get("region_role") != "result"
+                or literal["clause_id"] not in surface.get("source_clause_refs", [])):
+            raise ValueError("Activity display literals require their exact planned collection owner")
+
+
+def _display_literals(statement, source_digest, surface_plan):
+    from .source_literals import source_literal_inventory
+    result = []
+    for row in source_literal_inventory(statement,source_digest).get("display_label_lists") or ():
+        matching = [surface for surface in surface_plan if surface["capability_ref"] == "ui.list"
+                    and surface["region_role"] == "result" and row["clause_id"] in surface["source_clause_refs"]]
+        if len(matching) != 1:
+            raise ValueError("Explicit sample display names need one unambiguous planned inspection collection")
+        result.append({"source_ref":row["id"],"clause_id":row["clause_id"], "locale":row["locale"],
+                       "values":row["values"], "surface_ref":"surface:"+matching[0]["id"]})
+    return result
+
+
+def validate_design_source(context, intent):
+    candidate=context["design_candidate"]
+    if (candidate["source_digest"] != intent["digest"]
+            or (candidate.get("display_literals") or []) != _display_literals(
+                intent["statement"],intent["digest"],candidate["surface_plan"])):
+        raise ValueError("Activity design proposal belongs to a different source or display evidence")
 
 
 def validate_admitted_context(context):
@@ -202,6 +231,7 @@ def compile_design(task: Mapping[str, Any], proposal: Mapping[str, Any]) -> tupl
                 raise ValueError("Activity knowledge must use an exact unique source quote")
             knowledge[target] = {"state": "known", "value": quote, "evidence": [task["source"]["intent_ref"] + "/" + row["clause_id"]], "confidence": 1.0}
     rows = copy.deepcopy(proposal["surface_plan"])
+    display_literals = _display_literals(task["source"]["statement"],task["source"]["digest"],rows)
     activity = copy.deepcopy(proposal["activity"])
     companion = any(row["region_role"] == "dialogue" for row in rows)
     inspector = any(row["region_role"] == "inspector" for row in rows)
@@ -235,7 +265,8 @@ def compile_design(task: Mapping[str, Any], proposal: Mapping[str, Any]) -> tupl
                    "activity":activity},
         "initial_selection":None,"capability_refs":capabilities,"functional_only":True,"functional_surface_refs":capabilities,"acceptance":[],
         "design_candidate": {"schema": CANDIDATE_SCHEMA,"source_digest":task["source"]["digest"],"proposal_digest":proposal_digest,
-                             "proposal_ref":"activity-design:"+proposal_digest[7:31],"review_state":"proposal","surface_plan":rows}}
+                             "proposal_ref":"activity-design:"+proposal_digest[7:31],"review_state":"proposal","surface_plan":rows,
+                             **({"display_literals":display_literals} if display_literals else {})}}
     from adaos.services.builder_intent import _validated_interface_context
     return _validated_interface_context(context), knowledge
 
@@ -249,4 +280,13 @@ def planned_surface_findings(document, context):
     if expected != actual:
         return [{"code":"semantic.activity_design_surface_plan_changed","path":"$.capability_surfaces",
                  "detail":"Candidate must preserve the exact source-bound activity proposal surface IDs, capability families and roles", "semantic_refs":[]}]
-    return []
+    surfaces={"surface:"+row["id"]:row for row in document["capability_surfaces"]}
+    findings=[]
+    for literal in context["design_candidate"].get("display_literals") or ():
+        items=surfaces[literal["surface_ref"]]["fixture"]["items"]
+        observed=[item["title"].get(literal["locale"]) for item in items]
+        if len(observed)!=len(literal["values"]) or set(observed)!=set(literal["values"]):
+            findings.append({"code":"semantic.activity_display_literals_changed","path":"$.capability_surfaces",
+                "detail":"The exact source-owned fixture display names differ from the declared collection values",
+                "semantic_refs":[literal["surface_ref"]],"source_ref":literal["source_ref"]})
+    return findings

@@ -171,6 +171,35 @@ def test_exact_surface_families_and_ids_are_frozen_for_the_second_stage():
         assert planned_surface_findings({"capability_surfaces":changed},context)[0]["code"] == "semantic.activity_design_surface_plan_changed"
 
 
+def test_exact_source_display_values_bind_to_existing_inspection_without_new_requirements():
+    intent,_,_,_,design=prepared()
+    statement=intent['statement']+'\nShow sample checks with these exact English names: Seed inventory, Table signage.'
+    intent=capture_intent(statement,locale='en',project_ref='project:seed-exchange')
+    task=admit_task_source(statement,metadata={'prototype_intent':intent,'builder_activity_design_profile':PROFILE})['task_spec']
+    plan={'id':'checks','capability_ref':'ui.list','region_role':'result','source_clause_refs':['clause:004'],
+          'purpose':'Inspect exact sample checks'}
+    design['surface_plan'].append(plan)
+    design['activity']['moments'][0]['focal_refs'].append('surface:checks')
+    context,_=compile_design(task,design)
+    [literal]=context['design_candidate']['display_literals']
+    assert literal['locale']=='en' and literal['values']==['Seed inventory','Table signage']
+    assert literal['surface_ref']=='surface:checks'
+    children=[{'id':row['id'],'capability_ref':row['capability_ref'],'region_role':row['region_role'],'binding_mode':'fixture'}
+              for row in context['design_candidate']['surface_plan']]
+    children[-1]['fixture']={'items':[{'title':tr('Seed inventory','Семена')},{'title':tr('Table signage','Таблички')} ]}
+    assert not planned_surface_findings({'capability_surfaces':children},context)
+    children[-1]['fixture']['items'][1]['title']['en']='Example signage'
+    assert planned_surface_findings({'capability_surfaces':children},context)[0]['code']=='semantic.activity_display_literals_changed'
+    forged=copy.deepcopy(context)
+    forged['design_candidate']['display_literals'][0]['values']=['Fake label']
+    with pytest.raises(ValueError,match='different source or display evidence'):
+        compile_prototype_brief(intent,interface_context=forged)
+    design['surface_plan'].append({**plan,'id':'other-collection'})
+    design['activity']['moments'][0]['focal_refs'].append('surface:other-collection')
+    with pytest.raises(ValueError,match='unambiguous planned inspection'):
+        compile_design(task,design)
+
+
 def test_unreviewed_profile_cannot_be_used_to_replace_an_existing_design_or_skip_admission():
     intent,_,task,base,design = prepared()
     context,_ = compile_design(task,design)

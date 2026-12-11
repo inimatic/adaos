@@ -22,6 +22,38 @@ def task_for(text):
     return compile_task_spec(intent, compile_prototype_brief(intent))
 
 
+def test_locale_qualified_display_enumeration_is_exact_ui_evidence_not_record_fields():
+    text = ('Show sample checks with these exact English names: Seed inventory, Table signage, Handoff permission.\n'
+            'Sensor S1: reading 12, status ready.')
+    task = task_for(text)
+    inventory = literal_inventory(task)
+    [names] = inventory['display_label_lists']
+    assert names['locale']=='en' and names['values']==['Seed inventory','Table signage','Handoff permission']
+    assert text[names['start']:names['end']]==names['statement']
+    assert [row['subject'] for row in inventory['atoms']]==['S1','S1']
+    proposal={'clause_roles':[{'clause_id':'clause:001','roles':['product']},{'clause_id':'clause:002','roles':['fact']}],
+        'facts':[{'subject':'S1','source_field':'reading','value':12,'clause_ids':['clause:002']},
+                 {'subject':'S1','source_field':'status','value':'ready','clause_ids':['clause:002']}],
+        'requirements':[{'kind':'ui','statement':names['statement'],'clause_ids':['clause:001']}]}
+    findings,receipt=literal_coverage(task,proposal,literal_matches=_attribute_literal)
+    assert not findings and receipt['display_label_lists']==[names] and receipt['covered_atoms']==2
+    proposal['requirements'][0]['statement']='Show sample checks'
+    assert literal_coverage(task,proposal,literal_matches=_attribute_literal)[0][0]['code']=='task.source_display_label_unrepresented'
+    proposal['requirements'][0]['statement']=names['statement']
+    proposal['facts'].append({'subject':'names','source_field':'Seed','value':'inventory','field_evidence':'Seed inventory',
+        'record_evidence':names['statement'],'clause_ids':['clause:001']})
+    assert literal_coverage(task,proposal,literal_matches=_attribute_literal)[0][0]['code']=='task.source_display_promoted_to_fact'
+
+
+def test_explicit_locale_display_constructor_does_not_relax_record_or_negative_grammar():
+    ordinary=literal_inventory(task_for('Show sample record R1: count 7, label Ready.'))
+    assert 'display_label_lists' not in ordinary and len(ordinary['atoms'])==2
+    negative=literal_inventory(task_for('Do not show these exact English names: Seed inventory, Table signage.'))
+    assert 'display_label_lists' not in negative and all(row['source_head_operator'] for row in negative['atoms'])
+    assignments=literal_inventory(task_for('Exact English names: id = R1, count 7.'))
+    assert 'display_label_lists' not in assignments and len(assignments['atoms'])==2
+
+
 @pytest.mark.parametrize('header,subject', [
     ('В разделе «Копии» покажи копию RU-backup для сервера RU', 'RU-backup'),
     ('Show record L1 for account A1', 'L1'),

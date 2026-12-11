@@ -1183,9 +1183,9 @@ def compile_prototype_brief(
         unsigned["interface_context"] = _validated_interface_context(
             interface_context
         )
-        if (unsigned["interface_context"].get("authority") == "admitted_prototype_design"
-                and unsigned["interface_context"]["design_candidate"]["source_digest"] != captured["digest"]):
-            raise ValueError("Activity design proposal belongs to a different source")
+        if unsigned["interface_context"].get("authority") == "admitted_prototype_design":
+            from adaos.services.builder.activity_design_proposal import validate_design_source
+            validate_design_source(unsigned["interface_context"], captured)
     digest = _digest(unsigned)
     result = {
         **unsigned,

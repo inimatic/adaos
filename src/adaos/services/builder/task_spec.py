@@ -115,9 +115,9 @@ def compile_task_spec(intent: Mapping[str, Any], brief: Mapping[str, Any], *,
     if "interface_context" in brief:
         from adaos.services.builder_intent import _validated_interface_context
         context = _validated_interface_context(brief["interface_context"])
-        if (context.get("authority") == "admitted_prototype_design"
-                and context["design_candidate"]["source_digest"] != intent["digest"]):
-            raise ValueError("Activity design proposal belongs to a different source")
+        if context.get("authority") == "admitted_prototype_design":
+            from .activity_design_proposal import validate_design_source
+            validate_design_source(context,intent)
         result["reviewed_interface_context"] = context
     contract = brief.get("task_contract")
     if contract:
