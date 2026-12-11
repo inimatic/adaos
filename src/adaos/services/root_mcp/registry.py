@@ -62,7 +62,7 @@ DESCRIPTOR_CACHE_CLASS_DEFAULTS: dict[str, dict[str, Any]] = {
 }
 
 
-def _plane_registry_payload() -> dict[str, Any]:
+def plane_registry_payload() -> dict[str, Any]:
     from adaos.services.applications.registry_read import application_registry_read_profile
     from adaos.services.companion.plane import TOOLS as companion_tools
     from adaos.services.registry.subnet_node_registry_read import subnet_node_registry_read_profile
@@ -1811,7 +1811,7 @@ def _descriptor_payload(
     if token == "capability_registry":
         return capability_registry_payload()
     if token == "mcp_plane_registry":
-        return _plane_registry_payload()
+        return plane_registry_payload()
     if token == "mcp_client_profile":
         return _client_profile()
     if token == "access_token_profile":
@@ -2265,11 +2265,43 @@ def get_descriptor_set(
     return result
 
 
+def scoped_plane_registry_descriptor(
+    payload: dict[str, Any], *, level: str = "std", if_none_match: str | None = None,
+    since_digest: str | None = None,
+) -> dict[str, Any]:
+    """Current visible view, not a shared portable descriptor snapshot.
+
+    The caller already projected the scope using current discovery policy.
+    Never read/store global or another caller's snapshot for delta delivery.
+    """
+    effective_level = str(level or "std").strip().lower()
+    if effective_level not in {"mini", "std", "rich"}:
+        effective_level = "std"
+    entry = next(item for item in list_descriptor_sets() if item["descriptor_id"] == "mcp_plane_registry")
+    entry = {**entry, "cache": {**entry["cache"], "enabled": False,
+             "mode": "current_scope_projection", "ttl_seconds": 0, "freshness_policy": "current"}}
+    metadata = _descriptor_bundle_metadata(entry, payload, level=effective_level)
+    metadata["ttl_seconds"] = 0
+    metadata["fresh_until"] = metadata["generated_at"]
+    etag = metadata["etag"]
+    delivery = {"mode": "full", "etag": etag, "cache": "current-scope"}
+    result = {**entry, "level": effective_level, "metadata": metadata, "etag": etag,
+              "payload": payload, "delivery": delivery}
+    if str(if_none_match or "").strip() == etag:
+        result["payload"] = None
+        delivery["mode"] = "not_modified"
+    elif since_digest and str(since_digest).strip() != etag:
+        delivery["reset_required"] = True
+    return result
+
+
 __all__ = [
     "descriptor_cache_summary",
     "descriptor_registry_summary",
     "get_descriptor_set",
     "list_descriptor_sets",
     "public_registry_item",
+    "plane_registry_payload",
+    "scoped_plane_registry_descriptor",
     "record_descriptor_refresh",
 ]

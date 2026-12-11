@@ -533,6 +533,9 @@ def test_root_mcp_accepts_bounded_builder_task_lease(monkeypatch) -> None:
 
     foundation = client.get("/v1/root/mcp/foundation", headers=headers)
     assert foundation.status_code == 200
+    assert foundation.json()["foundation"]["discovery_visibility"] == {
+        "mode": "capability_only", "execution_authority": False,
+    }
 
     audit = client.get("/v1/root/mcp/audit", headers=headers)
     assert audit.status_code == 403
