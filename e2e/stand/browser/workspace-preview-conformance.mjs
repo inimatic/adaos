@@ -847,6 +847,8 @@ async function installedActivityDelivery(){
   assert.equal(await step('prototype').getAttribute('aria-current'),'step')
   assert.equal(await step('prototype').getAttribute('aria-pressed'),'true')
   assert.equal(await step('build').isDisabled(),true)
+  assert.equal(await step('prototype').locator('.step-caption').isVisible(),true)
+  assert.equal(await step('prototype').locator('.step-status').isVisible(),true)
   await page.getByRole('heading',{name:'Рецепты и покупки',exact:true}).first().waitFor({timeout:15000})
   const companion=page.locator('[data-webui-widget-id="design-conversation-side-task"]')
   await companion.waitFor({timeout:15000})
@@ -880,6 +882,7 @@ async function installedActivityDelivery(){
   const narrow=page.locator('[data-webui-widget-id="activity-builder-steps"] .steps-selector')
   await narrow.waitFor({timeout:15000})
   assert.equal(await narrow.inputValue(),'prototype')
+  await page.locator('[data-webui-widget-id="activity-builder-steps"] .step-selected-summary').filter({hasText:'Редакция для согласования'}).waitFor({timeout:15000})
   await page.screenshot({path:path.join(output,'builder-activity-steps-narrow.png'),animations:'disabled'})
   await page.setViewportSize({width:1440,height:960})
   await page.locator('[data-webui-widget-id="activity-builder-decision"]').scrollIntoViewIfNeeded()
@@ -916,9 +919,14 @@ async function installedActivityDelivery(){
   assert.equal(await compactSteps.inputValue(),'prototype')
   assert.equal(await compactSteps.locator('option[data-step-current=true]').getAttribute('value'),'prototype')
   assert.equal(await compactSteps.locator('option[value=build]').isDisabled(),true)
+  const compactStatus=compact.page.locator('[data-webui-widget-id="activity-builder-steps"] .step-selected-summary')
+  assert.ok((await compactStatus.innerText()).includes('Редакция для согласования'))
   await compactSteps.selectOption('idea')
   await compact.page.locator('[data-webui-widget-id="activity-builder-idea-card"]:visible').waitFor({timeout:15000})
   assert.equal(await compactSteps.locator('option[data-step-current=true]').getAttribute('value'),'prototype')
+  assert.ok((await compactStatus.innerText()).includes('Замысел зафиксирован'))
+  await compact.page.locator('[data-webui-widget-id="activity-builder-steps"] .step-current-summary').filter({hasText:'Прототип'}).waitFor({timeout:15000})
+  await compact.page.screenshot({path:path.join(output,'builder-activity-steps-inspected-390.png'),animations:'disabled'})
   await compactSteps.selectOption('prototype')
   await compact.page.locator('[data-webui-widget-id="activity-builder-moment-prototype"]:visible').waitFor({timeout:15000})
   await compact.page.locator('[data-region-peer="conversation"]').waitFor({timeout:15000})
@@ -941,6 +949,8 @@ async function installedActivityDelivery(){
   checks.push({check:'actual_installed_source_activity_owner_and_local_recipe_preview',release,geometry,
     exactPreview:exact.receipts.at(-1).observed.destination,child,ownerBefore:before.activity,
     ownerGenerationUnchanged:true,localRecipeInteractions:true,unsentDraft:true,typedCopyFromExistingState:activityCopyAdoption,
+    adaptiveDisclosure:{annotatedWidth:1440,captionlessWidth:975,selectorWidths:[740,390],
+      statusReadable:true,inspectedCurrentIndependent:true,futureDisabled:true},
     compactHeaderControlWidths:controls,realHumanAcceptance:false})
 }
 async function nativeActivityDelivery(){
