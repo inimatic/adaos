@@ -13,6 +13,7 @@ const activityAdoption = process.env.ADAOS_CW_ACTIVITY_ADOPTION === '1'
 const activityCopyAdoption = process.env.ADAOS_CW_ACTIVITY_COPY_ADOPTION === '1'
 const geometryAdoption = process.env.ADAOS_CW_GEOMETRY_ADOPTION === '1'
 const contentAdoption = process.env.ADAOS_CW_ACTIVITY_CONTENT_ADOPTION === '1'
+const decisionAdoption = process.env.ADAOS_CW_ACTIVITY_DECISION_ADOPTION === '1'
 const activityNative = process.env.ADAOS_CW_ACTIVITY_NATIVE === '1'
 const activityNativeCopy = process.env.ADAOS_CW_ACTIVITY_NATIVE_COPY === '1'
 const activityNativeProposed = process.env.ADAOS_CW_ACTIVITY_NATIVE_PROPOSED === '1'
@@ -27,7 +28,7 @@ const decisionWitness = process.env.ADAOS_CW_DECISION_WITNESS === '1'
 const decisionOnly = process.env.ADAOS_CW_DECISION_ONLY === '1'
 const boundDecision = process.env.ADAOS_CW_BOUND_DECISION === '1'
 const boundPreview = process.env.ADAOS_CW_BOUND_PREVIEW === '1'
-assert.ok(['','builder','pm','museum','workshop','builder_content'].includes(nativeCase))
+assert.ok(['','builder','pm','museum','workshop','builder_content','builder_fields'].includes(nativeCase))
 assert.ok(!structuralNative||(authorityNative&&nativeCase==='pm'))
 assert.ok(!studioNative||(authorityNative&&['builder','pm'].includes(nativeCase)&&!structuralNative))
 assert.ok(!installedNative||(!installed&&['builder','pm'].includes(nativeCase)))
@@ -35,10 +36,11 @@ assert.ok(!activityAdoption||(installed&&!nativeCase&&!installedNative&&!automat
 assert.ok(!activityCopyAdoption || activityAdoption)
 assert.ok(!geometryAdoption || activityCopyAdoption)
 assert.ok(!contentAdoption || geometryAdoption)
-assert.ok(!activityNative||(!installed&&!installedNative&&!authorityNative&&!decisionWitness&&['builder','pm','workshop','builder_content'].includes(nativeCase)))
+assert.ok(!decisionAdoption || contentAdoption)
+assert.ok(!activityNative||(!installed&&!installedNative&&!authorityNative&&!decisionWitness&&['builder','pm','workshop','builder_content','builder_fields'].includes(nativeCase)))
 assert.ok(!activityNativeCopy||(activityNative&&nativeCase==='builder'))
-assert.ok(!activityNativeProposed||(activityNative&&!activityNativeCopy&&['builder','pm','workshop','builder_content'].includes(nativeCase)))
-assert.ok(!['workshop','builder_content'].includes(nativeCase)||activityNativeProposed)
+assert.ok(!activityNativeProposed||(activityNative&&!activityNativeCopy&&['builder','pm','workshop','builder_content','builder_fields'].includes(nativeCase)))
+assert.ok(!['workshop','builder_content','builder_fields'].includes(nativeCase)||activityNativeProposed)
 const hostScenario = installed||installedNative||automationRetry?'builder':boundDecision?'pm_reference':'cw_preview_host'
 const previewWidget = installed||installedNative?'design-preview-inline':'host-preview'
 const targetScenario = nativeCase?'cw_native_'+nativeCase:'builder_reference'
@@ -888,6 +890,32 @@ async function installedActivityDelivery(){
   const child=await snapshot(frame)
   assert.equal(child.fingerprint,'prototype_sha256_'+exact.receipts.at(-1).observed.destination.expected_ui_digest.slice(7))
   assert.ok(child.ready)
+  let defaultReferenceGeometry
+  if(decisionAdoption){
+    // Match the frozen reference before this witness deliberately changes
+    // personal geometry. Historical inspection remains a local cursor.
+    await page.setViewportSize({width:1405,height:1227})
+    await panel.locator('[data-preview-status="ready"]').waitFor({timeout:30000})
+    const messages=companion.locator('.messages')
+    await messages.waitFor({timeout:15000})
+    defaultReferenceGeometry=await messages.evaluate(el=>({historyHeight:el.clientHeight,historyContent:el.scrollHeight,
+      historyScrollTop:el.scrollTop,previewHeight:document.querySelector('[data-webui-widget-id="design-preview-inline"] iframe').getBoundingClientRect().height,
+      dialogueWidth:document.querySelector('[data-region-id="conversation"]').getBoundingClientRect().width}))
+    assert.ok(defaultReferenceGeometry.historyHeight>=320&&defaultReferenceGeometry.historyContent<=defaultReferenceGeometry.historyHeight+2,
+      'The two actual illustrative messages must fit in the enlarged reference-scale companion')
+    assert.equal(Math.round(defaultReferenceGeometry.previewHeight),460)
+    await page.screenshot({path:path.join(output,'builder-activity-prototype-reference-scale-default.png'),animations:'disabled'})
+    await step('idea').click()
+    await page.locator('[data-webui-widget-id="activity-builder-idea-facts"]:visible').waitFor({timeout:15000})
+    await page.screenshot({path:path.join(output,'builder-activity-idea-reference-scale-default.png'),animations:'disabled'})
+    await page.locator('[data-webui-widget-id="activity-builder-return-current"] [data-command-id="return"]').click()
+    await page.setViewportSize({width:1440,height:960})
+    await panel.locator('[data-preview-status="ready"]').waitFor({timeout:60000})
+    frame=await (await panel.locator('iframe').elementHandle()).contentFrame()
+    await frame.locator('[data-webui-widget-id="recipe-menu-cards"]').waitFor({timeout:20000})
+    assert.equal((await snapshot(frame)).fingerprint,child.fingerprint)
+    assert.deepEqual((await work()).activity,before.activity)
+  }
   let resizedGeometry
   if(geometryAdoption){
     // Resize presentation only: exercise the real ready child and prove that
@@ -1056,9 +1084,11 @@ async function installedActivityDelivery(){
     adaptiveDisclosure:{annotatedWidth:1440,captionlessWidth:975,selectorWidths:[740,390],
       statusReadable:true,inspectedCurrentIndependent:true,futureDisabled:true},
     ...(geometryAdoption?{resizedGeometry}:{}),
+    ...(decisionAdoption?{defaultReferenceGeometry}:{}),
     compactHeaderControlWidths:controls,realHumanAcceptance:false})
   if(contentAdoption){
     const stages=[]
+    const decisions=[]
     for(const target of ['build','failure','verification','release']){
       const observed=await work()
       const recorded=await api('/fixture/activity-stage/'+target,'POST',{expected_generation:observed.activity.generation,
@@ -1078,6 +1108,14 @@ async function installedActivityDelivery(){
         await by('activity-builder-design-basis').getByText('Дизайн принят',{exact:true}).waitFor({timeout:15000})
         await by('activity-builder-creation-status').getByText(recorded.activity.moments.build.status_label_i18n.translations.ru,{exact:true}).waitFor({timeout:15000})
         if(target==='failure')assert.equal(recorded.activity.moments.build.status,'failed')
+        if(decisionAdoption){
+          const criteria=by('activity-builder-implementation-items')
+          assert.ok((await criteria.innerText()).includes('Закрыто в прототипе'))
+          assert.equal(recorded.activity.moments.idea.completed,true)
+          const primary=by('design-primary-actions').locator('[data-command-id="implement"]')
+          await primary.waitFor({timeout:15000})
+          assert.equal(await primary.getAttribute('data-command-tone'),'primary')
+        }
       }else if(target==='verification'){
         await by('activity-builder-trial-card').waitFor({timeout:20000})
         await by('activity-builder-trial-criteria').getByText('Можно добавить блюдо и увидеть его в меню.',{exact:true}).waitFor({timeout:15000})
@@ -1087,6 +1125,18 @@ async function installedActivityDelivery(){
         await by('activity-builder-release-state').waitFor({timeout:20000})
         assert.equal(result.experience.trial.version,'0.1.0')
         assert.equal(recorded.activity.moments.release.completed,false)
+        if(decisionAdoption){
+          const actions=by('design-primary-actions')
+          const publication=actions.locator('[data-command-id="publication"]')
+          const recovery=actions.locator('[data-command-id="implement"]')
+          await publication.waitFor({timeout:15000});await recovery.waitFor({timeout:15000})
+          assert.equal(await publication.getAttribute('data-command-tone'),'primary')
+          assert.equal(await recovery.getAttribute('data-command-tone'),'secondary')
+          const metrics=await actions.locator('.auto-overflow--complete .auto-overflow__button span').evaluateAll(rows=>rows.map(el=>({
+            label:el.textContent,whiteSpace:getComputedStyle(el).whiteSpace,width:el.clientWidth,content:el.scrollWidth})))
+          assert.ok(metrics.length>=2&&metrics.every(row=>row.whiteSpace==='normal'&&row.content<=row.width+1))
+          decisions.push({moment:'release',publicationPrimary:true,recoverySecondary:true,completeLabels:metrics})
+        }
       }
       // An unregistered synthetic target must not be represented as installed
       // even when its separate workflow holds an accepted trial record.
@@ -1100,6 +1150,7 @@ async function installedActivityDelivery(){
     }
     checks.push({check:'actual_installed_activity_decision_content_and_owner_history',release,
       historyFromConversationStore:true,ideaCriteriaReadable:true,scopeMatched:true,stages,
+      ...(decisionAdoption?{decisionPresentation:decisions,agreementPreservedThroughFailure:true}:{}),
       applicationLifecycleSeparate:true,realHumanAcceptance:false,actualWorkerExecution:false,publicPublication:false})
   }
 }
@@ -1201,7 +1252,8 @@ async function nativeActivityDelivery(){
 }
 async function proposedNativeActivityDelivery(){
   const proof=await api('/fixture/native-activity-proof')
-  assert.ok(['activity-observation-v1','activity-observation-v2'].includes(proof.authoring_profile))
+  assert.ok(['activity-observation-v1','activity-observation-v2','activity-observation-v3'].includes(proof.authoring_profile))
+  if(nativeCase==='builder_fields')assert.equal(proof.authoring_profile,'activity-observation-v3')
   assert.equal(proof.human_acceptance,false)
   const root='activity-'+proof.activity_id
   const recordById=id=>Object.values(proof.records).find(row=>row.id===id)

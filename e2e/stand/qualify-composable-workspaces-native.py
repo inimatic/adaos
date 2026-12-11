@@ -363,7 +363,7 @@ def isolate_runtime(base):
     require(Path(ctx.paths.state_dir()).resolve().is_relative_to(base.resolve()), "Runtime escaped isolated base")
     return ctx
 
-def authority_workflow(directory, project_ref, name):
+def authority_workflow(directory, project_ref, name, *, raw_activity=False):
     """Create an isolated editable Change, not an already accepted head."""
     from adaos.services.builder.workflow import BuilderWorkflowService
     identity = project_ref.partition(":")[2]
@@ -380,10 +380,17 @@ def authority_workflow(directory, project_ref, name):
             "id": "main", "role": "main", "priority": 100, "scroll": "page", "presentation": {"wide": "pane", "compact": "stack"}}]},
         "widgets": [{"id": "initial-instruction", "type": "static.markdown", "area": "main", "inputs": {"markdown": "Initial canvas. No generated result."}}]}}}}})
     workflow = BuilderWorkflowService(skills, scenarios, state_dir=directory / "authority-state")
+    if raw_activity:
+        from adaos.e2e.activity_design_conformance import TASK_STATEMENTS
+        instruction=TASK_STATEMENTS[name]
+        criteria=["The exact source-described local example has no real owner effects or publication."]
+    else:
+        instruction=TASKS[name]["instruction"]
+        criteria=[item[1] for item in TASKS[name]["acceptance"]]
     workflow.transition("scenario", identity, "plan_change_set", metadata={"change_set_id": "cw-native-initial",
         "prototype_acceptance_required": True,
-        "request": TASKS[name]["instruction"], "issues": [{"issue_id": "workspace", "title": "Reviewed workbench",
-            "lane": "prototype", "acceptance_criteria": [item[1] for item in TASKS[name]["acceptance"]]}]})
+        "request": instruction, "issues": [{"issue_id": "workspace", "title": "Reviewed workbench",
+            "lane": "prototype", "acceptance_criteria": criteria}]})
     return workflow
 
 def structural_successor(directory, project_ref, prior_case):
@@ -436,9 +443,13 @@ def generate(name, directory, project_ref, native, metadata, provider, model, ef
     from adaos.services.builder_context import canonical as message_json, digest
     from adaos.services.builder.model_controls import reasoning_for_model
     if activity_proposal_profile:
-        from adaos.e2e.activity_design_conformance import raw_activity_task, PROFILE, PROFILE_V1
+        from adaos.e2e.activity_design_conformance import raw_activity_task, PROFILE, PROFILE_V1, PROFILE_V3
         intent, brief = raw_activity_task(name, project_ref)
-        metadata = {**metadata, "builder_activity_design_profile": PROFILE if activity_proposal_version=="v2" else PROFILE_V1}
+        metadata = {**metadata, "builder_activity_design_profile": {"v1":PROFILE_V1,"v2":PROFILE,"v3":PROFILE_V3}[activity_proposal_version]}
+        if authority is not None:
+            from adaos.services.builder.generation_profiles import profile_metadata
+            require(activity_proposal_version=="v3","Owner-bound activity qualification must use the explicit DEV project profile")
+            metadata={**metadata,**profile_metadata("s2-inline-activity-observation-v3")}
     elif activity_profile:
         from adaos.e2e.activity_experience_conformance import reviewed_activity_native_task
         intent, brief = reviewed_activity_native_task(ROOT, name, project_ref, parameterized=activity_copy_profile)
@@ -715,7 +726,7 @@ def main():
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--reasoning", default="low", choices=("low", "medium", "high"))
-    parser.add_argument("--case", action="append", choices=(*TASKS,"workshop","builder_content"), required=True)
+    parser.add_argument("--case", action="append", choices=(*TASKS,"workshop","builder_content","builder_fields"), required=True)
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--primary-only", action="store_true")
     parser.add_argument("--followup-from", help="Run a new bounded follow-up using a prior exact retained primary, not new generation")
@@ -728,8 +739,8 @@ def main():
                         help="Use the opt-in typed localized message/data parameter design")
     parser.add_argument("--activity-proposal-profile", action="store_true",
                         help="Generate the activity design from ordinary raw source in the existing interpretation turn")
-    parser.add_argument("--activity-proposal-version",choices=("v1","v2"),default="v2",
-                        help="v2 binds the exact layout in Core rather than asking the model to recopy it")
+    parser.add_argument("--activity-proposal-version",choices=("v1","v2","v3"),default="v2",
+                        help="v2 binds exact layout in Core; v3 additionally permits a typed stable field value as a message parameter")
     parser.add_argument("--recheck-primary-from",
                         help="Recompile and independently recheck an exact retained raw activity primary, without new inference")
     parser.add_argument("--authorized-subscription", action="store_true")
@@ -744,10 +755,11 @@ def main():
     require(not args.activity_copy_profile or args.activity_profile, "Typed copy is an opt-in activity profile")
     require(not args.activity_proposal_profile or ((args.primary_only and not args.followup_from or
             args.case==["pm"] and args.followup_from and not args.primary_only) and not args.activity_profile
-            and not args.structural_from and not args.authority_run
-            and set(args.case) <= {"builder","pm","workshop","builder_content"}), "Raw-source activity requires its separate primary-only qualification")
-    require(not {"workshop","builder_content"}.intersection(args.case) or args.activity_proposal_profile, "These are raw-source activity cases")
-    require("builder_content" not in args.case or args.activity_proposal_version=="v2", "Structured authoring requires the Core-layout activity profile")
+            and not args.structural_from and (not args.authority_run or args.primary_only and args.activity_proposal_version=="v3")
+            and set(args.case) <= {"builder","pm","workshop","builder_content","builder_fields"}), "Raw-source activity requires its separate primary-only qualification")
+    require(not {"workshop","builder_content","builder_fields"}.intersection(args.case) or args.activity_proposal_profile, "These are raw-source activity cases")
+    require("builder_content" not in args.case or args.activity_proposal_version in {"v2","v3"}, "Structured authoring requires the Core-layout activity profile")
+    require("builder_fields" not in args.case or args.activity_proposal_version=="v3", "Field-valued native copy requires the v3 activity profile")
     require(not args.recheck_primary_from or (args.activity_proposal_profile and not args.plan_only),
             "Exact primary recheck is only for the separate raw-source activity profile")
     series = args.series_dir.resolve()
@@ -825,9 +837,9 @@ def main():
         for name in args.case:
             design_options = {}
             if args.activity_proposal_profile:
-                from adaos.e2e.activity_design_conformance import raw_activity_task, PROFILE, PROFILE_V1
+                from adaos.e2e.activity_design_conformance import raw_activity_task, PROFILE, PROFILE_V1, PROFILE_V3
                 intent, brief = raw_activity_task(name, "scenario:cw_native_"+name)
-                design_options = {"builder_activity_design_profile": PROFILE if args.activity_proposal_version=="v2" else PROFILE_V1}
+                design_options = {"builder_activity_design_profile": {"v1":PROFILE_V1,"v2":PROFILE,"v3":PROFILE_V3}[args.activity_proposal_version]}
             elif args.activity_profile:
                 from adaos.e2e.activity_experience_conformance import reviewed_activity_native_task
                 intent, brief = reviewed_activity_native_task(ROOT, name, "scenario:cw_native_" + name, parameterized=args.activity_copy_profile)
@@ -910,7 +922,7 @@ def main():
                                     "Prior authority requires the same qualified registry/model")
                             authority,structural=structural_successor(directory,project_ref,prior/name)
                         else:
-                            authority = authority_workflow(directory, project_ref, name) if args.authority_run else None
+                            authority = authority_workflow(directory, project_ref, name,raw_activity=args.activity_proposal_profile) if args.authority_run else None
                         result, prepared, row["primary"] = generate(name, directory, project_ref, native, metadata, jobs, args.model, args.reasoning,
                                                                     authority=authority,structural=structural,activity_profile=args.activity_profile,
                                                                     activity_copy_profile=args.activity_copy_profile,activity_proposal_profile=args.activity_proposal_profile,

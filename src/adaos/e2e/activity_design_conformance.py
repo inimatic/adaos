@@ -11,7 +11,7 @@ from typing import Any
 
 from adaos.services.builder_intent import capture_intent, compile_prototype_brief
 
-from adaos.services.builder.activity_design_proposal import PROFILE, PROFILE_V1, core_owns_candidate_layout
+from adaos.services.builder.activity_design_proposal import PROFILE, PROFILE_V1, PROFILE_V3, core_owns_candidate_layout
 from adaos.services.builder.semantic_activity import activity_text_slots, moment_members
 
 
@@ -49,6 +49,12 @@ TASK_STATEMENTS["builder_content"] = TASK_STATEMENTS["builder"] + "\n" + (
     "Use concise labels Application name, For whom, and Benefit. The first results are weekly meal planning, an updated shopping list, and comfortable phone use. "
     "These are illustrative intention and review values, not records of a running business or test verdicts."
 )
+TASK_STATEMENTS["builder_fields"] = TASK_STATEMENTS["builder_content"] + "\n" + (
+    "The Idea facts card has the generic English heading Your idea, distinct from the application name. "
+    "The contextual prototype-review instruction must interpolate the existing Application name displayed value "
+    "from those labelled read-only facts, not repeat that value in the card heading or the instruction template. "
+    "Use the stable identity of the displayed application-name value; no additional record or data source is needed."
+)
 
 
 def raw_activity_task(name: str, project_ref: str):
@@ -77,6 +83,7 @@ EXPECTATIONS = {
         "unbound_decision":True,"preview":False,"contextual_name":"conference interpretation service"},
 }
 EXPECTATIONS["builder_content"] = {**EXPECTATIONS["builder"],"structured":True}
+EXPECTATIONS["builder_fields"] = {**EXPECTATIONS["builder_content"],"field_copy":True}
 
 
 def require(condition, detail):
@@ -180,8 +187,15 @@ def proposed_activity_oracle(name: str, result: dict[str, Any], brief: dict[str,
     for moment_ref,path,slot in activity_text_slots(activity):
         for parameter in slot.get("parameters") or []:
             value = owners[parameter["surface_ref"]]
-            for field in parameter["field"].split("."):
-                value = value[field]
+            selector=parameter["field"]
+            if selector.startswith("fixture.fields.") and selector.endswith(".value"):
+                field_id=selector[len("fixture.fields."):-len(".value")]
+                matches=[row for row in value["fixture"]["fields"] if row["id"]==field_id]
+                require(len(matches)==1,"A message parameter did not resolve its stable displayed value")
+                value=matches[0]["value"]
+            else:
+                for field in selector.split("."):
+                    value = value[field]
             en=value.get("en", "") if isinstance(value,dict) else value
             if expected["contextual_name"].casefold() in str(en).casefold():
                 named_parameter={"moment_ref":moment_ref,"path":path,"parameter":parameter,"value":value}
@@ -206,7 +220,13 @@ def proposed_activity_oracle(name: str, result: dict[str, Any], brief: dict[str,
                 and any("shopping" in text for text in captions) and any("phone" in text for text in captions),"A first-result criterion disappeared")
         information={"moment":idea["id"],"fields":fields[0]["id"],"summary":summaries[0]["id"],
                      "values":fields[0]["fixture"]["fields"],"rows":rows}
-    return {"status":"passed","authoring_profile":PROFILE if core_owns_candidate_layout(brief) else PROFILE_V1,"source_digest":candidate["source_digest"],
+        if expected.get("field_copy"):
+            source=next(row for row in fields[0]["fixture"]["fields"] if english(row["label"])=="Application name")
+            require(english(fields[0]["title"])=="Your idea"
+                    and named_parameter["parameter"]["surface_ref"]=="surface:"+fields[0]["id"]
+                    and named_parameter["parameter"]["field"]==f"fixture.fields.{source['id']}.value",
+                    "Contextual instruction copied a label instead of referencing the exact displayed name value")
+    return {"status":"passed","authoring_profile":PROFILE_V3 if expected.get("field_copy") else PROFILE if core_owns_candidate_layout(brief) else PROFILE_V1,"source_digest":candidate["source_digest"],
         "proposal_digest":candidate["proposal_digest"],"activity_kind":activity["kind"],"activity_id":activity["id"],
         "moments":[{"id":row["id"],"label":english(row["label"]),
                     **({"eligible":states[row["id"]]["eligible"],"status":states[row["id"]]["status"]} if expected["moments"] else {})}

@@ -45,7 +45,7 @@ parser.add_argument("--native-activity-case-dir", type=Path,
                     help="Retained actual native activity primary; materialize it as an isolated inspection fixture")
 parser.add_argument("--native-authority-case-dir", type=Path,
                     help="Retained actual native v1 Core-owned publication and source")
-parser.add_argument("--native-case", choices=("builder", "pm", "museum", "workshop", "builder_content"))
+parser.add_argument("--native-case", choices=("builder", "pm", "museum", "workshop", "builder_content", "builder_fields"))
 parser.add_argument("--studio-witness", action="store_true",
                     help="Explore the native workbench's exact owner-held WebUI in ordinary UI Studio")
 parser.add_argument("--native-authoring-series", type=Path,
@@ -81,9 +81,9 @@ if (bool(args.native_case_dir or args.native_authority_case_dir or args.native_a
         or sum(bool(value) for value in (args.native_case_dir, args.native_authority_case_dir, args.native_activity_case_dir)) > 1
         or (args.builder_packages_dir and (args.native_case or args.decision_witness))):
     parser.error("Native/decision witness options belong to the separate ordinary host")
-if args.native_activity_case_dir and (args.native_case not in {"builder", "pm", "workshop", "builder_content"} or args.decision_witness or args.studio_witness):
+if args.native_activity_case_dir and (args.native_case not in {"builder", "pm", "workshop", "builder_content", "builder_fields"} or args.decision_witness or args.studio_witness):
     parser.error("Native activity inspection requires its own ordinary Builder or PM fixture")
-if args.native_case in {"workshop","builder_content"} and not args.native_activity_case_dir:
+if args.native_case in {"workshop","builder_content","builder_fields"} and not args.native_activity_case_dir:
     parser.error("These cases require the raw-source activity inspection fixture")
 if args.studio_witness and (not args.native_authority_case_dir or args.native_case not in {"builder","pm"}):
     parser.error("UI Studio qualification needs a retained native workbench")
