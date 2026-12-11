@@ -121,6 +121,13 @@ def read_current_edit(workflow: BuilderWorkflowService, published: PublicationEd
     return {"request": request, "result": result, "before": before, "status": "committed"}
 
 
+def _head_contains(workflow: BuilderWorkflowService, current: Mapping[str, Any],
+                   project_ref: str, publication_ref: str) -> bool:
+    head = (current.get("prototype") or {}).get("publication_ref")
+    return bool(head and any(row["publication_ref"] == publication_ref for row in
+        PrototypePublications(workflow.state_dir).lineage(head, project_ref=project_ref)))
+
+
 def reconcile_journal(workflow: BuilderWorkflowService, object_id: str, path: Path,
                       journal: dict[str, Any], current: Mapping[str, Any]) -> None:
     """A completed commit is recoverable; polling never initiates an edit."""
@@ -128,8 +135,7 @@ def reconcile_journal(workflow: BuilderWorkflowService, object_id: str, path: Pa
     request, result = journal["request"], journal["result"]
     new_ref = result["publication_ref"]
     head = (current.get("prototype") or {}).get("publication_ref")
-    if head and new_ref in {row["publication_ref"] for row in PrototypePublications(workflow.state_dir).lineage(
-            head, project_ref=request["project_ref"])}:
+    if _head_contains(workflow, current, request["project_ref"], new_ref):
         validate_prepared_result(workflow, journal)
         journal["status"] = "committed"
     elif (head == request["base_publication_ref"] and current["generation"] == request["expected_generation"]
@@ -138,6 +144,26 @@ def reconcile_journal(workflow: BuilderWorkflowService, object_id: str, path: Pa
     else:
         journal["status"] = "aborted"
     atomic_write_json(path, journal)
+
+
+def observe_committed_replay(workflow: BuilderWorkflowService, object_id: str, path: Path,
+                             request: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Prove this exact already-committed effect without compiling or applying any operation."""
+    if not path.is_file():
+        return None
+    journal = _read(path)
+    validate_journal(journal, request["project_ref"])
+    if journal["request_digest"] != digest(request):
+        raise BuilderWorkflowError("Immutable semantic replay does not match the retained request identity")
+    current = workflow.lifecycle_state("scenario", object_id)
+    if journal["status"] == "prepared":
+        reconcile_journal(workflow, object_id, path, journal, current)
+    if journal["status"] != "committed":
+        return None
+    if not _head_contains(workflow, current, request["project_ref"], journal["result"]["publication_ref"]):
+        raise BuilderWorkflowError("The retained semantic effect is not in the committed publication lineage")
+    validate_prepared_result(workflow, journal)
+    return journal
 
 
 def apply_publication_edit(

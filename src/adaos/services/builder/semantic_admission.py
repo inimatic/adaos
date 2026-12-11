@@ -113,12 +113,16 @@ class SemanticAdmissionService:
     def begin(self, *, project_ref: str, instruction: str, source_message_id: str,
               write_refs: Sequence[str] | None = None, write_properties: Mapping[str, Sequence[str]] | None = None,
               operation_kinds: Sequence[str] = DEFAULT_SUPPORTED,
-              max_ops: int = 1) -> dict[str, Any]:
+              max_ops: int = 1, expected_publication_ref: str | None = None,
+              expected_revision: str | None = None, require_human_decision: bool = False) -> dict[str, Any]:
         if (not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 1000
                 or not isinstance(source_message_id, str) or not source_message_id.strip() or len(source_message_id) > 240):
             raise BuilderWorkflowError('admission requires bounded verbatim user evidence')
         if isinstance(max_ops, bool) or not isinstance(max_ops, int) or not 1 <= max_ops <= 16:
             raise BuilderWorkflowError('invalid admitted operation capacity')
+        if type(require_human_decision) is not bool or (require_human_decision and not (
+                expected_publication_ref and expected_revision and write_refs and write_properties)):
+            raise BuilderWorkflowError('model review requires an exact selected Prototype and property scope')
         kinds = sorted(set(operation_kinds))
         if not kinds or any(kind not in SUPPORTED for kind in kinds):
             raise BuilderWorkflowError('unsupported admission operation family')
@@ -127,6 +131,12 @@ class SemanticAdmissionService:
         root, path = self._location(project_ref, admission_id)
         with _LOCK, mutation_lock(path.parent / '.mutation.lock'):
             root, gate, document, runtime, locales = self._base(project_ref)
+            publication = gate.get('publication_edit_basis')
+            revision = (publication.revision if publication is not None else
+                        self.graph.workflow.current_prototype_revision('scenario', gate['object_id']))
+            if ((expected_publication_ref is not None and gate.get('base_publication_ref') != expected_publication_ref)
+                    or (expected_revision is not None and revision != expected_revision)):
+                raise BuilderWorkflowError('Prototype changed before semantic admission; select its exact current source')
             requested_refs = sorted(set(write_refs)) if write_refs is not None else None
             requested_properties = ({ref: sorted(set(props)) for ref, props in write_properties.items()}
                                     if write_properties is not None else None)
@@ -136,10 +146,14 @@ class SemanticAdmissionService:
                 retained = _read(path)
                 if (retained['source_request'] != origin or retained['requested_write_refs'] != requested_refs
                         or retained.get('requested_write_properties') != requested_properties
-                        or retained['operation_kinds'] != kinds or retained['max_ops'] != max_ops):
+                        or retained['operation_kinds'] != kinds or retained['max_ops'] != max_ops
+                        or retained.get('require_human_decision', False) != require_human_decision):
                     raise BuilderWorkflowError('source message identity conflicts with retained semantic admission')
                 if retained['change_id'] != gate['change']['change_id']:
                     raise BuilderWorkflowError('semantic admission belongs to another active Change')
+                if ((expected_publication_ref is not None and retained.get('base_publication_ref') != expected_publication_ref)
+                        or (expected_revision is not None and retained.get('source_revision') != expected_revision)):
+                    raise BuilderWorkflowError('source message was already admitted against a different Prototype')
                 return self._packet(retained)
             nodes = semantic_refs(document)
             masks = []
@@ -189,7 +203,7 @@ class SemanticAdmissionService:
             refs = [row['ref'] for row in masks]
             dependency_ids = dependency_refs(nodes, refs)
             record = {'schema': ADMISSION_SCHEMA, 'admission_id': admission_id, 'project_ref': project_ref,
-                'change_id': gate['change']['change_id'], 'source_revision': self.graph.workflow.current_prototype_revision('scenario', gate['object_id']),
+                'change_id': gate['change']['change_id'], 'source_revision': revision,
                 'expected_generation': gate['generation'], 'base_hash': digest(document), 'runtime_hash': digest(runtime),
                 'locale_hashes': {locale: digest(value) for locale, value in locales.items()},
                 'source_request': origin, 'requested_write_refs': requested_refs,
@@ -204,6 +218,8 @@ class SemanticAdmissionService:
                     'preservation': 'Core validates the complete source, runtime, locales and protected semantics.'}}
             if gate.get('base_publication_ref') is not None:
                 record['base_publication_ref'] = gate['base_publication_ref']
+            if require_human_decision:
+                record['require_human_decision'] = True
             record['admission_digest'] = digest(record)
             from adaos.services.ui_component_contracts import component_family_snapshot, project_component_contract
             surface_edit = any(mask['ref'].startswith('surface:') for mask in masks)
@@ -225,6 +241,8 @@ class SemanticAdmissionService:
             'write_masks', 'status', 'context', 'compiler_digest')}
         if record.get('base_publication_ref') is not None:
             packet['base_publication_ref'] = record['base_publication_ref']
+        if record.get('require_human_decision'):
+            packet['require_human_decision'] = True
         # Old immutable admissions retain their original broad facts. Deriving
         # a smaller closure on resume would be a hidden context rebase.
         packet['authoring_discovery'] = record.get('authoring_discovery') or {
@@ -239,6 +257,8 @@ class SemanticAdmissionService:
         with _LOCK, mutation_lock(path.parent / '.mutation.lock'):
             retained = _read(path)
             self._verify_admission_digest(retained)
+            if retained.get('require_human_decision'):
+                raise BuilderWorkflowError('this admission can only produce a human decision, not a directly executable proposal')
             gate = self.graph.workflow.prototype_edit_context('scenario', project_ref.partition(':')[2])
             if retained['change_id'] != gate['change']['change_id'] or not gate['capabilities']['can_edit_prototype']:
                 raise BuilderWorkflowError('semantic proposal requires its active editable Change')
@@ -298,6 +318,46 @@ class SemanticAdmissionService:
     def prepare_options(self, *, project_ref: str, admission_id: str, proposals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         return self._frozen_options(project_ref, admission_id, proposals)
 
+    def prepare_model_review(self, *, project_ref: str, admission_id: str,
+                             proposal: Mapping[str, Any]) -> dict[str, Any]:
+        """The model can offer one exact applicable effect, not execute it or supply a second option by fiat."""
+        Draft202012Validator(proposal_contract()).validate(proposal)
+        _root, path = self._location(project_ref, admission_id)
+        retained = _read(path)
+        self._verify_admission_digest(retained)
+        if not retained.get('require_human_decision'):
+            raise BuilderWorkflowError('model review was not selected at admission')
+        if proposal['status'] != 'proposed':
+            if proposal['ops']:
+                raise BuilderWorkflowError('clarification or unsupported proposal cannot carry operations')
+            return {'status': proposal['status'], 'message': proposal['message']}
+        if proposal['ops']:
+            option_set = self._frozen_options(project_ref, admission_id, [proposal], model_review=True)
+            if option_set is not None:
+                return {'status': 'review_ready', 'option_set': option_set}
+        return {'status': 'noop', 'message': proposal['message'] or 'The proposal changes no admitted semantic property.'}
+
+    def read_model_decision(self, *, project_ref: str, admission_id: str) -> dict[str, Any]:
+        """Present only an exact frozen decision observed by the retained model job, never caller-supplied ops."""
+        _root, path = self._location(project_ref, admission_id)
+        retained = _read(path)
+        self._verify_admission_digest(retained)
+        model = _read(path.with_suffix('.model.json'))
+        result = model.get('result') or {}
+        frozen = retained.get('option_set') or {}
+        descriptor = frozen.get('descriptor') or {}
+        if (not retained.get('require_human_decision') or model.get('admission_id') != admission_id
+                or not model.get('job_id') or model.get('status') != 'completed'
+                or result.get('root_job_id') != model['job_id']
+                or digest(model.get('request')) != model.get('request_digest')
+                or digest(result) != model.get('result_digest')
+                or result.get('status') not in ('review_ready', 'options_ready')
+                or result.get('option_set') != descriptor or not descriptor):
+            raise BuilderWorkflowError('no exact completed model decision for this semantic admission')
+        for row in descriptor['options']:
+            self._option_request(frozen, row['option_id'])
+        return copy.deepcopy(descriptor)
+
     def prepare_verbatim_review(self, *, project_ref: str, instruction: str, source_message_id: str,
                                expected_revision: str | None) -> dict[str, Any]:
         """Freeze one exact deterministic edit from an authenticated author's text.
@@ -319,17 +379,19 @@ class SemanticAdmissionService:
             properties.setdefault(op['ref'], []).append(operation_property(op))
         packet = self.begin(project_ref=project_ref, instruction=instruction, source_message_id=source_message_id,
             write_refs=exact['write_refs'], write_properties=properties,
-            operation_kinds=[op['kind'] for op in ops], max_ops=len(ops))
+            operation_kinds=[op['kind'] for op in ops], max_ops=len(ops),
+            expected_publication_ref=exact['base_publication_ref'], expected_revision=exact['source_revision'])
         proposal = {'schema': PROPOSAL_SCHEMA, 'status': 'proposed', 'message': '',
                     'ops': [{key: value for key, value in op.items() if key not in ('seq', 'expected')} for op in ops]}
         review = self._frozen_options(project_ref, packet['admission_id'], [proposal], verbatim=exact)
         return {'status': 'review_ready', 'option_set': review}
 
-    def _frozen_options(self, project_ref, admission_id, proposals, *, verbatim=None):
+    def _frozen_options(self, project_ref, admission_id, proposals, *, verbatim=None, model_review=False):
         from .semantic_prototype import compile_semantic_prototype
 
-        minimum = 1 if verbatim is not None else 2
-        if (verbatim is not None and len(proposals) != 1) or not minimum <= len(proposals) <= 4:
+        review_mode = 'verbatim_edit' if verbatim is not None else 'model_proposal' if model_review else None
+        minimum = 1 if review_mode is not None else 2
+        if (review_mode is not None and len(proposals) != 1) or not minimum <= len(proposals) <= 4:
             raise BuilderWorkflowError('present two to four semantic alternatives for acceptance')
         for proposal in proposals:
             Draft202012Validator(proposal_contract()).validate(proposal)
@@ -337,10 +399,13 @@ class SemanticAdmissionService:
         with _LOCK, mutation_lock(path.parent / '.mutation.lock'):
             retained = _read(path)
             self._verify_admission_digest(retained)
+            if model_review and not retained.get('require_human_decision'):
+                raise BuilderWorkflowError('model review was not selected at admission')
             existing = retained.get('option_set')
             proposal_digest = digest(proposals)
             if existing:
                 if (existing['proposal_digest'] != proposal_digest
+                        or existing['descriptor'].get('review_mode') != review_mode
                         or existing.get('verbatim_digest') != (digest(verbatim) if verbatim is not None else None)):
                     raise BuilderWorkflowError('conflicting proposals under the same semantic option set')
                 if digest(existing['descriptor']) != existing['descriptor_digest']:
@@ -392,6 +457,8 @@ class SemanticAdmissionService:
                     'projected_webui_digest': digest(compiled['webui']),
                     'operation_digest': digest(request),
                 })
+            if model_review and not options:
+                return None
             if len(options) < minimum:
                 raise BuilderWorkflowError('review requires distinct applicable effects')
             descriptor = {
@@ -407,8 +474,8 @@ class SemanticAdmissionService:
                 'expires_epoch': int(time.time()) + 3600,
                 'options': options,
             }
-            if verbatim is not None:
-                descriptor['review_mode'] = 'verbatim_edit'
+            if review_mode is not None:
+                descriptor['review_mode'] = review_mode
             Draft202012Validator(option_set_contract()).validate(descriptor)
             atomic_write_json(path, {**retained, 'option_set': {
                 'descriptor': descriptor, 'descriptor_digest': digest(descriptor),
@@ -490,8 +557,10 @@ class SemanticAdmissionService:
                 or compiler_digest() != retained['compiler_digest']):
             raise BuilderWorkflowError('stale immutable semantic admission; explicit new scope is required')
 
-    def prepare_document(self, *, project_ref: str, admission_id: str, candidate: Mapping[str, Any]) -> dict[str, Any]:
+    def prepare_document(self, *, project_ref: str, admission_id: str, candidate: Mapping[str, Any],
+                         for_review: bool = False) -> dict[str, Any]:
         """Controlled full-document reference with the same authority and commit gate."""
+        prepare = self.prepare_model_review if for_review else self.prepare
         if set(candidate) != {'status', 'message', 'semantic_document'}:
             raise BuilderWorkflowError('invalid full-document proposal envelope')
         if candidate['status'] not in ('proposed', 'clarification', 'unsupported'):
@@ -499,7 +568,7 @@ class SemanticAdmissionService:
         if candidate['status'] != 'proposed':
             if candidate['semantic_document'] is not None:
                 raise BuilderWorkflowError('nonproposal must not carry a candidate document')
-            return self.prepare(project_ref=project_ref, admission_id=admission_id, proposal={
+            return prepare(project_ref=project_ref, admission_id=admission_id, proposal={
                 'schema': PROPOSAL_SCHEMA, 'status': candidate['status'], 'message': candidate['message'], 'ops': []})
         _root, path = self._location(project_ref, admission_id)
         record = _read(path)
@@ -544,10 +613,11 @@ class SemanticAdmissionService:
                         ops.append({'kind': 'label.set', 'ref': ref, 'locale': locale, 'text': updated})
         if after != expected:
             raise BuilderWorkflowError('full-document candidate changed semantics outside its admitted property write set')
-        return self.prepare(project_ref=project_ref, admission_id=admission_id, proposal={
+        return prepare(project_ref=project_ref, admission_id=admission_id, proposal={
             'schema': PROPOSAL_SCHEMA, 'status': 'proposed', 'message': candidate['message'], 'ops': ops})
 
-    def verify_request(self, request: Mapping[str, Any]) -> None:
+    def verify_request(self, request: Mapping[str, Any], *, require_current_compiler: bool = True) -> None:
+        """Verify exact admission; only an independently observed completed effect can skip the compiler check."""
         permit = request['admission']
         _root, path = self._location(request['project_ref'], permit['id'])
         retained = _read(path)
@@ -560,5 +630,5 @@ class SemanticAdmissionService:
         if (permit['digest'] != retained.get('admission_digest') or prepared != request
                 or (not selected and retained.get('prepared_digest') != digest(request))):
             raise BuilderWorkflowError('semantic request does not match its Core-issued admission')
-        if compiler_digest() != retained['compiler_digest']:
+        if require_current_compiler and compiler_digest() != retained['compiler_digest']:
             raise BuilderWorkflowError('compiler contracts changed since semantic admission; explicit new scope is required')

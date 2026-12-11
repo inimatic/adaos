@@ -50,6 +50,14 @@ def present_verbatim_review(admission: SemanticAdmissionService, *, project_ref:
     return {**result, **_present_frozen(result['option_set'], conversation_id, scopes, locale, webspace_id, thread_id)}
 
 
+def present_model_decision(admission: SemanticAdmissionService, *, project_ref: str, admission_id: str,
+                           conversation_id: str, principal_scope: Sequence[str], locale: str,
+                           webspace_id: str, thread_id: str | None) -> dict[str, Any]:
+    scopes = _review_principals(conversation_id, principal_scope)
+    option_set = admission.read_model_decision(project_ref=project_ref, admission_id=admission_id)
+    return _present_frozen(option_set, conversation_id, scopes, locale, webspace_id, thread_id)
+
+
 def _review_principals(conversation_id: str, principal_scope: Sequence[str]) -> list[str]:
     scopes = list(dict.fromkeys(str(scope).strip() for scope in principal_scope))
     if not conversation_id.strip() or not scopes or any(
@@ -83,12 +91,12 @@ def _present_frozen(option_set, conversation_id, scopes, locale, webspace_id, th
             raise BuilderWorkflowError("frozen semantic options already have a different acceptance binding")
         return {"option_set": option_set, "interaction": existing}
     russian = locale.lower().startswith("ru")
-    verbatim = option_set.get("review_mode") == "verbatim_edit"
+    single = option_set.get("review_mode") in {"verbatim_edit", "model_proposal"}
     actions = []
     for row in option_set["options"]:
         ordinal = row["ordinal"]
         label = f"{ordinal}. {row['description'] or ('Вариант' if russian else 'Option')}"
-        if verbatim:
+        if single:
             label = "Применить изменение" if russian else "Apply change"
         actions.append({
             "action_id": row["option_id"], "label": label[:240], "command": COMMAND,
@@ -101,14 +109,14 @@ def _present_frozen(option_set, conversation_id, scopes, locale, webspace_id, th
             },
         })
     actions.append({
-        "action_id": "refine", "label": (("Уточнить запрос" if russian else "Refine the request") if verbatim
+        "action_id": "refine", "label": (("Уточнить запрос" if russian else "Refine the request") if single
                                                  else ("Уточнить варианты" if russian else "Refine the options")),
         "command": REFINE_COMMAND, "value": "refine", "risk": "read",
         "assurance": {"trusted_interface_required": True}, "principal_scope": scopes,
         "semantics": {"executor": OWNER},
     })
     prompt = ("Проверьте изменение прототипа. Оно вступит в силу только после подтверждения." if russian else
-              "Review the Prototype change. It will take effect only after you confirm.") if verbatim else (
+              "Review the Prototype change. It will take effect only after you confirm.") if single else (
               "Какой вариант применить?" if russian else "Which option should be applied?")
     interaction = conversation_interactions.create_interaction(
         interaction_id=identifier, conversation_id=conversation_id, owner=OWNER,

@@ -817,7 +817,10 @@ class SemanticGraphService:
 
     def apply(self, request: Mapping[str, Any], *, execution_metrics: Mapping[str, Any] | None = None) -> dict[str, Any]:
         value = copy.deepcopy(dict(request))
-        from .publication_semantic_edits import NATIVE_JOURNAL, apply_publication_edit, validate_journal, validate_prepared_result
+        from .publication_semantic_edits import (
+            NATIVE_JOURNAL, apply_publication_edit, observe_committed_replay,
+            validate_journal, validate_prepared_result, write_receipt_address,
+        )
         from .run_observability import validate_execution_metrics
         metrics = validate_execution_metrics(execution_metrics)
         try:
@@ -835,12 +838,20 @@ class SemanticGraphService:
             projection = self.workflow.prototype_edit_context("scenario", object_id)
             if (projection.get("change") or {}).get("change_id") != value["change_id"] or not projection["capabilities"].get("can_edit_prototype"):
                 raise BuilderWorkflowError("semantic transaction requires its active editable Change")
+            path = operation_root / (digest([value["change_id"], value["transaction_id"]])[7:] + ".json")
+            committed = (observe_committed_replay(self.workflow, object_id, path, value)
+                         if "base_publication_ref" in value else None)
             if 'admission' in value:
                 from .semantic_admission import SemanticAdmissionService
-                SemanticAdmissionService(self).verify_request(value)
+                SemanticAdmissionService(self).verify_request(value, require_current_compiler=committed is None)
+            if committed is not None:
+                # The compiler can change while a previously accepted response
+                # is being reconciled. This branch only reports an owner-proven
+                # effect; it cannot rebase or create an effect with old scope.
+                write_receipt_address(operation_root, committed)
+                return {**committed["result"], "replayed": True}
             self._recover(root, object_id)
             projection = self.workflow.prototype_edit_context("scenario", object_id)
-            path = operation_root / (digest([value["change_id"], value["transaction_id"]])[7:] + ".json")
             if path.is_file():
                 journal = _read(path)
                 if journal.get("request_digest") != digest(value):

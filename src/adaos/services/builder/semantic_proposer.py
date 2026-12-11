@@ -227,6 +227,7 @@ class SemanticProposer:
         if 'component_snapshot' not in record and not observed_request.get('job_id'):
             raise BuilderWorkflowError('An unpinned legacy admission requires explicit new admission before inference')
         self.admission._verify_admission_digest(record)
+        human_decision = record.get('require_human_decision', False)
         if compiler_digest() != record['compiler_digest'] and not observed_request.get('job_id'):
             raise BuilderWorkflowError('Proposal admission integrity/compiler dependency mismatch')
         gate = self.admission.graph.workflow.prototype_edit_context('scenario', project_ref.partition(':')[2])
@@ -321,6 +322,8 @@ class SemanticProposer:
                 envelope = copy.deepcopy(frozen)
                 request_digest = retained['request_digest']
             if 'result' in retained:
+                if human_decision and digest(retained['result']) != retained.get('result_digest'):
+                    raise BuilderWorkflowError('Retained model decision result integrity mismatch')
                 return copy.deepcopy(retained['result'])
             # Recheck the immutable base before any paid submission, not after it.
             if not retained.get('job_id'):
@@ -358,7 +361,10 @@ class SemanticProposer:
                     'root_job_id': retained['job_id'],
                     'request_digest': request_digest, 'findings': [{'code': 'contract.compiler_snapshot_incompatible',
                     'detail': 'The paid job was observed on its pinned input; no proposal was applied or rebased.'}]}
-                atomic_write_json(model_path, {**retained, 'status': 'stale_contract', 'result': result})
+                persisted = {**retained, 'status': 'stale_contract', 'result': result}
+                if human_decision:
+                    persisted['result_digest'] = digest(result)
+                atomic_write_json(model_path, persisted)
                 return result
             if not output or str(job.get('status') or '') not in ('succeeded', 'completed'):
                 self._observe_run(record, retained, 'failed')
@@ -369,20 +375,26 @@ class SemanticProposer:
                     prepared = self._prepare_options(project_ref, admission_id, proposal)
                 elif output_mode == 'full_document':
                     prepared = self.admission.prepare_document(
-                        project_ref=project_ref, admission_id=admission_id, candidate=proposal)
+                        project_ref=project_ref, admission_id=admission_id, candidate=proposal, for_review=human_decision)
+                elif human_decision:
+                    prepared = self.admission.prepare_model_review(
+                        project_ref=project_ref, admission_id=admission_id, proposal=proposal)
                 else:
                     prepared = self.admission.prepare(
                         project_ref=project_ref, admission_id=admission_id, proposal=proposal)
             except Exception as exc:
                 self._observe_run(record, retained, 'failed')
                 raise BuilderWorkflowError('The model returned no valid semantic proposal') from exc
-            self._observe_run(record, retained, 'ready' if prepared['status'] in {'planned', 'options_ready'} else prepared['status'])
+            self._observe_run(record, retained, 'ready' if prepared['status'] in {'planned', 'options_ready', 'review_ready'} else prepared['status'])
             result = {**prepared, 'proposal': proposal, 'execution_metrics': metrics, 'root_job_id': retained['job_id'],
                 'provider_job_id': retained['job_id'], 'ai_resource_ref': ai_resource_ref,
                 'admission_id': admission_id, 'model_calls': metrics['llm_calls'], 'requested_model': model,
                 'reasoning_effort': reasoning_effort, 'output_mode': output_mode,
                 'input_bytes': len(json.dumps(envelope['messages'], ensure_ascii=False).encode('utf-8'))}
-            atomic_write_json(model_path, {**retained, 'status': 'completed', 'result': result})
+            persisted = {**retained, 'status': 'completed', 'result': result}
+            if human_decision:
+                persisted['result_digest'] = digest(result)
+            atomic_write_json(model_path, persisted)
             return result
 
     def _prepare_options(self, project_ref, admission_id, proposal):

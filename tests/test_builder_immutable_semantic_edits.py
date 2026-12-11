@@ -123,6 +123,103 @@ def test_lost_immutable_commit_response_recovers_once_without_preparing_again(wo
     assert store.load(native['publication_ref']) == native
 
 
+def test_precommit_interruption_resumes_only_the_exact_preparation(workflow_target, document, monkeypatch):
+    workflow, root, _store, previous, _ready = seed(workflow_target, document)
+    graph = SemanticGraphService(workflow)
+    _view, request = edit_request(graph, root, previous)
+    gate = workflow.lifecycle_state('scenario', root.name)
+    original = BuilderWorkflowService.commit_prepared_prototype
+
+    def interrupted(*args, **kwargs):
+        raise OSError('Stopped between durable preparation and commit')
+
+    with monkeypatch.context() as cut:
+        cut.setattr(BuilderWorkflowService, 'commit_prepared_prototype', interrupted)
+        with pytest.raises(OSError, match='between durable preparation and commit'):
+            graph.apply(request)
+    path = next(_operation_root(workflow, request['project_ref']).glob('*.json'))
+    journal = json.loads(path.read_text('utf-8'))
+    assert journal['status'] == 'prepared' and workflow.lifecycle_state('scenario', root.name) == gate
+    assert graph.inspect(project_ref=request['project_ref'])['transaction'] is None
+    assert workflow._committed_prototype_publication('scenario', root.name) == previous
+    monkeypatch.setattr(PrototypePublications, 'prepare', lambda *args, **kwargs: pytest.fail('must retain the original branch'))
+
+    def observe(*args, **kwargs):
+        assert args[3] == journal['result']['publication_ref']
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(BuilderWorkflowService, 'commit_prepared_prototype', observe)
+    result = graph.apply(request)
+    assert result == journal['result']
+    assert workflow.lifecycle_state('scenario', root.name)['generation'] == gate['generation'] + 1
+    assert graph.apply(request) == {**result, 'replayed': True}
+
+
+def test_completed_native_admission_survives_compiler_update_but_pending_plan_cannot_apply(workflow_target, document, monkeypatch):
+    from adaos.services.builder import semantic_admission as admission_module
+
+    workflow, root, _store, previous, _ready = seed(workflow_target, document)
+    graph = SemanticGraphService(workflow)
+    service = SemanticAdmissionService(graph)
+    view, _direct = edit_request(graph, root, previous)
+    project, ref = f'scenario:{root.name}', f"view:{view['id']}"
+
+    def plan(message, text):
+        packet = service.begin(project_ref=project, instruction=text, source_message_id=message,
+                               write_refs=[ref], write_properties={ref: ['title.en']})
+        return service.prepare(project_ref=project, admission_id=packet['admission_id'], proposal={
+            'schema': PROPOSAL_SCHEMA, 'status': 'proposed', 'message': '',
+            'ops': [{'kind': 'label.set', 'ref': ref, 'locale': 'en', 'text': text}]})['request']
+
+    request = plan('message.ambiguous.after.dispatch', 'Changed and already committed')
+    commit = BuilderWorkflowService.commit_prepared_prototype
+
+    def lost(*args, **kwargs):
+        commit(*args, **kwargs)
+        raise OSError('Old caller did not see its committed effect')
+
+    with monkeypatch.context() as failure:
+        failure.setattr(BuilderWorkflowService, 'commit_prepared_prototype', lost)
+        with pytest.raises(OSError, match='did not see'):
+            graph.apply(request)
+    existing = workflow.lifecycle_state('scenario', root.name)
+    pending = plan('message.pending.at.update', 'Not committed under the prior compiler')
+    monkeypatch.setattr(admission_module, 'compiler_digest', lambda: 'sha256:' + '0' * 64)
+    monkeypatch.setattr(PrototypePublications, 'prepare', lambda *args, **kwargs: pytest.fail('old compiled intent must not execute'))
+    effect = graph.apply(request)
+    assert effect['replayed'] is True and effect['publication_ref'] == existing['prototype']['publication_ref']
+    assert effect['source_revision'] == previous['seed']['revision']
+    with pytest.raises(BuilderWorkflowError, match='compiler contracts changed'):
+        graph.apply(pending)
+    assert workflow.lifecycle_state('scenario', root.name) == existing
+
+
+def test_native_selection_must_match_exact_current_source_and_cannot_rebind_identity(workflow_target, document):
+    workflow, root, store, previous, _ready = seed(workflow_target, document)
+    graph = SemanticGraphService(workflow)
+    service = SemanticAdmissionService(graph)
+    view, rename = edit_request(graph, root, previous)
+    ref = f"view:{view['id']}"
+    project = f'scenario:{root.name}'
+    common = dict(project_ref=project, instruction='Prepare a better English title',
+                  source_message_id='message.selected.edit', write_refs=[ref], write_properties={ref: ['title.en']})
+    selected = dict(expected_publication_ref=previous['publication_ref'], expected_revision=previous['seed']['revision'])
+    _root, private = service._location(project)
+    for bad in ({'expected_publication_ref': 'prototype-publication:' + '0' * 24}, {'expected_revision': '000'}):
+        with pytest.raises(BuilderWorkflowError, match='changed before semantic admission'):
+            service.begin(**common, **{**selected, **bad})
+    assert not list(private.glob('*.json'))
+    packet = service.begin(**common, **selected)
+    assert packet['base_publication_ref'] == selected['expected_publication_ref']
+    assert packet['source_revision'] == selected['expected_revision']
+    assert service.begin(**common, **selected) == packet
+    effect = graph.apply(rename)
+    with pytest.raises(BuilderWorkflowError, match='already admitted against a different Prototype'):
+        service.begin(**common, expected_publication_ref=effect['publication_ref'], expected_revision=effect['revision'])
+    assert len(list(private.glob('*.json'))) == 1
+    assert store.load(effect['publication_ref'])['seed']['previous_publication_ref'] == previous['publication_ref']
+
+
 def test_legacy_recovery_cannot_restore_an_old_renderer_over_same_number_native_head(workflow_target, document):
     workflow, root, _store, previous, _ready = seed(workflow_target, document)
     graph = SemanticGraphService(workflow)

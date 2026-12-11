@@ -109,7 +109,9 @@ def record_turn_timing(*, meta: Mapping[str, Any], stage: str, timings: Mapping[
 
 
 def admit(*, project_ref: str, instruction: str, source_message_id: str, write_refs=None, write_properties=None,
-          operation_kinds=None, max_ops=1) -> dict[str, Any]:
+          operation_kinds=None, max_ops=1, expected_publication_ref: str | None = None,
+          expected_revision: str | None = None, require_human_decision: bool = False) -> dict[str, Any]:
+    """Freeze a bounded edit; an exact Prototype address must still be current when admitted."""
     from adaos.services.builder.semantic_admission import SemanticAdmissionService
     if operation_kinds is None:
         selected = [prop for properties in (write_properties or {}).values() for prop in properties]
@@ -120,7 +122,8 @@ def admit(*, project_ref: str, instruction: str, source_message_id: str, write_r
             if selected else ['label.set', 'view.fields.reorder'])
     return SemanticAdmissionService.from_context().begin(project_ref=project_ref, instruction=instruction,
         source_message_id=source_message_id, write_refs=write_refs, write_properties=write_properties,
-        operation_kinds=operation_kinds, max_ops=max_ops)
+        operation_kinds=operation_kinds, max_ops=max_ops, expected_publication_ref=expected_publication_ref,
+        expected_revision=expected_revision, require_human_decision=require_human_decision)
 
 
 def prepare_proposal(*, project_ref: str, admission_id: str, proposal: Mapping[str, Any]) -> dict[str, Any]:
@@ -133,15 +136,37 @@ def present_options(*, project_ref: str, admission_id: str, proposals, conversat
                     route_id: str = "dialog", thread_id: str | None = None,
                     channel_metadata: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Freeze admitted alternatives and present the exact decision to the bound authors."""
-    from adaos.sdk import chat
     from adaos.services.builder.semantic_admission import SemanticAdmissionService
-    from adaos.services.builder.semantic_options import OWNER, present_options as bind
+    from adaos.services.builder.semantic_options import present_options as bind
 
     result = bind(
         SemanticAdmissionService.from_context(), project_ref=project_ref, admission_id=admission_id,
         proposals=proposals, conversation_id=conversation_id, principal_scope=principal_scope, locale=locale,
         webspace_id=webspace_id, thread_id=thread_id,
     )
+    return _deliver_decision(result, conversation_id=conversation_id, webspace_id=webspace_id, channel_id=channel_id,
+                             route_id=route_id, thread_id=thread_id, channel_metadata=channel_metadata)
+
+
+def present_model_decision(*, project_ref: str, admission_id: str, conversation_id: str,
+                           principal_scope, webspace_id: str, locale: str = "en", channel_id: str = "builder",
+                           route_id: str = "dialog", thread_id: str | None = None,
+                           channel_metadata: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Present only the exact frozen decision of a completed attended model admission."""
+    from adaos.services.builder.semantic_admission import SemanticAdmissionService
+    from adaos.services.builder.semantic_options import present_model_decision as bind
+
+    result = bind(SemanticAdmissionService.from_context(), project_ref=project_ref, admission_id=admission_id,
+                  conversation_id=conversation_id, principal_scope=principal_scope, locale=locale,
+                  webspace_id=webspace_id, thread_id=thread_id)
+    return _deliver_decision(result, conversation_id=conversation_id, webspace_id=webspace_id, channel_id=channel_id,
+                             route_id=route_id, thread_id=thread_id, channel_metadata=channel_metadata)
+
+
+def _deliver_decision(result, *, conversation_id, webspace_id, channel_id, route_id, thread_id, channel_metadata):
+    from adaos.sdk import chat
+    from adaos.services.builder.semantic_options import OWNER
+
     presentation = chat.present(
         result["interaction"], conversation_id=conversation_id, owner=OWNER, webspace_id=webspace_id,
         channel_id=channel_id, route_id=route_id, thread_id=thread_id, meta=channel_metadata,
@@ -197,5 +222,5 @@ def proposal_observation(*, project_ref: str, admission_id: str) -> dict[str, An
 __all__ = ["apply", "replay", "project_graph", "validate_graph", "graph_dependencies", "graph_diff",
            "verify_source", "recognizes_label_request", "prepare_label_request",
            "recognizes_request", "prepare_request", "inspect", "record_turn_timing", "admit", "prepare_proposal",
-           "present_options", "propose", "proposal_observation",
+           "present_options", "present_model_decision", "propose", "proposal_observation",
            "patch_contract", "describe_patch_target", "validate_patch", "validate_tool_arguments"]
