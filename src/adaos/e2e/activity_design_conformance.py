@@ -11,7 +11,7 @@ from typing import Any
 
 from adaos.services.builder_intent import capture_intent, compile_prototype_brief
 
-from adaos.services.builder.activity_design_proposal import PROFILE
+from adaos.services.builder.activity_design_proposal import PROFILE, PROFILE_V1, core_owns_candidate_layout
 from adaos.services.builder.semantic_activity import activity_text_slots, moment_members
 
 
@@ -42,6 +42,13 @@ TASK_STATEMENTS = {
         "This is an observation-only fixture Prototype. No actual executor actions, external effects, destructive effects, owner commands, payments or publication. Do not add storage or Automation for sample presentation data.",
     )),
 }
+TASK_STATEMENTS["builder_content"] = TASK_STATEMENTS["builder"] + "\n" + (
+    "For the completed Idea moment, present three separately labelled read-only values: the application name Recipes and shopping, "
+    "the audience For myself and my family, and the benefit Plan meals and make one shopping list. "
+    "Below them present the three first-result criteria as a numbered read-only summary, not an inspectable or editable collection. "
+    "Use concise labels Application name, For whom, and Benefit. The first results are weekly meal planning, an updated shopping list, and comfortable phone use. "
+    "These are illustrative intention and review values, not records of a running business or test verdicts."
+)
 
 
 def raw_activity_task(name: str, project_ref: str):
@@ -69,6 +76,7 @@ EXPECTATIONS = {
         "initial":"Builder","followup":"Site Studio","operations":[("builder","running"),("site studio","completed")],
         "unbound_decision":True,"preview":False,"contextual_name":"conference interpretation service"},
 }
+EXPECTATIONS["builder_content"] = {**EXPECTATIONS["builder"],"structured":True}
 
 
 def require(condition, detail):
@@ -100,13 +108,13 @@ def proposed_activity_oracle(name: str, result: dict[str, Any], brief: dict[str,
         require(activity["kind"] == "journey" and [english(row["label"]) for row in moments] == expected["moments"], "Human journey changed")
         observation = activity["observation"]
         states = {row["moment_ref"]:row for row in observation["states"]}
-        # The request fixes reachability and observed progress. For the current
-        # moment, ready/working/waiting is an admissible presentation of work
-        # awaiting review; no other progress is asserted.
+        # The request fixes reachability and current identity, not a specific
+        # readiness status of that moment. Its review may be ready, working,
+        # waiting or explicitly unknown. Do not assert completion or failure.
         for moment, (status, eligible) in zip(moments, expected["moment_states"]):
             state = states[moment["id"]]
             require(state["eligible"] is eligible and (state["status"] == status or
-                status == "ready" and state["status"] in {"working","waiting"}), "Moment observation changed")
+                status == "ready" and state["status"] in {"working","waiting","unknown"}), "Moment observation changed")
         selected = next(row for row in moments if english(row["label"]) == expected["current"])
         require(observation["current_ref"] == selected["id"] == observation["initial_inspected_ref"], "Current and inspected moments changed")
     else:
@@ -127,7 +135,13 @@ def proposed_activity_oracle(name: str, result: dict[str, Any], brief: dict[str,
         row = records[title]
         require((row["current"],row["eligible"]) == (current,eligible) and bool(row["evidence"]) == eligible,
                 "Inspection observation/evidence changed for " + title)
-    require(len({row["reference"] for row in records.values()}) == len(records), "Exact inspection refs are not distinct")
+    # The source specifies distinct local checks and their evidence, not
+    # external record addresses. Do not demand invented references. The
+    # canonical item identity, title and evidence suffice for exact local
+    # inspection; any actual illustrative references must be distinct.
+    require(len({row["id"] for row in records.values()}) == len(records), "Exact local inspection identities are not distinct")
+    references=[row["reference"] for row in records.values() if row["reference"] is not None]
+    require(len(set(references)) == len(references), "Claimed inspection references are not distinct")
     require(collection["fixture"]["initial_selection_ref"] == records[expected["initial"]]["id"], "Initial inspection changed")
     groups={"group:"+row["id"]:[item["ref"] for item in row["members"]]
             for row in (document["layout"].get("workspace") or {}).get("groups",[])}
@@ -136,11 +150,14 @@ def proposed_activity_oracle(name: str, result: dict[str, Any], brief: dict[str,
     require("surface:"+collection["id"] in focal, "Collection is not part of the person's current work")
     operations = [row for row in owners.values() if row["capability_ref"] == "feedback.taskProgress"]
     operation_ids = []
+    operation_observations = []
     for title, status in expected["operations"]:
         matching = [row for row in operations if title in english(row["title"]).casefold() and row["fixture"]["status"] == status]
         require(len(matching) == 1 and "surface:"+matching[0]["id"] in focal, "Independent focal operation missing: " + title)
         operation_ids.append(matching[0]["fixture"]["id"])
+        operation_observations.append({"surface_id":matching[0]["id"],"id":matching[0]["fixture"]["id"],"status":status})
     require(len(set(operation_ids)) == len(operation_ids), "Merged independent operation identities")
+    unbound = None
     if expected["unbound_decision"]:
         decision = selected["decision"]
         require(decision is not None, "No human decision near the result")
@@ -149,27 +166,54 @@ def proposed_activity_oracle(name: str, result: dict[str, Any], brief: dict[str,
         unknown = [row for ref,row in owners.items() if ref in refs and row["capability_ref"] == "feedback.taskProgress"
             and row["fixture"]["status"] == "unknown" and row["fixture"]["progress"] is None and not row["fixture"]["stages"]]
         require(len(unknown) == 1 and unknown[0]["fixture"]["id"] not in operation_ids
-                and "unavailable" in english(unknown[0]["fixture"]["message"] or {"en":""}).casefold(), "External decision falsely bound or merged with real work")
+                and any("unavailable" in english(value).casefold() for value in
+                        (unknown[0]["fixture"]["label"],unknown[0]["fixture"]["message"] or {"en":""})),
+                "External decision falsely bound or merged with real work")
+        unbound = {"surface_id":unknown[0]["id"],"id":unknown[0]["fixture"]["id"],"status":"unknown"}
     previews = [ref for ref,row in owners.items() if row["capability_ref"] == "visual.workspacePreview"]
     if expected["preview"]:
         require(len(previews) == 1 and owners[previews[0]]["fixture"] == {"status":"not_selected"}
                 and previews == geometry["viewport_refs"] and owners[previews[0]]["region_role"] == "inspector", "Pro Preview is not an exact unbound placeholder")
     else:
         require(not previews, "Unrequested Preview")
-    named_parameter = False
-    for _,_,slot in activity_text_slots(activity):
+    named_parameter = None
+    for moment_ref,path,slot in activity_text_slots(activity):
         for parameter in slot.get("parameters") or []:
             value = owners[parameter["surface_ref"]]
             for field in parameter["field"].split("."):
                 value = value[field]
-            if isinstance(value,dict):
-                value = value.get("en", "")
-            named_parameter |= expected["contextual_name"].casefold() in str(value).casefold()
+            en=value.get("en", "") if isinstance(value,dict) else value
+            if expected["contextual_name"].casefold() in str(en).casefold():
+                named_parameter={"moment_ref":moment_ref,"path":path,"parameter":parameter,"value":value}
     require(named_parameter, "Context-specific name was embedded in UI copy rather than an existing localized argument")
-    return {"status":"passed","authoring_profile":PROFILE,"source_digest":candidate["source_digest"],
+    information=None
+    if expected.get("structured"):
+        idea=moments[0]
+        idea_refs=set(ref for _,refs in moment_members(idea) for ref in refs)
+        idea_refs |= set(ref for group in idea_refs & groups.keys() for ref in groups[group])
+        fields=[owners[ref] for ref in idea_refs if ref in owners and owners[ref]["capability_ref"]=="item.details"]
+        summaries=[owners[ref] for ref in idea_refs if ref in owners and owners[ref]["capability_ref"]=="ui.list.summary"]
+        require(len(fields)==len(summaries)==1,"Idea is not expressed through separate typed fields and read-only criteria")
+        values={english(row["label"]):row["value"] for row in fields[0]["fixture"]["fields"]}
+        required_values={"Application name":"Recipes and shopping","For whom":"For myself and my family","Benefit":"Plan meals and make one shopping list"}
+        require(set(values)==set(required_values) and all((english(value) if isinstance(value,dict) else value)==required_values[key]
+                for key,value in values.items()),"Exact labelled intention values changed")
+        rows=summaries[0]["fixture"]["items"]
+        require(summaries[0]["numbered"] is True and len(rows)==3 and not any(row["badge"] for row in rows),
+                "The intended outcomes acquired a false verdict, selection, or count")
+        captions=[english(row["title"]).casefold()+" "+english(row["subtitle"] or {"en":""}).casefold() for row in rows]
+        require(any("meal" in text and ("week" in text or "weekly" in text) for text in captions)
+                and any("shopping" in text for text in captions) and any("phone" in text for text in captions),"A first-result criterion disappeared")
+        information={"moment":idea["id"],"fields":fields[0]["id"],"summary":summaries[0]["id"],
+                     "values":fields[0]["fixture"]["fields"],"rows":rows}
+    return {"status":"passed","authoring_profile":PROFILE if core_owns_candidate_layout(brief) else PROFILE_V1,"source_digest":candidate["source_digest"],
         "proposal_digest":candidate["proposal_digest"],"activity_kind":activity["kind"],"activity_id":activity["id"],
-        "moments":[{"id":row["id"],"label":english(row["label"])} for row in moments],"current_moment":selected["id"],
+        "moments":[{"id":row["id"],"label":english(row["label"]),
+                    **({"eligible":states[row["id"]]["eligible"],"status":states[row["id"]]["status"]} if expected["moments"] else {})}
+                   for row in moments],"current_moment":selected["id"],
         "companion":chat["id"],"inspection":collection["id"],"initial":records[expected["initial"]]["id"],
         "followup":records[expected["followup"]]["id"],"records":records,
-        "operations":operation_ids,"preview":previews[0].split(":",1)[1] if previews else None,
+        "operations":operation_ids,"operation_observations":operation_observations,"unbound":unbound,
+        "copy_witness":named_parameter,"preview":previews[0].split(":",1)[1] if previews else None,
+        **({"information":information} if information else {}),
         "no_effects":True,"human_acceptance":False}

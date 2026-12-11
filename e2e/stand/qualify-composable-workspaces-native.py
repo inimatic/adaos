@@ -430,15 +430,15 @@ def structural_oracle(before, after, expected_layout):
     return {"exact_protected_source":True,"changed_layout":True,"only_provenance_and_reviewed_layout_changed":True}
 
 
-def generate(name, directory, project_ref, native, metadata, provider, model, effort, *, authority=None, structural=None, activity_profile=False, activity_copy_profile=False, activity_proposal_profile=False):
+def generate(name, directory, project_ref, native, metadata, provider, model, effort, *, authority=None, structural=None, activity_profile=False, activity_copy_profile=False, activity_proposal_profile=False, activity_proposal_version="v2"):
     from adaos.services.builder.task_pipeline import prepare_generation_request
     from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
     from adaos.services.builder_context import canonical as message_json, digest
     from adaos.services.builder.model_controls import reasoning_for_model
     if activity_proposal_profile:
-        from adaos.e2e.activity_design_conformance import raw_activity_task, PROFILE
+        from adaos.e2e.activity_design_conformance import raw_activity_task, PROFILE, PROFILE_V1
         intent, brief = raw_activity_task(name, project_ref)
-        metadata = {**metadata, "builder_activity_design_profile": PROFILE}
+        metadata = {**metadata, "builder_activity_design_profile": PROFILE if activity_proposal_version=="v2" else PROFILE_V1}
     elif activity_profile:
         from adaos.e2e.activity_experience_conformance import reviewed_activity_native_task
         intent, brief = reviewed_activity_native_task(ROOT, name, project_ref, parameterized=activity_copy_profile)
@@ -556,7 +556,72 @@ def generate(name, directory, project_ref, native, metadata, provider, model, ef
             "duplicate_replay": True, "human_acceptance": False, "production_publication": False}
     return result, prepared, evidence
 
-def followup(name, directory, project_ref, result, prepared, provider_adapter, model, effort):
+ACTIVITY_FOLLOWUP_TITLE={"en":"Conference interpreting · first-user demo",
+                         "ru":"Синхронный перевод · демонстрация для первого пользователя"}
+
+
+def activity_followup_oracle(name, result, prepared, after, runtime, transaction, identity):
+    from adaos.e2e.activity_design_conformance import proposed_activity_oracle
+    from adaos.sdk.builder import semantic_ui as sdk
+    from adaos.services.builder.semantic_prototype import compile_semantic_prototype
+    from adaos.services.builder.semantic_graph import digest
+    from adaos.services.ui_widget_inputs import flatten_widgets
+    spec=proposed_activity_oracle(name,result,prepared["prototype_brief"])
+    before=result["semantic_document"]
+    expected=copy.deepcopy(before)
+    ref=spec["copy_witness"]["parameter"]["surface_ref"]
+    surface=next(row for row in expected["capability_surfaces"] if row["id"]==spec["inspection"])
+    surface["fixture"]["initial_selection_ref"]=surface["proof"]["selected_ref"]=spec["followup"]
+    next(row for row in expected["capability_surfaces"] if row["id"]==ref.partition(":")[2])["title"].update(ACTIVITY_FOLLOWUP_TITLE)
+    require(expected==after,"Managed successor changed a protected semantic property")
+    require(set(transaction["write_refs"])=={"surface:"+spec["inspection"],ref}
+            and sdk.replay(after,transaction["inverse_ops"],write_refs=transaction["write_refs"])["semantic_document"]==before,
+            "Managed successor does not have its exact inverse/write scope")
+    successor=compile_semantic_prototype(after,brief=prepared["prototype_brief"],project_ref="project:"+identity)
+    # The ordinary transaction adds exact revision and locale resource
+    # envelopes; they are not authored by the model and must be checked, not
+    # confused with a different compiler realization or silently ignored.
+    expected_runtime=copy.deepcopy(successor["webui"])
+    app=expected_runtime["ui"]["application"]
+    page=app["desktop"]["pageSchema"]
+    for key in ("proto","ui_revision"):
+        page["meta"]["builder"][key]=transaction["revision"]
+    resources=copy.deepcopy(result["webui"]["ui"]["application"].get("resources",{}))
+    for locale in successor["locale_dictionaries"]:
+        resources[f"{page['id']}.i18n.{locale}"]={"kind":"data","role":"i18n","locale":locale,
+                "path":f"assets/i18n/{locale}.json","mime":"application/json","delivery":"core"}
+    app["resources"]=resources
+    require(expected_runtime==runtime and digest(runtime)==transaction["artifact_digest"],
+            "Managed successor runtime differs from exact compiler output plus its revision/locale envelopes")
+    def message_specs(compiled):
+        rows=flatten_widgets(compiled["webui"]["ui"]["application"]["desktop"]["pageSchema"]["widgets"])
+        values=[]
+        def collect(value):
+            if isinstance(value,dict):
+                if "dataParams" in value and spec["copy_witness"]["parameter"]["name"] in value["dataParams"]:
+                    values.append(value)
+                for child in value.values():collect(child)
+            elif isinstance(value,list):
+                for child in value:collect(child)
+        for row in rows:
+            collect({k:v for k,v in row.items() if k!="children"})
+        return values
+    original,updated=message_specs(result),message_specs(successor)
+    require(original and len(original)==len(updated),"Contextual message dependency disappeared")
+    expected_specs=copy.deepcopy(original)
+    parameter_name=spec["copy_witness"]["parameter"]["name"]
+    for value in expected_specs:
+        value["dataParams"][parameter_name]["value"]["translations"]=ACTIVITY_FOLLOWUP_TITLE
+    require(updated==expected_specs,"A contextual display edit rewrote a message template or binding")
+    require(not successor["automation_requirements"],"A display change acquired Automation obligations")
+    verdict={"status":"passed","exact_owner_and_layout_preservation":True,"copy_template_unchanged":True,
+        "contextual_value":ACTIVITY_FOLLOWUP_TITLE,"contextual_parameter":spec["copy_witness"]["parameter"],
+        "inspection":spec["followup"],"automation_requirements":[],"semantic_digest":successor["semantic_digest"],
+        "runtime_revision_and_locale_envelopes_exact":True,"artifact_digest":transaction["artifact_digest"]}
+    return successor,verdict
+
+
+def followup(name, directory, project_ref, result, prepared, provider_adapter, model, effort, *, raw_activity=False):
     from adaos.services.ai.service import RESOURCE_REF
     from adaos.services.builder.workflow import BuilderWorkflowService
     from adaos.services.builder.semantic_graph import SemanticGraphService
@@ -564,6 +629,9 @@ def followup(name, directory, project_ref, result, prepared, provider_adapter, m
     from adaos.services.builder.semantic_proposer import SemanticProposer
     from adaos.sdk.builder import semantic_ui as sdk
     spec = TASKS[name]
+    if raw_activity:
+        from adaos.e2e.activity_design_conformance import proposed_activity_oracle
+        spec=proposed_activity_oracle(name,result,prepared["prototype_brief"])
     identity = project_ref.partition(":")[2]
     scenarios = directory / "managed-scenarios"
     skills = directory / "managed-skills"
@@ -583,17 +651,33 @@ def followup(name, directory, project_ref, result, prepared, provider_adapter, m
     # This local managed-project seed is exact compiler output, not a claim
     # that a native publication or human acceptance was completed.
     workflow = BuilderWorkflowService(skills, scenarios, state_dir=directory / "managed-state")
+    ref = "surface:" + spec["inspection"]
+    instruction=f"Initially inspect {spec['followup']} instead of {spec['initial']}, preserving every record, current marker, operation, layout and other property."
+    write_refs=[ref]
+    write_properties={ref:["fixture.initial_selection_ref"]}
+    operation_kinds=["surface.inspection.selection.set"]
+    renamed=None
+    if raw_activity:
+        parameter=spec["copy_witness"]["parameter"]
+        require(parameter["field"]=="title", "The retained PM witness needs an existing title-valued parameter")
+        title_ref=parameter["surface_ref"]
+        require(title_ref!=ref and title_ref.startswith("surface:"),"Expected an independent context surface")
+        renamed=ACTIVITY_FOLLOWUP_TITLE
+        instruction=(f"Initially inspect {spec['followup']} instead of {spec['initial']}. Change only the displayed context title {title_ref} "
+            f"to exactly {renamed['en']} in English and {renamed['ru']} in Russian. Preserve the existing contextual message template, "
+            "its parameter reference, application title, all fixture records/current markers, parallel operations, layout and every other property. "
+            "This is local display and inspection only, not a change of business state.")
+        write_refs.append(title_ref);write_properties[title_ref]=["title.en","title.ru"]
+        operation_kinds.append("label.set")
     workflow.transition("scenario", identity, "plan_change_set", metadata={"change_set_id": "workspace-change",
-        "request": "Change only the default local inspected fixture.", "issues": [{"issue_id": "presentation",
+        "request": instruction, "issues": [{"issue_id": "presentation",
             "title": "Local inspection default", "lane": "prototype",
             "acceptance_criteria": ["All owner observations remain unchanged."]}]})
     graph = SemanticGraphService(workflow)
     admission = SemanticAdmissionService(graph)
-    ref = "surface:" + spec["inspection"]
     packet = admission.begin(project_ref=project_ref,
-        instruction=f"Initially inspect {spec['followup']} instead of {spec['initial']}, preserving every record, current marker, operation, layout and other property.",
-        source_message_id="native-followup", write_refs=[ref], write_properties={ref: ["fixture.initial_selection_ref"]},
-        operation_kinds=["surface.inspection.selection.set"])
+        instruction=instruction,source_message_id="native-followup",write_refs=write_refs,write_properties=write_properties,
+        operation_kinds=operation_kinds,max_ops=3 if raw_activity else 1)
     write(directory / "followup-admission.json", packet)
     proposed = SemanticProposer(admission).propose(project_ref=project_ref, admission_id=packet["admission_id"], model=model,
         reasoning_effort=effort, timeout_s=600, ai_resource_ref=RESOURCE_REF, subscription_output_policy="provider_default",
@@ -606,15 +690,22 @@ def followup(name, directory, project_ref, result, prepared, provider_adapter, m
     expected = copy.deepcopy(before)
     surface = next(row for row in expected["capability_surfaces"] if row["id"] == spec["inspection"])
     surface["fixture"]["initial_selection_ref"] = surface["proof"]["selected_ref"] = spec["followup"]
+    if renamed:
+        title=next(row["title"] for row in expected["capability_surfaces"] if row["id"]==title_ref.partition(":")[2])
+        title.update(renamed)
     require(after == expected, "Follow-up modified a property outside the exact local inspection intent")
-    verdict = oracle(name, {"semantic_document": after}, prepared["prototype_brief"], selected=spec["followup"])
+    if raw_activity:
+        successor,verdict=activity_followup_oracle(name,result,prepared,after,read(root/"webui.json"),transaction,identity)
+        write(directory/"followup-compiled.json",successor)
+    else:
+        verdict = oracle(name, {"semantic_document": after}, prepared["prototype_brief"], selected=spec["followup"])
     require(graph.apply(proposed["request"])["replayed"] is True, "Managed transaction not idempotent")
-    require(sdk.replay(after, transaction["inverse_ops"], write_refs=[ref])["semantic_document"] == before,
+    require(sdk.replay(after, transaction["inverse_ops"], write_refs=write_refs)["semantic_document"] == before,
             "Exact inverse did not restore semantic source")
     inspected = graph.inspect(project_ref=project_ref)
     require(inspected["status"] == "verified" and transaction["revision"] == "002", "Persisted source/revision is unverified")
     write(directory / "followup-inspection.json", inspected)
-    return {"status": "passed", "revision": transaction["revision"], "write_ref": ref, "inverse_restored": True,
+    return {"status": "passed", "revision": transaction["revision"], "write_ref": ref, "write_refs":write_refs,"inverse_restored": True,
             "job_id": proposed["provider_job_id"], "usage": proposed.get("execution_metrics"), "oracle": verdict}
 
 def main():
@@ -624,7 +715,7 @@ def main():
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--reasoning", default="low", choices=("low", "medium", "high"))
-    parser.add_argument("--case", action="append", choices=(*TASKS,"workshop"), required=True)
+    parser.add_argument("--case", action="append", choices=(*TASKS,"workshop","builder_content"), required=True)
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--primary-only", action="store_true")
     parser.add_argument("--followup-from", help="Run a new bounded follow-up using a prior exact retained primary, not new generation")
@@ -637,20 +728,28 @@ def main():
                         help="Use the opt-in typed localized message/data parameter design")
     parser.add_argument("--activity-proposal-profile", action="store_true",
                         help="Generate the activity design from ordinary raw source in the existing interpretation turn")
+    parser.add_argument("--activity-proposal-version",choices=("v1","v2"),default="v2",
+                        help="v2 binds the exact layout in Core rather than asking the model to recopy it")
+    parser.add_argument("--recheck-primary-from",
+                        help="Recompile and independently recheck an exact retained raw activity primary, without new inference")
     parser.add_argument("--authorized-subscription", action="store_true")
     args = parser.parse_args()
     require(args.run_id.isalnum() or all(part.isalnum() for part in args.run_id.split("-")), "Use a bounded run identity")
-    if not args.plan_only: require(args.authorized_subscription, "Explicit subscription authorization is required")
+    if not args.plan_only and not args.recheck_primary_from: require(args.authorized_subscription, "Explicit subscription authorization is required")
     require(not args.structural_from or (args.authority_run and args.primary_only and not args.followup_from and args.case==["pm"]),
             "Structural qualification is the single exact PM authority successor")
     require(not args.activity_profile or (args.primary_only and not args.followup_from and not args.structural_from
             and not args.authority_run and set(args.case) <= {"builder","pm"}),
             "Activity profile qualification is a separate primary-only fixture authoring series")
     require(not args.activity_copy_profile or args.activity_profile, "Typed copy is an opt-in activity profile")
-    require(not args.activity_proposal_profile or (args.primary_only and not args.activity_profile
-            and not args.followup_from and not args.structural_from and not args.authority_run
-            and set(args.case) <= {"builder","pm","workshop"}), "Raw-source activity requires its separate primary-only qualification")
-    require("workshop" not in args.case or args.activity_proposal_profile, "Workshop is the raw-source held-out case")
+    require(not args.activity_proposal_profile or ((args.primary_only and not args.followup_from or
+            args.case==["pm"] and args.followup_from and not args.primary_only) and not args.activity_profile
+            and not args.structural_from and not args.authority_run
+            and set(args.case) <= {"builder","pm","workshop","builder_content"}), "Raw-source activity requires its separate primary-only qualification")
+    require(not {"workshop","builder_content"}.intersection(args.case) or args.activity_proposal_profile, "These are raw-source activity cases")
+    require("builder_content" not in args.case or args.activity_proposal_version=="v2", "Structured authoring requires the Core-layout activity profile")
+    require(not args.recheck_primary_from or (args.activity_proposal_profile and not args.plan_only),
+            "Exact primary recheck is only for the separate raw-source activity profile")
     series = args.series_dir.resolve()
     # The named series is a repository-managed scratch task, not user runtime.
     require(".tmp" in series.parts or "tmp" in series.parts, "Use a managed task scratch directory")
@@ -664,17 +763,71 @@ def main():
         "activity_profile": args.activity_profile,
         "activity_copy_profile": args.activity_copy_profile,
         "activity_proposal_profile": args.activity_proposal_profile,
+        "activity_proposal_version": args.activity_proposal_version if args.activity_proposal_profile else None,
         "cases": []}
     write(run / "receipt.json", receipt)
+    if args.recheck_primary_from:
+        from adaos.services.builder_context import digest
+        from adaos.services.builder.interpretation_delivery import decode_proposal
+        from adaos.services.builder.task_interpretation import admit_interpretation
+        from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
+        from adaos.services.builder.task_spec import verify_identity
+        from adaos.e2e.activity_design_conformance import proposed_activity_oracle, raw_activity_task
+        prior=(run.parent/args.recheck_primary_from).resolve()
+        require(prior.parent==run.parent.resolve() and prior!=run.resolve(), "Retained primary must be in this managed series")
+        prior_receipt=read(prior/"receipt.json")
+        require(prior_receipt.get("activity_proposal_profile") is True and prior_receipt["model"]==args.model,
+                "Retained primary has a different authoring profile or model")
+        receipt["activity_proposal_version"]=prior_receipt.get("activity_proposal_version") or "v1"
+        for name in args.case:
+            directory=prior/name
+            target=run/name
+            project_ref="scenario:cw_native_"+name
+            intent,seed=raw_activity_task(name,project_ref)
+            require(read(directory/"reviewed-intent.json")==intent and read(directory/"reviewed-brief.json")==seed,
+                    "Retained raw source changed")
+            prepared=read(directory/"prepared.json")
+            brief=prepared["prototype_brief"]
+            verify_identity(brief,id_key="brief_id",prefix="brief:")
+            records=[read(p) for p in (directory/"generation").glob("builder-interpretation-*.json")]
+            matching=[row for row in records if (row.get("admission") or {}).get("status")=="admitted"
+                      and (row.get("brief") or {}).get("digest")==brief["digest"]]
+            require(len(matching)==1, "No unique exact admitted native interpretation")
+            original=matching[0]
+            require(original["result"]["status"]=="succeeded", "Retained interpretation did not actually complete")
+            task,observed_brief=admit_interpretation(original["task_spec"],decode_proposal(original),intent)
+            require(observed_brief==brief and task==original["admitted_task"], "Current interpretation did not re-admit the exact output")
+            candidate=read(directory/"actual-candidate.json")
+            job=read(directory/"generation-job.json")
+            require(job["status"]=="succeeded" and json.loads(job["output_text"])==candidate, "Candidate differs from completed provider result")
+            Draft202012Validator(prepared["provider_output_schema"]).validate(candidate)
+            compiled=compile_semantic_prototype_candidate(candidate,brief=brief,project_ref="project:"+project_ref.partition(":")[2])
+            prior_compiled=read(directory/"compiled.json")
+            require(compiled==prior_compiled, "Retained primary no longer recompiles exactly")
+            verdict=proposed_activity_oracle(name,compiled,brief)
+            previous=next(row for row in prior_receipt["cases"] if row["case"]==name)
+            for file,value in (("reviewed-intent.json",intent),("reviewed-brief.json",seed),("prepared.json",prepared),
+                               ("actual-candidate.json",candidate),("compiled.json",compiled),("primary-oracle.json",verdict)):
+                write(target/file,value)
+            evidence={"job_id":job["job_id"],"semantic_digest":compiled["semantic_digest"],"webui_digest":digest(compiled["webui"]),
+                "candidate_sha256":sha(canonical(candidate)),"oracle":verdict,"model_calls":0,"retained_from":prior.name,
+                "prior_status":previous["status"],"prior_failure":previous.get("error"),
+                "original_provider_result_sha256":sha((directory/"generation-job.json").read_bytes()),
+                "source_recompiled_exact":True,"interpretation_readmitted_exact":True}
+            receipt["cases"].append({"case":name,"status":"primary_passed","project_ref":project_ref,"primary":evidence})
+        receipt["provider_calls"]=0
+        receipt["rechecked_from"]=prior.name
+        write(run/"receipt.json",receipt)
+        return
     if args.plan_only:
         from adaos.services.builder.task_pipeline import admit_task_source
         from adaos.services.builder.source_literals import source_preflight_findings
         for name in args.case:
             design_options = {}
             if args.activity_proposal_profile:
-                from adaos.e2e.activity_design_conformance import raw_activity_task, PROFILE
+                from adaos.e2e.activity_design_conformance import raw_activity_task, PROFILE, PROFILE_V1
                 intent, brief = raw_activity_task(name, "scenario:cw_native_"+name)
-                design_options = {"builder_activity_design_profile": PROFILE}
+                design_options = {"builder_activity_design_profile": PROFILE if args.activity_proposal_version=="v2" else PROFILE_V1}
             elif args.activity_profile:
                 from adaos.e2e.activity_experience_conformance import reviewed_activity_native_task
                 intent, brief = reviewed_activity_native_task(ROOT, name, "scenario:cw_native_" + name, parameterized=args.activity_copy_profile)
@@ -733,7 +886,17 @@ def main():
                         project_ref="project:"+project_ref.partition(":")[2])
                     require(result["webui"] == read(prior / name / "compiled.json")["webui"] and result["semantic_digest"] == primary["semantic_digest"],
                             "Retained primary no longer recompiles exactly")
-                    oracle(name, result, prepared["prototype_brief"])
+                    if args.activity_proposal_profile:
+                        from adaos.e2e.activity_design_conformance import proposed_activity_oracle
+                        require(prior_receipt.get("activity_proposal_profile") is True
+                                and prior_receipt.get("activity_proposal_version")==args.activity_proposal_version,
+                                "Retained primary has a different raw activity profile")
+                        actual_job=read(prior/name/"generation-job.json")
+                        require(actual_job["status"]=="succeeded" and json.loads(actual_job["output_text"])==candidate,
+                                "Retained primary differs from completed provider result")
+                        proposed_activity_oracle(name,result,prepared["prototype_brief"])
+                    else:
+                        oracle(name, result, prepared["prototype_brief"])
                     row.update(primary=primary, primary_retained_from=args.followup_from)
                     write(directory / "compiled.json", result)
                 else:
@@ -750,12 +913,14 @@ def main():
                             authority = authority_workflow(directory, project_ref, name) if args.authority_run else None
                         result, prepared, row["primary"] = generate(name, directory, project_ref, native, metadata, jobs, args.model, args.reasoning,
                                                                     authority=authority,structural=structural,activity_profile=args.activity_profile,
-                                                                    activity_copy_profile=args.activity_copy_profile,activity_proposal_profile=args.activity_proposal_profile)
+                                                                    activity_copy_profile=args.activity_copy_profile,activity_proposal_profile=args.activity_proposal_profile,
+                                                                    activity_proposal_version=args.activity_proposal_version)
                 row["status"] = "primary_passed"
                 if not args.primary_only:
                     request += ":followup"
                     with verified_invocation(request_id=request, idempotency_key=request, webspace_id="desktop"):
-                        row["followup"] = followup(name, directory, project_ref, result, prepared, provider_adapter, args.model, args.reasoning)
+                        row["followup"] = followup(name, directory, project_ref, result, prepared, provider_adapter, args.model, args.reasoning,
+                            raw_activity=args.activity_proposal_profile)
                     row["status"] = "passed"
             except Exception as exc:
                 row.update(status="failed", error_type=type(exc).__name__, error=str(exc))

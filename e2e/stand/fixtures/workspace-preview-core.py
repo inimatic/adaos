@@ -45,7 +45,7 @@ parser.add_argument("--native-activity-case-dir", type=Path,
                     help="Retained actual native activity primary; materialize it as an isolated inspection fixture")
 parser.add_argument("--native-authority-case-dir", type=Path,
                     help="Retained actual native v1 Core-owned publication and source")
-parser.add_argument("--native-case", choices=("builder", "pm", "museum"))
+parser.add_argument("--native-case", choices=("builder", "pm", "museum", "workshop", "builder_content"))
 parser.add_argument("--studio-witness", action="store_true",
                     help="Explore the native workbench's exact owner-held WebUI in ordinary UI Studio")
 parser.add_argument("--native-authoring-series", type=Path,
@@ -58,7 +58,11 @@ parser.add_argument("--automation-retry-witness", action="store_true",
                     help="Use the real local worker with one deterministic authoring adapter and a timed-out packaged test")
 parser.add_argument("--activity-adoption-witness", action="store_true",
                     help="Activate an exact isolated Builder activity candidate and a local recipe Preview")
+parser.add_argument("--activity-content-witness", action="store_true",
+                    help="Read real retained dialogue and exercise the synthetic owner journey's review states")
 args = parser.parse_args()
+if args.activity_content_witness and not args.activity_adoption_witness:
+    parser.error("Activity content qualification is restricted to the isolated recipe Builder witness")
 if args.activity_adoption_witness and (not args.builder_packages_dir or args.native_authoring_series
         or args.native_case or args.decision_witness or args.automation_retry_witness):
     parser.error("Activity adoption requires its separate installed Builder conformance stand")
@@ -77,8 +81,10 @@ if (bool(args.native_case_dir or args.native_authority_case_dir or args.native_a
         or sum(bool(value) for value in (args.native_case_dir, args.native_authority_case_dir, args.native_activity_case_dir)) > 1
         or (args.builder_packages_dir and (args.native_case or args.decision_witness))):
     parser.error("Native/decision witness options belong to the separate ordinary host")
-if args.native_activity_case_dir and (args.native_case not in {"builder", "pm"} or args.decision_witness or args.studio_witness):
+if args.native_activity_case_dir and (args.native_case not in {"builder", "pm", "workshop", "builder_content"} or args.decision_witness or args.studio_witness):
     parser.error("Native activity inspection requires its own ordinary Builder or PM fixture")
+if args.native_case in {"workshop","builder_content"} and not args.native_activity_case_dir:
+    parser.error("These cases require the raw-source activity inspection fixture")
 if args.studio_witness and (not args.native_authority_case_dir or args.native_case not in {"builder","pm"}):
     parser.error("UI Studio qualification needs a retained native workbench")
 if args.native_authoring_series and not (args.builder_packages_dir and args.native_authoring_run_id
@@ -285,6 +291,7 @@ if args.automation_retry_witness:
 native_primary = None
 native_assets = None
 native_activity_locales = None
+native_activity_verdict = None
 authority_projection = None
 authority_source_proofs = {}
 studio_source_proofs = {}
@@ -309,8 +316,13 @@ if args.native_activity_case_dir:
     recompiled = compile_semantic_prototype_candidate(candidate, brief=prepared["prototype_brief"],
                                                      project_ref="project:" + SCENARIO)
     assert recompiled["semantic_document"] == retained["semantic_document"] and recompiled["webui"] == retained["webui"]
-    verdict = native_activity_oracle(ROOT, args.native_case, recompiled, prepared["prototype_brief"])
+    if prepared["prototype_brief"]["interface_context"]["authority"] == "admitted_prototype_design":
+        from adaos.e2e.activity_design_conformance import proposed_activity_oracle
+        verdict = proposed_activity_oracle(args.native_case, recompiled, prepared["prototype_brief"])
+    else:
+        verdict = native_activity_oracle(ROOT, args.native_case, recompiled, prepared["prototype_brief"])
     assert verdict == json.loads((case_dir / "primary-oracle.json").read_text(encoding="utf-8"))
+    native_activity_verdict=verdict
     native_primary = reference = retained["webui"]
     native_activity_locales = retained["locale_dictionaries"]
     write_json(base / "native-activity-source-proof.json", {
@@ -458,6 +470,12 @@ if args.automation_retry_witness:
 host_webui = plain_page(HOST,[{"id":"host-title","type":"static.markdown","area":"main","inputs":{"markdown":"# Isolated exact Preview witness"}},
     {"id":"host-preview","type":"visual.workspacePreview","area":"main","inputs":{"minHeight":640},
      "dataSource":{"kind":"api","url":"/fixture/preview-observation","method":"GET","cacheTtlMs":0}}])
+if native_activity_verdict and native_activity_verdict.get("authoring_profile"):
+    # Independent ordinary host geometry over the exact native child. The
+    # child's authored Pro Preview remains explicitly unbound; this is the
+    # existing host's ready observation, not a new destination in the model.
+    host_webui["ui"]["application"]["desktop"]["pageSchema"]["widgets"][1]["inputs"]={
+        "viewportSize":{"minPx":280,"preferredPx":640,"maxPx":960,"remember":True,"preferenceMode":"scoped"}}
 if args.decision_witness:
     for kind in ("stale", "current"):
         host_webui["ui"]["application"]["desktop"]["pageSchema"]["widgets"].append({
@@ -989,7 +1007,7 @@ async def materialize(revision: str, *, advertise: bool):
 async def initialize():
     global decision, router_service
     await gateway.start_y_server()
-    if args.bound_decision_witness or native_run or retry_witness:
+    if args.bound_decision_witness or native_run or retry_witness or args.activity_content_witness:
         from adaos.services.router.service import RouterService
         router_service = RouterService(ctx.bus,base)
         await router_service.start()
@@ -1027,9 +1045,32 @@ async def initialize():
             # approval, Automation or publication is simulated as success.
             from adaos.services.builder.workflow import BuilderWorkflowService
             workflow = BuilderWorkflowService.from_context()
+            request_text = "Хочу планировать меню на неделю и получать один список покупок, чтобы не забывать продукты."
+            source_ids = []
+            if args.activity_content_witness:
+                from adaos.sdk import conversation
+                from adaos.services import conversation_store
+                topic = conversation.ensure_builder_topic(webspace_id="desktop", scenario_id=SCENARIO,
+                    dev_webspace_id=preview, project_id=SCENARIO, title=f"Builder: {SCENARIO}",
+                    meta={"artifact_kind":"scenario", "artifact_id":SCENARIO, "context_ref":"scenario:"+SCENARIO})
+                assert topic.get("conversation_id") and (topic.get("thread_id") or topic.get("topic_id"))
+                thread = topic.get("thread_id") or topic["topic_id"]
+                shared = {"conversation_id":topic["conversation_id"], "thread_id":thread,
+                    "webspace_id":"desktop", "channel_id":"builder", "owner":"skill:builder_skill", "route_id":"voice_chat"}
+                routing = {"active_agent_id":"agent:builder_skill:builder", "active_agent_label":"Builder"}
+                turn = conversation_store.append_message(**shared,role="user",text=request_text,
+                    meta=routing, idempotency_key="cw-recipe-request")
+                reply = conversation_store.append_message(**shared,role="assistant",
+                    actor_id="agent:builder_skill:builder",actor_label="Builder",
+                    text="Подготовил интерактивный вариант. Можно добавить блюдо и проверить общий список покупок — пока на тестовых данных.",
+                    meta=routing,idempotency_key="cw-recipe-prototype-result")
+                assert turn and reply
+                source_ids = [turn["id"]]
+                write_json(base / "activity-dialogue-evidence.json", {"topic":topic,"messages":[turn["id"],reply["id"]],
+                    "synthetic_data":True,"model_called":False,"owner_history":True})
             planned = workflow.transition("scenario", SCENARIO, "plan_change_set", metadata={
                 "change_set_id": "CH-activity-recipe",
-                "request": "Хочу планировать меню на неделю и получать один список покупок, чтобы не забывать продукты.",
+                "request": request_text, "source_message_ids": source_ids,
                 "issues": [{"issue_id": identity, "title": title, "lane": "prototype", "acceptance_criteria": [criterion]}
                     for identity, title, criterion in (
                         ("menu", "Планировать блюда на неделю", "Можно добавить блюдо и увидеть его в меню."),
@@ -1103,6 +1144,149 @@ app.include_router(builder.router,prefix='/api/builder')
 if installed:
     from adaos.apps.api import tool_bridge
     app.include_router(tool_bridge.router,prefix='/api')
+if args.activity_content_witness:
+    # The normal read/notification/subnet APIs are needed by the actual
+    # conversation and edition widgets. The stand's network remains fenced.
+    from adaos.apps.api import notifications, subnet_api, root_endpoints
+    app.include_router(notifications.router,prefix='/api')
+    app.include_router(subnet_api.router,prefix='/api')
+    app.include_router(root_endpoints.router)
+
+    @app.post('/api/admin/root_mcp/call', dependencies=[Depends(require_token)])
+    async def isolated_lifecycle_read(request:Request):
+        """The stand mirrors only the exact production read ingress it needs.
+
+        Never import the full API server (which loads the workstation's
+        dotenv) or fabricate an Application lifecycle. The real root tool
+        policy, handler and Core SDK read run behind the authenticated
+        isolated actor, with a closed synthetic source and read-only scope.
+        """
+        from adaos.services.policy.caller import SubjectRef, verified_caller
+        from adaos.services.root_mcp.service import invoke_tool
+        actor=getattr(request.state,"adaos_verified_caller",None)
+        if not getattr(request.state,"adaos_owner_node_credential",False) or actor!=SubjectRef("user","cw-preview-owner"):
+            raise HTTPException(403)
+        body=await request.json()
+        arguments=body.get('arguments') or {}
+        tool_id=body.get('tool_id')
+        source_read=(tool_id=='applications.lifecycle.source' and
+                     arguments=={'source_kind':'scenario','source_id':SCENARIO,'webspace_id':'desktop'})
+        event_clock=(tool_id=='applications.lifecycle.events' and arguments=={'limit':1})
+        if body.get('dry_run') is not True or not (source_read or event_clock):
+            raise HTTPException(403,detail='Only the exact isolated lifecycle read is admitted')
+        scope={'subnet_id':SUBNET,'target_id':'hub:'+SUBNET}
+        with verified_caller(actor):
+            response=await asyncio.to_thread(invoke_tool,tool_id,arguments=arguments,
+                actor='user:cw-preview-owner',auth_method='root_token',dry_run=True,scope=scope,
+                request_id=body.get('request_id'),trace_id=body.get('trace_id'),auth_context={
+                    'method':'root_token','actor':'user:cw-preview-owner','local_control_authenticated':True,
+                    'capabilities':['applications.read'],'grant_source':'local_owner_tool_allowlist',
+                    'allowed_target_ids':[scope['target_id']],'subnet_id':SUBNET})
+        result={'ok':response.ok,'scope':scope,'response':response.to_dict()}
+        write_json(base/('activity-lifecycle-read.json' if source_read else 'activity-lifecycle-clock.json'),result)
+        return result
+
+
+@app.post('/fixture/activity-stage/{target}', dependencies=[Depends(require_token)])
+async def activity_stage(target:str, request:Request):
+    """Exercise one isolated synthetic owner journey; no real model/installation/publication.
+
+    Browser observations are supplied only after actual wide/compact Preview
+    checks. Later worker/candidate outcomes are deliberately synthetic owner
+    records, not claims that a worker or Application lifecycle was executed.
+    """
+    if not args.activity_content_witness or target not in {'build','failure','verification','release'}:
+        raise HTTPException(404)
+    from adaos.services.policy.caller import verified_caller, SubjectRef
+    from adaos.services.policy.invocation import verified_invocation
+    from adaos.services.builder.workflow import BuilderWorkflowService
+    from adaos.services.builder.activity_projection import project_builder_activity
+    from adaos.services.resources.prototype import prototype_webui_digest
+    actor=getattr(request.state,"adaos_verified_caller",None)
+    if not getattr(request.state,"adaos_owner_node_credential",False) or actor!=SubjectRef("user","cw-preview-owner"):
+        raise HTTPException(403)
+    body=await request.json()
+    workflow=BuilderWorkflowService.from_context()
+    def read():return workflow.describe('scenario',SCENARIO)
+    def advance(action, metadata):
+        observed=read()
+        return workflow.transition('scenario',SCENARIO,action,actor='fixture:activity-content',
+            expected_generation=observed['generation'], metadata=metadata)['workflow']
+    with verified_caller(actor),verified_invocation(request_id='cw-activity-'+target,idempotency_key=None,webspace_id='desktop'):
+        before=read()
+        observed=project_builder_activity(before,subject_ref='scenario:'+SCENARIO)
+        if body.get('expected_generation')!=before['generation']:
+            raise HTTPException(409,detail='Journey owner changed')
+        if target=='build':
+            if observed['current_ref']!='prototype' or before['prototype'].get('stable'):
+                raise HTTPException(409,detail='Exact Prototype is not awaiting review')
+            # The browser sees the stage-enriched materialization. Derive it
+            # independently from this exact immutable source, then verify the
+            # actual committed Preview receipt. Acceptance remains pinned to
+            # the authored digest; these identities are not interchangeable.
+            raw,revision,raw_digest=workflow._prototype_webui_snapshot('scenario',SCENARIO)
+            assert revision=='002' and raw==reference and raw_digest==prototype_webui_digest(reference)
+            enriched=copy.deepcopy(raw)
+            application=enriched['ui']['application']
+            page=application['desktop']['pageSchema']
+            page['title']=f'proto:{revision} '+str(page.get('title') or SCENARIO).strip()
+            markers={'releaseStage':'ALPHA','releaseStageSource':'builder_materialization',
+                'materialization':{'stage':'prototype','revision':revision,'sourceSpace':'dev'}}
+            page['_adaos']={**(page.get('_adaos') or {}),**markers}
+            for modal in (application.get('modals') or {}).values():
+                owner=(modal.get('_adaos') or {}).get('component')
+                if not owner or owner=={'type':'scenario','id':SCENARIO}:
+                    modal['_adaos']={**(modal.get('_adaos') or {}),**markers}
+            materialized_digest=prototype_webui_digest(enriched)
+            destination=receipts[-1]['observed']['destination']
+            if (destination['expected_revision']!=revision or destination['expected_scenario_id']!=SCENARIO
+                    or materialized_digest!=destination['expected_ui_digest'] or body.get('observed_ui_digest')!=materialized_digest):
+                raise HTTPException(409,detail='Browser checked another Prototype')
+            write_json(base/'activity-prototype-source-proof.json',{'scenario':SCENARIO,'revision':revision,
+                'authored_digest':raw_digest,'materialized_digest':materialized_digest,'exact_destination':destination})
+            behavior=[{'id':'render.ready','status':'passed','evidence_refs':['browser:cw-activity-recipe-wide']},
+                {'id':'recipe.menu.add','status':'passed','evidence_refs':['browser:cw-activity-recipe-local-add']},
+                {'id':'recipe.shopping','status':'passed','evidence_refs':['browser:cw-activity-recipe-shopping']}]
+            visuals=[{'breakpoint':'wide','viewport':{'width':1440,'height':960},'status':'passed','evidence_ref':'browser:cw-activity-recipe-wide'},
+                {'breakpoint':'compact','viewport':{'width':390,'height':844},'status':'passed','evidence_ref':'browser:cw-activity-recipe-compact'}]
+            reviewer={'kind':'agent','id':'agent:cw-activity-qualification','delegated_by':'user:cw-preview-owner'}
+            proof=workflow.stage_prototype_review_evidence('scenario',SCENARIO,reviewer=reviewer,
+                behavior_checks=behavior,visual_checks=visuals,expected_generation=before['generation'],
+                expected_change_id=before['change']['change_id'],expected_revision=before['prototype']['head_revision'],
+                expected_webui_digest=raw_digest)
+            workflow.accept_prototype('scenario',SCENARIO,reviewer=reviewer,
+                behavior_checks=behavior,visual_checks=visuals,expected_generation=before['generation'],review_evidence_ref=proof['ref'])
+        elif target=='failure':
+            if observed['current_ref']!='build' or before['automation'].get('status') not in {'not_started','working'}:
+                raise HTTPException(409,detail='Creation is not waiting to start')
+            advance('automation_started',{'task_id':'task.cw-activity-failed','confirmed':True})
+            advance('automation_failed',{'task_id':'task.cw-activity-failed','error':'Синтетическая ошибка: проверка сохранения не завершилась.'})
+        elif target=='verification':
+            if observed['current_ref']!='build' or before['automation'].get('status')!='failed':
+                raise HTTPException(409,detail='Observe the failed synthetic attempt first')
+            advance('automation_started',{'task_id':'task.cw-activity-recovery','confirmed':True})
+            # This specific fixture records only the process event. The UI
+            # cannot interpret it as independent test or runtime acceptance.
+            advance('automation_completed',{'task_id':'task.cw-activity-recovery','version':'0.1.0'})
+        elif target=='release':
+            if observed['current_ref']!='try' or before['automation'].get('status')!='completed':
+                raise HTTPException(409,detail='Observe Verification before release')
+            digest=prototype_webui_digest(reference)
+            # Exercise the workflow's exact immutable-candidate fence only.
+            # No Application owner, package installation or public channel is
+            # fabricated; the Desktop must still report them as unavailable.
+            advance('checkpoint_recorded',{'confirmed':True,'change_id':'cw-content-checkpoint','package_digest':digest,'source_revision':'c'*40})
+            advance('candidate_preparation_started',{'confirmed':True,'activity_attempt_id':'cw-synthetic-trial'})
+            advance('candidate_prepared',{'candidate_id':'cw-synthetic-recipe-candidate','release':SCENARIO+'@0.1.0',
+                'release_digest':digest,'package_digest':digest})
+            advance('candidate_accepted',{'candidate_id':'cw-synthetic-recipe-candidate','candidate_digest':digest})
+        after=read(); result=project_builder_activity(after,subject_ref='scenario:'+SCENARIO)
+        expected={'build':'build','failure':'build','verification':'try','release':'release'}[target]
+        assert result['current_ref']==expected
+        receipt={'target':target,'generation_before':before['generation'],'activity':result,
+            'synthetic_owner_records':True,'actual_worker_execution':False,'real_human_acceptance':False,'publication':False}
+        write_json(base/f'activity-stage-{target}.json',receipt)
+        return receipt
 
 @app.post('/fixture/automation-retry/start', dependencies=[Depends(require_token)])
 def start_automation_retry(request:Request):
@@ -1139,6 +1323,11 @@ def automation_retry_receipt(request:Request):
 
 @app.get('/fixture/preview-observation', dependencies=[Depends(require_token)])
 def observation(): return copy.deepcopy(advertised)
+
+@app.get('/fixture/native-activity-proof', dependencies=[Depends(require_token)])
+def native_activity_proof():
+    if native_activity_verdict is None: raise HTTPException(404)
+    return copy.deepcopy(native_activity_verdict)
 
 @app.get('/fixture/decision-observation/{kind}', dependencies=[Depends(require_token)])
 def decision_observation(kind:str):
