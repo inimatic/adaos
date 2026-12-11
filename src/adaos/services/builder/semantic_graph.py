@@ -29,8 +29,10 @@ REDUCER = "semantic_graph.labels.v1"
 BOUNDED_REDUCER = "semantic_graph.bounded.v1"
 INSPECTION_SELECTION = "surface.inspection.selection.set"
 INSPECTION_PROPERTY = "fixture.initial_selection_ref"
+MOMENT_MEMBER_ORDER = "activity.moment.members.reorder"
 WORKSPACE_LAYOUT_OPERATIONS = frozenset({
     "workspace.group.members.reorder", "workspace.mode.regions.set", "workspace.initial_mode.set",
+    MOMENT_MEMBER_ORDER,
 })
 _BASELINE_COMPILE_CACHE: dict[tuple[str, str, str, str], dict[str, Any]] = {}
 
@@ -149,6 +151,8 @@ def operation_property(operation: Mapping[str, Any]) -> str:
         return "region_refs"
     if kind == "workspace.initial_mode.set":
         return "mode_switcher.initial_mode"
+    if kind == MOMENT_MEMBER_ORDER:
+        return operation["role"] + "_refs"
     return "field_refs"
 
 
@@ -158,7 +162,7 @@ def operation_write_set(ops: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]
     for item in ops:
         kind = item["kind"]
         value_key = {"label.set": "text", "view.fields.reorder": "field_refs",
-                     "workspace.group.members.reorder": "member_refs",
+                     "workspace.group.members.reorder": "member_refs", MOMENT_MEMBER_ORDER: "member_refs",
                      "workspace.mode.regions.set": "region_refs"}.get(kind, "value")
         row = {"seq": item["seq"], "kind": kind, "ref": item["ref"],
                "property": operation_property(item), "before": copy.deepcopy(item["expected"]),
@@ -270,7 +274,18 @@ def reduce_semantic_graph(graph: Mapping[str, Any], ops: Sequence[Mapping[str, A
             if not node:
                 raise BuilderWorkflowError("workspace graph ref must resolve exactly once")
             target = node["payload"]
-            if kind == "workspace.group.members.reorder":
+            if kind == MOMENT_MEMBER_ORDER:
+                if node["kind"] != "activity_moment":
+                    raise BuilderWorkflowError("activity order requires an existing moment")
+                role = operation_property(operation)
+                order = list(target[role])
+                if order != operation["expected"]:
+                    raise BuilderWorkflowError("semantic moment order precondition failed")
+                if set(order) != set(operation["member_refs"]):
+                    raise BuilderWorkflowError("moment reorder must preserve exactly the members of the same role")
+                inverse.append({**operation, "expected": list(operation["member_refs"]), "member_refs": order})
+                target[role] = list(operation["member_refs"])
+            elif kind == "workspace.group.members.reorder":
                 if node["kind"] != "workspace_group":
                     raise BuilderWorkflowError("workspace edit requires an existing group")
                 members = {member["ref"]: member for member in target["members"]}
