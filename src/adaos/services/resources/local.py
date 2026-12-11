@@ -245,7 +245,7 @@ class LocalCrudResourceService:
             expected_files = {item["path"]: item for item in verified_package.package_manifest["files"]}
             source_manifest = load_safe_yaml(read_source("skill.yaml").decode("utf-8")) or {}
             if (not isinstance(source_manifest, Mapping)
-                    or source_manifest.get("name") != skill_name
+                    or _text(source_manifest.get("name")) != _text(skill_name)
                     or paths != declaration_paths(source_manifest)):
                 raise ValueError("resolved resource declarations differ from verified package")
         prepared = []

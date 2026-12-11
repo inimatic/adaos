@@ -169,6 +169,28 @@ def test_verified_empty_set_is_distinct_from_legacy_owner_data(tmp_path):
         service.query({"resource_type": resource_type("retired"), "limit": 1}, read_authority=authority)
 
 
+def test_verified_resource_owner_uses_canonical_package_identity(world, tmp_path):
+    from adaos.services.artifact_pipeline import build_artifact_package
+
+    path = world.root / "skill.yaml"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["name"] = " worker "
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    original = world.release.project_release.components[0]
+    built = build_artifact_package(world.root, kind="skill", source_ref=original.source_ref)
+    packages = ContentAddressedPackageStore(tmp_path / "canonical-package-store")
+    packages.put(built.archive_bytes)
+    exact = packages.verify(built.ref.digest)
+    assert exact.ref.key == "skill:worker"
+    owner = LocalCrudResourceService(state_dir=tmp_path / "canonical-resource-owner")
+    observed = owner.load_manifest("worker", {**manifest, "name": "worker"},
+                                   artifact_root=world.root, verified_package=exact)
+    witness = LocalResourceDeclarationBinding.from_mapping(observed["resource_declaration_binding"])
+    assert witness.component_ref == "skill:worker"
+    assert witness.package_digest == exact.ref.digest
+    assert len(witness.declarations) == 2
+
+
 @pytest.fixture
 def qualified(executor):
     """Use the actual existing exact slot activation, not a stubbed binding."""
