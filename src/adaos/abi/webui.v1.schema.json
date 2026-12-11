@@ -2161,13 +2161,14 @@
     "listInputs": {
       "type": "object",
       "additionalProperties": true,
-      "description": "Inputs for ui.list in rows, grouped rows, responsive card mode, or ordered activity steps.",
+      "description": "Inputs for ui.list in rows, grouped rows, responsive card mode, ordered activity steps, or a non-interactive decision summary.",
       "allOf": [
-        {"if": {"required": ["variant"], "properties": {"variant": {"const": "steps"}}}, "then": {"$ref": "#/$defs/stepsListInputs"}}
+        {"if": {"required": ["variant"], "properties": {"variant": {"const": "steps"}}}, "then": {"$ref": "#/$defs/stepsListInputs"}},
+        {"if": {"required": ["variant"], "properties": {"variant": {"const": "summary"}}}, "then": {"$ref": "#/$defs/summaryListInputs"}}
       ],
       "properties": {
         "actionsPresentation": {"enum": ["inline", "autoOverflow"]},
-        "variant": { "type": "string", "enum": ["list", "cards", "steps"] },
+        "variant": { "type": "string", "enum": ["list", "cards", "steps", "summary"] },
         "itemIdKey": { "$ref": "#/$defs/fieldPath" },
         "selectedStateKey": {
           "type": "string", "minLength": 1,
@@ -2603,6 +2604,30 @@
         "refreshMs": {"type": "integer", "minimum": 0}
       }
     },
+    "summaryListInputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Readable ordered evidence/plan/criteria summary. Stable observations only, with optional numbering and inert status label. No selection, row commands, filtering, editing, grouping or pagination.",
+      "required": ["variant", "itemIdKey", "titleKey"],
+      "properties": {
+        "variant": {"const": "summary"},
+        "itemIdKey": {"$ref": "#/$defs/fieldPath"},
+        "titleKey": {"$ref": "#/$defs/fieldPath"},
+        "subtitleKey": {"$ref": "#/$defs/fieldPath"},
+        "badgeKey": {"$ref": "#/$defs/fieldPath"},
+        "numbered": {"type": "boolean"},
+        "collectionKey": {"$ref": "#/$defs/fieldPath"},
+        "hideTitle": {"type": "boolean"},
+        "emptyText": {"type": "string"},
+        "emptyText_i18n": {"$ref": "#/$defs/i18nTextSpec"},
+        "loadingText": {"type": "string"},
+        "loadingText_i18n": {"$ref": "#/$defs/i18nTextSpec"},
+        "errorText": {"type": "string"},
+        "errorText_i18n": {"$ref": "#/$defs/i18nTextSpec"},
+        "staleText": {"type": "string"},
+        "staleText_i18n": {"$ref": "#/$defs/i18nTextSpec"}
+      }
+    },
     "actionButton": {
       "type": "object",
       "additionalProperties": false,
@@ -2967,11 +2992,14 @@
       "additionalProperties": true,
       "properties": {
         "statusStrip": { "const": true, "description": "Compact wrapping presentation of the same authorized Details fields, including owner state bindings; grants no selector, command or read authority." },
+        "fieldStack": { "const": true, "description": "Read-only labelled values in a vertically stacked, readable presentation. These are not editable form controls or independent data sources." },
+        "readStatePresentation": {"enum": ["always", "attention"], "description": "When showReadState is enabled, attention omits the quiet ready read control but retains busy, stale, unavailable and error observations and their exact retry."},
         "selectedStateKey": { "type": "string", "minLength": 1 },
         "selectionMatch": { "const": "exact", "description": "Resolve only the explicit scoped selection, never another row or the first keyed record." },
         "itemIdKey": { "$ref": "#/$defs/fieldPath" },
         "stateKey": { "type": "string", "minLength": 1 },
-        "fields": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+        "fields": { "type": "array", "items": { "type": "object", "additionalProperties": true,
+          "properties": {"unobservedText": {"type": "string"}, "unobservedText_i18n": {"$ref": "#/$defs/i18nTextSpec"}} } },
         "imageKey": { "$ref": "#/$defs/fieldPath" },
         "initialsKey": { "$ref": "#/$defs/fieldPath" },
         "imageAltKey": { "$ref": "#/$defs/fieldPath" },
@@ -2981,7 +3009,8 @@
           "pattern": "^[0-9]+(?:\\.[0-9]+)?\\s*\\/\\s*[0-9]+(?:\\.[0-9]+)?$"
         }
       },
-      "allOf": [{ "if": { "required": ["selectionMatch"] }, "then": { "required": ["selectedStateKey"] } }]
+      "allOf": [{ "if": { "required": ["selectionMatch"] }, "then": { "required": ["selectedStateKey"] } },
+        {"not": {"required": ["statusStrip", "fieldStack"]}}]
     },
 
     "toggleInputs": {

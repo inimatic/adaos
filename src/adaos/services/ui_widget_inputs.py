@@ -16,6 +16,7 @@ INPUT_DEFINITIONS = {
     "feedback.taskProgress": "taskProgressInputs",
     "visual.workspacePreview": "workspacePreviewInputs",
     "ui.list.steps": "stepsListInputs",
+    "ui.list.summary": "summaryListInputs",
 }
 
 
@@ -106,6 +107,28 @@ def static_widget_data_findings(document: Mapping[str, Any]) -> list[dict[str, A
                         findings.append({"code": "ui.component.data_invalid", "severity": "error",
                             "path": at + ".dataSource.value",
                             "message": "Literal steps need distinct stable identities, text and explicit boolean observation flags, with at most one eligible current step."})
+                if (widget.get('type') == 'ui.list' and isinstance(inputs, Mapping) and inputs.get('variant') == 'summary'
+                        and isinstance(source, Mapping) and source.get('kind') == 'static'
+                        and (source.get('literal') is True or not dynamic(source.get('value')))):
+                    rows = source.get('value')
+                    if isinstance(rows, Mapping):
+                        rows = read_path(rows, inputs.get('collectionKey') or 'items')
+                    valid = isinstance(rows, list) and len(rows) <= 500
+                    identities = set()
+                    if valid:
+                        for row in rows:
+                            identity, title = read_path(row, inputs.get('itemIdKey')), read_path(row, inputs.get('titleKey'))
+                            optional = [read_path(row, inputs[key]) for key in ('subtitleKey', 'badgeKey') if inputs.get(key)]
+                            if (not isinstance(row, Mapping) or not isinstance(identity, (str, int)) or isinstance(identity, bool)
+                                    or not str(identity).strip() or str(identity) in identities
+                                    or not isinstance(title, str) or not title.strip()
+                                    or any(value is not None and not isinstance(value, str) for value in optional)):
+                                valid = False
+                                break
+                            identities.add(str(identity))
+                    if not valid:
+                        findings.append({"code": "ui.component.data_invalid", "severity": "error", "path": at + ".dataSource.value",
+                                         "message": "Summary needs distinct stable identities and readable text, never an implicit interactive row."})
                 if (widget.get('type') == 'visual.workspacePreview' and isinstance(source, Mapping)
                         and source.get('kind') == 'static'):
                     record = source.get('value')
@@ -240,8 +263,10 @@ def widget_input_findings(document: Mapping[str, Any]) -> list[dict[str, Any]]:
                             report(at + ".id", "Widget ids must be unique across the complete surface, including groups.")
                         ids.add(identity)
                     inputs = item.get("inputs") or {}
-                    is_steps = item.get("type") == "ui.list" and isinstance(inputs, Mapping) and inputs.get("variant") == "steps"
-                    contract = contracts.get("ui.list.steps" if is_steps else item.get("type"))
+                    list_variant = inputs.get("variant") if item.get("type") == "ui.list" and isinstance(inputs, Mapping) else None
+                    is_steps = list_variant == "steps"
+                    is_summary = list_variant == "summary"
+                    contract = contracts.get("ui.list." + list_variant if is_steps or is_summary else item.get("type"))
                     if contract:
                         for error in Draft202012Validator(contract).iter_errors(item.get("inputs", {})):
                             report(at + ".inputs" + "".join(f".{part}" for part in error.path), error.message)
@@ -263,6 +288,11 @@ def widget_input_findings(document: Mapping[str, Any]) -> list[dict[str, Any]]:
                                 or actions[0].get("on") != "select" or actions[0].get("type") != "updateState"
                                 or actions[0].get("params") != {key: "$event." + identity}):
                             report(at + ".actions", "Steps may only select an inspected identity in one local cursor; owner commands remain independently exposed.")
+                    if is_summary and (item.get("actions") or item.get("collection")):
+                        report(at + ".actions", "Read-only summary rows cannot declare actions or an interactive collection contract.")
+                    if item.get("type") == "item.details" and isinstance(inputs, Mapping) and "fieldStack" in inputs:
+                        if inputs["fieldStack"] is not True or inputs.get("statusStrip") is True:
+                            report(at + ".inputs.fieldStack", "fieldStack is an explicit presentation, exclusive with statusStrip.")
                     children = item.get("children")
                     if children is not None:
                         if item.get("type") != "layout.group" or not isinstance(children, list) or len(children) > 100:

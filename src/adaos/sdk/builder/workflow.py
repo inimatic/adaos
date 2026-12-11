@@ -80,6 +80,32 @@ def project_activity(workflow_state: Mapping[str, Any], *, subject_ref: str, cla
     return project_builder_activity(workflow_state, subject_ref=subject_ref, clarification_pending=clarification_pending)
 
 
+def project_activity_content(workflow_state: Mapping[str, Any], *, subject_ref: str, title: str,
+                             composition: Mapping[str, Any] | None = None,
+                             clarification_pending: bool = False) -> dict[str, Any]:
+    """Project a human decision's content without granting a command or a read port.
+
+    Use the exact already addressed workflow cut. An optional Brief may come
+    only from that cut's committed Prototype, not a latest model journal or
+    a mutable source file. Its absence never blocks the ordinary workbench.
+    """
+    from pathlib import Path
+    from adaos.services.builder.activity_experience import project_builder_experience
+    from adaos.services.builder.prototype_publications import PrototypePublications
+
+    publication = None
+    head = workflow_state.get("prototype") or {}
+    if head.get("publication_ref"):
+        try:
+            publication = PrototypePublications(Path(_service().state_dir)).load(head["publication_ref"])
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+            # Read-only optional evidence: the caller still sees the exact
+            # Change and the fact that audience/outcome were not separately available.
+            pass
+    return project_builder_experience(workflow_state, subject_ref=subject_ref, title=title,
+        composition=composition, publication=publication, clarification_pending=clarification_pending)
+
+
 def save_specification_delta(object_type: str, object_id: str, delta: Mapping[str, Any], *,
                              change_id: str, expected_generation: int, actor: str) -> dict[str, Any]:
     """Save explicit add/modify/remove requirements for review, never accept them."""
@@ -478,6 +504,8 @@ __all__ = [
     "get_interaction_frame",
     "get_process_explanation",
     "get_process_stages",
+    "project_activity",
+    "project_activity_content",
     "get_project_placement_navigation",
     "get_state",
     "plan_implementation_change",
