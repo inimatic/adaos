@@ -379,3 +379,39 @@ def test_older_resource_wire_cannot_opt_into_record_copy_by_adding_a_property():
     with pytest.raises(SemanticPrototypeValidationError) as error:
         compile_semantic_prototype_candidate(candidate,brief=brief)
     assert error.value.findings[0]["code"]=="semantic.record_copy_profile_not_admitted"
+
+
+def test_record_copy_dependency_is_typed_read_only_inspector_evidence_and_survives_label_edit():
+    import json
+    from pathlib import Path
+    from adaos.services.builder.semantic_graph import reduce_graph
+    from adaos.services.builder.semantic_inspector import semantic_refs
+    from adaos.services.builder.semantic_prototype import compile_semantic_prototype
+    brief=admitted(record_copy=True)
+    result=compile_semantic_prototype_candidate(candidate_for(brief),brief=brief)
+    before=result["semantic_document"]
+    field_ref="field:loan-records.title"
+    refs={row["ref"]:row for row in semantic_refs(before)}
+    source=refs[field_ref]
+    assert source["presentation_dependents"]==[{"ref":"view:loan-details","path":"$.record_title.parameters[0].field_ref",
+        "relation":"view.field"}]
+    assert set(source["supported_writes"])=={"label.en","label.ru"}
+    schema=json.loads((Path(__file__).resolve().parents[1]/"src/adaos/abi/builder.semantic_inspector.v1.schema.json").read_text("utf-8"))
+    validator=Draft202012Validator({"$defs":schema["$defs"],"$ref":"#/$defs/node"})
+    for row in refs.values():validator.validate(row)
+    invalid=copy.deepcopy(source);invalid["presentation_dependents"][0]["path"]="$.resource_ref"
+    assert not validator.is_valid(invalid)
+    field=next(row for row in before["resources"][0]["fields"] if row["id"]=="title")
+    changed=reduce_graph(before,[{"seq":1,"kind":"label.set","ref":field_ref,"locale":"en",
+        "expected":field["label"]["en"],"text":"Equipment name"}],write_refs=[field_ref])
+    expected=copy.deepcopy(before)
+    next(row for row in expected["resources"][0]["fields"] if row["id"]=="title")["label"]["en"]="Equipment name"
+    assert changed["semantic_document"]==expected
+    assert reduce_graph(expected,changed["inverse_ops"],write_refs=[field_ref])["semantic_document"]==before
+    compiled=compile_semantic_prototype(expected,brief=brief)
+    def widget(value):
+        return next(row for row in flatten_widgets(value["webui"]["ui"]["application"]["desktop"]["pageSchema"]["widgets"])
+            if row["id"]=="loan-details")
+    assert widget(compiled)["title_i18n"]==widget(result)["title_i18n"]
+    assert widget(compiled)["dataSource"]==widget(result)["dataSource"]
+    assert compiled["prototype_resources"]==result["prototype_resources"]

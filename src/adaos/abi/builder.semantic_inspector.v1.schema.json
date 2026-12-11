@@ -43,6 +43,23 @@
         "label_en": {"type": "string", "maxLength": 240},
         "label_ru": {"type": "string", "maxLength": 240},
         "dependencies": {"$ref": "#/$defs/refs"},
+        "presentation_dependents": {
+          "type": "array", "maxItems": 1024, "uniqueItems": true,
+          "description": "Read-only references to localized display messages; no authority to edit their templates, data bindings or moments.",
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["ref", "path", "relation"],
+            "properties": {
+              "ref": {"type": "string", "pattern": "^(activity|moment|view):[A-Za-z0-9_.-]+$", "maxLength": 250},
+              "path": {"type": "string", "pattern": "^\\$\\.", "maxLength": 500},
+              "relation": {"enum": ["activity.copy_parameter", "view.field"]}
+            },
+            "oneOf": [
+              {"properties": {"relation": {"const": "activity.copy_parameter"}, "ref": {"pattern": "^(activity|moment):"}}},
+              {"properties": {"relation": {"const": "view.field"}, "ref": {"pattern": "^view:"}, "path": {"pattern": "^\\$\\.record_title\\.parameters\\[[0-9]+\\]\\.field_ref$"}}}
+            ]
+          }
+        },
         "supported_writes": {"type": "array", "maxItems": 11, "uniqueItems": true, "items": {"$ref": "#/$defs/property"}},
         "dependencies_text": {"type": "string", "maxLength": 10000},
         "writes_text": {"type": "string", "maxLength": 240}

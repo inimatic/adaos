@@ -8,6 +8,7 @@ that a minimal model read context has been qualified.
 from __future__ import annotations
 
 import copy
+import re
 from collections import Counter
 from typing import Any, Mapping
 
@@ -120,7 +121,9 @@ def semantic_refs(document: Mapping[str, Any]) -> list[dict[str, Any]]:
     for edge in graph['edges']:
         if edge['dependency'] and edge['source'] in visible and edge['target'] in visible:
             graph_dependencies[edge['source']].add(edge['target'])
-        if edge['relation'] == 'activity.copy_parameter' and edge['target'] in visible:
+        selected_record_copy = (edge['relation'] == 'view.field' and isinstance(edge.get('path'),str)
+                                and re.fullmatch(r'\$\.record_title\.parameters\[\d+\]\.field_ref',edge['path']))
+        if (edge['relation'] == 'activity.copy_parameter' or selected_record_copy) and edge['target'] in visible:
             # These are read-only consequences of changing a displayed value,
             # never authority to rewrite the referencing message or moment.
             copy_dependents.setdefault(edge['target'], []).append({

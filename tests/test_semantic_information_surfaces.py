@@ -204,6 +204,9 @@ def test_managed_information_title_edit_preserves_activity_message_template_and_
     assert set(refs[summary]['supported_writes'])=={'title.en','title.ru'}
     assert refs[ref]['presentation_dependents']==[{'ref':'activity:readiness',
         'path':'$.layout.activity.goal.parameters[0].surface_ref','relation':'activity.copy_parameter'}]
+    from pathlib import Path
+    inspector_schema=json.loads((Path(__file__).resolve().parents[1]/'src/adaos/abi/builder.semantic_inspector.v1.schema.json').read_text('utf-8'))
+    Draft202012Validator(inspector_schema).validate(inspected)
     packet=admission.begin(project_ref=project,instruction='Use exactly Room readiness / Готовность зала as the displayed name.',
         source_message_id='source-1',write_refs=[ref],write_properties={ref:['title.en','title.ru']},
         operation_kinds=['label.set'],max_ops=2)
