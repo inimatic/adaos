@@ -798,6 +798,7 @@ class ResourceWorkbenchService:
                 raise ResourceConflict(str(exc)) from exc
         else:
             definition = _BUILTIN_DEFINITIONS.get(token)
+        self._require_exact_local_declaration(token, local_observation, read_authority)
         if not definition:
             return None
         effective = _effective_query_definition(definition)
@@ -811,6 +812,30 @@ class ResourceWorkbenchService:
                 except LocalResourceConflict as exc:
                     raise ResourceConflict(str(exc)) from exc
         return effective
+
+    @staticmethod
+    def _require_exact_local_declaration(
+        resource_type: str, observation: LocalResourceReadObservation | None,
+        authority: ResourceReadAuthority | None,
+    ) -> str | None:
+        """Use the actual accepted package's prepared interface, not a new grant."""
+        binding = authority.declaration_binding if authority is not None else None
+        if binding is None:
+            return None
+        witness = binding.declaration(resource_type)
+        if witness is None:
+            raise ResourceAccessDenied("resource_declaration_not_bound")
+        if (
+            observation is None
+            or observation.resource_type != resource_type
+            or observation.state.get("resource_type") != resource_type
+            or observation.state.get("owner_ref") != binding.component_ref
+            or observation.state.get("declaration_digest") != witness.declaration_digest
+            or observation.state.get("definition_digest") != witness.definition_digest
+            or _digest(observation.definition) != witness.definition_digest
+        ):
+            raise ResourceConflict("resource_owner_declaration_changed")
+        return witness.declaration_digest
 
     def query(self, query: Mapping[str, Any], *, read_authority: ResourceReadAuthority | None = None) -> dict[str, Any]:
         request = {
@@ -843,6 +868,7 @@ class ResourceWorkbenchService:
             definition = _effective_query_definition(local_observation.definition) if local_observation else None
         else:
             definition = self.definition(resource_type)
+        self._require_exact_local_declaration(resource_type, local_observation, read_authority)
         if not definition:
             raise ValueError(f"unknown resource_type: {resource_type}")
         filters = _mapping(request.get("filters"))
@@ -996,6 +1022,7 @@ class ResourceWorkbenchService:
         resource_type = _text(request.get("resource_type"))
         operation_id = _text(request.get("operation_id"))
         owner_definition_digest = None
+        expected_declaration_digest = None
         if operation_authority is not None and resource_type.startswith("skill."):
             try:
                 observed_owner = self._locals().observe_query(resource_type)
@@ -1004,8 +1031,12 @@ class ResourceWorkbenchService:
             definition = _effective_query_definition(observed_owner.definition) if observed_owner else None
             if observed_owner is not None:
                 owner_definition_digest = _digest(observed_owner.definition)
+            expected_declaration_digest = self._require_exact_local_declaration(
+                resource_type, observed_owner, operation_authority,
+            )
         else:
             definition = self.definition(resource_type)
+            self._require_exact_local_declaration(resource_type, None, operation_authority)
         if not definition:
             raise ValueError(f"unknown resource_type: {resource_type}")
         operation_spec = _operation_map(definition).get(operation_id)
@@ -1057,7 +1088,9 @@ class ResourceWorkbenchService:
                 if operation_authority.profile == "verified_skill_scope":
                     legacy_intent = operation_intent({**request, **operation_authority.legacy_skill_operation_identity()})
             result = self._operate(resource_type, operation_id, request, recovery_key=recovery_key,
-                                   current_check=current_check, legacy_intent=legacy_intent)
+                                   current_check=current_check, legacy_intent=legacy_intent,
+                                   **({"expected_declaration_digest": expected_declaration_digest}
+                                      if expected_declaration_digest is not None else {}))
             if result.pop("_replayed", False):
                 return {"ok": True, "resource_type": resource_type, "operation_id": operation_id,
                         "result": result, "replayed": True}
@@ -1193,6 +1226,7 @@ class ResourceWorkbenchService:
         unknown = {"ok": False, "status": "unknown"}
         try:
             observed = provider.observe_query(resource_type)
+            self._require_exact_local_declaration(resource_type, observed, authority)
             if observed is None:
                 return unknown
             definition = observed.definition
@@ -1412,6 +1446,7 @@ class ResourceWorkbenchService:
         self, resource_type: str, operation_id: str, request: Mapping[str, Any], *, recovery_key: str | None = None,
         current_check: Callable[[Mapping[str, Any], Mapping[str, Any]], None] | None = None,
         legacy_intent: OperationIntent | None = None,
+        expected_declaration_digest: str | None = None,
     ) -> dict[str, Any]:
         if resource_type.startswith("skill."):
             try:
@@ -1425,6 +1460,8 @@ class ResourceWorkbenchService:
                     guard_draft=_mapping(request.get('context')).get('guard_draft'),
                     intent=operation_intent(request, recovery_key),
                     current_check=current_check, legacy_intent=legacy_intent,
+                    **({"expected_declaration_digest": expected_declaration_digest}
+                       if expected_declaration_digest is not None else {}),
                 )
             except (LocalResourceConflict, OperationIntentConflict) as exc:
                 raise ResourceConflict(str(exc)) from exc

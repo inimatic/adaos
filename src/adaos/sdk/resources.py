@@ -32,7 +32,7 @@ def _owned_type(resource_type: str) -> tuple[str, dict[str, str]]:
 def _read_authority(actor: Mapping[str, str]) -> ResourceReadAuthority:
     from adaos.sdk import access
     from adaos.services.policy.caller import current_caller
-    from adaos.services.policy.invocation import current_envelope
+    from adaos.services.policy.invocation import current_envelope, current_accepted_executor_facts
     from adaos.services.policy.lifecycle import current_lifecycle_authority
 
     skill_name = actor["id"].removeprefix("skill:")
@@ -49,10 +49,12 @@ def _read_authority(actor: Mapping[str, str]) -> ResourceReadAuthority:
         # inside the already admitted exact owner invocation. This is not a
         # standalone caller grant for all tools or a different component.
         # Explicit resource requirements still narrow that permission ceiling.
+        facts = current_accepted_executor_facts()
         return ResourceReadAuthority.scoped_skill(
             skill_name, caller, access.require, subject=envelope.principal.subject,
             default_capability=envelope.permission_id,
             recheck=access._recheck_current,
+            declaration_binding=facts.resource_declaration_binding if facts is not None else None,
         )
     if caller is None:
         return ResourceReadAuthority.internal_skill(skill_name)
@@ -62,7 +64,8 @@ def _read_authority(actor: Mapping[str, str]) -> ResourceReadAuthority:
 _RESOURCE_READ_ERRORS = ("resource_capability_denied", "resource_caller_required", "resource_owner_scope_mismatch",
                          "resource_scoped_policy_unavailable", "resource_read_policy_invalid",
                          "resource_read_policy_unavailable", "resource_collection_read_not_declared",
-                         "resource_owner_changed_during_observation")
+                         "resource_owner_changed_during_observation", "resource_declaration_not_bound",
+                         "resource_owner_declaration_changed")
 
 # The existing versioned Resource ABI owns the declaration. Do not generate
 # another field/command schema in the SDK; discovery names that contract and
@@ -76,6 +79,7 @@ ResourceDefinition = Annotated[dict[str, Any], {"x-adaos-contract": "adaos.resou
     stability="experimental",
     runtime_support={"provider": "current_skill_local_crud", "definition_schema": "adaos.resource.definition.v1",
                      "read_modes": ["current"], "caller": "verified_skill_scope_or_qualified_internal",
+                     "declaration_binding": "exact_prepared_package_or_legacy_owner_profile",
                      "scoped_field_row_policy": "unsupported", "execution_or_mutation_authority": False},
 )
 def definition(resource_type: str) -> ResourceDefinition | None:
@@ -105,6 +109,7 @@ class ResourceQueryResult(TypedDict):
     stability="experimental",
     runtime_support={"provider": "current_skill_local_crud", "query_schema": "adaos.resource.query.v1",
                      "definition_schema": "adaos.resource.definition.v1", "read_modes": ["current"],
+                     "declaration_binding": "exact_prepared_package_or_legacy_owner_profile",
                      "filters": "declared_only", "sort": "declared_only", "search_fields": "declared_record_fields_maximum_24",
                      "scoped_field_row_policy": "unsupported", "relation_filters": "unsupported", "include": "unsupported",
                      "journal": "existing_bounded_query_trace", "execution_or_mutation_authority": False},
@@ -192,11 +197,12 @@ def _owned_operation_request(resource_type: str, operation_id: str, *, record_id
     errors=("resource_capability_denied", "resource_caller_required", "resource_owner_scope_mismatch",
             "resource_scoped_policy_unavailable", "resource_operation_policy_invalid",
             "resource_operation_policy_unavailable", "resource_operation_profile_unavailable",
-            "resource_delegation_profile_unavailable", "resource_owner_declaration_changed",
+            "resource_delegation_profile_unavailable", "resource_owner_declaration_changed", "resource_declaration_not_bound",
             "resource_legacy_receipt_requires_resolution"),
     boundedness={"kind": "one_declared_operation", "mutation_maximum_records": 1, "legacy_list_unbounded": True},
     stability="experimental",
     runtime_support={"provider": "current_skill_local_crud", "qualified_caller": "verified_skill_scope",
+                     "declaration_binding": "exact_prepared_package_or_legacy_owner_profile",
                      "callerless_profile": "skill_internal_without_declared_caller_capability",
                      "mutation_default_permission": "workspace.write",
                      "declared_operation_capabilities": "current_policy_required",
@@ -244,10 +250,12 @@ class ResourceOperationUnobserved(TypedDict):
             "resource_read_policy_invalid", "resource_collection_read_not_declared", "resource_delegation_profile_unavailable",
             "resource_operation_policy_unavailable", "resource_operation_policy_invalid",
             "resource_owner_changed_during_observation", "resource_legacy_receipt_requires_resolution",
+            "resource_owner_declaration_changed", "resource_declaration_not_bound",
             "resource_receipt_observation_invalid", "resource operation identity names a different intent"),
     boundedness={"kind": "one_exact_retained_owner_receipt", "maximum_items": 1, "owner_retention": 128},
     stability="experimental",
     runtime_support={"provider": "current_skill_local_crud", "read": "current_collection_and_command_admission",
+                     "declaration_binding": "exact_prepared_package_or_legacy_owner_profile",
                      "mode": "passive_status_only", "historical_business_payload": "not_disclosed",
                      "effect": "never_execute_or_replay", "unknown": "no_proof_never_retry_authority",
                      "scoped_field_row_policy": "unsupported", "delegation_mapping": "unsupported"},

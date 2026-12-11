@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
 from adaos.domain.personalization_access import SubjectRef
+from adaos.domain.resource_declaration import LocalResourceDeclarationBinding
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +24,7 @@ class ResourceReadAuthority:
     require_capability: Callable[[str], Any] | None = field(default=None, repr=False, compare=False)
     default_capability: str | None = None
     recheck_capability: Callable[[str], Any] | None = field(default=None, repr=False, compare=False)
+    declaration_binding: LocalResourceDeclarationBinding | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.actor, SubjectRef) or not isinstance(self.subject, SubjectRef):
@@ -43,6 +45,12 @@ class ResourceReadAuthority:
                 raise ValueError("invalid internal skill read authority")
         else:
             raise ValueError("unsupported resource read authority profile")
+        if self.declaration_binding is not None and (
+            self.profile != "verified_skill_scope"
+            or not isinstance(self.declaration_binding, LocalResourceDeclarationBinding)
+            or self.declaration_binding.component_ref != f"skill:{self.skill_name}"
+        ):
+            raise ValueError("invalid exact resource declaration binding")
 
     @classmethod
     def node_owner(cls, caller: SubjectRef) -> ResourceReadAuthority:
@@ -51,8 +59,10 @@ class ResourceReadAuthority:
     @classmethod
     def scoped_skill(cls, skill_name: str, actor: SubjectRef, require: Callable[[str], Any], *,
                      subject: SubjectRef | None = None, default_capability: str = "workspace.read",
-                     recheck: Callable[[str], Any] | None = None) -> ResourceReadAuthority:
-        return cls("verified_skill_scope", actor, subject or actor, skill_name, require, default_capability, recheck)
+                     recheck: Callable[[str], Any] | None = None,
+                     declaration_binding: LocalResourceDeclarationBinding | None = None) -> ResourceReadAuthority:
+        return cls("verified_skill_scope", actor, subject or actor, skill_name, require, default_capability,
+                   recheck, declaration_binding)
 
     @classmethod
     def internal_skill(cls, skill_name: str) -> ResourceReadAuthority:

@@ -19,6 +19,7 @@ from adaos.domain.invocation import (
     ComponentBinding, InvocationAdmissionError, InvocationEnvelope, InvocationLaunch, InvocationPrincipal,
     InvocationRequest, LogicalOperationAddress,
 )
+from adaos.domain.resource_declaration import LocalResourceDeclarationBinding
 from adaos.services.skill.tool_contract import tool_contract_from_manifest
 from .invocation_authority import ComponentRequirement, SelectedAuthority
 
@@ -286,6 +287,7 @@ def validate_logical_output(binding: ActiveApplicationBindingObservation, value:
 def verify_component_binding(
     manager: Any, binding: ComponentBinding, *,
     status: Mapping[str, Any] | None = None, manifest: dict[str, Any] | None = None,
+    resource_binding_sink: list[LocalResourceDeclarationBinding | None] | None = None,
 ) -> dict[str, Any]:
     """Recheck at the receiver/actual execution fence, not a cached allow."""
     skill_name = binding.component_ref.removeprefix("skill:")
@@ -305,6 +307,25 @@ def verify_component_binding(
         or canonical_payload_digest(contract) != binding.contract_digest
     ):
         raise InvocationAdmissionError("binding_mismatch", "runtime_contract_changed")
+    if resource_binding_sink is not None:
+        resource_binding = None
+        if "resource_declaration_binding" in manifest:
+            try:
+                from adaos.services.resources.local import declaration_paths
+
+                resource_binding = LocalResourceDeclarationBinding.from_mapping(
+                    manifest["resource_declaration_binding"],
+                )
+                if (
+                    resource_binding.component_ref != binding.component_ref
+                    or resource_binding.package_digest != binding.package_digest
+                    or resource_binding.package_manifest_digest != binding.package_manifest_digest
+                    or {item.path for item in resource_binding.declarations} != set(declaration_paths(manifest))
+                ):
+                    raise ValueError("resource declaration binding differs from exact slot")
+            except (ValueError, TypeError, KeyError) as exc:
+                raise InvocationAdmissionError("binding_mismatch", "runtime_resource_declarations_changed") from exc
+        resource_binding_sink.append(resource_binding)
     return contract
 
 

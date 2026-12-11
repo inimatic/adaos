@@ -7,7 +7,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence, TYPE_CHECKING
 
 from jsonschema import Draft202012Validator, ValidationError
 
@@ -18,6 +18,10 @@ from adaos.services.resources.command_policy import enforce_command_policy, norm
 from adaos.services.resources.operation_receipts import (
     OperationIntent, operation_receipt, recover_operation_authority, retain_operation_receipt,
 )
+from adaos.domain.resource_declaration import LocalResourceDeclaration, LocalResourceDeclarationBinding
+
+if TYPE_CHECKING:
+    from adaos.services.artifact_pipeline.packages import VerifiedArtifactPackage
 
 
 LOCAL_RESOURCE_SCHEMA = "adaos.resource.local_crud.v1"
@@ -210,11 +214,14 @@ class LocalCrudResourceService:
         manifest: Mapping[str, Any],
         *,
         artifact_root: Path,
+        verified_package: VerifiedArtifactPackage | None = None,
     ) -> dict[str, Any]:
         owner_ref = f"skill:{_text(skill_name)}"
-        loaded: list[str] = []
-        for relative in declaration_paths(manifest):
-            root = Path(artifact_root).resolve()
+        root = Path(artifact_root).resolve()
+        paths = declaration_paths(manifest)
+        expected_files: dict[str, Mapping[str, Any]] | None = None
+
+        def read_source(relative: str) -> bytes:
             path = (root / Path(relative)).resolve()
             try:
                 path.relative_to(root)
@@ -222,15 +229,51 @@ class LocalCrudResourceService:
                 raise ValueError(f"resource declaration escapes skill root: {relative}") from exc
             if not path.is_file():
                 raise ValueError(f"resource declaration not found: {relative}")
+            raw = path.read_bytes()
+            if expected_files is not None:
+                expected = expected_files.get(relative)
+                if (expected is None or expected.get("size") != len(raw)
+                        or expected.get("digest") != "sha256:" + hashlib.sha256(raw).hexdigest()):
+                    raise ValueError(f"verified resource declaration source changed: {relative}")
+            return raw
+
+        if verified_package is not None:
+            from adaos.services.yaml_documents import load_safe_yaml
+
+            if verified_package.ref.key != owner_ref:
+                raise ValueError("verified resource package owner mismatch")
+            expected_files = {item["path"]: item for item in verified_package.package_manifest["files"]}
+            source_manifest = load_safe_yaml(read_source("skill.yaml").decode("utf-8")) or {}
+            if (not isinstance(source_manifest, Mapping)
+                    or source_manifest.get("name") != skill_name
+                    or paths != declaration_paths(source_manifest)):
+                raise ValueError("resolved resource declarations differ from verified package")
+        prepared = []
+        witnesses = []
+        for relative in paths:
             try:
-                value = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
+                value = json.loads(read_source(relative).decode("utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
                 raise ValueError(f"invalid resource declaration {relative}: {exc}") from exc
             if not isinstance(value, Mapping):
                 raise ValueError(f"resource declaration must be an object: {relative}")
-            result = self.materialize(value, expected_owner_ref=owner_ref)
-            loaded.append(_text(result["state"].get("resource_type")))
-        return {"loaded_resource_total": len(loaded), "resource_types": loaded}
+            value = validate_local_resource_bundle(value, expected_owner_ref=owner_ref)
+            prepared.append(value)
+            if verified_package is not None:
+                witnesses.append(LocalResourceDeclaration(
+                    value["resource_definition"]["resource_type"], relative,
+                    _digest(value), _digest(value["resource_definition"]),
+                ))
+        binding = (LocalResourceDeclarationBinding(
+            owner_ref, verified_package.ref.digest, verified_package.ref.manifest_digest,
+            tuple(sorted(witnesses, key=lambda item: item.resource_type)),
+        ) if verified_package is not None else None)
+        results = self._materialize_prepared(prepared, include_state=False)
+        loaded = [item["resource_type"] for item in results]
+        return {
+            "loaded_resource_total": len(loaded), "resource_types": loaded,
+            **({"resource_declaration_binding": binding.to_dict()} if binding is not None else {}),
+        }
 
     def materialize(
         self,
@@ -238,68 +281,101 @@ class LocalCrudResourceService:
         *,
         expected_owner_ref: str | None = None,
     ) -> dict[str, Any]:
-        value = validate_local_resource_bundle(bundle, expected_owner_ref=expected_owner_ref)
-        definition = dict(value["resource_definition"])
-        resource_type = _text(definition.get("resource_type"))
-        owner_ref = _text(value.get("owner_ref"))
-        declaration_digest = _digest(value)
+        return self.materialize_many((bundle,), expected_owner_ref=expected_owner_ref)[0]
+
+    def materialize_many(
+        self, bundles: Sequence[Mapping[str, Any]], *, expected_owner_ref: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """One native declaration batch, with validation before any write."""
+        return self._materialize_prepared([
+            validate_local_resource_bundle(bundle, expected_owner_ref=expected_owner_ref)
+            for bundle in bundles
+        ])
+
+    def _materialize_prepared(self, values: Sequence[Mapping[str, Any]], *,
+                              include_state: bool = True) -> list[dict[str, Any]]:
+        if not values:
+            return []
+        declarations = [
+            (_text(value["resource_definition"].get("resource_type")), _text(value.get("owner_ref")),
+             dict(value["resource_definition"]), _digest(value), _digest(value["resource_definition"]), value)
+            for value in values
+        ]
+        if len({item[0] for item in declarations}) != len(declarations):
+            raise ValueError("duplicate local resource declaration type")
+
+        def duplicate(previous, owner_ref, definition, declaration_digest, definition_digest):
+            return (
+                isinstance(previous, Mapping)
+                and _text(previous.get("owner_ref")) == owner_ref
+                and _text(previous.get("declaration_digest")) == declaration_digest
+                and previous.get("definition") == definition
+                and previous.get("definition_digest") == definition_digest
+            )
+
+        def result(state, is_duplicate):
+            # Lifecycle mounting never needs to clone the whole business
+            # collection merely to return its declared resource type.
+            return {"ok": True, "duplicate": is_duplicate,
+                    **({"state": _clone(state)} if include_state else {"resource_type": state["resource_type"]})}
+
         # Runtime mounting is a read-mostly operation. The previous path took
         # the global resource mutation lock and rewrote registry.json even when
         # the exact declaration was already materialized. Several declared
         # skills could therefore add one full lock timeout each to a cold UI
         # materialization. An exact persisted declaration needs no mutation;
         # changed declarations still re-read under the lock below.
-        observed = self._read_registry()["resources"].get(resource_type)
-        if (
-            isinstance(observed, Mapping)
-            and _text(observed.get("owner_ref")) == owner_ref
-            and _text(observed.get("declaration_digest")) == declaration_digest
-        ):
-            return {"ok": True, "duplicate": True, "state": _clone(observed)}
+        observed = self._read_registry()["resources"]
+        if all(duplicate(observed.get(resource_type), owner_ref, definition, digest, definition_digest)
+               for resource_type, owner_ref, definition, digest, definition_digest, _ in declarations):
+            return [result(observed[resource_type], True) for resource_type, *_ in declarations]
         with mutation_lock(self.lock_path, timeout_s=30.0):
             registry = self._read_registry()
-            previous = registry["resources"].get(resource_type)
-            if isinstance(previous, Mapping):
-                previous = copy.deepcopy(dict(previous))
-                if _text(previous.get("owner_ref")) != owner_ref:
-                    raise ValueError(f"local resource_type is owned by another skill: {resource_type}")
-                records = [
-                    dict(item)
-                    for item in previous.get("records") or []
-                    if isinstance(item, Mapping)
-                ]
-                validator = Draft202012Validator(dict(definition["record_schema"]))
-                for record in records:
-                    try:
-                        validator.validate(record)
-                    except ValidationError as exc:
-                        raise ValueError(
-                            f"local resource schema change requires migration for {resource_type}: {exc.message}"
-                        ) from exc
-                duplicate = _text(previous.get("declaration_digest")) == declaration_digest
-                state = {
-                    **previous,
-                    "definition": definition,
-                    "definition_digest": _digest(definition),
-                    "declaration_digest": declaration_digest,
-                }
-            else:
-                duplicate = False
-                records = _clone(value.get("seed") or [])
-                state = {
-                    "schema": LOCAL_RESOURCE_STATE_SCHEMA,
-                    "resource_type": resource_type,
-                    "owner_ref": owner_ref,
-                    "definition": definition,
-                    "definition_digest": _digest(definition),
-                    "declaration_digest": declaration_digest,
-                    "seed_digest": _digest(value.get("seed") or []),
-                    "records": records,
-                    "generation": 1,
-                }
-            registry["resources"][resource_type] = state
-            self._write_registry(registry)
-        return {"ok": True, "duplicate": duplicate, "state": _clone(state)}
+            results = []
+            changed = False
+            for resource_type, owner_ref, definition, declaration_digest, definition_digest, value in declarations:
+                previous = registry["resources"].get(resource_type)
+                if duplicate(previous, owner_ref, definition, declaration_digest, definition_digest):
+                    results.append(result(previous, True))
+                    continue
+                if isinstance(previous, Mapping):
+                    if _text(previous.get("owner_ref")) != owner_ref:
+                        raise ValueError(f"local resource_type is owned by another skill: {resource_type}")
+                    validator = Draft202012Validator(dict(definition["record_schema"]))
+                    for record in previous.get("records") or []:
+                        if isinstance(record, Mapping):
+                            try:
+                                validator.validate(dict(record))
+                            except ValidationError as exc:
+                                raise ValueError(
+                                    f"local resource schema change requires migration for {resource_type}: {exc.message}"
+                                ) from exc
+                    state = {
+                        **previous,
+                        "definition": definition,
+                        "definition_digest": definition_digest,
+                        "declaration_digest": declaration_digest,
+                    }
+                else:
+                    state = {
+                        "schema": LOCAL_RESOURCE_STATE_SCHEMA,
+                        "resource_type": resource_type,
+                        "owner_ref": owner_ref,
+                        "definition": definition,
+                        "definition_digest": definition_digest,
+                        "declaration_digest": declaration_digest,
+                        "seed_digest": _digest(value.get("seed") or []),
+                        "records": _clone(value.get("seed") or []),
+                        "generation": 1,
+                    }
+                registry["resources"][resource_type] = state
+                changed = True
+                results.append(result(state, False))
+            if changed:
+                # Every declared collection was validated against its current
+                # records before this single existing native owner effect.
+                self._write_registry(registry)
+        return results
 
     def definitions(self) -> list[dict[str, Any]]:
         return [
@@ -417,12 +493,16 @@ class LocalCrudResourceService:
         intent: OperationIntent | None = None,
         current_check: Callable[[Mapping[str, Any], Mapping[str, Any]], None] | None = None,
         legacy_intent: OperationIntent | None = None,
+        expected_declaration_digest: str | None = None,
     ) -> dict[str, Any]:
         with mutation_lock(self.lock_path, timeout_s=30.0):
             registry = self._read_registry()
             state = registry["resources"].get(resource_type)
             if not isinstance(state, Mapping):
                 raise ValueError(f"unknown local resource_type: {resource_type}")
+            if (expected_declaration_digest is not None
+                    and state.get("declaration_digest") != expected_declaration_digest):
+                raise LocalResourceConflict("resource_owner_declaration_changed")
             state = copy.deepcopy(dict(state))
             definition = dict(state["definition"])
             operation = next(

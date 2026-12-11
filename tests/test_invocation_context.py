@@ -66,7 +66,8 @@ def world(tmp_path):
     return build_invocation_world(tmp_path)
 
 
-def build_invocation_world(tmp_path, *, logical_operations=False, invalid_logical_output=False):
+def build_invocation_world(tmp_path, *, logical_operations=False, invalid_logical_output=False,
+                           resource_bundles=None):
     state = tmp_path / "state"
     store = ApplicationStore(state)
     host, host_release = add_selected(store, "desktop-host", presentation="web_desktop", room="desktop")
@@ -139,11 +140,29 @@ def build_invocation_world(tmp_path, *, logical_operations=False, invalid_logica
                 "physical_member": "handlers/main.py", "modes": ["production"],
             },
         }), encoding="utf-8")
+    resource_runtime = {}
+    if resource_bundles is not None:
+        resource_dir = root / "resources"
+        resource_dir.mkdir()
+        paths = []
+        for number, bundle in enumerate(resource_bundles):
+            path = f"resources/declaration-{number}.json"
+            (root / path).write_text(json.dumps(bundle), encoding="utf-8")
+            paths.append(path)
+        resource_runtime = {"resource_runtime": {"declarations": paths}}
+        for tool, effect, permission, capability in (
+            ("resource_read", "read_only", "workspace.read", "app.view"),
+            ("resource_write", "local_write", "workspace.write", "app.write"),
+        ):
+            tools.append({
+                "name": tool, "entry": f"handlers.main:{tool}", "side_effects": effect,
+                "permissions": [permission], "application_access": {"permission": permission, "capability": capability},
+            })
     # JSON is also a valid YAML document. Build and materialize the actual
     # immutable package rather than testing a fabricated tool-manager result.
     (root / "skill.yaml").write_bytes(json.dumps({
         "name": "worker", "version": "1.0.0", "capabilities": ["workspace.read", "workspace.write", "storage.blob"],
-        "tools": tools,
+        "tools": tools, **resource_runtime,
     }).encode())
     handlers = root / "handlers"
     handlers.mkdir()
@@ -183,6 +202,24 @@ def read_attachment(ref):
     blob.read_bytes(ref)
     return {"ok": True, "ref": ref}
 """, encoding="utf-8")
+    if resource_bundles is not None:
+        with (handlers / "main.py").open("a", encoding="utf-8") as stream:
+            stream.write("""
+def resource_read(resource_type, limit=10):
+    from adaos.sdk import resources
+    from adaos.services.resources import ResourceAccessDenied, ResourceConflict
+    try:
+        return {"ok": True, "definition": resources.definition(resource_type),
+                "items": resources.query(resource_type, limit=limit)["items"]}
+    except (ResourceAccessDenied, ResourceConflict) as exc:
+        return {"ok": False, "reason": str(exc)}
+
+def resource_write(resource_type, record_id, title, expected_revision):
+    from adaos.sdk import resources
+    return resources.operate(resource_type, "update", record_id=record_id,
+        payload={"title": title}, expected_revision=expected_revision,
+        idempotency_key=access.invocation()["idempotency_key"])
+""")
     ui = {
         "apps": [{"id": "worker_app", "title": "Worker", "launchModal": "worker_modal"}],
         "registry": {"modals": {"worker_modal": {"title": "Worker", "schema": {"widgets": []}}}},

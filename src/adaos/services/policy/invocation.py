@@ -15,6 +15,7 @@ import json
 from typing import TYPE_CHECKING, Any, Iterator, Mapping
 
 from adaos.domain.invocation import InvocationAdmissionError, InvocationEnvelope
+from adaos.domain.resource_declaration import LocalResourceDeclarationBinding
 
 if TYPE_CHECKING:
     from adaos.domain.application_access import ApplicationAccessGrant
@@ -27,6 +28,7 @@ class _AcceptedExecutorFacts:
 
     component_permissions: tuple[str, ...]
     grant: ApplicationAccessGrant
+    resource_declaration_binding: LocalResourceDeclarationBinding | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +122,7 @@ def mark_invocation_accepted() -> bool:
 
 def bind_accepted_executor_facts(
     contract: Mapping[str, Any], grant: ApplicationAccessGrant,
+    *, resource_declaration_binding: LocalResourceDeclarationBinding | None = None,
 ) -> None:
     """Bind the rechecked local declaration and grant to this accepted attempt.
 
@@ -141,11 +144,17 @@ def bind_accepted_executor_facts(
         or grant.subject_ref != envelope.principal.subject.ref()
         or grant.reviewed_permission_profile_digest != envelope.application.permission_profile_digest
         or grant.status != "active"
+        or resource_declaration_binding is not None and (
+            not isinstance(resource_declaration_binding, LocalResourceDeclarationBinding)
+            or resource_declaration_binding.component_ref != envelope.binding.component_ref
+            or resource_declaration_binding.package_digest != envelope.binding.package_digest
+            or resource_declaration_binding.package_manifest_digest != envelope.binding.package_manifest_digest
+        )
     ):
         raise InvocationAdmissionError("authority_invalid", "executor_policy_facts_mismatch")
     _INVOCATION.set(replace(
         value, executor_facts=_AcceptedExecutorFacts(
-            tuple(contract["permissions"]), grant,
+            tuple(contract["permissions"]), grant, resource_declaration_binding,
         ),
     ))
 

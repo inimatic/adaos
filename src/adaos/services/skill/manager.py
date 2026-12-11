@@ -22,7 +22,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Mapping, Optional
 
 import yaml
 from packaging.requirements import InvalidRequirement, Requirement
@@ -76,6 +76,9 @@ from adaos.services.workspace_release_guard import (
     assert_workspace_component_mutable,
 )
 import ast
+
+if TYPE_CHECKING:
+    from adaos.services.artifact_pipeline.packages import VerifiedArtifactPackage
 
 _name_re = re.compile(r"^[a-zA-Z0-9_\-\/]+$")
 _log = logging.getLogger("adaos.skill.manager")
@@ -2763,6 +2766,8 @@ class SkillManager:
             if actual_version != str(target_version):
                 raise RuntimeError('exact_runtime_source_version_incompatible')
         selected_package = str(slot_meta.get('package_digest') or '')
+        prepared_package_manifest_digest = str(slot_meta.get("package_manifest_digest") or "").strip()
+        verified_resource_package = None
         if selected_package:
             from adaos.services.artifact_pipeline.packages import (
                 ContentAddressedPackageStore,
@@ -2783,12 +2788,20 @@ class SkillManager:
                 if (
                     verified.ref.artifact_id != name
                     or verified.ref.version != str(target_version)
+                    or (prepared_package_manifest_digest
+                        and verified.ref.manifest_digest != prepared_package_manifest_digest)
                     or (
                         rebuilt.ref.digest != selected_package
                         and not (policy_changed and payload_matches)
                     )
                 ):
                     raise RuntimeError('exact_runtime_package_source_incompatible')
+                # Only this already verified immutable package may prepare
+                # the resolved local resource declaration binding.
+                if prepared_package_manifest_digest == verified.ref.manifest_digest:
+                    if manifest_path.resolve() != slot_paths.resolved_manifest.resolve():
+                        raise RuntimeError('exact_runtime_resolved_manifest_incompatible')
+                    verified_resource_package = verified
         assert_managed_skill_activation(self.ctx, name, selected_package or None)
         target_manifest = self._read_json_dict(manifest_path)
         self._ensure_core_compatible(target_manifest, skill_name=name, stage="activate")
@@ -2800,11 +2813,20 @@ class SkillManager:
             metadata=metadata,
         )
         lifecycle["persist"] = persist_state
-        self._load_runtime_declarations(
+        loaded_declarations = self._load_runtime_declarations(
             name,
             target_manifest,
             artifact_root=slot_source_root,
-        )
+            **({"verified_package": verified_resource_package} if verified_resource_package is not None else {}),
+        ) or {}
+        resource_binding = loaded_declarations.get("resource_declaration_binding")
+        if (resource_binding != target_manifest.get("resource_declaration_binding")
+                or resource_binding is None and "resource_declaration_binding" in target_manifest):
+            if resource_binding is not None:
+                target_manifest["resource_declaration_binding"] = resource_binding
+            else:
+                target_manifest.pop("resource_declaration_binding", None)
+            self._write_resolved_manifest(slot_paths, target_manifest)
         self._smoke_import(env=env, name=name, version=target_version, slot=target_slot)
         lifecycle["previous_dispose"] = self._invoke_dispose_before_switch(
             env=env,
@@ -3995,7 +4017,10 @@ class SkillManager:
                 if envelope is not None:
                     # This runs in the actual executing worker under both
                     # Application leases (also after an HTTP timeout).
-                    execution_contract = verify_component_binding(self, envelope.binding)
+                    resource_binding_sink = []
+                    execution_contract = verify_component_binding(
+                        self, envelope.binding, resource_binding_sink=resource_binding_sink,
+                    )
                     execution_grant = verify_current_invocation_access(ctx, envelope)
                     self._load_runtime_data_projections(data, skill_name=name)
                     durable_acceptance = mark_invocation_accepted()
@@ -4007,7 +4032,10 @@ class SkillManager:
                         execution_grant = verify_current_invocation_access(ctx, envelope)
                     if envelope.control.deadline_at is not None and time.time() >= envelope.control.deadline_at:
                         raise InvocationAdmissionError("deadline_exceeded", "deadline_before_handler")
-                    bind_accepted_executor_facts(execution_contract, execution_grant)
+                    bind_accepted_executor_facts(
+                        execution_contract, execution_grant,
+                        resource_declaration_binding=resource_binding_sink[0],
+                    )
                 step_started = time.perf_counter()
                 result = execute_tool(
                     skill_dir,
@@ -4376,6 +4404,7 @@ class SkillManager:
         manifest: Mapping[str, Any],
         *,
         artifact_root: Path,
+        verified_package: VerifiedArtifactPackage | None = None,
     ) -> dict[str, Any]:
         projection_total = self._load_runtime_data_projections(manifest, skill_name=name)
         loaded = load_runtime_skill_declarations(
@@ -4389,6 +4418,7 @@ class SkillManager:
             name,
             manifest,
             artifact_root=artifact_root,
+            **({"verified_package": verified_package} if verified_package is not None else {}),
         )
         loaded.update(resource_runtime)
         loaded["loaded_projection_total"] = projection_total
