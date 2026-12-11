@@ -285,6 +285,64 @@ def _sdk_owned_command_fixture(tmp_path, monkeypatch, caller_access, *, configur
     return resources, resource_type, native, workbench, policy, grant_writer, bundle
 
 
+def test_sdk_resource_discovery_describes_actual_current_query_bounds_and_field_search(tmp_path, monkeypatch, caller_access):
+    from adaos.domain.personalization_access import ScopeRef
+    from adaos.services.policy.caller import verified_caller
+    from test_sdk_caller_access import READER
+    from adaos.sdk.core.exporter import _public_facade_symbols
+    from jsonschema import Draft202012Validator
+
+    sdk, kind, native, _, _, _, _ = _sdk_owned_command_fixture(tmp_path, monkeypatch, caller_access)
+    with verified_caller(READER, ScopeRef("skill", "sample")):
+        definition = sdk.definition(kind)
+        assert definition == native.definition(kind)
+        assert sdk.definition("skill.sample.absent") is None
+        metadata = sdk.query(kind, limit=0)
+        assert metadata["count"] == 0 and metadata["items"] == [] and metadata["definition"] == definition
+        result = sdk.query(kind, search="Plan release", search_fields=["title"], sort=["title"], limit=1)
+        assert [item["id"] for item in result["items"]] == ["one"]
+        assert sdk.query(kind, search="Plan release", search_fields=["id"], limit=1)["items"] == []
+        with pytest.raises(ValueError, match="Scoped search requires unique declared record fields"):
+            sdk.query(kind, search="Plan", search_fields=["not_declared"])
+        with pytest.raises(ValueError, match="invalid resource.query.v1"):
+            sdk.query(kind, search_fields=["title", "title"])
+    symbols = {s["name"]: s for s in _public_facade_symbols("compact") if s["name"].startswith("adaos.sdk.resources.")}
+    contract = symbols["adaos.sdk.resources.query"]
+    assert contract["meta"]["boundedness"]["maximum_items"] == 1000
+    assert contract["meta"]["boundedness"]["native_shared_document_parse_bounded_by_result"] is False
+    assert contract["meta"]["pagination"] == {"cursor": False, "retained_snapshot": False}
+    assert contract["meta"]["runtime_support"]["definition_schema"] == "adaos.resource.definition.v1"
+    input_schema = Draft202012Validator(contract["input_schema"])
+    assert input_schema.is_valid({"resource_type": kind, "search_fields": ["title"], "limit": 0})
+    assert not input_schema.is_valid({"resource_type": kind, "limit": 1001})
+    assert not input_schema.is_valid({"resource_type": kind, "search_fields": ["title", "title"]})
+    output = Draft202012Validator(contract["output_schema"])
+    assert output.is_valid(result) and output.is_valid(metadata)
+    assert not output.is_valid({**result, "cursor": "unsupported"})
+    definition_symbol = symbols["adaos.sdk.resources.definition"]
+    assert definition_symbol["meta"]["runtime_support"]["definition_schema"] == "adaos.resource.definition.v1"
+    assert Draft202012Validator(definition_symbol["output_schema"]).is_valid(definition)
+
+
+def test_sdk_declared_read_recheck_does_not_duplicate_success_audit(tmp_path, monkeypatch, caller_access):
+    from adaos.domain.personalization_access import ScopeRef
+    from adaos.services.policy.caller import verified_caller
+    from test_sdk_caller_access import READER
+
+    def configure(definition):
+        definition["access"]["read"] = {"required_capabilities": ["workspace.write"]}
+
+    sdk, kind, _, _, policy, grant_writer, _ = _sdk_owned_command_fixture(tmp_path, monkeypatch, caller_access, configure=configure)
+    grant_writer()
+    count = len(policy.list_audit(event_type="policy.allow", limit=200))
+    with verified_caller(READER, ScopeRef("skill", "sample")):
+        result = sdk.query(kind, limit=1)
+        assert result["count"] == 1 and result["trace"]["access_decision"]["required_capabilities"] == ["workspace.write"]
+    # The initial declared capability admission is recorded, the second
+    # current owner-law observation is not a second successful access event.
+    assert len(policy.list_audit(event_type="policy.allow", limit=200)) == count + 1
+
+
 def test_sdk_resource_command_binds_current_caller_and_never_replays_after_revocation(tmp_path, monkeypatch, caller_access):
     from adaos.domain.personalization_access import ScopeRef
     from adaos.services.resources import ResourceAccessDenied

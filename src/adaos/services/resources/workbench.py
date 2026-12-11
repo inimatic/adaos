@@ -944,7 +944,7 @@ class ResourceWorkbenchService:
                 # Reuse the current caller policy (or the exact accepted
                 # invocation/lifecycle ceiling), then recheck the actual
                 # local owner cut before returning any records.
-                access = self.resource_read_decision(definition, request, read_authority=read_authority)
+                access = self.resource_read_decision(definition, request, read_authority=read_authority, recheck=True)
                 trace_base["access_decision"] = access
                 if not access["allowed"]:
                     raise ResourceAccessDenied(access["reason"])

@@ -59,26 +59,72 @@ def _read_authority(actor: Mapping[str, str]) -> ResourceReadAuthority:
     return ResourceReadAuthority.scoped_skill(skill_name, caller, access.require, recheck=access._recheck_current)
 
 
-def definition(resource_type: str) -> dict[str, Any] | None:
+_RESOURCE_READ_ERRORS = ("resource_capability_denied", "resource_caller_required", "resource_owner_scope_mismatch",
+                         "resource_scoped_policy_unavailable", "resource_read_policy_invalid",
+                         "resource_read_policy_unavailable", "resource_collection_read_not_declared",
+                         "resource_owner_changed_during_observation")
+
+# The existing versioned Resource ABI owns the declaration. Do not generate
+# another field/command schema in the SDK; discovery names that contract and
+# returns the actual provider's effective declaration.
+ResourceDefinition = Annotated[dict[str, Any], {"x-adaos-contract": "adaos.resource.definition.v1"}]
+
+
+@public_contract(
+    effects=(), errors=_RESOURCE_READ_ERRORS,
+    boundedness={"kind": "addressed_current_definition", "maximum_items": 1},
+    stability="experimental",
+    runtime_support={"provider": "current_skill_local_crud", "definition_schema": "adaos.resource.definition.v1",
+                     "read_modes": ["current"], "caller": "verified_skill_scope_or_qualified_internal",
+                     "scoped_field_row_policy": "unsupported", "execution_or_mutation_authority": False},
+)
+def definition(resource_type: str) -> ResourceDefinition | None:
     """Observe one owned declaration under the current read authority."""
 
     token, actor = _owned_type(resource_type)
     return ResourceWorkbenchService().definition(token, read_authority=_read_authority(actor))
 
 
+class ResourceQueryResult(TypedDict):
+    ok: Literal[True]
+    resource_type: str
+    definition: ResourceDefinition
+    items: Annotated[list[dict[str, Any]], {"maxItems": 1000}]
+    count: Annotated[int, {"minimum": 0, "maximum": 1000}]
+    cursor: None
+    unsupported_filters: Annotated[list[str], {"maxItems": 0}]
+    trace: dict[str, Any]
+
+
+@public_contract(
+    effects=(), errors=(*_RESOURCE_READ_ERRORS, "unsupported resource query filters", "unsupported resource query sort fields",
+                        "Scoped search requires unique declared record fields"),
+    boundedness={"kind": "current_query_result", "default_limit": 200, "maximum_items": 1000, "zero_limit": "metadata_only",
+                 "native_shared_document_parse_bounded_by_result": False},
+    pagination={"cursor": False, "retained_snapshot": False},
+    stability="experimental",
+    runtime_support={"provider": "current_skill_local_crud", "query_schema": "adaos.resource.query.v1",
+                     "definition_schema": "adaos.resource.definition.v1", "read_modes": ["current"],
+                     "filters": "declared_only", "sort": "declared_only", "search_fields": "declared_record_fields_maximum_24",
+                     "scoped_field_row_policy": "unsupported", "relation_filters": "unsupported", "include": "unsupported",
+                     "journal": "existing_bounded_query_trace", "execution_or_mutation_authority": False},
+)
 def query(
     resource_type: str,
     *,
     filters: Mapping[str, Any] | None = None,
     search: str = "",
-    sort: Sequence[Any] | None = None,
-    limit: int | None = None,
-) -> dict[str, Any]:
+    sort: Sequence[str | Mapping[str, Any]] | None = None,
+    limit: Annotated[int, {"minimum": 0, "maximum": 1000}] | None = None,
+    search_fields: Annotated[Sequence[str], {"minItems": 1, "maxItems": 24, "uniqueItems": True}] | None = None,
+) -> ResourceQueryResult:
     """Query one owned resource with current declared read admission.
 
     The Core-bound actor and subject are not supplied by the caller. Legacy
     internal skill reads have no user-grant claim; declared caller capabilities
     require verified authority. Scoped row/field policies are not supported.
+    The optional search field scope uses the actual declaration. The result is
+    bounded, not a retained page or a bound on the legacy owner-document parse.
     """
 
     token, actor = _owned_type(resource_type)
@@ -92,6 +138,8 @@ def query(
     }
     if limit is not None:
         request["limit"] = int(limit)
+    if search_fields is not None:
+        request["search_fields"] = list(search_fields)
     return ResourceWorkbenchService().query(request, read_authority=_read_authority(actor))
 
 
