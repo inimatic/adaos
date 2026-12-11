@@ -11,6 +11,18 @@ from .semantic_prototype import compile_semantic_prototype
 from .workflow import BuilderWorkflowError, BuilderWorkflowService
 
 
+def canonical_document(snapshot: dict[str, Any]) -> dict[str, Any]:
+    # A preparation seals both the submitted source and the actual canonical
+    # document it compiled. Edits address the latter, not a reconstruction
+    # of the old source with today's compiler.
+    compiled = snapshot["compiled"]
+    document = compiled.get("semantic_document")
+    if (not isinstance(document, dict) or document.get("schema") != "adaos.webui.semantic.v2"
+            or compiled.get("semantic_digest") != digest(document)):
+        raise BuilderWorkflowError("Immutable Prototype needs a canonical semantic-v2 edit basis")
+    return document
+
+
 @dataclass(frozen=True, slots=True)
 class PublicationEditBasis:
     publication_ref: str
@@ -28,15 +40,10 @@ class PublicationEditBasis:
         if value is None:
             return None
         seed, compiled = value["seed"], value["compiled"]
-        # A preparation seals both the submitted source and the actual
-        # canonical document it compiled. Edits address the latter, not a
-        # re-normalized approximation of the old source with today's compiler.
-        document, locales = compiled.get("semantic_document"), compiled.get("locale_dictionaries")
-        if (not isinstance(document, dict) or document.get("schema") != "adaos.webui.semantic.v2"
-                or not isinstance(locales, dict) or set(locales) != {"en", "ru"}
-                or not all(isinstance(value, dict) for value in locales.values())
-                or compiled.get("semantic_digest") != digest(document)):
-            raise BuilderWorkflowError("Immutable Prototype needs a canonical, localized semantic-v2 edit basis")
+        document, locales = canonical_document(value), compiled.get("locale_dictionaries")
+        if (not isinstance(locales, dict) or set(locales) != {"en", "ru"}
+                or not all(isinstance(dictionary, dict) for dictionary in locales.values())):
+            raise BuilderWorkflowError("Immutable Prototype needs a localized semantic-v2 edit basis")
         source_scope = seed.get("source_scope")
         if source_scope is not None:
             from .authoring_scope import verify_frozen_authoring_scope

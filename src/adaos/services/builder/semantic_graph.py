@@ -612,6 +612,7 @@ class SemanticGraphService:
     def inspect(self, *, project_ref: str) -> dict[str, Any]:
         """On-demand source/ref/write-set inspection; never recovers or selects UI."""
         from .publication_edit_basis import PublicationEditBasis
+        from .publication_semantic_edits import read_current_edit
         from .semantic_inspector import semantic_refs, dependency_refs, write_rows
         if not re.fullmatch(r"scenario:[A-Za-z0-9_.-]{1,160}", project_ref):
             raise BuilderWorkflowError("semantic inspector requires a scenario ref")
@@ -652,6 +653,10 @@ class SemanticGraphService:
                 path = self._file(root, f"ui_revisions/{revision}.json") if published is None else None
                 retained = _read(path) if path is not None and path.is_file() else {}
                 receipt = retained.get("semantic_transaction") or {}
+                verified = None
+                if published is not None:
+                    stage = "transaction_verification"
+                    verified = read_current_edit(self.workflow, published)
                 if receipt:
                     stage = "transaction_verification"
                     patch = retained.get("patch") or {}
@@ -682,11 +687,17 @@ class SemanticGraphService:
                             or receipt.get("semantic_graph_diff", replayed["graph_diff"]) != replayed["graph_diff"]
                             or receipt["write_refs"] != request["write_refs"]):
                         raise BuilderWorkflowError("semantic receipt does not replay to its retained result")
+                    verified = {"request": request, "result": receipt, "status": journal["status"]}
+                if verified:
+                    request, receipt = verified["request"], verified["result"]
                     stage = "dependency_closure"
-                    packet.update(transaction={"transaction_id": request["transaction_id"], "change_id": request["change_id"],
-                                               "source_revision": request["source_revision"], "revision": revision,
-                                               "base_hash": request["base_hash"], "semantic_digest": receipt["semantic_digest"],
-                                               "reducer": receipt["reducer"], "status": journal["status"]},
+                    transaction = {"transaction_id": request["transaction_id"], "change_id": request["change_id"],
+                                   "source_revision": request["source_revision"], "revision": revision,
+                                   "base_hash": request["base_hash"], "semantic_digest": receipt["semantic_digest"],
+                                   "reducer": receipt["reducer"], "status": verified["status"]}
+                    if published is not None:
+                        transaction.update(base_publication_ref=request["base_publication_ref"], publication_ref=published.publication_ref)
+                    packet.update(transaction=transaction,
                                   write_set=write_rows(request["ops"]),
                                   admitted_write_refs=list(request["write_refs"]),
                                   dependency_refs=dependency_refs(refs, list(request["write_refs"])))
@@ -721,6 +732,7 @@ class SemanticGraphService:
         admitted source/revision/write set. apply still verifies the entire base.
         """
         from .publication_edit_basis import PublicationEditBasis
+        from .publication_semantic_edits import read_current_edit
         from .semantic_edit_requests import parse_request, plan
         parsed = parse_request(instruction)
         if parsed is None:
@@ -764,22 +776,28 @@ class SemanticGraphService:
                 self.verify_locale_assets(root, baseline)
             if parsed["kind"] == "undo":
                 if published is not None:
-                    raise BuilderWorkflowError("Immutable Prototype undo requires a new reviewed proposal")
-                retained = _read(self._file(root, f"ui_revisions/{revision}.json"))
-                previous = retained.get("semantic_transaction") or {}
-                if previous.get("semantic_digest") != digest(document) or not previous.get("inverse_ops"):
-                    raise BuilderWorkflowError("current revision has no exact semantic inverse")
-                patch = retained.get("patch") or {}
-                previous_path = operation_root / (digest([patch.get("change_id"), previous.get("transaction_id")])[7:] + ".json")
-                journal = _read(previous_path)
-                if journal["status"] != "committed" or patch.get("change_id") != change_id:
-                    raise BuilderWorkflowError("undo requires a committed label operation in the active Change")
-                if journal["result"] != previous or previous.get("revision") != revision:
-                    raise BuilderWorkflowError("undo revision differs from its exact retained transaction")
+                    native = read_current_edit(self.workflow, published)
+                    if native is None or native["request"]["change_id"] != change_id:
+                        return {"status": "clarification_required", "reason": "no_exact_inverse_in_active_change"}
+                    previous = native["result"]
+                else:
+                    retained = _read(self._file(root, f"ui_revisions/{revision}.json"))
+                    previous = retained.get("semantic_transaction") or {}
+                    if previous.get("semantic_digest") != digest(document) or not previous.get("inverse_ops"):
+                        raise BuilderWorkflowError("current revision has no exact semantic inverse")
+                    patch = retained.get("patch") or {}
+                    previous_path = operation_root / (digest([patch.get("change_id"), previous.get("transaction_id")])[7:] + ".json")
+                    journal = _read(previous_path)
+                    if journal["status"] != "committed" or patch.get("change_id") != change_id:
+                        raise BuilderWorkflowError("undo requires a committed label operation in the active Change")
+                    if journal["result"] != previous or previous.get("revision") != revision:
+                        raise BuilderWorkflowError("undo revision differs from its exact retained transaction")
                 family = parsed.get("undo_family")
                 kinds = {item["kind"] for item in previous["inverse_ops"]}
                 if ((family == "labels" and kinds != {"label.set"})
                         or (family == "columns" and kinds != {"view.fields.reorder"})):
+                    if published is not None:
+                        return {"status": "clarification_required", "reason": "latest_edit_has_another_family"}
                     raise BuilderWorkflowError("undo request does not match the last semantic operation family")
                 reduced = reduce_graph(document, previous["inverse_ops"], write_refs=previous["write_refs"])
                 planned = {"status": "planned", "ops": previous["inverse_ops"], "write_refs": previous["write_refs"],

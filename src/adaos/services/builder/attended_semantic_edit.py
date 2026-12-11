@@ -51,9 +51,6 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
             return stop("prototype_changed", "Прототип сменился. Откройте текущую редакцию и повторите запрос.",
                         "The Prototype changed. Open the current revision and repeat your request.")
         access.require("workspace.write")
-        if parsed["kind"] == "undo":
-            return stop("explicit_inverse_required", "Опишите обратное изменение явно — его тоже нужно проверить.",
-                        "Describe the reverse change explicitly so it can be reviewed too.")
         with router_topic_context(source_id=source_id):
             result = semantic_options.present_verbatim_review(service, project_ref=project, instruction=turn["text"],
                 source_message_id=source_id, expected_revision=focus["prototype_revision"],
@@ -64,6 +61,10 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
                     "В текущем прототипе уже так. Новая редакция не нужна." if russian else
                     "The current Prototype already matches. No new revision is needed.")}
             if result["status"] != "review_ready":
+                if parsed["kind"] == "undo":
+                    return stop("explicit_inverse_required",
+                        "У последнего изменения нет подходящего точного отменяющего действия. Опишите, что вернуть.",
+                        "The last change has no matching exact reversal. Describe what you want to restore.")
                 return stop("semantic_edit_needs_clarification",
                     "Укажите точные надписи в кавычках и язык. Прототип не изменён.",
                     "Use the exact visible labels in quotes and specify their language. The Prototype was not edited.")

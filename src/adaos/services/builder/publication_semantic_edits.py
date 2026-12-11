@@ -2,18 +2,21 @@
 from __future__ import annotations
 
 import copy
+import re
 from pathlib import Path
 from typing import Any, Mapping
 
 from adaos.services.artifact_pipeline.storage import atomic_write_json
 
-from .publication_edit_basis import PublicationEditBasis
+from .publication_edit_basis import PublicationEditBasis, canonical_document
 from .prototype_publications import PrototypePublications
-from .semantic_graph import JOURNAL_SCHEMA, digest, reduce_graph
+from .semantic_graph import JOURNAL_SCHEMA, _read, digest, reduce_graph
+from .semantic_ui import _operation_root
 from .workflow import BuilderWorkflowError, BuilderWorkflowService
 
 
 NATIVE_JOURNAL = "immutable_prototype_publication"
+_ADDRESS_SCHEMA = "adaos.builder.prototype_edit_receipt_address.v1"
 
 
 def require_direct_source_request(request: Mapping[str, Any], document: Mapping[str, Any]) -> None:
@@ -56,6 +59,68 @@ def validate_prepared_result(workflow: BuilderWorkflowService, journal: Mapping[
         raise BuilderWorkflowError("Immutable semantic transaction differs from its prepared publication")
 
 
+def _address_path(operation_root: Path, publication_ref: str) -> Path:
+    identity = publication_ref.removeprefix("prototype-publication:")
+    if identity == publication_ref or not re.fullmatch(r"[a-f0-9]{24}", identity):
+        raise BuilderWorkflowError("Invalid semantic transaction publication address")
+    return operation_root / "publication-edit-receipts" / (identity + ".json")
+
+
+def _address(journal: Mapping[str, Any]) -> dict[str, Any]:
+    request, result = journal["request"], journal["result"]
+    return {"schema": _ADDRESS_SCHEMA, "publication_ref": result["publication_ref"], "project_ref": request["project_ref"],
+            "change_id": request["change_id"], "transaction_id": request["transaction_id"],
+            "request_digest": journal["request_digest"], "result_digest": journal["result_digest"]}
+
+
+def write_receipt_address(operation_root: Path, journal: Mapping[str, Any]) -> None:
+    address = _address(journal)
+    path = _address_path(operation_root, address["publication_ref"])
+    if path.is_file():
+        if _read(path) != address:
+            raise BuilderWorkflowError("Immutable publication already has another semantic receipt address")
+        return
+    atomic_write_json(path, address)
+
+
+def read_current_edit(workflow: BuilderWorkflowService, published: PublicationEditBasis) -> dict[str, Any] | None:
+    """Look up the exact bounded edit of this committed head; perform no recovery or writes."""
+    root = _operation_root(workflow, published.workflow_ref)
+    path = _address_path(root, published.publication_ref)
+    if not path.is_file():
+        return None  # Older heads and full native generations are not bounded transactions.
+    address = _read(path)
+    if (address.get("schema") != _ADDRESS_SCHEMA or address.get("publication_ref") != published.publication_ref
+            or address.get("project_ref") != published.workflow_ref):
+        raise BuilderWorkflowError("Immutable publication edit address does not match the current owner")
+    journal_path = root / (digest([address["change_id"], address["transaction_id"]])[7:] + ".json")
+    journal = _read(journal_path)
+    validate_journal(journal, published.workflow_ref)
+    validate_prepared_result(workflow, journal)
+    if (_address(journal) != address or journal.get("status") not in {"prepared", "committed"}):
+        raise BuilderWorkflowError("Immutable publication edit receipt does not match its exact address")
+    request, result = journal["request"], journal["result"]
+    from .semantic_graph import _contract
+    from jsonschema import Draft202012Validator
+
+    Draft202012Validator(_contract()).validate(request)
+    prior = PrototypePublications(workflow.state_dir).load(request["base_publication_ref"])
+    before = canonical_document(prior)
+    if (prior["seed"]["project_ref"] != published.workflow_ref or prior["seed"]["revision"] != request["source_revision"]
+            or prior["seed"].get("source_scope") != published.source_scope or prior["brief"] != published.brief
+            or published.revision != result["revision"] or digest(before) != request["base_hash"]):
+        raise BuilderWorkflowError("Immutable publication edit receipt does not match its canonical predecessor")
+    replayed = reduce_graph(before, request["ops"], write_refs=request["write_refs"])
+    if (replayed["semantic_document"] != published.document or replayed["semantic_digest"] != result["semantic_digest"]
+            or replayed["inverse_ops"] != result["inverse_ops"] or replayed["write_set"] != result["write_set"]
+            or replayed["semantic_graph_receipt"]["graph_digest"] != result["semantic_graph_digest"]
+            or replayed["graph_diff"] != result["semantic_graph_diff"] or request["write_refs"] != result["write_refs"]):
+        raise BuilderWorkflowError("Immutable publication edit receipt does not replay to the committed head")
+    # Authority is observed in the published head, even if an interrupted
+    # caller has not recorded the final journal status yet.
+    return {"request": request, "result": result, "before": before, "status": "committed"}
+
+
 def reconcile_journal(workflow: BuilderWorkflowService, object_id: str, path: Path,
                       journal: dict[str, Any], current: Mapping[str, Any]) -> None:
     """A completed commit is recoverable; polling never initiates an edit."""
@@ -88,8 +153,6 @@ def apply_publication_edit(
     if "admission" not in request:
         require_direct_source_request(request, base.document)
     if path.is_file():
-        from .semantic_graph import _read
-
         journal = _read(path)
         validate_journal(journal, base.workflow_ref)
         if journal["status"] != "prepared" or journal["request_digest"] != digest(request):
@@ -122,6 +185,10 @@ def apply_publication_edit(
                    "request": dict(request), "request_digest": digest(request),
                    "result": result, "result_digest": digest(result)}
         atomic_write_json(path, journal)
+
+    # The exact address is durable before moving the head, so read-only
+    # inspection can explain a completed publication even after lost response.
+    write_receipt_address(path.parent, journal)
 
     outcome = workflow.commit_prepared_prototype("scenario", object_id, result["publication_ref"],
                                                   expected_generation=gate["generation"])

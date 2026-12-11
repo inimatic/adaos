@@ -65,6 +65,12 @@ def test_immutable_direct_bounded_edit_retains_actual_records_and_does_not_creat
     assert reduce_graph(expected, result['inverse_ops'], write_refs=result['write_refs'])['semantic_document'] == base
     assert runtime.snapshot(stock(ready))['records'] == runtime.snapshot(stock(store.ready(result['publication_ref'])['materialization']))['records'] == records
     assert source_bytes(root) == unchanged_source
+    observed = graph.inspect(project_ref=owner)
+    assert observed['status'] == 'verified' and observed['write_count'] == 1
+    assert observed['transaction']['base_publication_ref'] == previous['publication_ref']
+    assert observed['transaction']['publication_ref'] == result['publication_ref']
+    assert observed['transaction_source_revision'] == previous['seed']['revision']
+    assert observed['transaction']['status'] == 'committed'
     assert graph.apply(request) == {**result, 'replayed': True}
 
 
@@ -106,6 +112,9 @@ def test_lost_immutable_commit_response_recovers_once_without_preparing_again(wo
     generation = workflow.lifecycle_state('scenario', root.name)['generation']
     journal_path = next(_operation_root(workflow, request['project_ref']).glob('*.json'))
     assert json.loads(journal_path.read_text('utf-8'))['status'] == 'prepared'
+    observed = graph.inspect(project_ref=request['project_ref'])
+    assert observed['transaction']['status'] == 'committed' and observed['publication_ref'] == native['publication_ref']
+    assert json.loads(journal_path.read_text('utf-8'))['status'] == 'prepared', 'Inspection cannot recover or rewrite journals'
     monkeypatch.setattr(PrototypePublications, 'prepare', lambda *args, **kwargs: pytest.fail('must not reprepare'))
     resumed = graph.apply(request)
     assert resumed['replayed'] and resumed['publication_ref'] == native['publication_ref']
@@ -202,6 +211,108 @@ def test_verbatim_review_freezes_one_exact_operation_and_refinement_never_mutate
     assert execute_response(admission, interaction['interaction_id'], reply['response']['response_id'])['status'] == 'cancelled'
     assert workflow.lifecycle_state('scenario', root.name) == before
     assert workflow._committed_prototype_publication('scenario', root.name) == previous
+
+
+def test_native_reversal_is_reviewed_and_forks_the_latest_records_instead_of_rolling_back(workflow_target, document):
+    from adaos.services import conversation_interactions as interactions
+    from adaos.services.builder.semantic_options import execute_response, present_verbatim_review
+
+    workflow, root, store, previous, ready = seed(workflow_target, document)
+    graph = SemanticGraphService(workflow)
+    service = SemanticAdmissionService(graph)
+    original_view, before_request = edit_request(graph, root, previous)
+    pristine_files = source_bytes(root)
+    first_effect = graph.apply(before_request)
+    publication_ref = first_effect['publication_ref']
+    current_bundle = store.ready(publication_ref)['materialization']
+    runtime = PrototypeResourceService(state_dir=workflow.state_dir)
+    initial_records = runtime.snapshot(stock(ready))['records']
+    edit_stock(runtime, current_bundle, 'A record edit after the rename, not part of the reversal')
+    live_records = runtime.snapshot(stock(current_bundle))['records']
+    assert initial_records != live_records
+
+    source = {'project_ref': before_request['project_ref'], 'source_message_id': 'message.reviewed-native-reversal',
+              'expected_revision': first_effect['revision']}
+    assert graph.prepare_request(**source, instruction='Undo the last column order change') == {
+        'status': 'clarification_required', 'reason': 'latest_edit_has_another_family'}
+    instruction = 'Undo the last label change'
+    inverse = graph.prepare_request(**source, instruction=instruction)['request']
+    with pytest.raises(BuilderWorkflowError, match='supported verbatim request or a reviewed admission'):
+        graph.apply(inverse)
+    review = present_verbatim_review(service, **source, instruction=instruction,
+        conversation_id='native.review.undo', principal_scope=['user:author'], locale='en',
+        webspace_id='desktop', thread_id='prompt-project:' + source['project_ref'])
+    options, interaction = review['option_set'], review['interaction']
+    evidence = service.read_option_review(project_ref=source['project_ref'], admission_id=options['admission_id'],
+                                          option_set_id=options['option_set_id'])
+    assert evidence['alternatives'][0]['facts'][0]['before'] == 'Live equipment'
+    assert evidence['alternatives'][0]['facts'][0]['after'] == original_view['title']['en']
+    unchanged = workflow.lifecycle_state('scenario', root.name)
+    assert unchanged['prototype']['publication_ref'] == publication_ref
+    action = interactions.negotiate_presentation(interaction, interactions.standard_capability_profile('web'))['actions'][0]
+    reply = interactions.submit_action_token(action['token'], actor_id='user:author', idempotency_key='accept-reversal')
+    dispatch = execute_response(service, interaction['interaction_id'], reply['response']['response_id'])
+    restored_ref = dispatch['outcome']['publication_ref']
+    restored = store.load(restored_ref)
+    assert dispatch['status'] == 'succeeded' and restored_ref not in {publication_ref, previous['publication_ref']}
+    assert restored['seed']['previous_publication_ref'] == publication_ref
+    assert restored['seed']['revision'] != first_effect['revision']
+    assert restored['compiled']['semantic_document'] == previous['compiled']['semantic_document']
+    assert runtime.snapshot(stock(store.ready(restored_ref)['materialization']))['records'] == live_records
+    assert runtime.snapshot(stock(ready))['records'] == initial_records
+    gate = workflow.lifecycle_state('scenario', root.name)
+    assert gate['generation'] == unchanged['generation'] + 1 and gate['delivery'] == unchanged['delivery']
+    assert source_bytes(root) == pristine_files
+
+
+def test_tampered_native_receipt_address_blocks_read_and_inverse_without_mutation(workflow_target, document):
+    workflow, root, _store, previous, _ready = seed(workflow_target, document)
+    graph = SemanticGraphService(workflow)
+    _view, request = edit_request(graph, root, previous)
+    missing = graph.prepare_request(project_ref=request['project_ref'], instruction='Undo the last label change',
+                                    source_message_id='message.no-prior')
+    assert missing == {'status': 'clarification_required', 'reason': 'no_exact_inverse_in_active_change'}
+    result = graph.apply(request)
+    path = next((_operation_root(workflow, request['project_ref']) / 'publication-edit-receipts').glob('*.json'))
+    address = json.loads(path.read_text('utf-8'))
+    path.write_text(json.dumps({**address, 'result_digest': 'irrelevant'}), encoding='utf-8')
+    before = workflow.lifecycle_state('scenario', root.name)
+    report = graph.inspect(project_ref=request['project_ref'])
+    assert report['status'] == 'blocked' and report['block_reason'] == 'transaction_verification'
+    assert report['write_set'] == []
+    with pytest.raises(BuilderWorkflowError, match='exact address'):
+        graph.prepare_request(project_ref=request['project_ref'], instruction='Undo the last label change',
+                              source_message_id='message.tampered', expected_revision=result['revision'])
+    assert workflow.lifecycle_state('scenario', root.name) == before
+
+
+def test_stale_reviewed_inverse_does_not_restore_over_a_newer_native_edit(workflow_target, document):
+    from adaos.services import conversation_interactions as interactions, conversation_store
+    from adaos.services.builder.semantic_options import execute_response, present_verbatim_review
+
+    workflow, root, store, previous, _ready = seed(workflow_target, document)
+    graph = SemanticGraphService(workflow)
+    service = SemanticAdmissionService(graph)
+    _view, request = edit_request(graph, root, previous)
+    first = graph.apply(request)
+    review = present_verbatim_review(service, project_ref=request['project_ref'], instruction='Undo the last label change',
+        source_message_id='message.stale.native.inverse', expected_revision=first['revision'], locale='en',
+        conversation_id='native.review.stale.inverse', principal_scope=['user:author'], webspace_id='desktop',
+        thread_id='prompt-project:' + request['project_ref'])
+    competing = graph.prepare_request(project_ref=request['project_ref'], expected_revision=first['revision'],
+        instruction='Rename view "Live equipment" to "Equipment inventory" in English',
+        source_message_id='message.fresher.rename')['request']
+    latest = graph.apply(competing)
+    before = workflow.lifecycle_state('scenario', root.name)
+    interaction = review['interaction']
+    action = interactions.negotiate_presentation(interaction, interactions.standard_capability_profile('web'))['actions'][0]
+    answer = interactions.submit_action_token(action['token'], actor_id='user:author', idempotency_key='accept-stale-inverse')
+    response_id = answer['response']['response_id']
+    with pytest.raises(BuilderWorkflowError, match='stale immutable semantic admission'):
+        execute_response(service, interaction['interaction_id'], response_id)
+    assert conversation_store.get_interaction_dispatch(response_id=response_id)['status'] == 'failed'
+    assert workflow.lifecycle_state('scenario', root.name) == before
+    assert store.load(latest['publication_ref']) == workflow._committed_prototype_publication('scenario', root.name)
 
 
 def test_ordinary_native_shortcut_only_accepts_same_verified_web_project(workflow_target, document, monkeypatch):
