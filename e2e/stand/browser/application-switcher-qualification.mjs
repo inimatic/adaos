@@ -108,6 +108,7 @@ page.on('pageerror', error => report.errors.push({kind:'pageerror',type:error.na
 // Keep the observation request distinct from the navigation/paint budget.
 // Only record the contract state and HTTP outcome, never headers or cookies.
 const switchReads = new Map()
+const switchReadRows = new WeakMap()
 const launcherReads = new Map()
 const rebuildReads = new Map()
 report.rebuildReads = []
@@ -125,22 +126,58 @@ const recordStaticAssetFailure=(request,condition)=>{
     resourceType:request.resourceType(),condition})
 }
 const openIntents = new Map()
+const httpOpenReads = new Map()
 const recordOpenIntent = (payload, transport) => {
   if ((!requireBoundRuntime && !coldLauncherProbe) || !payload || typeof payload !== 'object' ||
       typeof payload.navigation_id !== 'string') return
   const rows = openIntents.get(payload.navigation_id) || []
-  rows.push({transport, observedAtMs:performance.now(), request_source:payload.request_source,
+  const row={transport, observedAtMs:performance.now(), request_source:payload.request_source,
     scenario_id:payload.scenario_id, expected_application_id:payload.expected_application_id,
-    expected_release_digest:payload.expected_release_digest, expected_runtime_authority_digest:payload.expected_runtime_authority_digest})
+    expected_release_digest:payload.expected_release_digest, expected_runtime_authority_digest:payload.expected_runtime_authority_digest}
+  rows.push(row)
   openIntents.set(payload.navigation_id, rows)
+  return {row,navigationId:payload.navigation_id}
 }
-page.on('websocket', ws => ws.on('framesent', frame => {
-  try {
-    if (typeof frame.payload !== 'string') return
-    const envelope=JSON.parse(frame.payload)
-    if (envelope.ch==='events' && envelope.t==='cmd' && envelope.kind==='desktop.scenario.set') recordOpenIntent(envelope.payload,'ws')
-  } catch { /* Non-control frames are not part of this witness. */ }
-}))
+const switchTimingKeys=['describe_state_before','resolve_manifest_policy','verify_application_release',
+  'prepare_scenario_runtime','verify_attached_runtime_authority','describe_rebuild_before',
+  'read_materialization_scenario_before','persist_current_scenario','sync_listing','wait_existing_rebuild',
+  'validate_scenario','schedule_background_rebuild','wait_rebuild','total']
+const recordOpenAck = (witness, ok, data) => {
+  if (!witness || witness.row.ack) return
+  const timing = data?.timings_ms
+  // The receipt is passive. Do not log the response body, error detail,
+  // credentials or identifiers from a different admitted request.
+  witness.row.ack={observedAtMs:performance.now(),ok:ok===true,
+    accepted:data?.accepted===true,exactRequest:data?.request_id===witness.navigationId,
+    exactRuntimeAuthority:typeof witness.row.expected_runtime_authority_digest==='string' &&
+      data?.runtime_authority_digest===witness.row.expected_runtime_authority_digest,
+    coreSwitchTimings:Object.fromEntries(switchTimingKeys.filter(key=>Number.isFinite(timing?.[key])&&timing[key]>=0)
+      .map(key=>[key,timing[key]]))}
+}
+page.on('websocket', ws => {
+  const pending=new Map()
+  ws.on('framesent', frame => {
+    try {
+      if (typeof frame.payload !== 'string') return
+      const envelope=JSON.parse(frame.payload)
+      if (envelope.ch==='events' && envelope.t==='cmd' && envelope.kind==='desktop.scenario.set') {
+        const witness=recordOpenIntent(envelope.payload,'ws')
+        if(witness && typeof envelope.id==='string') pending.set(envelope.id,witness)
+      }
+    } catch { /* Non-control frames are not part of this witness. */ }
+  })
+  ws.on('framereceived', frame => {
+    try {
+      if (typeof frame.payload !== 'string') return
+      const envelope=JSON.parse(frame.payload)
+      if (envelope.ch==='events' && envelope.t==='ack' && pending.has(envelope.id)) {
+        recordOpenAck(pending.get(envelope.id),envelope.ok,envelope.data)
+        pending.delete(envelope.id)
+      }
+    } catch { /* Do not read or retain unrelated control payloads. */ }
+  })
+  ws.on('close',()=>pending.clear())
+})
 report.switchReads = []
 const isSwitchRead = request => new URL(request.url()).pathname.endsWith('/application-switches')
 const isRebuildRead = request => new URL(request.url()).pathname==='/api/node/yjs/webspaces/'+encodeURIComponent(room)+'/rebuild'
@@ -148,11 +185,15 @@ const launcherPrefix='/api/node/yjs/webspaces/'+encodeURIComponent(room)+'/appli
 page.on('request', request => {
   if ((requireBoundRuntime || coldLauncherProbe) && request.method()==='POST' &&
       new URL(request.url()).pathname==='/api/node/yjs/webspaces/'+encodeURIComponent(room)+'/scenario') {
-    try { recordOpenIntent(request.postDataJSON(),'http') } catch {}
+    try {
+      const witness=recordOpenIntent(request.postDataJSON(),'http')
+      if(witness)httpOpenReads.set(request,witness)
+    } catch {}
   }
   if (isSwitchRead(request)) {
     const row = {startedAt:new Date().toISOString(), started:performance.now()}
     switchReads.set(request,row)
+    switchReadRows.set(request,row)
     report.switchReads.push(row)
   }
   if (coldLauncherProbe && request.method()==='GET') {
@@ -174,11 +215,14 @@ page.on('request', request => {
 })
 page.on('response', response => {
   if(response.status()>=400)recordStaticAssetFailure(response.request(),'http_'+response.status())
+  const switchRead=switchReadRows.get(response.request())
+  if(switchRead)switchRead.responseAtMs=performance.now()
   const row=launcherReads.get(response.request())
   if(row) row.responseAtMs=performance.now()
 })
 page.on('requestfailed', request => {
   recordStaticAssetFailure(request,String(request.failure()?.errorText||'request_failed').slice(0,100))
+  httpOpenReads.delete(request)
   const launcher=launcherReads.get(request)
   if(launcher) {
     launcher.durationMs=performance.now()-launcher.started
@@ -198,6 +242,15 @@ page.on('requestfailed', request => {
   switchReads.delete(request)
 })
 page.on('requestfinished', async request => {
+  const open=httpOpenReads.get(request)
+  if(open) {
+    httpOpenReads.delete(request)
+    try {
+      const response=await request.response()
+      const body=await response?.json()
+      recordOpenAck(open,!!response?.ok()&&body?.ok===true,body)
+    } catch { /* Missing reply is an observation, not retry authority. */ }
+  }
   const launcher=launcherReads.get(request)
   if(launcher) {
     launcher.durationMs=performance.now()-launcher.started
@@ -318,6 +371,19 @@ async function visibleTarget(scenario, wantedIds) {
   await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
 }
 
+function observeOpenWireTiming(row, clickStarted) {
+  const first=row.openIntents?.[0]
+  if(!first)return
+  const ack=first.ack
+  // ACK and background materialization can overlap. Preserve the signed
+  // paint-minus-ACK interval rather than summing them as serial phases.
+  row.openWireTiming={firstWireFromClickMs:first.observedAtMs-clickStarted,
+    firstAckFromWireMs:ack?ack.observedAtMs-first.observedAtMs:null,
+    firstAckFromClickMs:ack?ack.observedAtMs-clickStarted:null,
+    visibleMinusAckMs:ack?clickStarted+row.visibleTargetMs-ack.observedAtMs:null,
+    coreSwitchMs:ack?.coreSwitchTimings?.total??null}
+}
+
 async function switchTo(target, warmup, index) {
   const row = {index,warmup,target:target.scenario_id,startedAt:new Date().toISOString()}
   report.samples.push(row)
@@ -348,6 +414,11 @@ async function switchTo(target, warmup, index) {
       assert.equal(exact?.release_digest,target.release_digest)
       assert.equal(exact?.runtime_authority_digest,target.runtime_authority_digest)
       row.menuRuntimeAuthorityDigest=exact.runtime_authority_digest
+      const carrier=switchReadRows.get(response.request())
+      if(carrier)row.menuWireTiming={requestFromClickMs:carrier.started-menuStarted,
+        responseFromRequestMs:Number.isFinite(carrier.responseAtMs)?carrier.responseAtMs-carrier.started:null,
+        visibleMinusResponseMs:Number.isFinite(carrier.responseAtMs)?menuStarted+row.menuReadyMs-carrier.responseAtMs:null,
+        finishedFromRequestMs:carrier.durationMs??null}
     }
     row.viewState=await entry.getAttribute('data-view-state')
     row.executionState=await entry.getAttribute('data-execution-state')
@@ -361,6 +432,7 @@ async function switchTo(target, warmup, index) {
     if (!warmup) assert.ok(wanted.length,'no target-specific visible widget witness')
     const started=performance.now()
     await entry.click()
+    row.clickActionCompletedMs=performance.now()-started
     await visibleTarget(target.scenario_id,wanted)
     row.visibleTargetMs=performance.now()-started
     // Observe the first visible target while the canonical command settles.
@@ -397,6 +469,7 @@ async function switchTo(target, warmup, index) {
         intent.expected_runtime_authority_digest===target.runtime_authority_digest),'actual Open intent changed')
       assert.equal(observation.rebuild?.runtime_authority_digest,target.runtime_authority_digest,'bound owner receipt missing')
       row.openIntents=intents
+      observeOpenWireTiming(row,started)
       row.boundRuntimeAuthorityDigest=observation.rebuild.runtime_authority_digest
       openIntents.delete(convergence.navigation_id)
     }
@@ -545,6 +618,7 @@ async function probeColdLauncher(target) {
     row.launcherBounds=bounds
     const started=performance.now()
     await tile.click()
+    row.clickActionCompletedMs=performance.now()-started
     await page.waitForFunction(({scenario,oldIds})=>{
       const el=document.querySelector('ada-application-switcher .scenario-badge')
       if(el?.getAttribute('data-scenario-id')!==scenario ||
@@ -575,6 +649,7 @@ async function probeColdLauncher(target) {
     row.releaseDigest=identity.application_release_digest
     row.runtimeAuthorityDigest=identity.runtime_authority_digest||null
     row.openIntents=openIntents.get(row.navigationId)||[]
+    observeOpenWireTiming(row,started)
     row.observedReleaseBoundWire=row.openIntents.length>0 && row.openIntents.every(intent=>
       intent.expected_application_id===target.application_id &&
       intent.expected_release_digest===target.release_digest)
@@ -665,6 +740,13 @@ try {
     profile,n:rows.length,
     visibleTargetMs:distribution(rows.map(row=>row.visibleTargetMs)),
     menuReadyMs:distribution(rows.map(row=>row.menuReadyMs)),
+    menuRequestFromClickMs:distribution(rows.map(row=>row.menuWireTiming?.requestFromClickMs)),
+    menuResponseFromRequestMs:distribution(rows.map(row=>row.menuWireTiming?.responseFromRequestMs)),
+    menuVisibleMinusResponseMs:distribution(rows.map(row=>row.menuWireTiming?.visibleMinusResponseMs)),
+    firstOpenWireFromClickMs:distribution(rows.map(row=>row.openWireTiming?.firstWireFromClickMs)),
+    firstOpenAckFromWireMs:distribution(rows.map(row=>row.openWireTiming?.firstAckFromWireMs)),
+    visibleMinusOpenAckMs:distribution(rows.map(row=>row.openWireTiming?.visibleMinusAckMs)),
+    coreSwitchAdmissionMs:distribution(rows.map(row=>row.openWireTiming?.coreSwitchMs)),
     selectionSettledMs:distribution(rows.map(row=>row.selectionSettledMs)),
     liveUpdateBytes:distribution(rows.map(row=>row.liveUpdateBytes)),
     currentDataReadyMs:distribution(rows.map(row=>row.presentation?.currentDataReadyMs)),
