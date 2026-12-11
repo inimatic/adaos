@@ -8399,6 +8399,7 @@ async def _apply_room_materialized_payload(
         # lease publication.
         overlay_persistence = None
         prepared_projection = None
+        prepared_invocation_profile = None
         if navigation_id:
             _raise_if_rebuild_request_superseded(webspace_id, navigation_id)
             if not persist_repair or ystore is None:
@@ -8414,7 +8415,22 @@ async def _apply_room_materialized_payload(
                 _raise_if_rebuild_request_superseded(webspace_id, navigation_id)
             stage_started = time.perf_counter()
             try:
-                await require_current_navigation_release(webspace_id, navigation_id, payload_scenario, materialization_identity)
+                profile_options = {}
+                if (prepared_projection is not None and str(prepared_projection.resolved.source_mode).lower() != "dev"
+                        and isinstance(prepared_projection.resolved.launch_surfaces, list)
+                        and (prepared_projection.resolved.launch_surfaces
+                             or (materialization_identity.get("application_id") and materialization_identity.get("application_release_digest")))):
+                    try:
+                        from pathlib import Path
+
+                        state = Path(getattr(runtime.ctx, "authority_state_dir", None) or runtime.ctx.paths.state_dir())
+                        profile_options = {"launch_surfaces": prepared_projection.resolved.launch_surfaces,
+                                           "launch_profile_state": state}
+                    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+                        pass
+                prepared_invocation_profile = await require_current_navigation_release(
+                    webspace_id, navigation_id, payload_scenario, materialization_identity, **profile_options,
+                )
             finally:
                 phase_timings_ms["pre_effect_release_check"] = _elapsed_ms_since(stage_started)
         stage_started = time.perf_counter()
@@ -8456,6 +8472,8 @@ async def _apply_room_materialized_payload(
                             apply_kwargs["defer_publication"] = True
                         if prepared_projection is not None:
                             apply_kwargs["prepared_projection"] = prepared_projection
+                            apply_kwargs["invocation_profile_prepared"] = True
+                            apply_kwargs["prepared_invocation_profile"] = prepared_invocation_profile
                         runtime.apply_materialized_payload_to_doc(
                             ydoc,
                             webspace_id,

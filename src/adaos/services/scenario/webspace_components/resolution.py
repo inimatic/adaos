@@ -1465,6 +1465,8 @@ class WebspaceResolutionService:
         force_selector_write: bool = False,
         defer_publication: bool = False,
         prepared_projection_branches: Mapping[str, Any] | None = None,
+        invocation_profile_prepared: bool = False,
+        prepared_invocation_profile: Mapping[str, Any] | None = None,
     ) -> None:
         runtime._last_projection_publication = None
         operations.raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
@@ -1553,9 +1555,12 @@ class WebspaceResolutionService:
         # This is one APREG query over actual presentation refs, not a
         # per-widget authority lookup. Client-visible metadata is a hint
         # only; the issuer still consults the private resolver receipt.
-        invocation_profile = None
+        invocation_profile = (dict(prepared_invocation_profile)
+                              if invocation_profile_prepared and prepared_invocation_profile is not None else None)
         launch_surfaces = getattr(resolved, "launch_surfaces", None)
-        if isinstance(launch_surfaces, list) and str(resolved.source_mode).lower() != "dev":
+        if (not invocation_profile_prepared and isinstance(launch_surfaces, list)
+                and str(resolved.source_mode).lower() != "dev"
+                and (launch_surfaces or (identity.get("application_id") and identity.get("application_release_digest")))):
             try:
                 from adaos.services.application_registry_projection import ApplicationRegistryProjection
 

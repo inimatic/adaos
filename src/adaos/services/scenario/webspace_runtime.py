@@ -5742,6 +5742,7 @@ def _verify_expected_scenario_release(
     return_observation: bool = False,
     *,
     component_cut: tuple[int, str] | None = None,
+    verified_component_cut: list[tuple[int, str]] | None = None,
 ) -> bool | RuntimeAuthorityObservation:
     from adaos.services.applications.lifecycle import trial_launcher_blocker
     from adaos.services.applications.runtime_selection import (
@@ -5761,6 +5762,8 @@ def _verify_expected_scenario_release(
                 expectation.release_digest, runtime_authority_digest, component_cut,
             )
             if current is not None:
+                if current and verified_component_cut is not None:
+                    verified_component_cut.append(component_cut)
                 return current
         observed = addressed_scenario_release_observation(ctx, webspace_id, scenario_id, observe_admission=True)
         if observed is None or not expectation.matches(observed.authority.application_id, observed.authority.release_digest):
@@ -5773,6 +5776,8 @@ def _verify_expected_scenario_release(
             return False
         if observed.admission_fact is None or trial_launcher_blocker(observed.admission_fact) is not None:
             return False
+        if verified_component_cut is not None and observed.component_cut is not None:
+            verified_component_cut.append(observed.component_cut)
         return observed if return_observation else True
     except (NavigationProjectionUnavailable, RuntimeChannelConflict, TrialRuntimeUnavailable,
             ApplicationStoreError, OSError, ValueError, KeyError, TypeError):
@@ -5781,22 +5786,64 @@ def _verify_expected_scenario_release(
 
 async def require_current_navigation_release(
     webspace_id: str, request_id: str, scenario_id: str, identity: Any,
-) -> None:
+    *,
+    launch_surfaces: list[dict[str, str]] | None = None,
+    launch_profile_state: Path | None = None,
+) -> dict[str, Any] | None:
     """Recheck the exact intended release at the asynchronous owner boundary."""
     from adaos.services.yjs.projection_convergence import (
         navigation_target, require_navigation_release_identity, navigation_runtime_authority_component_cut,
     )
 
     target = navigation_target(webspace_id, request_id)
-    if target is None or target.release_expectation is None:
+    expectation = target.release_expectation if target is not None else None
+    prepare_launch_profile = (launch_profile_state is not None and isinstance(launch_surfaces, list)
+                              and isinstance(identity, Mapping)
+                              and (launch_surfaces or (identity.get("application_id") and identity.get("application_release_digest"))))
+    if expectation is None and not prepare_launch_profile:
         return
-    require_navigation_release_identity(webspace_id, request_id, scenario_id, identity)
+    if expectation is not None:
+        require_navigation_release_identity(webspace_id, request_id, scenario_id, identity)
     component_cut = navigation_runtime_authority_component_cut(webspace_id, request_id)
-    if not await run_runtime_interactive(_verify_expected_scenario_release, webspace_id, scenario_id,
-                                         target.release_expectation, identity.get("runtime_authority_digest"),
-                                         **({"component_cut": component_cut} if component_cut is not None else {})):
+
+    def verify_options():
+        return {"component_cut": component_cut} if component_cut is not None else {}
+
+    if not prepare_launch_profile:
+        if not await run_runtime_interactive(_verify_expected_scenario_release, webspace_id, scenario_id,
+                                             expectation, identity.get("runtime_authority_digest"), **verify_options()):
+            raise ApplicationReleaseChanged()
+        _raise_if_rebuild_request_superseded(webspace_id, request_id)
+        return None
+
+    def observe_and_verify():
+        # The profile is an optional non-authorizing hint. Do not issue a
+        # second synchronous APREG read on the YDoc owner. A bound Open
+        # discloses it only if the exact following native admission observes
+        # the same prepared discovery cut.
+        profile, cut = None, None
+        try:
+            from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+            profile, cut = ApplicationRegistryProjection(launch_profile_state).navigation.observe_invocation_launch_profile(
+                webspace_id, scenario_id, identity, launch_surfaces,
+            )
+        except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
+            pass
+        if expectation is None:
+            return True, profile
+        verified_cut: list[tuple[int, str]] = []
+        allowed = _verify_expected_scenario_release(
+            webspace_id, scenario_id, expectation, identity.get("runtime_authority_digest"),
+            **verify_options(), **({"verified_component_cut": verified_cut} if cut is not None else {}),
+        )
+        return bool(allowed), profile if cut is not None and verified_cut == [cut] else None
+
+    allowed, launch_profile = await run_runtime_interactive(observe_and_verify)
+    if not allowed:
         raise ApplicationReleaseChanged()
     _raise_if_rebuild_request_superseded(webspace_id, request_id)
+    return launch_profile
 
 
 async def persist_confirmed_navigation_selector(
@@ -6908,6 +6955,8 @@ class WebspaceScenarioRuntime:
         force_selector_write: bool = False,
         defer_publication: bool = False,
         prepared_projection_branches: Mapping[str, Any] | None = None,
+        invocation_profile_prepared: bool = False,
+        prepared_invocation_profile: Mapping[str, Any] | None = None,
     ) -> None:
         _RUNTIME.resolution.apply(
             self,
@@ -6921,6 +6970,8 @@ class WebspaceScenarioRuntime:
             force_selector_write=force_selector_write,
             defer_publication=defer_publication,
             prepared_projection_branches=prepared_projection_branches,
+            invocation_profile_prepared=invocation_profile_prepared,
+            prepared_invocation_profile=prepared_invocation_profile,
         )
 
     def apply_materialized_payload_to_doc(
@@ -6933,6 +6984,8 @@ class WebspaceScenarioRuntime:
         materialization_identity: Mapping[str, Any] | None = None,
         defer_publication: bool = False,
         prepared_projection: _PreparedMaterializedProjection | None = None,
+        invocation_profile_prepared: bool = False,
+        prepared_invocation_profile: Mapping[str, Any] | None = None,
     ) -> WebUIRegistryEntry:
         apply_started = time.perf_counter()
         timings: Dict[str, float] = {}
@@ -6989,6 +7042,8 @@ class WebspaceScenarioRuntime:
             force_selector_write=True,
             defer_publication=defer_publication,
             **({"prepared_projection_branches": wire_branches} if wire_branches is not None else {}),
+            **({"invocation_profile_prepared": True, "prepared_invocation_profile": prepared_invocation_profile}
+               if invocation_profile_prepared else {}),
         )
         _record_timing(timings, "apply", stage_started)
         apply_phase_timings = _copy_timing_map(self._last_apply_phase_timings_ms) or {}

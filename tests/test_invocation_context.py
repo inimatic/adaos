@@ -373,6 +373,81 @@ def test_browser_profile_qualifies_only_exact_selected_launcher_and_page(world, 
     ) is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed_cut", [False, True])
+async def test_live_profile_is_prepared_off_owner_and_matches_following_native_admission(world, monkeypatch, changed_cut):
+    import threading
+    import y_py as Y
+    from adaos.domain.application import ApplicationReleaseExpectation
+    from adaos.services.applications import runtime_selection
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+    from adaos.services.scenario import webspace_runtime as runtime_module
+
+    nav = world.service.authority.navigation
+    with nav._write() as con:
+        con.execute("UPDATE application_navigation_state SET epoch_id='live-profile-epoch' WHERE singleton=1")
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: world.state))
+    monkeypatch.setattr(runtime_module, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
+    observed = runtime_selection.addressed_scenario_release_observation(
+        ctx, "desktop", "web_desktop", observe_admission=True)
+    assert observed.component_cut is not None and observed.admission_fact["admission"] == "admitted"
+    identity = canonical_materialization_identity(
+        webspace_id="desktop", scenario_id="web_desktop", user_id="guest",
+        application_id=world.host.application_id, application_release_digest=world.host_release.release_digest,
+        runtime_authority_digest=observed.digest,
+    )
+    request = "nav:live-profile"
+    expectation = ApplicationReleaseExpectation(world.host.application_id, world.host_release.release_digest)
+    assert convergence.claim_navigation("desktop", request, target=convergence.NavigationTarget(
+        "web_desktop", release_expectation=expectation))
+    convergence.bind_navigation_runtime_authority(
+        "desktop", request, "web_desktop", observed.digest, component_cut=observed.component_cut)
+    monkeypatch.setattr(runtime_module, "describe_webspace_rebuild_state", lambda *_: {"request_id": request})
+    surfaces = [world.surface.to_dict()]
+    expected = nav.invocation_launch_profile("desktop", "web_desktop", identity, surfaces)
+    assert expected and expected["modals"][0]["application_id"] == "modal-app"
+    threads = []
+    owner = threading.get_ident()
+    original = ApplicationNavigationProjection.observe_invocation_launch_profile
+    def observe_profile(*args):
+        threads.append(threading.get_ident())
+        profile, cut = original(*args)
+        assert cut == observed.component_cut
+        if changed_cut:
+            world.store.save_application(application("unrelated_owner", "other_screen"), expected_revision=0)
+        return profile, cut
+    monkeypatch.setattr(ApplicationNavigationProjection, "observe_invocation_launch_profile", observe_profile)
+    profile = await runtime_module.require_current_navigation_release(
+        "desktop", request, "web_desktop", identity, launch_surfaces=surfaces, launch_profile_state=world.state)
+    assert len(threads) == 1 and threads[0] != owner
+    assert profile == (None if changed_cut else expected)
+
+    # The actual owner consumes the prepared hint or its explicit absence.
+    # A changed discovery cut cannot fall back to another sync query.
+    monkeypatch.setattr(ApplicationNavigationProjection, "invocation_launch_profile",
+                        lambda *_: pytest.fail("YDoc owner synchronously queried launch profile"))
+    runtime = runtime_module.WebspaceScenarioRuntime(ctx)
+    resolved = runtime_module.WebspaceResolverOutputs(
+        webspace_id="desktop", scenario_id="web_desktop", source_mode="workspace",
+        application={"desktop": {"pageSchema": {"id": "desktop", "widgets": []}},
+                     "modals": {"apps_catalog": {}, "widgets_catalog": {}}},
+        launch_surfaces=surfaces,
+    )
+    payload = runtime_module._resolved_outputs_to_materialized_payload(resolved)
+    payload["metadata"] = {"application": {"id": world.host.application_id,
+        "release_digest": world.host_release.release_digest}, "materialization": {"identity": identity}}
+    doc = Y.YDoc()
+    prepared = await runtime_module.prepare_live_materialized_projection(doc, payload, {})
+    runtime.apply_materialized_payload_to_doc(
+        doc, "desktop", payload, expected_request_id=request, materialization_identity=identity,
+        defer_publication=True, prepared_projection=prepared, invocation_profile_prepared=True,
+        prepared_invocation_profile=profile,
+    )
+    marker = json.loads(doc.get_map("runtime").to_json())["materialization"]
+    assert marker.get("invocation_context_profile") == (None if changed_cut else expected)
+
+
 def test_actual_resolution_and_apply_preserve_private_launch_receipt(world, monkeypatch):
     import y_py as Y
     from adaos.services.agent_context import get_ctx
