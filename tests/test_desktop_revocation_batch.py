@@ -42,6 +42,75 @@ def test_same_observation_is_coalesced_without_caching_later_allow(policy, monke
     assert batches == [1, 1]
 
 
+def test_revocation_phase_observation_separates_native_work_from_delivery(policy, monkeypatch):
+    owner = desktop.DesktopPrincipal(policy.access.owner)
+    observations = []
+    original = desktop._check_desktop_access_batch
+    native_checks = []
+
+    def checked(checks):
+        native_checks.append(len(checks))
+        return original(checks)
+
+    async def separated_lane(fn, checks):
+        await asyncio.sleep(0.025)  # admitted native queue, not policy work
+        result = await asyncio.to_thread(fn, checks)
+        await asyncio.sleep(0.035)  # delayed delivery on the owner loop
+        return result
+
+    monkeypatch.setattr(desktop, "_check_desktop_access_batch", checked)
+    monkeypatch.setattr(runtime_executor, "run_runtime_revocation_control", separated_lane)
+    monkeypatch.setattr(desktop._DesktopRevocationCoordinator, "_record_batch",
+                        lambda self, **row: observations.append(row))
+
+    async def run():
+        await desktop.observe_desktop_access(owner, "desktop")
+        coordinator = asyncio.get_running_loop()._adaos_desktop_revocation
+        assert coordinator.waiter_count == 0 and not coordinator._waiter_times
+
+    asyncio.run(run())
+    assert native_checks == [1]
+    assert len(observations) == 1
+    row = observations[0]
+    phases = row["phases"]
+    assert row["cancelled"] == 0 and row["failed"] is False
+    assert phases["native_queue_ms"] >= 20
+    assert phases["completion_delivery_ms"] >= 30
+    assert phases["native_execution_ms"] >= 0
+    assert phases["enqueue_to_delivery_max_ms"] >= phases["native_queue_ms"] + phases["completion_delivery_ms"]
+
+
+def test_cancelled_dispatched_revocation_waiter_is_observed_without_late_allow(policy, monkeypatch):
+    owner = desktop.DesktopPrincipal(policy.access.owner)
+    observations = []
+
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def held_lane(fn, checks):
+            entered.set()
+            await release.wait()
+            return await asyncio.to_thread(fn, checks)
+
+        monkeypatch.setattr(runtime_executor, "run_runtime_revocation_control", held_lane)
+        monkeypatch.setattr(desktop._DesktopRevocationCoordinator, "_record_batch",
+                            lambda self, **row: observations.append(row))
+        waiter = asyncio.create_task(desktop.observe_desktop_access(owner, "desktop"))
+        await asyncio.wait_for(entered.wait(), 5)
+        coordinator = asyncio.get_running_loop()._adaos_desktop_revocation
+        worker = coordinator.worker
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        release.set()
+        await asyncio.wait_for(worker, 5)
+        assert coordinator.waiter_count == 0 and not coordinator.pending and not coordinator._waiter_times
+
+    asyncio.run(run())
+    assert len(observations) == 1 and observations[0]["cancelled"] == 1
+    assert observations[0]["phases"]["completion_delivery_ms"] >= 0
+
+
 def test_four_distinct_attachments_share_one_fresh_catalog_observation(policy, monkeypatch):
     owner = desktop.DesktopPrincipal(policy.access.owner)
     principals = [desktop.DesktopPrincipal(SubjectRef("user", f"guest-{n}")) for n in range(4)]

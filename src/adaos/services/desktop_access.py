@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import wraps
 import asyncio
 import hashlib
 import hmac
@@ -457,6 +458,7 @@ class _DesktopAccessObservationCoordinator:
         self.pending: dict[_DesktopAccessCheck, list[asyncio.Future]] = {}
         self.worker: asyncio.Task | None = None
         self.waiter_count = 0
+        self._waiter_times: dict[asyncio.Future, list[float | None]] = {}
 
     async def observe(self, check: _DesktopAccessCheck) -> None:
         from adaos.services.runtime_executor import BrowserControlBusy
@@ -466,6 +468,7 @@ class _DesktopAccessObservationCoordinator:
             raise BrowserControlBusy(self._PRESSURE_REASON)
         future = asyncio.get_running_loop().create_future()
         self.pending.setdefault(check, []).append(future)
+        self._waiter_times[future] = [time.perf_counter(), None]
         self.waiter_count += 1
         if self.worker is None or self.worker.done():
             self.worker = asyncio.create_task(self._drain(), name=self._WORKER_NAME)
@@ -473,6 +476,13 @@ class _DesktopAccessObservationCoordinator:
             await future
         finally:
             self.waiter_count -= 1
+            observed = self._waiter_times.pop(future, None)
+            if observed is not None and observed[1] is not None:
+                now = time.perf_counter()
+                self._record_waiter(
+                    elapsed_ms=(now - observed[0]) * 1000,
+                    resume_ms=(now - observed[1]) * 1000,
+                )
             # A native worker can remain occupied beyond all waiter
             # deadlines. Bound the actual queue, not just live waiters.
             queued = self.pending.get(check)
@@ -481,10 +491,14 @@ class _DesktopAccessObservationCoordinator:
                 if not queued:
                     self.pending.pop(check, None)
 
-    async def _observe_native(self, checks: tuple[_DesktopAccessCheck, ...]):
+    async def _observe_native(self, checks: tuple[_DesktopAccessCheck, ...], stamps: dict[str, float]):
         raise NotImplementedError
 
-    def _record_batch(self, *, checks: int, waiters: int, elapsed_ms: float, failed: bool) -> None:
+    def _record_batch(self, *, checks: int, waiters: int, elapsed_ms: float, failed: bool,
+                      cancelled: int, phases: Mapping[str, float]) -> None:
+        pass
+
+    def _record_waiter(self, *, elapsed_ms: float, resume_ms: float) -> None:
         pass
 
     async def _drain(self) -> None:
@@ -499,9 +513,11 @@ class _DesktopAccessObservationCoordinator:
                 if not batch:
                     continue
                 started = time.perf_counter()
+                oldest = min(self._waiter_times[future][0] for futures in batch.values() for future in futures)
+                stamps = {}
                 failed = False
                 try:
-                    results = await self._observe_native(tuple(batch))
+                    results = await self._observe_native(tuple(batch), stamps)
                 except asyncio.CancelledError:
                     for futures in batch.values():
                         for future in futures:
@@ -513,23 +529,57 @@ class _DesktopAccessObservationCoordinator:
                 if not isinstance(results, dict):
                     failed = True
                     results = dict.fromkeys(batch, RuntimeError("desktop_revocation_observation_invalid"))
-                self._record_batch(checks=len(batch), waiters=sum(map(len, batch.values())),
-                                   elapsed_ms=(time.perf_counter() - started) * 1000, failed=failed)
+                delivered = time.perf_counter()
+                phases = {
+                    "enqueue_to_dispatch_max_ms": round((started - oldest) * 1000, 3),
+                    "enqueue_to_delivery_max_ms": round((delivered - oldest) * 1000, 3),
+                }
+                for name, left, right in (
+                    ("dispatch_to_submit_ms", None, "submitted"),
+                    ("native_queue_ms", "submitted", "native_started"),
+                    ("native_execution_ms", "native_started", "native_finished"),
+                    ("completion_delivery_ms", "native_finished", None),
+                ):
+                    a = started if left is None else stamps.get(left)
+                    b = delivered if right is None else stamps.get(right)
+                    if a is not None and b is not None:
+                        phases[name] = round((b - a) * 1000, 3)
+                cancelled = sum(future.cancelled() for futures in batch.values() for future in futures)
                 for check, futures in batch.items():
                     error = results.get(check, RuntimeError("desktop_revocation_observation_missing"))
                     for future in futures:
                         if future.done():
                             continue
+                        self._waiter_times[future][1] = time.perf_counter()
                         if error is None:
                             future.set_result(None)
                         else:
                             future.set_exception(error)
+                self._record_batch(
+                    checks=len(batch), waiters=sum(map(len, batch.values())),
+                    elapsed_ms=(delivered - started) * 1000, failed=failed,
+                    cancelled=cancelled, phases=phases,
+                )
         finally:
             for futures in self.pending.values():
                 for future in futures:
                     future.cancel()
             self.pending.clear()
             self.worker = None
+
+
+async def _timed_desktop_access_batch(lane, checker, checks, stamps):
+    """Separate native execution from dispatch and loop delivery; no grant cache."""
+    @wraps(checker)
+    def measured(values):
+        stamps["native_started"] = time.perf_counter()
+        try:
+            return checker(values)
+        finally:
+            stamps["native_finished"] = time.perf_counter()
+
+    stamps["submitted"] = time.perf_counter()
+    return await lane(measured, checks)
 
 
 class _DesktopRevocationCoordinator(_DesktopAccessObservationCoordinator):
@@ -539,9 +589,23 @@ class _DesktopRevocationCoordinator(_DesktopAccessObservationCoordinator):
     _PRESSURE_REASON = "desktop_revocation_pending"
     _WORKER_NAME = "desktop-revocation-observation"
 
-    async def _observe_native(self, checks: tuple[_DesktopAccessCheck, ...]):
+    async def _observe_native(self, checks: tuple[_DesktopAccessCheck, ...], stamps: dict[str, float]):
         from adaos.services.runtime_executor import run_runtime_revocation_control
-        return await run_runtime_revocation_control(_check_desktop_access_batch, checks)
+        return await _timed_desktop_access_batch(run_runtime_revocation_control, _check_desktop_access_batch, checks, stamps)
+
+    def _record_batch(self, *, checks: int, waiters: int, elapsed_ms: float, failed: bool,
+                      cancelled: int, phases: Mapping[str, float]) -> None:
+        if phases["enqueue_to_delivery_max_ms"] >= 250 or failed or cancelled:
+            logging.getLogger(__name__).info(
+                "Desktop revocation observation checks=%d waiters=%d cancelled=%d elapsed_ms=%.3f failed=%s phases_ms=%s",
+                checks, waiters, cancelled, elapsed_ms, failed, phases,
+            )
+
+    def _record_waiter(self, *, elapsed_ms: float, resume_ms: float) -> None:
+        if resume_ms >= 250:
+            logging.getLogger(__name__).info(
+                "Desktop revocation waiter delivery elapsed_ms=%.3f resume_ms=%.3f", elapsed_ms, resume_ms,
+            )
 
 
 class _DesktopFrameAccessCoordinator(_DesktopAccessObservationCoordinator):
@@ -557,15 +621,16 @@ class _DesktopFrameAccessCoordinator(_DesktopAccessObservationCoordinator):
     _PRESSURE_REASON = "desktop_frame_access_pending"
     _WORKER_NAME = "desktop-frame-access-observation"
 
-    async def _observe_native(self, checks: tuple[_DesktopAccessCheck, ...]):
+    async def _observe_native(self, checks: tuple[_DesktopAccessCheck, ...], stamps: dict[str, float]):
         from adaos.services.runtime_executor import run_runtime_browser_control
-        return await run_runtime_browser_control(_check_desktop_frame_access_batch, checks)
+        return await _timed_desktop_access_batch(run_runtime_browser_control, _check_desktop_frame_access_batch, checks, stamps)
 
-    def _record_batch(self, *, checks: int, waiters: int, elapsed_ms: float, failed: bool) -> None:
+    def _record_batch(self, *, checks: int, waiters: int, elapsed_ms: float, failed: bool,
+                      cancelled: int, phases: Mapping[str, float]) -> None:
         if waiters >= 8 or elapsed_ms >= 250 or failed:
             logging.getLogger(__name__).info(
-                "Desktop frame access observation checks=%d waiters=%d elapsed_ms=%.3f failed=%s",
-                checks, waiters, elapsed_ms, failed,
+                "Desktop frame access observation checks=%d waiters=%d elapsed_ms=%.3f failed=%s phases_ms=%s",
+                checks, waiters, elapsed_ms, failed, phases,
             )
 
 
@@ -622,7 +687,8 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
         # spent its budget. Retry within the existing two-second deadline;
         # never extend the lease, cache permission, or delay an explicit
         # revocation. The coordinator coalesces concurrent observers.
-        deadline = loop.time() + 2.0
+        started = loop.time()
+        deadline = started + 2.0
         attempts = 0
         last_failure = "observation_timeout"
         checked = False
@@ -654,7 +720,11 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
                 await (close_busy or close)()
                 return
         if not checked:
-            log.warning("desktop access observation deadline exhausted reason=%s attempts=%d", last_failure, attempts)
+            finished = loop.time()
+            log.warning(
+                "desktop access observation deadline exhausted reason=%s attempts=%d webspace=%s elapsed_ms=%.3f overrun_ms=%.3f",
+                last_failure, attempts, desktop_id, (finished - started) * 1000, max(0.0, finished - deadline) * 1000,
+            )
             await (close_busy or close)()
             return
 
