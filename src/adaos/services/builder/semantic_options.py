@@ -32,21 +32,43 @@ def present_options(
     webspace_id: str | None = None,
     thread_id: str | None = None,
 ) -> dict[str, Any]:
+    scopes = _review_principals(conversation_id, principal_scope)
+    option_set = admission.prepare_options(project_ref=project_ref, admission_id=admission_id, proposals=proposals)
+    return _present_frozen(option_set, conversation_id, scopes, locale, webspace_id, thread_id)
+
+
+def present_verbatim_review(admission: SemanticAdmissionService, *, project_ref: str, instruction: str,
+                            source_message_id: str, expected_revision: str | None, conversation_id: str,
+                            principal_scope: Sequence[str], locale: str, webspace_id: str,
+                            thread_id: str) -> dict[str, Any]:
+    """Use the same decision owner for a verified turn with no model proposal."""
+    scopes = _review_principals(conversation_id, principal_scope)
+    result = admission.prepare_verbatim_review(project_ref=project_ref, instruction=instruction,
+        source_message_id=source_message_id, expected_revision=expected_revision)
+    if result['status'] != 'review_ready':
+        return result
+    return {**result, **_present_frozen(result['option_set'], conversation_id, scopes, locale, webspace_id, thread_id)}
+
+
+def _review_principals(conversation_id: str, principal_scope: Sequence[str]) -> list[str]:
     scopes = list(dict.fromkeys(str(scope).strip() for scope in principal_scope))
     if not conversation_id.strip() or not scopes or any(
         scope.partition(":")[0] not in {"user", "transport"} or not scope.partition(":")[2] or "*" in scope
         for scope in scopes
     ):
         raise BuilderWorkflowError("semantic options require a selected conversation and exact author principals")
-    option_set = admission.prepare_options(project_ref=project_ref, admission_id=admission_id, proposals=proposals)
+    return scopes
+
+
+def _present_frozen(option_set, conversation_id, scopes, locale, webspace_id, thread_id):
     identifier = "interaction." + option_set["option_set_id"]
     metadata = {
         "domain": "builder",
         "pending_action_kind": KIND,
         "interaction_role": "required_decision",
         "option_set_id": option_set["option_set_id"],
-        "admission_id": admission_id,
-        "project_ref": project_ref,
+        "admission_id": option_set["admission_id"],
+        "project_ref": option_set["project_ref"],
     }
     if webspace_id:
         metadata["reply_webspace_id"] = webspace_id
@@ -61,10 +83,13 @@ def present_options(
             raise BuilderWorkflowError("frozen semantic options already have a different acceptance binding")
         return {"option_set": option_set, "interaction": existing}
     russian = locale.lower().startswith("ru")
+    verbatim = option_set.get("review_mode") == "verbatim_edit"
     actions = []
     for row in option_set["options"]:
         ordinal = row["ordinal"]
         label = f"{ordinal}. {row['description'] or ('Вариант' if russian else 'Option')}"
+        if verbatim:
+            label = "Применить изменение" if russian else "Apply change"
         actions.append({
             "action_id": row["option_id"], "label": label[:240], "command": COMMAND,
             "value": row["option_id"], "risk": "local_reversible", "confirmation_required": True,
@@ -76,14 +101,18 @@ def present_options(
             },
         })
     actions.append({
-        "action_id": "refine", "label": "Уточнить варианты" if russian else "Refine the options",
+        "action_id": "refine", "label": (("Уточнить запрос" if russian else "Refine the request") if verbatim
+                                                 else ("Уточнить варианты" if russian else "Refine the options")),
         "command": REFINE_COMMAND, "value": "refine", "risk": "read",
         "assurance": {"trusted_interface_required": True}, "principal_scope": scopes,
         "semantics": {"executor": OWNER},
     })
+    prompt = ("Проверьте изменение прототипа. Оно вступит в силу только после подтверждения." if russian else
+              "Review the Prototype change. It will take effect only after you confirm.") if verbatim else (
+              "Какой вариант применить?" if russian else "Which option should be applied?")
     interaction = conversation_interactions.create_interaction(
         interaction_id=identifier, conversation_id=conversation_id, owner=OWNER,
-        prompt="Какой вариант применить?" if russian else "Which option should be applied?",
+        prompt=prompt,
         input_spec={"kind": "choice", "choices": [{"value": action["value"], "label": action["label"]} for action in actions]},
         actions=actions, task_ref={"kind": "semantic_option_set", "id": option_set["option_set_id"]},
         expires_at=datetime.fromtimestamp(option_set["expires_epoch"], timezone.utc).isoformat(),
@@ -138,13 +167,15 @@ def execute_response(admission: SemanticAdmissionService, interaction_id: str, r
                 option_set_id=metadata["option_set_id"], option_id=option_id, response_id=response_id,
                 operation_digest=effect.get("digest") or "",
             )
-        except BuilderWorkflowError:
+        except ValueError:
             conversation_store.complete_interaction_dispatch(
                 claimed["dispatch_id"], lease_owner=lease_owner, status="failed",
                 outcome={"reason_code": "bound_option_could_not_be_applied"},
             )
             raise
         outcome = {name: result[name] for name in ("option_set_id", "option_id", "revision", "semantic_digest", "artifact_digest", "model_calls")}
+        if result.get("publication_ref") is not None:
+            outcome["publication_ref"] = result["publication_ref"]
         outcome["effect_assertion"] = {
             "schema": "adaos.conversation.action_effect_assertion.v1", "preset": "custom",
             "operation": COMMAND, "observed": True, "domain_mutated": True,

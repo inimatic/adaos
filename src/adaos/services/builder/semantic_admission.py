@@ -14,6 +14,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from .publication_edit_basis import PublicationEditBasis
 from .semantic_graph import (
     INSPECTION_PROPERTY, INSPECTION_SELECTION, SemanticGraphService, _read, _label, _view,
     digest, reduce_graph, verify_baseline, scope_filter, scope_property, scope_values,
@@ -44,6 +45,7 @@ def compiler_digest():
         'source_literals.py', 'source_operators.py', 'source_relations.py', 'source_obligations.py', 'timestamp_labels.py',
         'source_field_bindings.py', 'deterministic_task.py', 'operation_contract.py', 'interpretation_boundary.py',
         'prototype_additive_evolution.py'))
+    paths.extend(source / name for name in ('publication_edit_basis.py', 'publication_semantic_edits.py'))
     paths.extend(abi / name for name in ('builder.prototype_brief.v1.schema.json', 'builder.task_interpretation.v1.schema.json',
         'builder.semantic_prototype_candidate.v1.schema.json', 'builder.semantic_prototype_candidate.v2.schema.json'))
     paths.extend([abi / 'ui.collection_editor.contract.v1.json', abi / 'ui.collection_editor.contract.v1.5.0.json',
@@ -98,6 +100,10 @@ class SemanticAdmissionService:
         gate = self.graph.workflow.prototype_edit_context('scenario', object_id)
         if not (gate.get('change') or {}).get('change_id') or not gate['capabilities']['can_edit_prototype']:
             raise BuilderWorkflowError('semantic admission requires an active editable Change')
+        published = PublicationEditBasis.current(self.graph.workflow, object_id)
+        if published is not None:
+            gate = {**gate, 'base_publication_ref': published.publication_ref, 'publication_edit_basis': published}
+            return root, gate, published.document, published.webui, published.locale_dictionaries
         document = _read(self.graph._file(root, 'semantic.webui.json'))
         runtime = _read(self.graph._file(root, 'webui.json'))
         baseline = verify_baseline(document, runtime, project_ref='project:' + object_id, runtime_root=root)
@@ -196,6 +202,8 @@ class SemanticAdmissionService:
                                      for node in nodes if node['ref'] in dependency_ids and node['ref'] not in refs],
                     'read_scope': 'descriptors_for_existing_labels_table_field_order_and_permanent_scope',
                     'preservation': 'Core validates the complete source, runtime, locales and protected semantics.'}}
+            if gate.get('base_publication_ref') is not None:
+                record['base_publication_ref'] = gate['base_publication_ref']
             record['admission_digest'] = digest(record)
             from adaos.services.ui_component_contracts import component_family_snapshot, project_component_contract
             surface_edit = any(mask['ref'].startswith('surface:') for mask in masks)
@@ -215,6 +223,8 @@ class SemanticAdmissionService:
         packet = {key: record[key] for key in ('schema', 'admission_id', 'admission_digest', 'project_ref',
             'change_id', 'source_revision', 'expected_generation', 'base_hash', 'operation_kinds', 'max_ops',
             'write_masks', 'status', 'context', 'compiler_digest')}
+        if record.get('base_publication_ref') is not None:
+            packet['base_publication_ref'] = record['base_publication_ref']
         # Old immutable admissions retain their original broad facts. Deriving
         # a smaller closure on resume would be a hidden context rebase.
         packet['authoring_discovery'] = record.get('authoring_discovery') or {
@@ -281,12 +291,45 @@ class SemanticAdmissionService:
             'base_hash': retained['base_hash'], 'expected_generation': retained['expected_generation'],
             'write_refs': sorted({op['ref'] for op in ops}), 'ops': ops, 'source_request': retained['source_request'],
             'admission': {'id': admission_id, 'digest': retained['admission_digest']}}
+        if retained.get('base_publication_ref') is not None:
+            request['base_publication_ref'] = retained['base_publication_ref']
         return request, working
 
     def prepare_options(self, *, project_ref: str, admission_id: str, proposals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        return self._frozen_options(project_ref, admission_id, proposals)
+
+    def prepare_verbatim_review(self, *, project_ref: str, instruction: str, source_message_id: str,
+                               expected_revision: str | None) -> dict[str, Any]:
+        """Freeze one exact deterministic edit from an authenticated author's text.
+
+        Unlike comparison mode, this accepts no caller-supplied proposal or ops.
+        It does not answer general-language changes or advance the source.
+        """
+        self._location(project_ref)
+        source = self.graph.prepare_request(project_ref=project_ref, instruction=instruction,
+            source_message_id=source_message_id, expected_revision=expected_revision)
+        if source['status'] != 'planned':
+            return source
+        exact = source['request']
+        if not exact.get('base_publication_ref') or source.get('replayed'):
+            raise BuilderWorkflowError('verbatim review requires the current immutable Prototype')
+        ops = exact['ops']
+        properties: dict[str, list[str]] = {}
+        for op in ops:
+            properties.setdefault(op['ref'], []).append(operation_property(op))
+        packet = self.begin(project_ref=project_ref, instruction=instruction, source_message_id=source_message_id,
+            write_refs=exact['write_refs'], write_properties=properties,
+            operation_kinds=[op['kind'] for op in ops], max_ops=len(ops))
+        proposal = {'schema': PROPOSAL_SCHEMA, 'status': 'proposed', 'message': '',
+                    'ops': [{key: value for key, value in op.items() if key not in ('seq', 'expected')} for op in ops]}
+        review = self._frozen_options(project_ref, packet['admission_id'], [proposal], verbatim=exact)
+        return {'status': 'review_ready', 'option_set': review}
+
+    def _frozen_options(self, project_ref, admission_id, proposals, *, verbatim=None):
         from .semantic_prototype import compile_semantic_prototype
 
-        if not 2 <= len(proposals) <= 4:
+        minimum = 1 if verbatim is not None else 2
+        if (verbatim is not None and len(proposals) != 1) or not minimum <= len(proposals) <= 4:
             raise BuilderWorkflowError('present two to four semantic alternatives for acceptance')
         for proposal in proposals:
             Draft202012Validator(proposal_contract()).validate(proposal)
@@ -297,7 +340,8 @@ class SemanticAdmissionService:
             existing = retained.get('option_set')
             proposal_digest = digest(proposals)
             if existing:
-                if existing['proposal_digest'] != proposal_digest:
+                if (existing['proposal_digest'] != proposal_digest
+                        or existing.get('verbatim_digest') != (digest(verbatim) if verbatim is not None else None)):
                     raise BuilderWorkflowError('conflicting proposals under the same semantic option set')
                 if digest(existing['descriptor']) != existing['descriptor_digest']:
                     raise BuilderWorkflowError('semantic option set integrity mismatch')
@@ -307,25 +351,35 @@ class SemanticAdmissionService:
             root, gate, document, runtime, locales = self._base(project_ref)
             self._require_admitted_base(retained, gate, document, runtime, locales)
             compilation_ref = f"project:{gate['object_id']}"
-            baseline = verify_baseline(document, runtime, project_ref=compilation_ref, runtime_root=root)
-            self.graph.verify_locale_assets(root, baseline)
+            published = gate.get('publication_edit_basis')
+            if published is None:
+                baseline = verify_baseline(document, runtime, project_ref=compilation_ref, runtime_root=root)
+                self.graph.verify_locale_assets(root, baseline)
             options = []
             requests = {}
             for proposal in proposals:
                 if proposal['status'] != 'proposed' or not proposal['ops']:
                     raise BuilderWorkflowError('a semantic alternative requires an applicable proposal')
                 request, candidate = self._plan_proposal(project_ref, admission_id, proposal, retained, document)
+                if verbatim is not None and any(request[key] != verbatim[key] for key in (
+                    'base_publication_ref', 'base_hash', 'source_revision', 'change_id', 'source_request',
+                    'expected_generation', 'ops', 'write_refs',
+                )):
+                    raise BuilderWorkflowError('verbatim review must match the admitted deterministic edit')
                 candidate_digest = digest(candidate)
                 if candidate_digest == retained['base_hash']:
                     continue
                 option_id = 'option-' + candidate_digest.removeprefix('sha256:')[:32]
                 if option_id in requests:
                     continue
-                from adaos.services.ui_component_contracts import component_contract_for_webui
-                with component_contract_for_webui(runtime):
-                    compiled = compile_semantic_prototype(
-                        candidate, project_ref=compilation_ref, primary_locale=baseline['primary_locale'],
-                    )
+                if published is not None:
+                    compiled = published.preview_compile(candidate)
+                else:
+                    from adaos.services.ui_component_contracts import component_contract_for_webui
+                    with component_contract_for_webui(runtime):
+                        compiled = compile_semantic_prototype(
+                            candidate, project_ref=compilation_ref, primary_locale=baseline['primary_locale'],
+                        )
                 if compiled['semantic_digest'] != candidate_digest:
                     raise BuilderWorkflowError('option compilation changed semantics outside the admitted write set')
                 requests[option_id] = request
@@ -338,8 +392,8 @@ class SemanticAdmissionService:
                     'projected_webui_digest': digest(compiled['webui']),
                     'operation_digest': digest(request),
                 })
-            if len(options) < 2:
-                raise BuilderWorkflowError('option set requires two distinct applicable effects')
+            if len(options) < minimum:
+                raise BuilderWorkflowError('review requires distinct applicable effects')
             descriptor = {
                 'schema': OPTION_SET_SCHEMA,
                 'option_set_id': 'options-' + digest([admission_id, options]).removeprefix('sha256:')[:32],
@@ -353,10 +407,13 @@ class SemanticAdmissionService:
                 'expires_epoch': int(time.time()) + 3600,
                 'options': options,
             }
+            if verbatim is not None:
+                descriptor['review_mode'] = 'verbatim_edit'
             Draft202012Validator(option_set_contract()).validate(descriptor)
             atomic_write_json(path, {**retained, 'option_set': {
                 'descriptor': descriptor, 'descriptor_digest': digest(descriptor),
                 'proposal_digest': proposal_digest, 'requests': requests,
+                **({'verbatim_digest': digest(verbatim)} if verbatim is not None else {}),
             }})
             return copy.deepcopy(descriptor)
 
@@ -427,6 +484,7 @@ class SemanticAdmissionService:
     def _require_admitted_base(self, retained, gate, document, runtime, locales) -> None:
         if (gate['change']['change_id'] != retained['change_id'] or gate['generation'] != retained['expected_generation']
                 or self.graph.workflow.current_prototype_revision('scenario', gate['object_id']) != retained['source_revision']
+                or gate.get('base_publication_ref') != retained.get('base_publication_ref')
                 or digest(document) != retained['base_hash'] or digest(runtime) != retained['runtime_hash']
                 or {locale: digest(value) for locale, value in locales.items()} != retained['locale_hashes']
                 or compiler_digest() != retained['compiler_digest']):

@@ -211,6 +211,12 @@ def respond_in_application(text: str, *, application_id: str, request_id: str, l
         frame["context"] = {**focus, **navigation["context"]}
         frame["actions"] = [*frame["actions"], *({**row, "expected_generation": focus["generation"]}
                                                  for row in navigation["actions"])]
+    if scoped and turn.get("text") == text and turn.get("conversation_id") == conversation_id and turn.get("thread_id") == thread_id:
+        from adaos.services.builder.attended_semantic_edit import maybe_review_native_edit
+
+        exact = maybe_review_native_edit(turn, focus, cancelled=cancelled)
+        if exact is not None:
+            return {**exact, "owner_context_digest": snapshot["context_digest"]}
     observed_discussion = None
     run = view["process"]
     if scoped and turn.get("text") == text and turn.get("user_ref") and turn.get("discussion_context") is not None:

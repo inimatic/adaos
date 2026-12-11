@@ -568,14 +568,26 @@ class SemanticGraphService:
                 atomic_write_bytes(path, base64.b64decode(encoded, validate=True))
 
     def _recover(self, root: Path, object_id: str) -> None:
+        from .publication_semantic_edits import NATIVE_JOURNAL, reconcile_journal
+
         for path in sorted(_operation_root(self.workflow, f"scenario:{object_id}").glob("*.json")):
             journal = _read(path)
             if journal.get("schema") != JOURNAL_SCHEMA or journal.get("status") != "prepared":
                 continue
-            current = self.workflow.describe("scenario", object_id)
+            current = self.workflow.lifecycle_state("scenario", object_id)
+            if journal.get("authority") == NATIVE_JOURNAL:
+                reconcile_journal(self.workflow, object_id, path, journal, current)
+                continue
             request = journal["request"]
             if request["project_ref"] != f"scenario:{object_id}" or digest(request) != journal["request_digest"]:
                 raise BuilderWorkflowError("semantic transaction recovery identity mismatch")
+            if (current.get("prototype") or {}).get("publication_ref"):
+                # The same numerical revision can now belong to a native
+                # publication. A pre-cutover journal cannot restore a DEV
+                # mirror or claim this revision as its own completed operation.
+                journal["status"] = "aborted"
+                atomic_write_json(path, journal)
+                continue
             if (current.get("change") or {}).get("change_id") != request["change_id"]:
                 raise BuilderWorkflowError("pending semantic transaction has a conflicting Change")
             canonical = self.workflow._read_state("scenario", object_id).get("workflow", {})
@@ -599,6 +611,7 @@ class SemanticGraphService:
 
     def inspect(self, *, project_ref: str) -> dict[str, Any]:
         """On-demand source/ref/write-set inspection; never recovers or selects UI."""
+        from .publication_edit_basis import PublicationEditBasis
         from .semantic_inspector import semantic_refs, dependency_refs, write_rows
         if not re.fullmatch(r"scenario:[A-Za-z0-9_.-]{1,160}", project_ref):
             raise BuilderWorkflowError("semantic inspector requires a scenario ref")
@@ -612,18 +625,23 @@ class SemanticGraphService:
                   "supported_operations": ["label.set", "view.fields.reorder", "view.scope.value.set", "command.guard.value.set"],
                   "supported_operations_text": "label.set, view.fields.reorder, view.scope.value.set, command.guard.value.set"}
         with _LOCK:
-            if not self._file(root, "semantic.webui.json").is_file():
-                packet["status_label"] = "Semantic source is missing"
-                return packet
             stage = "source_verification"
             try:
-                document = _read(self._file(root, "semantic.webui.json"))
-                baseline = verify_baseline(document, _read(self._file(root, "webui.json")), project_ref=f"project:{object_id}", runtime_root=root)
-                stage = "locale_verification"
-                self.verify_locale_assets(root, baseline)
+                published = PublicationEditBasis.current(self.workflow, object_id)
+                if published is not None:
+                    document, revision = published.document, published.revision
+                    packet.update(source_authority="immutable_prototype_publication", publication_ref=published.publication_ref)
+                else:
+                    if not self._file(root, "semantic.webui.json").is_file():
+                        packet["status_label"] = "Semantic source is missing"
+                        return packet
+                    document = _read(self._file(root, "semantic.webui.json"))
+                    baseline = verify_baseline(document, _read(self._file(root, "webui.json")), project_ref=f"project:{object_id}", runtime_root=root)
+                    stage = "locale_verification"
+                    self.verify_locale_assets(root, baseline)
+                    revision = self.workflow.current_prototype_revision("scenario", object_id)
                 stage = "reference_inventory"
                 refs = semantic_refs(document)
-                revision = self.workflow.current_prototype_revision("scenario", object_id)
                 packet.update(status="verified", source_revision=revision, base_hash=digest(document),
                               refs=refs, ref_count=len(refs), read_refs=sorted(item["ref"] for item in refs))
                 if any(item["kind"] == "surface" for item in refs):
@@ -631,8 +649,8 @@ class SemanticGraphService:
                     if any(INSPECTION_PROPERTY in item["supported_writes"] for item in refs):
                         packet["supported_operations"].append(INSPECTION_SELECTION)
                         packet["supported_operations_text"] += ", " + INSPECTION_SELECTION
-                path = self._file(root, f"ui_revisions/{revision}.json")
-                retained = _read(path) if path.is_file() else {}
+                path = self._file(root, f"ui_revisions/{revision}.json") if published is None else None
+                retained = _read(path) if path is not None and path.is_file() else {}
                 receipt = retained.get("semantic_transaction") or {}
                 if receipt:
                     stage = "transaction_verification"
@@ -702,6 +720,7 @@ class SemanticGraphService:
         Caller intake may update the workflow generation but must not change the
         admitted source/revision/write set. apply still verifies the entire base.
         """
+        from .publication_edit_basis import PublicationEditBasis
         from .semantic_edit_requests import parse_request, plan
         parsed = parse_request(instruction)
         if parsed is None:
@@ -733,13 +752,19 @@ class SemanticGraphService:
                 if expected_revision and expected_revision != journal["request"]["source_revision"]:
                     raise BuilderWorkflowError("semantic retry revision conflicts with retained request")
                 return {"status": "planned", "request": journal["request"], "replayed": True}
-            revision = self.workflow.current_prototype_revision("scenario", object_id)
+            published = PublicationEditBasis.current(self.workflow, object_id)
+            revision = published.revision if published is not None else self.workflow.current_prototype_revision("scenario", object_id)
             if expected_revision and expected_revision != revision:
                 raise BuilderWorkflowError("stale label request revision")
-            document = _read(self._file(root, "semantic.webui.json"))
-            baseline = verify_baseline(document, _read(self._file(root, "webui.json")), project_ref=f"project:{object_id}", runtime_root=root)
-            self.verify_locale_assets(root, baseline)
+            if published is not None:
+                document = published.document
+            else:
+                document = _read(self._file(root, "semantic.webui.json"))
+                baseline = verify_baseline(document, _read(self._file(root, "webui.json")), project_ref=f"project:{object_id}", runtime_root=root)
+                self.verify_locale_assets(root, baseline)
             if parsed["kind"] == "undo":
+                if published is not None:
+                    raise BuilderWorkflowError("Immutable Prototype undo requires a new reviewed proposal")
                 retained = _read(self._file(root, f"ui_revisions/{revision}.json"))
                 previous = retained.get("semantic_transaction") or {}
                 if previous.get("semantic_digest") != digest(document) or not previous.get("inverse_ops"):
@@ -767,11 +792,14 @@ class SemanticGraphService:
                        "transaction_id": transaction_id, "source_revision": revision, "base_hash": digest(document),
                        "expected_generation": state["generation"], "write_refs": planned["write_refs"],
                        "ops": planned["ops"], "source_request": origin}
+            if published is not None:
+                request["base_publication_ref"] = published.publication_ref
             Draft202012Validator(_contract()).validate(request)
             return {"status": "planned", "request": request, "replayed": False}
 
     def apply(self, request: Mapping[str, Any], *, execution_metrics: Mapping[str, Any] | None = None) -> dict[str, Any]:
         value = copy.deepcopy(dict(request))
+        from .publication_semantic_edits import NATIVE_JOURNAL, apply_publication_edit, validate_journal, validate_prepared_result
         from .run_observability import validate_execution_metrics
         metrics = validate_execution_metrics(execution_metrics)
         try:
@@ -799,9 +827,18 @@ class SemanticGraphService:
                 journal = _read(path)
                 if journal.get("request_digest") != digest(value):
                     raise BuilderWorkflowError("semantic transaction identity conflicts with retained payload")
+                if journal.get("authority") == NATIVE_JOURNAL:
+                    validate_journal(journal, value["project_ref"])
                 if journal["status"] == "committed":
+                    if journal.get("authority") == NATIVE_JOURNAL:
+                        validate_prepared_result(self.workflow, journal)
                     return {**journal["result"], "replayed": True}
-                raise BuilderWorkflowError("aborted semantic transaction requires a new explicit identity")
+                if journal.get("authority") != NATIVE_JOURNAL or journal["status"] != "prepared":
+                    raise BuilderWorkflowError("aborted semantic transaction requires a new explicit identity")
+            if "base_publication_ref" in value:
+                return apply_publication_edit(self.workflow, object_id, value, path=path, gate=projection, metrics=metrics)
+            if self.workflow._committed_prototype_publication("scenario", object_id, include_snapshot=False) is not None:
+                raise BuilderWorkflowError("Immutable Prototype requires its exact publication-bound request")
             if projection["generation"] != value["expected_generation"] or self.workflow.current_prototype_revision("scenario", object_id) != value["source_revision"]:
                 raise BuilderWorkflowError("stale semantic transaction base or workflow generation")
             document = _read(self._file(root, "semantic.webui.json"))

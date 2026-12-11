@@ -1,0 +1,238 @@
+from __future__ import annotations
+
+import copy
+import json
+
+import pytest
+
+from adaos.services.builder.prototype_publications import PrototypePublications
+from adaos.services.builder.semantic_admission import PROPOSAL_SCHEMA, SemanticAdmissionService
+from adaos.services.builder.semantic_graph import JOURNAL_SCHEMA, SemanticGraphService, digest, reduce_graph
+from adaos.services.builder.semantic_ui import _operation_root
+from adaos.services.builder.workflow import BuilderWorkflowError, BuilderWorkflowService
+from adaos.services.resources.prototype import PrototypeResourceService
+from test_builder_prototype_publications import (  # noqa: F401
+    document, edit_stock, prepare_for_workflow, stock, workflow_target,
+)
+
+
+def seed(workflow_target, document):
+    workflow, root, planned = workflow_target
+    store, previous = prepare_for_workflow(workflow, document)
+    ready = store.materialize(previous['publication_ref'])
+    workflow.commit_prepared_prototype('scenario', root.name, previous['publication_ref'],
+        expected_generation=planned['generation'])
+    return workflow, root, store, previous, ready
+
+
+def source_bytes(root):
+    return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob('*') if path.is_file()}
+
+
+def edit_request(graph, root, previous):
+    first = next(view for view in previous['compiled']['semantic_document']['views'] if view['role'] == 'collection')
+    label = first['title']['en']
+    request = graph.prepare_request(project_ref=f'scenario:{root.name}',
+        instruction=f'Rename view "{label}" to "Live equipment" in English',
+        source_message_id='message.native-label-edit', expected_revision=previous['seed']['revision'])['request']
+    return first, request
+
+
+def test_immutable_direct_bounded_edit_retains_actual_records_and_does_not_create_source_mirror(workflow_target, document):
+    workflow, root, store, previous, ready = seed(workflow_target, document)
+    graph = SemanticGraphService(workflow)
+    owner = f'scenario:{root.name}'
+    assert not (root / 'semantic.webui.json').exists()
+    unchanged_source = source_bytes(root)
+    inspected = graph.inspect(project_ref=owner)
+    assert inspected['status'] == 'verified' and inspected['publication_ref'] == previous['publication_ref']
+    first, request = edit_request(graph, root, previous)
+    assert request['base_publication_ref'] == previous['publication_ref']
+    assert source_bytes(root) == unchanged_source
+    runtime = PrototypeResourceService(state_dir=workflow.state_dir)
+    edit_stock(runtime, ready, 'Record created before the human-approved display change')
+    records = runtime.snapshot(stock(ready))['records']
+    result = graph.apply(request)
+    successor = store.load(result['publication_ref'])
+    assert workflow.current_prototype_revision('scenario', root.name) == result['revision']
+    assert store.load(previous['publication_ref']) == previous
+    assert successor['seed']['previous_publication_ref'] == previous['publication_ref']
+    assert successor['brief'] == previous['brief'] and successor['seed'].get('source_scope') == previous['seed'].get('source_scope')
+    base = previous['compiled']['semantic_document']
+    expected = copy.deepcopy(base)
+    next(view for view in expected['views'] if view['id'] == first['id'])['title']['en'] = 'Live equipment'
+    assert successor['document'] == expected
+    assert reduce_graph(expected, result['inverse_ops'], write_refs=result['write_refs'])['semantic_document'] == base
+    assert runtime.snapshot(stock(ready))['records'] == runtime.snapshot(stock(store.ready(result['publication_ref'])['materialization']))['records'] == records
+    assert source_bytes(root) == unchanged_source
+    assert graph.apply(request) == {**result, 'replayed': True}
+
+
+def test_immutable_edit_refuses_legacy_mismatched_and_forged_requests_without_any_effect(workflow_target, document):
+    workflow, root, store, previous, _ready = seed(workflow_target, document)
+    graph = SemanticGraphService(workflow)
+    _first, request = edit_request(graph, root, previous)
+    before = source_bytes(root)
+    original_files = sorted(store.root.glob('*.json'))
+    legacy = {key: value for key, value in request.items() if key != 'base_publication_ref'}
+    for rejected, pattern in (
+        (legacy, 'publication-bound request'),
+        ({**request, 'base_publication_ref': 'prototype-publication:' + '0' * 24}, 'Stale immutable'),
+        ({**request, 'expected_generation': request['expected_generation'] + 1}, 'Stale immutable'),
+        ({**request, 'ops': [{**request['ops'][0], 'text': 'Unrequested change'}]}, 'verbatim|deterministic user request'),
+    ):
+        with pytest.raises(BuilderWorkflowError, match=pattern):
+            graph.apply(rejected)
+    assert source_bytes(root) == before
+    assert sorted(store.root.glob('*.json')) == original_files
+    assert workflow._committed_prototype_publication('scenario', root.name) == previous
+
+
+def test_lost_immutable_commit_response_recovers_once_without_preparing_again(workflow_target, document, monkeypatch):
+    workflow, root, store, previous, _ready = seed(workflow_target, document)
+    graph = SemanticGraphService(workflow)
+    _first, request = edit_request(graph, root, previous)
+    original_commit = BuilderWorkflowService.commit_prepared_prototype
+
+    def lost_response(service, *args, **kwargs):
+        original_commit(service, *args, **kwargs)
+        raise OSError('Owner committed, caller did not receive the response')
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(BuilderWorkflowService, 'commit_prepared_prototype', lost_response)
+        with pytest.raises(OSError, match='did not receive'):
+            graph.apply(request)
+    native = workflow._committed_prototype_publication('scenario', root.name)
+    generation = workflow.lifecycle_state('scenario', root.name)['generation']
+    journal_path = next(_operation_root(workflow, request['project_ref']).glob('*.json'))
+    assert json.loads(journal_path.read_text('utf-8'))['status'] == 'prepared'
+    monkeypatch.setattr(PrototypePublications, 'prepare', lambda *args, **kwargs: pytest.fail('must not reprepare'))
+    resumed = graph.apply(request)
+    assert resumed['replayed'] and resumed['publication_ref'] == native['publication_ref']
+    assert workflow.lifecycle_state('scenario', root.name)['generation'] == generation
+    assert json.loads(journal_path.read_text('utf-8'))['status'] == 'committed'
+    assert store.load(native['publication_ref']) == native
+
+
+def test_legacy_recovery_cannot_restore_an_old_renderer_over_same_number_native_head(workflow_target, document):
+    workflow, root, _store, previous, _ready = seed(workflow_target, document)
+    graph = SemanticGraphService(workflow)
+    owner = f'scenario:{root.name}'
+    before = source_bytes(root)
+    legacy = {'project_ref': owner, 'change_id': previous['seed']['change_id'], 'source_revision': '001',
+              'expected_generation': workflow.lifecycle_state('scenario', root.name)['generation'] - 1}
+    path = _operation_root(workflow, owner) / 'legacy-at-cutover.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({'schema': JOURNAL_SCHEMA, 'status': 'prepared', 'request': legacy,
+        'request_digest': digest(legacy), 'before_files': {'semantic.webui.json': None},
+        'after_files': {'semantic.webui.json': 'e30='}, 'result': {'revision': previous['seed']['revision']}}), 'utf-8')
+    _view, request = edit_request(graph, root, previous)
+    assert request['base_publication_ref'] == previous['publication_ref']
+    assert source_bytes(root) == before
+    assert json.loads(path.read_text('utf-8'))['status'] == 'aborted'
+
+
+def test_native_option_review_and_adoption_binds_the_original_publication(workflow_target, document):
+    from adaos.services import conversation_interactions as interactions
+    from adaos.services.builder.semantic_options import execute_response, present_options
+
+    workflow, root, store, previous, _ready = seed(workflow_target, document)
+    graph = SemanticGraphService(workflow)
+    service = SemanticAdmissionService(graph)
+    owner = f'scenario:{root.name}'
+    base = previous['compiled']['semantic_document']
+    view = next(row for row in base['views'] if row['role'] == 'collection')
+    ref = f"view:{view['id']}"
+    packet = service.begin(project_ref=owner, instruction='Compare two English display names; no other changes',
+        source_message_id='message.native-options', write_refs=[ref], write_properties={ref: ['title.en']})
+    assert packet['base_publication_ref'] == previous['publication_ref']
+    proposals = [{
+        'schema': PROPOSAL_SCHEMA, 'status': 'proposed', 'message': title,
+        'ops': [{'kind': 'label.set', 'ref': ref, 'locale': 'en', 'text': title}],
+    } for title in ('Serviceable equipment', 'Our equipment')]
+    review = present_options(service, project_ref=owner, admission_id=packet['admission_id'], proposals=proposals,
+        conversation_id='native.review.choice', principal_scope=['user:author'])
+    options, interaction = review['option_set'], review['interaction']
+    evidence = service.read_option_review(project_ref=owner, admission_id=packet['admission_id'], option_set_id=options['option_set_id'])
+    assert evidence['source'] == {'revision': previous['seed']['revision'], 'semantic_digest': digest(base)}
+    assert workflow._committed_prototype_publication('scenario', root.name) == previous
+    assert [row['facts'][0]['after'] for row in evidence['alternatives']] == ['Serviceable equipment', 'Our equipment']
+    action = interactions.negotiate_presentation(interaction, interactions.standard_capability_profile('web'))['actions'][0]
+    response = interactions.submit_action_token(action['token'], actor_id='user:author', idempotency_key='accept-native-edit')
+    dispatch = execute_response(service, interaction['interaction_id'], response['response']['response_id'])
+    assert dispatch['status'] == 'succeeded' and dispatch['outcome']['semantic_digest'] == options['options'][0]['semantic_digest']
+    assert workflow.current_prototype_revision('scenario', root.name) != previous['seed']['revision']
+    next_head = workflow._committed_prototype_publication('scenario', root.name)
+    assert dispatch['outcome']['publication_ref'] == next_head['publication_ref']
+    assert store.load(next_head['publication_ref']) == next_head
+    assert next_head['seed']['previous_publication_ref'] == previous['publication_ref']
+    assert not (root / 'semantic.webui.json').exists()
+
+
+def test_verbatim_review_freezes_one_exact_operation_and_refinement_never_mutates(workflow_target, document):
+    from adaos.services import conversation_interactions as interactions
+    from adaos.services.builder.semantic_options import execute_response, present_verbatim_review
+
+    workflow, root, _store, previous, _ready = seed(workflow_target, document)
+    graph = SemanticGraphService(workflow)
+    admission = SemanticAdmissionService(graph)
+    before = workflow.lifecycle_state('scenario', root.name)
+    view, exact = edit_request(graph, root, previous)
+    args = {'project_ref': exact['project_ref'], **exact['source_request'], 'expected_revision': exact['source_revision'],
+            'conversation_id': 'native.review.verbatim', 'principal_scope': ['user:author'],
+            'locale': 'en', 'webspace_id': 'desktop', 'thread_id': 'prompt-project:' + exact['project_ref']}
+    result = present_verbatim_review(admission, **args)
+    option_set, interaction = result['option_set'], result['interaction']
+    assert present_verbatim_review(admission, **args) == result
+    assert option_set['review_mode'] == 'verbatim_edit'
+    assert option_set['evidence_refs'] == ['message:' + exact['source_request']['source_message_id']]
+    assert len(option_set['options']) == 1
+    evidence = admission.read_option_review(project_ref=exact['project_ref'], admission_id=option_set['admission_id'],
+        option_set_id=option_set['option_set_id'])
+    assert evidence['alternatives'][0]['facts'] == [{'kind': 'localized_text', 'subject_ref': 'view:' + view['id'],
+        'property': 'title.en', 'before': view['title']['en'], 'after': 'Live equipment', 'language': 'en'}]
+    with pytest.raises(BuilderWorkflowError, match='two to four'):
+        admission.prepare_options(project_ref=exact['project_ref'], admission_id=option_set['admission_id'], proposals=[{}])
+    with pytest.raises(BuilderWorkflowError, match='conflict'):
+        present_verbatim_review(admission, **{**args, 'instruction': args['instruction'].replace('Live equipment', 'Other')})
+    assert workflow.lifecycle_state('scenario', root.name) == before
+    refine = next(row for row in interactions.negotiate_presentation(interaction,
+        interactions.standard_capability_profile('web'))['actions'] if row['action_id'] == 'refine')
+    reply = interactions.submit_action_token(refine['token'], actor_id='user:author', idempotency_key='refine-verbatim')
+    assert execute_response(admission, interaction['interaction_id'], reply['response']['response_id'])['status'] == 'cancelled'
+    assert workflow.lifecycle_state('scenario', root.name) == before
+    assert workflow._committed_prototype_publication('scenario', root.name) == previous
+
+
+def test_ordinary_native_shortcut_only_accepts_same_verified_web_project(workflow_target, document, monkeypatch):
+    from contextlib import nullcontext
+    from adaos.sdk import access
+    from adaos.services import conversation_store
+    from adaos.services.builder import attended_semantic_edit as handler
+
+    workflow, root, _store, previous, _ready = seed(workflow_target, document)
+    graph = SemanticGraphService(workflow)
+    _view, exact = edit_request(graph, root, previous)
+    service = SemanticAdmissionService(graph)
+    monkeypatch.setattr(SemanticAdmissionService, 'from_context', lambda: service)
+    monkeypatch.setattr(handler, 'router_topic_context', lambda **_: nullcontext())
+    monkeypatch.setattr(access, 'require', lambda name: name == 'workspace.write')
+    project_ref = exact['project_ref']
+    focus = {'project_ref': project_ref, 'prototype_revision': exact['source_revision']}
+    turn = {'scope': 'application', 'status': 'ready', 'actor_ref': 'user:author', 'user_ref': 'user:author',
+            'project_ref': project_ref, 'thread_id': 'prompt-project:' + project_ref, 'webspace_id': 'desktop',
+            'conversation_id': 'native.editor.turn', 'source_message_id': 'message.web.shortcut', 'ingress_route_id': 'voice_chat',
+            'text': exact['source_request']['instruction'], 'locale': 'ru'}
+    for substitutions in ({'actor_ref': 'transport:telegram:author'}, {'user_ref': 'user:other'},
+                          {'thread_id': 'prompt-project:scenario:other'}, {'scope': 'projectless'}, {'ingress_route_id': 'max'},
+                          {'addressed_projects': [{'project_ref': 'project:other'}]}, {'text': 'What is this project?'}):
+        assert handler.maybe_review_native_edit({**turn, **substitutions}, focus) is None
+    stalled = handler.maybe_review_native_edit(turn, {**focus, 'prototype_revision': '001'})
+    assert stalled['reason'] == 'prototype_changed' and stalled['model_calls'] == 0
+    precise = handler.maybe_review_native_edit(turn, focus)
+    assert precise['disposition'] == 'semantic_review_ready' and precise['model_calls'] == 0
+    assert precise['source_message_id'] == turn['source_message_id']
+    assert precise['response_envelope']['actions'] == []
+    pending = conversation_store.get_interaction(precise['response_envelope']['interaction']['interaction_id'])
+    assert [action['label'] for action in pending['actions']] == ['Применить изменение', 'Уточнить запрос']
+    assert workflow._committed_prototype_publication('scenario', root.name) == previous
