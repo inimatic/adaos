@@ -4,12 +4,14 @@ import hashlib
 import json
 import os
 import sys
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Mapping, Sequence
 
 from .client import RootMcpClient, RootMcpClientConfig
+from .model import RootMcpToolContract
 from .tokens import DEFAULT_ACCESS_TOKEN_CAPABILITIES
 
 
@@ -172,6 +174,20 @@ _DIRECT_ROUTE_CAPABILITIES = {
     "get_subnet_diagnostics": ("operations.read.targets",),
 }
 
+# Existing bounded provider reads, not a generic bridge to Root mutations.
+# Use their canonical IDs and already-published input/output schemas instead
+# of inventing more compatibility aliases.
+_NATIVE_REGISTRY_READ_CONTRACTS = frozenset({
+    "applications.list", "applications.show", "applications.changes",
+    "subnet.nodes.list", "subnet.nodes.show", "subnet.nodes.changes",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class CurrentBridgeCatalog:
+    aliases: frozenset[str]
+    registry_reads: tuple[RootMcpToolContract, ...]
+
 
 def current_bridge_tool_names(visible_contract_ids: set[str], allows_direct: Callable[[str], bool]) -> set[str]:
     """Project existing JSON-RPC aliases from the admitted descriptive view."""
@@ -181,6 +197,41 @@ def current_bridge_tool_names(visible_contract_ids: set[str], allows_direct: Cal
         {alias for alias, contract in _ROOT_CONTRACT_ALIASES.items() if contract in visible_contract_ids}
         | {alias for alias, caps in _DIRECT_ROUTE_CAPABILITIES.items() if set(caps) <= allowed}
     )
+
+
+def current_bridge_catalog(contracts: Sequence[RootMcpToolContract],
+                           allows_direct: Callable[[str], bool]) -> CurrentBridgeCatalog:
+    return CurrentBridgeCatalog(
+        frozenset(current_bridge_tool_names({contract.id for contract in contracts}, allows_direct)),
+        tuple(contract for contract in contracts
+              if contract.id in _NATIVE_REGISTRY_READ_CONTRACTS
+              and contract.side_effects == "none"
+              and contract.availability.value == "enabled"
+              and isinstance(contract.metadata.get("registry_read_profile"), Mapping)),
+    )
+
+
+def _native_registry_definition(contract: RootMcpToolContract) -> dict[str, Any]:
+    # structuredContent is the existing Root HTTP envelope, except for the
+    # bridge's explicit existing output limit condition.
+    output_limited = {
+        "type": "object",
+        "properties": {"schema": {"const": "adaos.mcp.output_limited.v1"},
+                       "status": {"const": "output_limited"},
+                       "output_bytes": {"type": "integer"}, "limit_bytes": {"type": "integer"},
+                       "digest": {"type": "string"}, "guidance": {"type": "string"}},
+        "required": ["schema", "status", "output_bytes", "limit_bytes", "digest", "guidance"],
+        "additionalProperties": False,
+    }
+    envelope = {
+        "type": "object", "properties": {"ok": {"type": "boolean"}, "scope": {"type": "object"},
+                                          "response": deepcopy(contract.output_schema)},
+        "required": ["ok", "scope", "response"], "additionalProperties": False,
+    }
+    return {"name": contract.id, "description": contract.summary,
+            "inputSchema": deepcopy(contract.input_schema),
+            "outputSchema": {"type": "object", "oneOf": [envelope, output_limited]},
+            "annotations": {"readOnlyHint": True, "destructiveHint": False}}
 
 
 def _min_json_text(payload: Any) -> str:
@@ -423,12 +474,13 @@ def _tool_text(
         raise ValueError(f"unsupported model_text_format: {output_format}")
     canonical_text = _json_text(payload)
     projected_payload = payload if model_payload is None else model_payload
-    text = {
-        "json": _json_text(projected_payload),
-        "min_json": _min_json_text(projected_payload),
-        "jsonl": _jsonl_text(projected_payload),
-        "toon": _toon_text(projected_payload),
-    }[output_format]
+    # Select the requested projection *before* materializing it. Computing
+    # JSONL and TOON just to discard them was proportional to every nested
+    # owner field even for the common min_json/JSON response.
+    formatters = {"json": _json_text, "min_json": _min_json_text,
+                  "jsonl": _jsonl_text, "toon": _toon_text}
+    text = (canonical_text if output_format == "json" and model_payload is None else
+            formatters[output_format](projected_payload))
     try:
         configured_output_bytes = int(
             os.getenv("ADAOS_MCP_MODEL_OUTPUT_MAX_BYTES", "65536") or "65536"
@@ -511,7 +563,7 @@ def _task_foundation_model_payload(
 
 class CodexRootMcpBridge:
     def __init__(self, profile: CodexBridgeProfile, *,
-                 current_tool_visibility: Callable[[], set[str]] | None = None):
+                 current_tool_visibility: Callable[[], CurrentBridgeCatalog] | None = None):
         self.profile = profile
         # Only verified serving ingress supplies this live observer. An
         # offline stdio profile remains the existing compatibility catalog.
@@ -1761,7 +1813,10 @@ class CodexRootMcpBridge:
         enabled = set(self.profile.enabled_tools) if self.profile.enabled_tools is not None else None
         if self._current_tool_visibility is not None:
             current = self._current_tool_visibility()
-            enabled = current if enabled is None else enabled & current
+            native = current.registry_reads
+            definitions.extend(_native_registry_definition(contract) for contract in native)
+            current_names = set(current.aliases) | {contract.id for contract in native}
+            enabled = current_names if enabled is None else enabled & current_names
         return definitions if enabled is None else [item for item in definitions if item["name"] in enabled]
 
     def call_tool(self, name: str, arguments: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -1773,6 +1828,11 @@ class CodexRootMcpBridge:
             and tool not in set(self.profile.enabled_tools)
         ):
             raise PermissionError(f"MCP tool is outside this bridge profile: {tool}")
+        if self._current_tool_visibility is not None and tool in _NATIVE_REGISTRY_READ_CONTRACTS:
+            # Direct known-ID read. No rediscovery, synthesized grant, or
+            # generic tool dispatch: Root checks the exact existing contract.
+            payload = client.call(tool, arguments=args)
+            return _tool_text(payload, error=not bool(payload.get("ok")), model_text_format="min_json")
         model_text_format = str(args.get("model_text_format") or "json").strip().lower()
         if tool in _COMPANION_ALIASES:
             return _tool_text(

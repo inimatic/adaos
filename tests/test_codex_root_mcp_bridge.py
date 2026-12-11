@@ -52,6 +52,21 @@ def test_existing_bridge_aliases_have_exact_contract_or_direct_admission_mapping
     assert sorted(observed) == ["audit.read", "operations.read.targets"]
 
 
+def test_bridge_materializes_only_requested_model_projection(monkeypatch):
+    def unexpected(_value):
+        pytest.fail("unrequested model projection materialized")
+    monkeypatch.setattr(bridge_mod, "_jsonl_text", unexpected)
+    monkeypatch.setattr(bridge_mod, "_toon_text", unexpected)
+    payload = {"result": {"items": [{"id": "a", "state": [1, 2]}]}}
+    compact = bridge_mod._tool_text(payload, model_text_format="min_json")
+    assert json.loads(compact["content"][0]["text"]) == payload
+    assert compact["structuredContent"] == payload
+    monkeypatch.setattr(bridge_mod, "_min_json_text", unexpected)
+    ordinary = bridge_mod._tool_text(payload)
+    assert json.loads(ordinary["content"][0]["text"]) == payload
+    assert ordinary["structuredContent"] == payload
+
+
 class _FakeRootMcpClient:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, dict]] = []

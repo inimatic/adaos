@@ -20,6 +20,8 @@ from adaos.services.root_mcp.registry_read import (
 from test_application_registry_catalog import catalog, ready  # synthetic owner fixture
 from test_application_registry_navigation import application
 
+_ACTUAL_APPLICATION_ENRICHMENT = sdk._enrich_application_models
+
 
 @pytest.fixture
 def reader(catalog, monkeypatch):
@@ -48,6 +50,73 @@ def reader(catalog, monkeypatch):
 def page(r, **request):
     return r.provider.query({"limit": 1, **request}, actor=r.actor, scope=r.scope,
                             read=RegistryReadConstraint())
+
+
+def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_cut(catalog, tmp_path, monkeypatch):
+    from jsonschema import Draft202012Validator
+    from test_root_mcp_foundation import _make_client
+    from test_root_mcp_discovery_visibility import bridge_through_fixture_http
+    from adaos.services.root_mcp import tokens
+    from adaos.apps.api import root_endpoints
+    from adaos.services.applications.registry_read import application_registry_read_profile
+
+    store, _projection, _service = catalog
+    # The shared candidate fixture deliberately bypasses model enrichment.
+    # This cross-surface output schema check must exercise its real owner
+    # projection, including the required conditions/navigation fields.
+    monkeypatch.setattr(sdk, "_enrich_application_models", _ACTUAL_APPLICATION_ENRICHMENT)
+    monkeypatch.setenv("ADAOS_ROOT_OWNER_TOKEN", "fixture-application-jsonrpc-owner")
+    monkeypatch.setattr(tokens, "_tokens_path", lambda: tmp_path / "jsonrpc-tokens.json")
+    signer = MetadataSigner.generate("root")
+    monkeypatch.setattr(opaque_cursor, "_signer", lambda: signer)
+    client = _make_client()
+    owner = {"X-Owner-Token": "fixture-application-jsonrpc-owner"}
+    issued = client.post("/v1/root/mcp/access-tokens", headers=owner, json={
+        "audience": "fixture-application-jsonrpc", "capabilities": ["applications.read"],
+    })
+    assert issued.status_code == 200, issued.text
+    token = issued.json()["token"]
+    auth = {"Authorization": f"Bearer {token['access_token']}", "X-AdaOS-Subnet-Id": "publisher"}
+    listed = client.post("/v1/root/mcp", headers=auth, json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {},
+    })
+    assert listed.status_code == 200
+    tools = {item["name"]: item for item in listed.json()["result"]["tools"]}
+    assert set(tools) == {"applications.list", "applications.show", "applications.changes"}
+    for name, definition in tools.items():
+        assert definition["inputSchema"] == mcp_service.get_tool_contract(name).input_schema
+    calls = bridge_through_fixture_http(client, monkeypatch)
+    monkeypatch.setattr(root_endpoints, "visible_tool_contracts",
+                        lambda **_: pytest.fail("known Application read required discovery"))
+    def read(tool, arguments):
+        response = client.post("/v1/root/mcp", headers=auth, json={
+            "jsonrpc": "2.0", "id": tool, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        })
+        assert response.status_code == 200
+        body = response.json()["result"]
+        assert not body.get("isError"), body
+        payload = body["structuredContent"]
+        Draft202012Validator(tools[tool]["outputSchema"]).validate(payload)
+        direct = client.post("/v1/root/mcp/call", headers=auth,
+                             json={"tool_id": tool, "arguments": arguments})
+        assert direct.status_code == 200
+        assert payload["scope"] == direct.json()["scope"] == {"subnet_id": "publisher"}
+        assert payload["response"]["result"] == direct.json()["response"]["result"]
+        return payload["response"]["result"]
+    profile = application_registry_read_profile()
+    snapshot = read("applications.list", {**profile["changes"]["snapshot_query"], "limit": 20})
+    assert not snapshot["page"]["has_more"]
+    cut = snapshot["page"]["cut"]
+    shown = read("applications.show", {"application_id": "alpha", "view": "summary"})
+    assert shown["application"]["application"]["application_id"] == "alpha"
+    alpha = store.get_application("alpha")
+    store.save_application(replace(alpha, revision=2), expected_revision=1)
+    changes = read("applications.changes", {"after": cut, "limit": 10})
+    assert [(item["resource_ref"], item["kind"], item["revision"]) for item in changes["changes"]] == [
+        ("application:alpha", "upsert", 2),
+    ]
+    assert len(calls) == 3 and all(call[1] == "/v1/root/mcp/call" for call in calls)
 
 
 def test_published_application_change_snapshot_query_is_the_actual_supported_profile(reader):

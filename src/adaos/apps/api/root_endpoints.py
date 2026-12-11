@@ -45,7 +45,8 @@ from adaos.services.root_mcp.audit import append_audit_event
 from adaos.services.root_mcp.codex_bridge import (
     CodexBridgeProfile,
     CodexRootMcpBridge,
-    current_bridge_tool_names,
+    CurrentBridgeCatalog,
+    current_bridge_catalog,
 )
 from adaos.services.skill_factory_mcp import task_scope_enabled_tools
 from adaos.services.root_mcp.model import RootMcpAuditEvent, RootMcpSurface
@@ -452,8 +453,8 @@ def _root_mcp_http_bridge(
     profile = CodexBridgeProfile(
         root_url=_request_root_base_url(request),
         target_id=target_id,
-        subnet_id=None,
-        zone=None,
+        subnet_id=str(scope.get("subnet_id") or auth.get("subnet_id") or "").strip() or None,
+        zone=str(scope.get("zone") or auth.get("zone") or "").strip() or None,
         bootstrap_mode=str(auth.get("method") or "remote_mcp"),
         session_id=str(auth.get("mcp_session_id") or "").strip() or None,
         task_id=str(auth.get("task_id") or "").strip() or None,
@@ -473,15 +474,15 @@ def _root_mcp_http_bridge(
             else None
         ),
     )
-    def current_visibility() -> set[str]:
+    def current_visibility() -> CurrentBridgeCatalog:
         context = _mcp_discovery_context(auth, scope)
-        ids = {contract.id for contract in visible_tool_contracts(**context)}
+        contracts = visible_tool_contracts(**context)
         def allows_direct(capability: str) -> bool:
             return evaluate_direct_access(
                 capability, actor=context["actor"], auth_method=context["auth_method"],
                 auth_context=auth,
             ).allowed
-        return current_bridge_tool_names(ids, allows_direct)
+        return current_bridge_catalog(contracts, allows_direct)
     # Discovery performs no self-HTTP call and does not create a new
     # execution grant. Known alias invocation still passes independently
     # through its existing Root HTTP/dispatcher authority.

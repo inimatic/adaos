@@ -74,6 +74,70 @@ def _call(tool: str, *, capabilities: list[str], scope: dict, arguments: dict):
     )
 
 
+def test_native_node_reads_use_canonical_jsonrpc_contract_and_verified_scope(registry, tmp_path, monkeypatch):
+    from jsonschema import Draft202012Validator
+    from test_root_mcp_foundation import _make_client
+    from test_root_mcp_discovery_visibility import bridge_through_fixture_http
+    from adaos.apps.api import root_endpoints
+
+    monkeypatch.setenv("ADAOS_ROOT_OWNER_TOKEN", "fixture-node-jsonrpc-owner")
+    monkeypatch.setattr(tokens, "_tokens_path", lambda: tmp_path / "jsonrpc-access-tokens.json")
+    client = _make_client()
+    owner = {"X-Owner-Token": "fixture-node-jsonrpc-owner"}
+    issued = client.post("/v1/root/mcp/access-tokens", headers=owner, json={
+        "audience": "fixture-node-jsonrpc", "capabilities": ["subnet.nodes.read"],
+    })
+    assert issued.status_code == 200, issued.text
+    token = issued.json()["token"]
+    # Explicit effective subnet from the verified HTTP ingress must survive
+    # the bridge's own Root client call even for an otherwise unbound bearer.
+    auth = {"Authorization": f"Bearer {token['access_token']}", "X-AdaOS-Subnet-Id": "alpha"}
+    response = client.post("/v1/root/mcp", headers=auth, json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {},
+    })
+    assert response.status_code == 200, response.text
+    tools = {item["name"]: item for item in response.json()["result"]["tools"]}
+    assert set(tools) == {"subnet.nodes.list", "subnet.nodes.show", "subnet.nodes.changes"}
+    for name, definition in tools.items():
+        contract = mcp_service.get_tool_contract(name)
+        assert definition["inputSchema"] == contract.input_schema
+        assert definition["annotations"]["readOnlyHint"] is True
+    calls = bridge_through_fixture_http(client, monkeypatch)
+    monkeypatch.setattr(root_endpoints, "visible_tool_contracts",
+                        lambda **_: pytest.fail("known native read required discovery"))
+    def read(tool, arguments):
+        rpc = client.post("/v1/root/mcp", headers=auth, json={
+            "jsonrpc": "2.0", "id": tool, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        })
+        assert rpc.status_code == 200
+        body = rpc.json()["result"]
+        assert not body.get("isError"), body
+        payload = body["structuredContent"]
+        Draft202012Validator(tools[tool]["outputSchema"]).validate(payload)
+        direct = client.post("/v1/root/mcp/call", headers=auth,
+                             json={"tool_id": tool, "arguments": arguments})
+        assert direct.status_code == 200
+        assert payload["scope"] == direct.json()["scope"] == {"subnet_id": "alpha"}
+        assert payload["response"]["result"] == direct.json()["response"]["result"]
+        return payload["response"]["result"]
+    snapshot = read("subnet.nodes.list", {"limit": 10})
+    assert {item["node_id"] for item in snapshot["nodes"]} == {"member-a", "member-b"}
+    assert read("subnet.nodes.show", {"node_id": "member-a"})["node"]["node_id"] == "member-a"
+    registry.upsert_node(_node("member-c"))
+    changes = read("subnet.nodes.changes", {"after": snapshot["page"]["cut"], "limit": 10})
+    assert [item["resource_ref"] for item in changes["changes"]] == ["subnet.node:member-c"]
+    assert len(calls) == 3 and all(call[1] == "/v1/root/mcp/call" for call in calls)
+    revoked = client.post(f"/v1/root/mcp/access-tokens/{token['token_id']}/revoke", headers=owner,
+                          json={"reason": "fixture"})
+    assert revoked.status_code == 200
+    denied = client.post("/v1/root/mcp", headers=auth, json={
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "subnet.nodes.list", "arguments": {}},
+    })
+    assert denied.status_code in {401, 403} and len(calls) == 3
+
+
 def test_subnet_repo_cache_reuses_and_rebinds_by_authority_sql_handle(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(registry_read, "_SUBNET_REPOSITORY_SQL", None)
     monkeypatch.setattr(registry_read, "_SUBNET_REPOSITORY", None)

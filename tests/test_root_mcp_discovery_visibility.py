@@ -20,6 +20,27 @@ def _arguments(capabilities: list[str]) -> dict:
     }
 
 
+def bridge_through_fixture_http(client, monkeypatch):
+    """Keep real MCP client argument/header adaptation and actual Root ingress."""
+    from adaos.services.root_mcp import codex_bridge as bridge
+    from adaos.services.root_mcp.client import RootMcpClient
+
+    calls = []
+    class FixtureRootHttp:
+        def __init__(self, config):
+            self.config = config
+        def request(self, method, path, **kwargs):
+            calls.append((method, path, kwargs.get("json")))
+            response = client.request(method, path, headers=self.config.headers(), **kwargs)
+            assert response.status_code == 200, response.text
+            return response.json()
+    def actual_client(instance):
+        config = instance.profile.client_config()
+        return RootMcpClient(config=config, http=FixtureRootHttp(config))
+    monkeypatch.setattr(bridge.CodexRootMcpBridge, "_client", actual_client)
+    return calls
+
+
 def test_contract_discovery_filters_by_current_capability_grants() -> None:
     visible = _handle_list_contracts(
         _arguments(["development.read.contracts"]), dry_run=True
@@ -112,7 +133,6 @@ def test_actual_root_target_discovery_has_one_visible_plane_and_descriptor_scope
     from adaos.services.root_mcp import policy, registry, targets, tokens
     from adaos.services.root_mcp import codex_bridge as bridge
     from adaos.services.root_mcp.service import get_tool_contract
-    from adaos.services.root_mcp.client import RootMcpClient
     from adaos.apps.api import root_endpoints
     from jsonschema import Draft202012Validator
     from test_root_mcp_foundation import _make_client
@@ -243,20 +263,8 @@ def test_actual_root_target_discovery_has_one_visible_plane_and_descriptor_scope
     # A known admitted read uses its existing Root client/dispatcher once,
     # with no mandatory discovery. Use in-process HTTP transport to reach the
     # same authenticated endpoints instead of network traffic to a real hub.
-    calls = []
-    class FixtureRootHttp:
-        def __init__(self, config):
-            self.config = config
-        def request(self, method, path, **kwargs):
-            calls.append((method, path, kwargs.get("json")))
-            response = client.request(method, path, headers=self.config.headers(), **kwargs)
-            assert response.status_code == 200, response.text
-            return response.json()
-    def actual_client(instance):
-        config = instance.profile.client_config()
-        return RootMcpClient(config=config, http=FixtureRootHttp(config))
     with monkeypatch.context() as patch:
-        patch.setattr(bridge.CodexRootMcpBridge, "_client", actual_client)
+        calls = bridge_through_fixture_http(client, patch)
         patch.setattr(root_endpoints, "visible_tool_contracts",
                       lambda **_: pytest.fail("known admitted operation required discovery"))
         result = client.post("/v1/root/mcp", headers=headers[1], json={
