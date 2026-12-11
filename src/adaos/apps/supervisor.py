@@ -7678,16 +7678,26 @@ class SupervisorManager:
         """
         from adaos.adapters.db.access_link_store import (
             ACCESS_LINK_FORMAT_ENV,
-            ACCESS_LINK_FORMAT_INDEXED, indexed_access_link_store_active,
+            ACCESS_LINK_FORMAT_INDEXED, ACCESS_LINK_FORMAT_MARKER, indexed_access_link_store_active,
             export_legacy_registry_for_offline_rollback,
         )
 
         env.pop(ACCESS_LINK_FORMAT_ENV, None)
         slot = str(env.get("ADAOS_ACTIVE_CORE_SLOT_DIR") or "").strip()
-        root = Path(cwd).resolve() if cwd else (
-            (Path(slot) / "repo").resolve() if slot else Path(__file__).resolve().parents[3]
-        )
-        target = self._access_link_target_format(root)
+        root = None
+        if cwd:
+            root = Path(cwd).resolve()
+        elif slot:
+            root = (Path(slot) / "repo").resolve()
+        marker = Path(ACCESS_LINK_FORMAT_MARKER)
+        if root is None:
+            # The fallback runner uses the Supervisor's own interpreter and package.
+            package = Path(__file__).resolve().parents[1]
+            target = self._access_link_target_format(package / marker.relative_to("src/adaos"))
+            if target != ACCESS_LINK_FORMAT_INDEXED:
+                raise RuntimeError("access_link_store_target_source_unverified")
+        else:
+            target = self._access_link_target_format(root / marker)
         sql = get_ctx().sql
         indexed = indexed_access_link_store_active(sql)
         if target == ACCESS_LINK_FORMAT_INDEXED:
@@ -7709,10 +7719,9 @@ class SupervisorManager:
         export_legacy_registry_for_offline_rollback(sql)
 
     @staticmethod
-    def _access_link_target_format(root: Path) -> str:
-        from adaos.adapters.db.access_link_store import ACCESS_LINK_FORMAT_MARKER, ACCESS_LINK_FORMAT_INDEXED
+    def _access_link_target_format(marker: Path) -> str:
+        from adaos.adapters.db.access_link_store import ACCESS_LINK_FORMAT_INDEXED
 
-        marker = root / ACCESS_LINK_FORMAT_MARKER
         if not marker.is_file():
             return "legacy-v0"
         if json.loads(marker.read_text(encoding="utf-8")) != {"format": ACCESS_LINK_FORMAT_INDEXED}:
@@ -7721,13 +7730,15 @@ class SupervisorManager:
 
     def _planned_access_link_format_transition(self, target_slot: str) -> str | None:
         """Detect a format change from the prepared, verified slot source."""
-        from adaos.adapters.db.access_link_store import ACCESS_LINK_FORMAT_INDEXED, indexed_access_link_store_active
+        from adaos.adapters.db.access_link_store import (
+            ACCESS_LINK_FORMAT_INDEXED, ACCESS_LINK_FORMAT_MARKER, indexed_access_link_store_active,
+        )
 
         manifest = read_slot_manifest(target_slot) or {}
         source = str(manifest.get("repo_dir") or "").strip()
         if not source or not (Path(source) / "src" / "adaos").is_dir():
             return None
-        target = self._access_link_target_format(Path(source))
+        target = self._access_link_target_format(Path(source) / ACCESS_LINK_FORMAT_MARKER)
         current = ACCESS_LINK_FORMAT_INDEXED if indexed_access_link_store_active(get_ctx().sql) else "legacy-v0"
         return f"{current} -> {target}" if current != target else None
 

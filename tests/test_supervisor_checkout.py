@@ -85,6 +85,46 @@ def test_checkout_launch_does_not_consult_historical_slots(monkeypatch, checkout
     assert error.value.status_code == 409
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+def test_installed_supervisor_reads_the_running_packages_access_link_format(monkeypatch, tmp_path, indexed):
+    from adaos.adapters.db import access_link_store
+
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877, token="fixture")
+    package = tmp_path / "Lib" / "site-packages" / "adaos"
+    marker = package / "abi" / "access-link-store-format.v1.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text('{"format":"indexed-v1"}', encoding="utf-8")
+    monkeypatch.setattr(supervisor, "__file__", str(package / "apps" / "supervisor.py"))
+    monkeypatch.setattr(access_link_store, "indexed_access_link_store_active", lambda _sql: indexed)
+    monkeypatch.setattr(access_link_store, "export_legacy_registry_for_offline_rollback",
+                        lambda _sql: pytest.fail("installed first boot must not export the access store"))
+
+    env = {access_link_store.ACCESS_LINK_FORMAT_ENV: "stale"}
+    manager._prepare_access_link_runtime_format(env, None, passive=False)
+    assert env[access_link_store.ACCESS_LINK_FORMAT_ENV] == access_link_store.ACCESS_LINK_FORMAT_INDEXED
+
+    marker.unlink()
+    with pytest.raises(RuntimeError, match="access_link_store_target_source_unverified"):
+        manager._prepare_access_link_runtime_format(env, None, passive=False)
+    assert access_link_store.ACCESS_LINK_FORMAT_ENV not in env
+
+
+def test_explicit_legacy_source_keeps_its_cold_rollback_format(monkeypatch, tmp_path):
+    from adaos.adapters.db import access_link_store
+
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877, token="fixture")
+    legacy = tmp_path / "legacy-checkout"
+    (legacy / "src" / "adaos").mkdir(parents=True)
+    monkeypatch.setattr(access_link_store, "indexed_access_link_store_active", lambda _sql: True)
+    exports = []
+    monkeypatch.setattr(access_link_store, "export_legacy_registry_for_offline_rollback", exports.append)
+
+    env = {access_link_store.ACCESS_LINK_FORMAT_ENV: "stale"}
+    manager._prepare_access_link_runtime_format(env, str(legacy), passive=False)
+    assert len(exports) == 1
+    assert access_link_store.ACCESS_LINK_FORMAT_ENV not in env
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("confirmed", [False, True])
 async def test_operator_stop_intent_survives_control_owner_recreation(monkeypatch, checkout, confirmed):
