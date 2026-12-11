@@ -323,7 +323,7 @@ def test_navigation_selects_and_materializes_exact_owner_preview(authoring_case,
         "operation_id": "exact-operation", "status": "ready", "preview_webspace_id": "desktop-dev",
         "selected_project": {"kind": "scenario", "id": "builder"}, "desired_scenario": "builder",
         "exact_target": {"stage": "prototype", "revision": "013"},
-    })
+    } if owner_preview.calls else {"status": "idle"})
     monkeypatch.setattr(type(owner_preview.service), "set_preview_target", lambda _self, **kw: owner_preview.binding)
     with accepted(case):
         result = preview.select_target("scenario", "builder", stage="prototype", source_webspace_id="desktop")

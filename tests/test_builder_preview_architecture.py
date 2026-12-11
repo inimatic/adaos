@@ -191,7 +191,10 @@ async def test_exact_self_host_materializer_receipt_attests_parent_not_its_child
     assert not service.reconciler.describe("desktop").get("review_evidence")
     monkeypatch.setattr(webspace_runtime, "describe_webspace_rebuild_state", lambda _: {
         "builder_preview_receipt": receipt})
-    await workbench._on_builder_preview_webspace_reloaded(event)
+    # The live SDK subscriber receives the payload dictionary, preserving the
+    # event topic in _meta. Exercise that contract, not just DomainEvent.
+    from adaos.sdk.data.bus import _payload_with_event_meta
+    await workbench._on_builder_preview_webspace_reloaded(_payload_with_event_meta(event, event.payload))
     ready = service.reconciler.describe("desktop")
     assert ready["status"] == "ready" and ready["review_evidence"]["ui_digest"] == "sha256:" + "c" * 64
     service.set_preview_target(source_webspace_id="desktop", target={

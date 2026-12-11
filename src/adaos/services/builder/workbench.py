@@ -3029,7 +3029,12 @@ async def _on_builder_preview_webspace_reloaded(evt: Any) -> None:
     elif incoming.purpose != BUILDER_PROJECT_PREVIEW:
         return
     core_identity = None
-    if getattr(evt, "type", None) == "builder.preview.materialized":
+    # SDK subscriptions deliver the payload with the bus envelope in _meta,
+    # rather than the DomainEvent instance. The exact receipt must be checked
+    # in that live path too, not only when a direct observer is called.
+    meta = payload.get("_meta") if isinstance(payload.get("_meta"), Mapping) else {}
+    event_type = getattr(evt, "type", None) or meta.get("event_type")
+    if event_type == "builder.preview.materialized":
         from adaos.services.scenario.webspace_runtime import describe_webspace_rebuild_state
 
         # The event wakes the observer. The materializer owns the evidence.

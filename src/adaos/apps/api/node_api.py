@@ -7526,9 +7526,11 @@ async def node_yjs_builder_materialization_observe(
     target = _coerce_node_webspace_id(webspace_id)
     scenario = str(payload.scenario_id or "").strip()
     revision = str(payload.revision or "").strip()
+    stage = str(payload.preview_stage or "").strip()
     if str(load_config().role or "").strip().lower() != "hub":
         raise HTTPException(status_code=409, detail="hub_role_required")
-    if payload.preview_stage != "automation" or not revision.startswith("task."):
+    exact_prototype = stage == "prototype" and revision.isdigit() and payload.exact_preview_operation
+    if not exact_prototype and (stage != "automation" or not revision.startswith("task.")):
         raise HTTPException(status_code=409, detail="exact_automation_revision_required")
     workbench = BuilderWorkbenchService.from_context()
     source = str(payload.source_webspace_id or "").strip()
@@ -7545,7 +7547,7 @@ async def node_yjs_builder_materialization_observe(
         if (operation.get("preview_webspace_id") != target
                 or operation.get("selected_project") != selection
                 or operation.get("desired_scenario") != scenario
-                or operation.get("exact_target") != {"stage": "automation", "revision": revision}):
+                or operation.get("exact_target") != {"stage": stage, "revision": revision}):
             return None
         return operation.get("operation_id")
 
@@ -7558,7 +7560,7 @@ async def node_yjs_builder_materialization_observe(
             return False
         return bool(
             isinstance(pin, Mapping)
-            and pin.get("stage") == "automation"
+            and pin.get("stage") == stage
             and (pin.get("scenario_id") or pin.get("object_id")) == scenario
             and pin.get("revision") == revision
         )
@@ -7583,7 +7585,7 @@ async def node_yjs_builder_materialization_observe(
         or (payload.exact_preview_operation and receipt.get("operation_id") != operation_id)
         or identity.get("scenario_id") != scenario
         or identity.get("revision") != revision
-        or (not payload.source_fingerprint and not str(identity.get("source_fingerprint") or "").startswith("automation_"))
+        or (not payload.source_fingerprint and not str(identity.get("source_fingerprint") or "").startswith(stage + "_"))
     ):
         return absent
     observed = await node_yjs_webspace_materialization_snapshot(target, scope="essential")
@@ -7610,6 +7612,18 @@ async def node_yjs_builder_materialization_observe(
         raise HTTPException(status_code=409, detail="builder_preview_target_changed")
     if payload.prewarm_room and not await current_dependency_cut():
         raise HTTPException(status_code=409, detail="builder_preview_dependency_cut_changed")
+    if exact_prototype:
+        # The same owner receipt can restore a lost bus observation. This is
+        # not another apply: both the correlated rebuild and live identity
+        # were independently checked above, including the mounted cut.
+        qualified = await asyncio.to_thread(workbench.reconciler.observe,
+            source_webspace_id=source, preview_webspace_id=target, observed_scenario=scenario,
+            operation_id=operation_id, materialization_identity=result["materialization_identity"],
+            reason="retained_owner_materialization")
+        evidence = qualified.get("review_evidence") or {}
+        if (qualified.get("status") != "ready" or qualified.get("operation_id") != operation_id
+                or evidence.get("revision") != revision or evidence.get("stage") != stage):
+            return absent
     return {
         **result,
         "status": "observed",

@@ -880,6 +880,50 @@ def test_new_exact_automation_selection_cannot_borrow_unrelated_rebuild(monkeypa
     assert result["status"]=="not_observed" and result["accepted"] is False
 
 
+@pytest.mark.parametrize("condition", ["ready", "wrong_operation", "stale", "dependency_changed", "pending"])
+def test_exact_prototype_owner_observation_restores_lost_notification_without_apply(monkeypatch, tmp_path, condition):
+    from adaos.services.builder.preview_reconciler import BuilderPreviewReconciler
+
+    reconciler = BuilderPreviewReconciler(state_dir=tmp_path)
+    operation, _ = reconciler.request(source_webspace_id="desktop", preview_webspace_id="desktop-dev",
+        project_kind="project", project_id="adaos_builder", desired_scenario="builder",
+        target_stage="prototype", target_revision="013")
+    identity = {"schema": "adaos.materialization.identity.v1", "webspace_id": "desktop-dev",
+        "scenario_id": "builder", "revision": "013", "source_fingerprint": "prototype_sha256_" + "a" * 64}
+    active = {**identity, "user_id": "guest", "roles": [], "policy_fingerprint": None,
+              "dependencies_fingerprint": "sha256_" + "b" * 64}
+    rebuild = {"status": "running" if condition == "pending" else "ready", "scenario_id": "builder", "request_id": "owner-013",
+        "builder_preview_receipt": {"request_id": "owner-013", "operation_id": "other" if condition == "wrong_operation" else operation["operation_id"], "identity": identity}}
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr("adaos.services.builder.workbench.BuilderWorkbenchService.from_context", lambda: SimpleNamespace(
+        reconciler=reconciler, exact_preview_selection=lambda **_: {"kind": "project", "id": "adaos_builder"}))
+    monkeypatch.setattr(node_api_module, "describe_webspace_rebuild_state", lambda _: rebuild)
+    monkeypatch.setattr("adaos.services.builder.dev_dependencies.observe_dev_prototype_dependencies", lambda *a, **kw: {
+        "ok": True, "fingerprint": "sha256:" + ("c" if condition == "dependency_changed" else "b") * 64})
+
+    async def read(*args, **kwargs):
+        return {"state": "ready", "stale": condition == "stale", "degraded": False,
+            "materialization": {"current_scenario": "builder", "ready": True}, "rebuild": rebuild,
+            "snapshot": {"runtime": {"environment": {"materialization": {"identity": active}}}}}
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Exact observation must not reapply the owner's revision")
+
+    monkeypatch.setattr(node_api_module, "node_yjs_webspace_materialization_snapshot", read)
+    monkeypatch.setattr(node_api_module, "apply_builder_revision_materialization", forbidden)
+    result = asyncio.run(node_api_module.node_yjs_builder_materialization_observe("desktop-dev",
+        node_api_module.BuilderRevisionMaterializationRequest(scenario_id="builder", revision="013", preview_stage="prototype",
+            source_webspace_id="desktop", exact_preview_operation=True)))
+    current = reconciler.describe("desktop")
+    assert result["accepted"] is (condition == "ready")
+    if condition == "ready":
+        assert current["status"] == "ready"
+        assert current["review_evidence"]["ui_digest"] == "sha256:" + "a" * 64
+        assert result["preview_operation_id"] == operation["operation_id"] and result["retained_owner_materialization"]
+    else:
+        assert current["status"] == "requested" and not current.get("review_evidence")
+
+
 def test_builder_materialization_unavailable_revision_is_conflict_not_server_error(monkeypatch) -> None:
     from fastapi import HTTPException
 
