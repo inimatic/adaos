@@ -41,6 +41,7 @@ const decisionOnly = process.env.ADAOS_CW_DECISION_ONLY === '1'
 const boundDecision = process.env.ADAOS_CW_BOUND_DECISION === '1'
 const boundPreview = process.env.ADAOS_CW_BOUND_PREVIEW === '1'
 const advisoryCase = process.env.ADAOS_CW_ADVISORY_REFERENCE || ''
+const untitledStructuralGroup = process.env.ADAOS_CW_UNTITLED_STRUCTURAL_GROUP === '1'
 const nativeResourceCase=['loan_returns','loan_returns_context'].includes(nativeCase)
 const nativeOrdinaryCase=nativeCase==='independent_directories'
 assert.ok(['','builder','pm','museum','workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase))
@@ -72,6 +73,7 @@ assert.ok(!['workshop','builder_content','builder_fields','loan_returns','loan_r
 assert.ok(!(nativeResourceCase||nativeOrdinaryCase)||authorityNative)
 assert.ok(['','builder','pm'].includes(advisoryCase))
 assert.ok(!advisoryCase||(!nativeCase&&!installed&&!installedNative&&!decisionWitness&&!automationRetry))
+assert.ok(!untitledStructuralGroup||advisoryCase==='pm')
 const hostScenario = installed||installedNative||automationRetry?'builder':boundDecision?'pm_reference':'cw_preview_host'
 const previewWidget = installed||installedNative?'design-preview-inline':'host-preview'
 const targetScenario = nativeCase?'cw_native_'+nativeCase:advisoryCase?'cw_advice_'+advisoryCase:'builder_reference'
@@ -1729,6 +1731,7 @@ async function advisoryCopyDelivery(){
   assert.equal(proof.project_ref,'scenario:'+targetScenario)
   assert.equal(proof.synthetic_reviewed_reference,true)
   assert.equal(proof.native_model_called,false)
+  assert.equal(!!proof.structural_group,untitledStructuralGroup)
   for(const width of [1100,390]){
     const compact=width===390,lang=compact?'ru':'en',expected=proof.expected[lang]
     const {context,page}=await openPage(width,compact?844:960,{lang,theme:compact?'dark':'light'})
@@ -1747,6 +1750,18 @@ async function advisoryCopyDelivery(){
       assert.equal((await essential.innerText()).trim(),expected.guidance)
     }
     await checkEssential()
+    if(untitledStructuralGroup){
+      const expectedGroup=proof.structural_group,group=widget(expectedGroup.widget_id)
+      await group.waitFor({timeout:15000})
+      assert.equal(await group.getByRole('heading',{name:expectedGroup.previous_title[lang],exact:true}).count(),0)
+      const container=group.locator('section.group').first()
+      assert.equal(await container.locator(':scope > .group-header').count(),0)
+      assert.equal(await container.getAttribute('data-layout'),expectedGroup.layout)
+      for(const id of expectedGroup.member_ids)
+        await group.locator(`[data-webui-widget-id=${JSON.stringify(id)}]`).waitFor({timeout:15000})
+      checks.push({check:'structural_group_keeps_exact_existing_children_without_invented_heading',
+        width,lang,source:expectedGroup.semantic_ref,existingChildren:expectedGroup.member_ids,layout:expectedGroup.layout})
+    }
     const state=await snapshot(frame),initial=await api('/fixture/receipts'),exact=initial.receipts.at(-1).observed.destination
     assert.equal(state.scenario,targetScenario)
     assert.equal(state.fingerprint,'prototype_sha256_'+exact.expected_ui_digest.slice(7))

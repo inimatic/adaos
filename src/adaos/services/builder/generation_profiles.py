@@ -7,6 +7,7 @@ def profile_metadata(name):
         return {}
     activity_profiles = {"s2-inline-activity-observation-v3":"activity-observation-v3",
         "s2-inline-activity-observation-v4":"activity-observation-v4",
+        "s2-inline-activity-observation-v5":"activity-observation-v5",
         "s2-inline-activity-resource-focus-v1":"activity-resource-focus-v1",
         "s2-inline-activity-resource-focus-v2":"activity-resource-focus-v2",
         "s2-inline-activity-auto-v1":"activity-auto-v1"}

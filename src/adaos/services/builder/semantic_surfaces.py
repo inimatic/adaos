@@ -40,9 +40,10 @@ def admitted_fixture_surface_refs(brief: Mapping[str, Any] | None) -> set[str]:
 
 def document_workspace_contract(document: Mapping[str, Any]) -> dict[str, Any]:
     """Editing and discovery must use the same qualified family as compilation."""
+    layout = document.get("layout") or {}
     version = workspace_profile_version(
         (surface["capability_ref"] for surface in document.get("capability_surfaces", [])),
-        activity=(document.get("layout") or {}).get("activity") or False,
+        activity=layout.get("activity") or False, composition=layout.get("workspace"),
     )
     return load_workspace_component_contract(version)
 
@@ -51,7 +52,8 @@ def surface_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any] 
                              *, candidate_refs: set[str] | None = None) -> None:
     admitted=admitted_fixture_surface_refs(brief)
     layout=((brief or {}).get("interface_context") or {}).get("layout") or {}
-    version=workspace_profile_version(admitted | set(candidate_refs or ()),activity=layout.get("activity") or False)
+    version=workspace_profile_version(admitted | set(candidate_refs or ()),activity=layout.get("activity") or False,
+                                      composition=layout.get("workspace"))
     mappings = load_workspace_component_contract(version)["surface_mappings"]
     selected = admitted | (set(candidate_refs or ()) & mappings.keys())
     definitions = contract["$defs"]
@@ -350,9 +352,9 @@ def compile_capability_surfaces(
         for widget in flatten_widgets((modal.get("schema") or {}).get("widgets") or [])]]
     widget_ids = {str(widget.get("id") or "") for widget in existing}
     checks: list[dict[str, Any]] = []
-    workspace_projection = project_workspace_component_contract(workspace_profile_version((surface["capability_ref"] for surface in document.get("capability_surfaces") or []),
-        activity=document["layout"].get("activity") or False)) if any(
-        surface.get("capability_ref") != "visual.sitePreview" for surface in document.get("capability_surfaces") or []) else None
+    workspace_projection = project_workspace_component_contract(document_workspace_contract(document)["version"]) if any(
+        surface.get("capability_ref") != "visual.sitePreview"
+        for surface in document.get("capability_surfaces") or []) else None
     legacy_surfaces = []
 
     for surface in document.get("capability_surfaces") or []:

@@ -80,6 +80,8 @@ parser.add_argument("--cold-preview", action="store_true",
                     help="Let the installed Builder action select its first exact Preview, rather than preselecting one in the witness")
 parser.add_argument("--advisory-reference",choices=("builder","pm"),
                     help="Compile an independently reviewed synthetic semantic advice reference")
+parser.add_argument("--untitled-structural-group", action="store_true",
+                    help="Use explicit title:null for the independent PM result grid without changing its owners")
 args = parser.parse_args()
 if args.activity_content_witness and not args.activity_adoption_witness:
     parser.error("Activity content qualification is restricted to the isolated recipe Builder witness")
@@ -93,6 +95,8 @@ if args.activity_adoption_witness and (not args.builder_packages_dir or args.nat
 if args.advisory_reference and (args.builder_packages_dir or args.native_case or args.decision_witness
         or args.automation_retry_witness or args.studio_witness):
     parser.error("Advisory-copy review is a separate deterministic semantic reference")
+if args.untitled_structural_group and args.advisory_reference != "pm":
+    parser.error("The structural group proof is the separate PM advisory reference")
 if args.automation_retry_witness and (not args.builder_packages_dir or args.native_authoring_series
         or args.native_case or args.decision_witness):
     parser.error("Automation retry requires its separate isolated installed Builder")
@@ -363,13 +367,23 @@ authority_source_proofs = {}
 studio_source_proofs = {}
 studio = studio_experiment = None
 if args.advisory_reference:
-    from adaos.e2e.activity_experience_conformance import advisory_activity_reference
+    from adaos.e2e.activity_experience_conformance import advisory_activity_reference, structural_advisory_reference
     from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
     from adaos.services.resources.prototype import prototype_webui_digest
-    candidate,brief,proof=advisory_activity_reference(ROOT,args.advisory_reference)
+    candidate,brief,proof=(structural_advisory_reference(ROOT) if args.untitled_structural_group
+                          else advisory_activity_reference(ROOT,args.advisory_reference))
     compiled=compile_semantic_prototype_candidate(candidate,brief=brief,project_ref="project:"+SCENARIO)
     assert compiled["semantic_document"]["layout"]==brief["interface_context"]["layout"]
     assert not compiled["semantic_document"]["automation_requirements"]
+    if args.untitled_structural_group:
+        from adaos.services.ui_widget_inputs import flatten_widgets
+        retained = proof["structural_group"]
+        rows = flatten_widgets(compiled["webui"]["ui"]["application"]["desktop"]["pageSchema"]["widgets"])
+        group = next(row for row in rows if row["id"] == retained["widget_id"])
+        assert group["type"] == "layout.group" and group["inputs"]["layout"] == "grid"
+        assert "title" not in group and "title_i18n" not in group and "actions" not in group
+        assert [row["id"] for row in group["children"]] == retained["member_ids"]
+        assert compiled["source_map"][retained["semantic_ref"]]
     reference=compiled["webui"]
     native_activity_locales=compiled["locale_dictionaries"]
     advice_proof={**proof,"semantic_digest":compiled["semantic_digest"],"authored_ui_digest":prototype_webui_digest(reference),

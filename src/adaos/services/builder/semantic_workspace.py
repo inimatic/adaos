@@ -18,10 +18,28 @@ WORKSPACE_DEFINITIONS = (
     "workspaceMode", "workspaceGroup", "workspaceMember", "workspaceCompactPeers",
     "workspacePeerMember",
 )
+STRUCTURAL_GROUP_LAYOUTS = ("stack", "row", "grid")
+STRUCTURAL_GROUP_PROFILE = "1.10.0"
+
+
+def has_untitled_workspace_groups(workspace: Any) -> bool:
+    groups = workspace.get("groups") if isinstance(workspace, Mapping) else None
+    return isinstance(groups, list) and any(
+        isinstance(group, Mapping) and "title" in group and group["title"] is None for group in groups
+    )
+
+
+def workspace_group_definition(definitions: Mapping[str, Any], *, untitled: bool) -> dict[str, Any]:
+    """Project the exact labeled grammar for retained declarations and wires."""
+    group = copy.deepcopy(definitions["workspaceGroup"])
+    if not untitled:
+        group.pop("allOf", None)
+        group["properties"]["title"] = {"$ref": "#/$defs/workspaceText"}
+    return group
 
 
 def workspace_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any] | None, locales: list[str],
-                               *, candidate_workspace: bool = False) -> None:
+                               *, candidate_workspace: bool = False, candidate_untitled_groups: bool = False) -> None:
     """Expose this additive grammar only for an accepted workspace design.
 
     Existing provider requests retain their exact smaller layout vocabulary.
@@ -49,6 +67,15 @@ def workspace_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any
     # grammar. Specialize their closed shapes from those reviewed slots.
     text = contract["$defs"]["workspaceText"]
     composition = layout.get("workspace") or {}
+    # Local schema can use if/then. Strict providers keep the historic
+    # labeled syntax unless this exact admitted/local source uses absence.
+    group = workspace_group_definition(contract["$defs"], untitled=False)
+    contract["$defs"]["workspaceGroup"] = group
+    if candidate_untitled_groups or has_untitled_workspace_groups(composition):
+        structural = copy.deepcopy(group)
+        structural["properties"].update(title={"type": "null"},
+            layout={"type": "string", "enum": list(STRUCTURAL_GROUP_LAYOUTS)})
+        contract["$defs"]["workspaceGroup"] = {"anyOf": [group, structural]}
     labels = [mode["label"] for mode in (composition.get("mode_switcher") or {}).get("modes", [])]
     labels += [group["title"] for group in composition.get("groups", []) if group.get("title") is not None]
     labels += [member["label"] for member in (composition.get("compact_peers") or {}).get("members", [])]
@@ -112,6 +139,12 @@ def workspace_layout_findings(layout: Mapping[str, Any], owners: Mapping[str, Ma
         if group["id"] in group_ids or group["region_ref"] not in regions:
             report("group_identity_invalid", at, "Groups require a unique ID and declared region", [ref])
         group_ids.add(group["id"])
+        title = group.get("title")
+        if title is None and group["layout"] not in STRUCTURAL_GROUP_LAYOUTS:
+            report("group_title_required", at + ".title", "A section or disclosure needs a visible localized heading", [ref])
+        elif isinstance(title, Mapping) and (not title or any(
+                not isinstance(text, str) or not text.strip() for text in title.values())):
+            report("group_title_blank", at + ".title", "Use a meaningful localized title or explicit null for a structural group", [ref])
         if (group["layout"] == "grid") != (group["columns"] is not None):
             report("group_columns_invalid", at + ".columns", "Only grid groups declare a column count", [ref])
         if (group["layout"] == "disclosure") != (group["expanded"] is not None):
@@ -212,7 +245,6 @@ def compile_workspace_layout(document: Mapping[str, Any], webui: dict[str, Any],
                 child_ids.append(widget["id"])
                 children.append({**widget, "slot": member["slot"]})
         index = min(i for i, widget in enumerate(widgets) if widget["id"] in child_ids)
-        title, title_i18n = text(group["title"], "group." + group["id"])
         inputs = {"layout": group["layout"], "gap": group["gap"]}
         if group["columns"] is not None:
             inputs["columns"] = group["columns"]
@@ -222,8 +254,11 @@ def compile_workspace_layout(document: Mapping[str, Any], webui: dict[str, Any],
                 raise BuilderWorkflowError("Workspace group state key collides with existing local state")
             page["initialState"][key] = group["expanded"]
             inputs.update(expanded=group["expanded"], expandedStateKey=key)
-        parent = {"id": group_id, "type": "layout.group", "area": group["region_ref"],
-                  "title": title, "title_i18n": title_i18n, "inputs": inputs, "children": children}
+        parent = {"id": group_id, "type": "layout.group", "area": group["region_ref"]}
+        if group["title"] is not None:
+            title, title_i18n = text(group["title"], "group." + group["id"])
+            parent.update(title=title, title_i18n=title_i18n)
+        parent.update(inputs=inputs, children=children)
         widgets[:] = [widget for widget in widgets if widget["id"] not in child_ids]
         widgets.insert(index, parent)
         for child_id in child_ids:

@@ -263,6 +263,21 @@ def advisory_activity_reference(root: Path, name: str) -> tuple[dict[str, Any], 
     return candidate,brief,proof
 
 
+def structural_advisory_reference(root: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Same independent concurrent observations and optional tip, with geometry-only grouping."""
+    candidate, previous, proof = advisory_activity_reference(root, "pm")
+    group = next(row for row in candidate["layout"]["workspace"]["groups"] if row["id"] == "parallel-executors")
+    assert group["layout"] == "grid" and group["title"] and len(group["members"]) == 2
+    expected = {"widget_id": "workspace-group-" + group["id"], "semantic_ref": "group:" + group["id"],
+                "previous_title": copy.deepcopy(group["title"]),
+                "member_ids": [row["ref"].partition(":")[2] for row in group["members"]], "layout": "grid"}
+    group["title"] = None
+    interface = copy.deepcopy(previous["interface_context"])
+    interface["layout"] = copy.deepcopy(candidate["layout"])
+    brief = compile_prototype_brief(capture_intent(previous["problem"]["value"]), interface_context=interface)
+    return candidate, brief, {**proof, "structural_group": expected}
+
+
 def reviewed_activity_native_task(root: Path, name: str, project_ref: str, *, parameterized=False):
     """Only reviewed design and task facts enter the native authoring input.
 

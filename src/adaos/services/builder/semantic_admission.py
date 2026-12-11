@@ -50,7 +50,7 @@ def compiler_digest():
         'builder.semantic_prototype_candidate.v1.schema.json', 'builder.semantic_prototype_candidate.v2.schema.json'))
     paths.extend([abi / 'ui.collection_editor.contract.v1.json', abi / 'ui.collection_editor.contract.v1.5.0.json',
                   abi / 'ui.workspace_observation.contract.v1.json', abi / 'ui.workspace_observation.contract.v1.1.0.json',
-                  *(abi / f'ui.workspace_observation.contract.v{version}.json' for version in ('1.2.0','1.4.0','1.5.0','1.6.0','1.7.0','1.8.0','1.9.0')),
+                  *(abi / f'ui.workspace_observation.contract.v{version}.json' for version in ('1.2.0','1.4.0','1.5.0','1.6.0','1.7.0','1.8.0','1.9.0','1.10.0')),
                   abi / 'ui.workspace_preview.v1.schema.json',
                   abi / 'ui.component_contract.v1.schema.json', abi / 'ui.choice_value_label_texts.v1.schema.json',
                   abi / 'webui.v1.schema.json', abi / 'ui.task_progress.v1.schema.json',

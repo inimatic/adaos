@@ -706,6 +706,12 @@
         "expanded",
         "members"
       ],
+      "allOf": [
+        {
+          "if": {"properties": {"title": {"type": "null"}}},
+          "then": {"properties": {"layout": {"enum": ["stack", "row", "grid"]}}}
+        }
+      ],
       "properties": {
         "id": {
           "$ref": "#/$defs/workspaceId"
@@ -714,7 +720,7 @@
           "$ref": "#/$defs/id"
         },
         "title": {
-          "$ref": "#/$defs/workspaceText"
+          "anyOf": [{"$ref": "#/$defs/workspaceText"}, {"type": "null"}]
         },
         "layout": {
           "enum": [

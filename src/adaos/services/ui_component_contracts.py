@@ -30,12 +30,19 @@ _RETAINED_WORKSPACE_CONTRACTS = {
     "1.7.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.7.0.json"),
     "1.8.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.8.0.json"),
     "1.9.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.9.0.json"),
+    "1.10.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.10.0.json"),
 }
+_WORKSPACE_GRAMMAR_LEVEL = {f"1.{level}.0": level for level in range(1, 11)}
 WORKSPACE_INFORMATION_SURFACES = frozenset({"item.details", "ui.list.summary"})
 
 
-def workspace_profile_version(surface_refs, *, activity: bool | Mapping[str, Any] = False) -> str:
+def workspace_profile_version(surface_refs, *, activity: bool | Mapping[str, Any] = False,
+                              composition: Mapping[str, Any] | None = None) -> str:
     """Use the original exact qualified profile unless a reviewed new port needs more."""
+    if composition:
+        from .builder.semantic_workspace import has_untitled_workspace_groups, STRUCTURAL_GROUP_PROFILE
+        if has_untitled_workspace_groups(composition):
+            return STRUCTURAL_GROUP_PROFILE
     surface_refs = set(surface_refs)
     if isinstance(activity, Mapping):
         from .builder.semantic_activity import activity_uses_field_values, activity_uses_advice
@@ -237,13 +244,15 @@ def validate_component_contract(value: Mapping[str, Any]) -> dict[str, Any]:
 @lru_cache(maxsize=8)
 def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str | None = None,
                         typed_copy: bool = False, geometry: bool = False, information: bool = False,
-                        deferred_content: bool = False, field_values: bool = False, advice: bool = False) -> str:
+                        deferred_content: bool = False, field_values: bool = False, advice: bool = False,
+                        untitled: bool = False) -> str:
     # Retain all three typed forms of the accepted composition contract.
     shapes = {}
     for name, text in (("semantic", canonical), ("candidate", candidate), ("brief", brief)):
         definitions = json.loads(text)["$defs"]
-        from .builder.semantic_workspace import WORKSPACE_DEFINITIONS
+        from .builder.semantic_workspace import WORKSPACE_DEFINITIONS, workspace_group_definition
         shapes[name] = {key: definitions[key] for key in WORKSPACE_DEFINITIONS}
+        shapes[name]["workspaceGroup"] = workspace_group_definition(definitions, untitled=untitled)
         if runtime is not None:
             from .builder.semantic_activity import activity_definition_shapes, legacy_activity_text_shape
             shapes[name].update(activity_definition_shapes(definitions, geometry=geometry,deferred_content=deferred_content,
@@ -279,11 +288,12 @@ def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str
 
 def _workspace_composition_grammar_digest(*, activity: bool = False, typed_copy: bool = False, geometry: bool = False,
                                           information: bool = False,deferred_content: bool = False,field_values: bool = False,
-                                          advice: bool = False) -> str:
+                                          advice: bool = False, untitled: bool = False) -> str:
     return _composition_digest(*(CONTRACT_PATH.with_name(name).read_text(encoding="utf-8") for name in (
         "webui.semantic.v2.schema.json", "builder.semantic_prototype_candidate.v2.schema.json",
         "builder.prototype_brief.v1.schema.json")), runtime=CONTRACT_PATH.with_name("webui.v1.schema.json").read_text(encoding="utf-8") if activity else None,
-        typed_copy=typed_copy, geometry=geometry, information=information,deferred_content=deferred_content,field_values=field_values,advice=advice)
+        typed_copy=typed_copy, geometry=geometry, information=information,deferred_content=deferred_content,
+        field_values=field_values,advice=advice,untitled=untitled)
 
 
 def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -294,14 +304,14 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
                   "projection_version": contract["projection_version"],
                   "applicability": contract["applicability"]}
     surface_contracts = _surface_grammar(contract)
+    workspace_level = _WORKSPACE_GRAMMAR_LEVEL.get(contract["version"], 0) if contract["contract_id"] == "ui.workspace_observation" else 0
     if surface_contracts:
         provenance["semantic_surface_grammar_digest"] = canonical_payload_digest(surface_contracts)
         if contract["contract_id"] == "ui.workspace_observation":
             provenance["workspace_composition_grammar_digest"] = _workspace_composition_grammar_digest(
-                activity=contract["version"] in {"1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0"},
-                typed_copy=contract["version"] in {"1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0"},
-                geometry=contract["version"] in {"1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0"}, information=contract["version"] in {"1.6.0","1.7.0","1.8.0","1.9.0"},
-                deferred_content=contract["version"] in {"1.7.0","1.8.0","1.9.0"},field_values=contract["version"] in {"1.8.0","1.9.0"},advice=contract["version"]=="1.9.0")
+                activity=workspace_level >= 3, typed_copy=workspace_level >= 4, geometry=workspace_level >= 5,
+                information=workspace_level >= 6, deferred_content=workspace_level >= 7, field_values=workspace_level >= 8,
+                advice=workspace_level >= 9, untitled=workspace_level >= 10)
     units = []
     for component in contract["components"]:
         identity = component["id"]
@@ -319,17 +329,20 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
                 if any(mapping["id"] == surface["mapping_id"] for mapping in content["mappings"])}
             if component.get("context_mapping_refs"):
                 from .builder.semantic_schema_bounds import provider_schema_bounds
-                from .builder.semantic_workspace import WORKSPACE_DEFINITIONS
+                from .builder.semantic_workspace import WORKSPACE_DEFINITIONS, workspace_group_definition
                 definitions = json.loads(CONTRACT_PATH.with_name("builder.semantic_prototype_candidate.v2.schema.json")
                                          .read_text(encoding="utf-8"))["$defs"]
+                composition = {name: definitions[name] for name in WORKSPACE_DEFINITIONS}
+                composition["workspaceGroup"] = workspace_group_definition(definitions, untitled=workspace_level >= 10)
                 content["composition_authoring_bounds"] = provider_schema_bounds({
-                    "$defs": {name: definitions[name] for name in WORKSPACE_DEFINITIONS}
+                    "$defs": composition
                 })
-                if contract["version"] in {"1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0"}:
+                if workspace_level >= 3:
                     from .builder.semantic_activity import activity_definition_shapes, legacy_activity_text_shape
-                    shapes = activity_definition_shapes(definitions, geometry=contract["version"] in {"1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0"},
-                                                        deferred_content=contract["version"] in {"1.7.0","1.8.0","1.9.0"},field_values=contract["version"] in {"1.8.0","1.9.0"},advice=contract["version"]=="1.9.0")
-                    if contract["version"] == "1.3.0":
+                    shapes = activity_definition_shapes(definitions, geometry=workspace_level >= 5,
+                                                        deferred_content=workspace_level >= 7,
+                                                        field_values=workspace_level >= 8, advice=workspace_level >= 9)
+                    if workspace_level == 3:
                         shapes["activityText"] = legacy_activity_text_shape(definitions["activityText"])
                     content["activity_authoring_bounds"] = provider_schema_bounds({
                         "properties": {"capability_surfaces": {"maxItems": 24}},
@@ -422,7 +435,7 @@ def admitted_workspace_surface_refs(brief: Mapping[str, Any] | None) -> set[str]
         selected = set(interface.get("capability_refs") or []) - WORKSPACE_INFORMATION_SURFACES
     else:
         return set()
-    version=workspace_profile_version(selected,activity=layout.get("activity") or False)
+    version=workspace_profile_version(selected,activity=layout.get("activity") or False, composition=layout.get("workspace"))
     return selected.intersection(load_workspace_component_contract(version)["surface_mappings"])
 
 
@@ -459,7 +472,8 @@ def component_context_for_workspace(brief: Mapping[str, Any] | None) -> dict[str
     surfaces = admitted_workspace_surface_refs(brief)
     if not surfaces and not isinstance(composition, Mapping) and not isinstance(activity, Mapping):
         return None
-    version = workspace_profile_version(surfaces, activity=activity if isinstance(activity, Mapping) else False)
+    version = workspace_profile_version(surfaces, activity=activity if isinstance(activity, Mapping) else False,
+                                        composition=composition)
     declaration = load_workspace_component_contract(version)
     snapshot = component_family_snapshot(version)
     # Retain the existing resource family because a mixed document may also
@@ -837,7 +851,7 @@ def _workspace_lowering_receipt(document: Mapping[str, Any], webui: Mapping[str,
     if not surfaces and not composition and not activity:
         return None
     projection = project_workspace_component_contract(workspace_profile_version(
-        (surface["capability_ref"] for surface in surfaces), activity=activity or False))
+        (surface["capability_ref"] for surface in surfaces), activity=activity or False, composition=composition))
     mappings = {item["id"]: item for item in projection["mappings"]}
     relations = []
     page = webui["ui"]["application"]["desktop"]["pageSchema"]
