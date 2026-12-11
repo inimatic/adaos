@@ -6,7 +6,7 @@ import threading
 import time
 import hashlib
 import logging
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -26,6 +26,7 @@ _log = logging.getLogger(__name__)
 _METADATA_READY: OrderedDict[str, bool] = OrderedDict()
 _METADATA_REFRESHING: set[str] = set()
 _METADATA_LAST_ATTEMPT: dict[str, float] = {}
+_METADATA_INFLIGHT: dict[str, Future] = {}
 _METADATA_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="adaos-catalog-metadata")
 
 
@@ -247,7 +248,34 @@ class BuilderProjectCatalogService:
     def _metadata_scope(self) -> str:
         return hashlib.sha256(json.dumps([file_key(root) for root in self._metadata_roots()]).encode()).hexdigest()
 
+    def _metadata_key(self) -> str:
+        return str(self.state_dir) + ":" + self._metadata_scope()
+
     def refresh_file_metadata(self) -> dict:
+        key = self._metadata_key()
+        with _MANIFEST_HEADER_CACHE_LOCK:
+            existing = _METADATA_INFLIGHT.get(key)
+            if existing is None:
+                existing = Future()
+                _METADATA_INFLIGHT[key] = existing
+                leader = True
+            else:
+                leader = False
+        if not leader:
+            return existing.result()
+        try:
+            result = self._refresh_file_metadata()
+            existing.set_result(result)
+            return result
+        except BaseException as exc:
+            existing.set_exception(exc)
+            raise
+        finally:
+            with _MANIFEST_HEADER_CACHE_LOCK:
+                if _METADATA_INFLIGHT.get(key) is existing:
+                    _METADATA_INFLIGHT.pop(key, None)
+
+    def _refresh_file_metadata(self) -> dict:
         started = time.time()
         roots = self._metadata_roots()
         scope = self._metadata_scope()
@@ -272,7 +300,7 @@ class BuilderProjectCatalogService:
                 signature = None
             records.append((file_key(path), _prompt_summary(root), signature))
         store.replace_snapshot(scope, roots, records, started_at=started)
-        key = str(self.state_dir) + ":" + scope
+        key = self._metadata_key()
         with _MANIFEST_HEADER_CACHE_LOCK:
             _METADATA_READY[key] = True
             _METADATA_READY.move_to_end(key)
@@ -285,32 +313,78 @@ class BuilderProjectCatalogService:
     def _projected_file_metadata(self) -> tuple[dict[str, dict], dict]:
         if not self.use_metadata_projection:
             return {}, {}
-        key = str(self.state_dir) + ":" + self._metadata_scope()
+        key = self._metadata_key()
         with _MANIFEST_HEADER_CACHE_LOCK:
             ready = key in _METADATA_READY
-        if not ready:
-            self.refresh_file_metadata()
-        records, stamp = CatalogFileMetadata(self.state_dir).read(self._metadata_scope())
-        if stamp is None:
-            self.refresh_file_metadata()
+        if ready:
             records, stamp = CatalogFileMetadata(self.state_dir).read(self._metadata_scope())
+            if stamp and stamp > 0:
+                return records, {
+                    "metadata_source": "core_sqlite", "metadata_validated_at": stamp,
+                    "metadata_refresh_pending": False,
+                    "metadata_status": "stale" if time.time()-stamp > 30 else "ready",
+                }
+            with _MANIFEST_HEADER_CACHE_LOCK:
+                _METADATA_READY.pop(key, None)
+        # A prior process's snapshot is not current evidence. Read the actual
+        # source only for the rows requested by this catalog query. Do not
+        # synchronously qualify every project's legacy file metadata before
+        # reading the actual adopted workflow owners and requested rows.
+        return {}, {"metadata_source": "native_source", "metadata_validated_at": None,
+                    "metadata_refresh_pending": False, "metadata_status": "source_current"}
+
+    def _schedule_metadata_refresh_after_query(self, observation: dict) -> dict:
+        if not observation:
+            return observation
+        key = self._metadata_key()
+        scope = self._metadata_scope()
+        stamp = observation.get("metadata_validated_at")
+        native = observation.get("metadata_source") == "native_source"
         with _MANIFEST_HEADER_CACHE_LOCK:
-            if stamp is not None and time.time()-stamp > 15 and time.monotonic()-_METADATA_LAST_ATTEMPT.get(key, 0) > 15 and key not in _METADATA_REFRESHING and len(_METADATA_REFRESHING) < 64:
+            due = (native and key not in _METADATA_READY) or (stamp is not None and time.time()-stamp > 15)
+            pending = key in _METADATA_REFRESHING or key in _METADATA_INFLIGHT
+            submit = (due and not pending and time.monotonic()-_METADATA_LAST_ATTEMPT.get(key, 0) > 15
+                      and len(_METADATA_REFRESHING) < 64)
+            if submit:
                 _METADATA_REFRESHING.add(key)
                 _METADATA_LAST_ATTEMPT[key] = time.monotonic()
-                def refresh():
-                    try:
-                        self.refresh_file_metadata()
-                    except Exception:
-                        _log.warning("catalog metadata reconciliation failed", exc_info=True)
-                    finally:
-                        with _MANIFEST_HEADER_CACHE_LOCK:
-                            _METADATA_REFRESHING.discard(key)
+                pending = True
+                if len(_METADATA_LAST_ATTEMPT) > 128:
+                    idle = set(_METADATA_LAST_ATTEMPT) - _METADATA_REFRESHING - set(_METADATA_INFLIGHT)
+                    if idle:
+                        _METADATA_LAST_ATTEMPT.pop(min(idle, key=_METADATA_LAST_ATTEMPT.get), None)
+        if submit:
+            def refresh():
+                from adaos.services.runtime_lifecycle import admit_runtime_work
+                try:
+                    # Optional source preparation is deferrable. A busy
+                    # workstation still gets the exact requested native rows.
+                    with admit_runtime_work("builder.catalog_metadata", scope, state_dir=self.state_dir) as admitted:
+                        if admitted:
+                            # An explicit startup prewarm may have finished
+                            # after this cold query scheduled its optional work.
+                            with _MANIFEST_HEADER_CACHE_LOCK:
+                                if native and key in _METADATA_READY and key not in _METADATA_INFLIGHT:
+                                    return
+                            self.refresh_file_metadata()
+                except Exception:
+                    _log.warning("catalog metadata reconciliation failed", exc_info=True)
+                finally:
+                    with _MANIFEST_HEADER_CACHE_LOCK:
+                        _METADATA_REFRESHING.discard(key)
+            try:
                 _METADATA_EXECUTOR.submit(refresh)
-            pending = key in _METADATA_REFRESHING
-        return records, {"metadata_source": "core_sqlite", "metadata_validated_at": stamp,
-                         "metadata_refresh_pending": pending,
-                         "metadata_status": "refreshing" if pending else "stale" if stamp is None or time.time()-stamp > 30 else "ready"}
+            except RuntimeError:
+                with _MANIFEST_HEADER_CACHE_LOCK:
+                    _METADATA_REFRESHING.discard(key)
+                pending = False
+            else:
+                with _MANIFEST_HEADER_CACHE_LOCK:
+                    pending = key in _METADATA_REFRESHING or key in _METADATA_INFLIGHT
+        return {
+            **observation, "metadata_refresh_pending": pending,
+            "metadata_status": "refreshing" if pending and not native else observation["metadata_status"],
+        }
 
     def _preview_webspace_id(self, source_webspace_id: str | None) -> str:
         binding = _read_mapping(self._binding_path(source_webspace_id))
@@ -351,6 +425,9 @@ class BuilderProjectCatalogService:
         webspace_id: str | None = None,
         include_archived: bool = False,
     ) -> list[dict[str, Any]]:
+        started = time.perf_counter()
+        work = {"candidates": 0, "native_summaries": 0, "projected_summaries": 0, "adopted_summaries": 0}
+        registry_ms = 0.0
         requested_kind = _kind(kind)
         kinds = [requested_kind] if requested_kind else ["project", "scenario", "skill"]
         bounded_limit = max(1, min(int(limit), 5000))
@@ -359,11 +436,13 @@ class BuilderProjectCatalogService:
         selected_id = str(selected_object_id or "").strip()
 
         preview_id = self._preview_webspace_id(webspace_id)
+        metadata_started = time.perf_counter()
         file_metadata, metadata_observation = (
             self._projected_file_metadata()
             if requested_kind in {"", "project"}
             else ({}, {})
         )
+        metadata_ms = (time.perf_counter() - metadata_started) * 1000
         from .workflow_authority import WorkflowAuthority
 
         read_authority = WorkflowAuthority(self.state_dir).catalog_reader()
@@ -374,13 +453,18 @@ class BuilderProjectCatalogService:
             # hydrate the full workflow/portfolio just to read these fields.
             selected = read_authority(f"{object_type}:{object_id}")
             if selected is not None:
+                work["adopted_summaries"] += 1
                 return {
                     "archived": bool(selected.get("archived")),
                     "updated_at": str(selected.get("updated_at") or "").strip() or None,
                     "builder_llm_model": selected.get("builder_llm_model"),
                 }
             cached = file_metadata.get(file_key(root / "prompt_state.json"))
-            return cached if cached is not None else _prompt_summary(root)
+            if cached is not None:
+                work["projected_summaries"] += 1
+                return cached
+            work["native_summaries"] += 1
+            return _prompt_summary(root)
 
         items: list[dict[str, Any]] = []
         component_activity: dict[str, Any] = {}
@@ -396,7 +480,9 @@ class BuilderProjectCatalogService:
             if not parent.is_dir():
                 continue
             if current_kind == "project":
+                registry_started = time.perf_counter()
                 roots = self._project_registry(parent)
+                registry_ms += (time.perf_counter() - registry_started) * 1000
             else:
                 roots = [
                     (entry, *_manifest(entry, current_kind))
@@ -406,6 +492,7 @@ class BuilderProjectCatalogService:
                     )
                 ]
             for root, manifest_path, manifest in roots:
+                work["candidates"] += 1
                 project_id = str(manifest.get("id") or manifest.get("name") or root.name).strip()
                 if not project_id or project_id.startswith((".", "_")):
                     continue
@@ -530,6 +617,19 @@ class BuilderProjectCatalogService:
             if len(items) >= bounded_limit:
                 break
 
+        # The native row observation is already complete. Prepare the optional
+        # aggregate once, behind the background-work gate, not ahead of paint.
+        total_ms = (time.perf_counter() - started) * 1000
+        if metadata_observation and work["candidates"]:
+            final_observation = self._schedule_metadata_refresh_after_query(metadata_observation)
+            for item in items:
+                item.update(final_observation)
+        if total_ms >= 250:
+            _log.warning(
+                "builder project catalog read source=%s rows=%s work=%s total_ms=%.1f metadata_ms=%.1f registry_ms=%.1f",
+                metadata_observation.get("metadata_source", "native"),
+                len(items), work, total_ms, metadata_ms, registry_ms,
+            )
         return items
 
 

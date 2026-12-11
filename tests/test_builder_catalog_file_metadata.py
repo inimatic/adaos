@@ -1,5 +1,6 @@
 import json
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -75,7 +76,118 @@ def test_startup_revalidation_does_not_trust_a_previous_process_snapshot_forever
     service.refresh_file_metadata()
     (component / "prompt_state.json").write_text('{"updated_at":"2026-10-27T13:00:00Z"}', encoding="utf-8")
     module._METADATA_READY.pop(str(service.state_dir) + ":" + service._metadata_scope())
-    assert service.list_projects(kind="project")[0]["updated"] == "2026-10-27T13:00:00Z"
+    tasks = []
+    monkeypatch.setattr(module, "_METADATA_EXECUTOR", SimpleNamespace(submit=lambda task: tasks.append(task)))
+    try:
+        row = service.list_projects(kind="project")[0]
+        assert row["updated"] == "2026-10-27T13:00:00Z"
+        assert row["metadata_source"] == "native_source"
+        assert row["metadata_status"] == "source_current"
+        assert len(tasks) == 1 and row["metadata_refresh_pending"] is True
+    finally:
+        module._METADATA_REFRESHING.discard(service._metadata_key())
+
+
+def test_cold_query_reads_only_requested_sources_and_does_not_wait_for_preparation(tmp_path, monkeypatch):
+    import adaos.services.builder.project_catalog as module
+
+    service, project, component = catalog(tmp_path, monkeypatch)
+    other = service.projects_root / "other"
+    other.mkdir()
+    rows = [
+        (project, project / "project.yaml", {"id": "example", "components": {"owned": [{"ref": "scenario:main"}]}}),
+        (other, other / "project.yaml", {"id": "other", "components": {"owned": []}}),
+    ]
+    monkeypatch.setattr(BuilderProjectCatalogService, "_project_registry", lambda *_: rows)
+    tasks, observed, preparations = [], [], []
+    real_summary = module._prompt_summary
+    real_prepare = BuilderProjectCatalogService._refresh_file_metadata
+    def summary(root):
+        observed.append(root)
+        return real_summary(root)
+    def prepare(self):
+        preparations.append(True)
+        return real_prepare(self)
+    @contextmanager
+    def admitted(*args, **kwargs):
+        yield True
+    monkeypatch.setattr("adaos.services.runtime_lifecycle.admit_runtime_work", admitted)
+    monkeypatch.setattr(module, "_prompt_summary", summary)
+    monkeypatch.setattr(BuilderProjectCatalogService, "_refresh_file_metadata", prepare)
+    monkeypatch.setattr(module, "_METADATA_EXECUTOR", SimpleNamespace(submit=lambda task: tasks.append(task)))
+    try:
+        for _ in range(2):
+            row = service.list_projects(kind="project", query="example")[0]
+            assert row["updated"] == "2026-10-27T10:00:00Z"
+            assert row["metadata_status"] == "source_current" and row["metadata_refresh_pending"]
+        assert preparations == [] and len(tasks) == 1
+        assert observed == [project, component, project, component]
+        tasks[0]()
+        assert preparations == [True]
+        observed.clear()
+        row = service.list_projects(kind="project", query="example")[0]
+        assert row["metadata_source"] == "core_sqlite" and row["metadata_status"] == "ready"
+        assert not observed
+    finally:
+        module._METADATA_REFRESHING.discard(service._metadata_key())
+
+
+def test_explicit_refreshes_join_one_current_native_preparation(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    import adaos.services.builder.project_catalog as module
+
+    service, _, _ = catalog(tmp_path, monkeypatch)
+    entered = threading.Event()
+    release = threading.Event()
+    joined = threading.Event()
+    calls = []
+    real_future = module.Future
+    class ObservedFuture(real_future):
+        def result(self, *args, **kwargs):
+            joined.set()
+            return super().result(*args, **kwargs)
+    def prepare(self):
+        calls.append(True)
+        entered.set()
+        assert release.wait(10)
+        return {"status": "ready", "file_total": 2}
+    monkeypatch.setattr(module, "Future", ObservedFuture)
+    monkeypatch.setattr(BuilderProjectCatalogService, "_refresh_file_metadata", prepare)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(service.refresh_file_metadata)
+        try:
+            assert entered.wait(10)
+            second = pool.submit(service.refresh_file_metadata)
+            assert joined.wait(10)
+            assert calls == [True]
+        finally:
+            release.set()
+        assert first.result(timeout=10) == second.result(timeout=10)
+    assert service._metadata_key() not in module._METADATA_INFLIGHT
+
+
+def test_background_preparation_can_defer_without_using_stale_snapshot(tmp_path, monkeypatch):
+    import adaos.services.builder.project_catalog as module
+
+    service, _, component = catalog(tmp_path, monkeypatch)
+    service.refresh_file_metadata()
+    module._METADATA_READY.pop(service._metadata_key())
+    (component / "prompt_state.json").write_text('{"updated_at":"2026-10-27T17:00:00Z"}', encoding="utf-8")
+    tasks = []
+    @contextmanager
+    def denied(*args, **kwargs):
+        yield False
+    monkeypatch.setattr("adaos.services.runtime_lifecycle.admit_runtime_work", denied)
+    monkeypatch.setattr(module, "_METADATA_EXECUTOR", SimpleNamespace(submit=lambda task: tasks.append(task)))
+    monkeypatch.setattr(BuilderProjectCatalogService, "_refresh_file_metadata",
+                        lambda _: pytest.fail("deferrable work passed pressure gate"))
+    row = service.list_projects(kind="project")[0]
+    assert row["updated"] == "2026-10-27T17:00:00Z" and len(tasks) == 1
+    tasks[0]()
+    assert service._metadata_key() not in module._METADATA_READY
+    assert service._metadata_key() not in module._METADATA_REFRESHING
+    assert service.list_projects(kind="project")[0]["updated"] == row["updated"]
 
 
 def test_external_reconciliation_is_single_flight_and_explicitly_observable(tmp_path, monkeypatch):
@@ -87,6 +199,10 @@ def test_external_reconciliation_is_single_flight_and_explicitly_observable(tmp_
     store.replace_snapshot(service._metadata_scope(), service._metadata_roots(),
         [(key, value, None) for key, value in records.items()], started_at=time.time()-60)
     tasks = []
+    @contextmanager
+    def admitted(*args, **kwargs):
+        yield True
+    monkeypatch.setattr("adaos.services.runtime_lifecycle.admit_runtime_work", admitted)
     monkeypatch.setattr(module, "_METADATA_EXECUTOR", SimpleNamespace(submit=lambda task: tasks.append(task)))
     try:
         assert service.list_projects(kind="project")[0]["metadata_refresh_pending"] is True

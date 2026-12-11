@@ -17,7 +17,7 @@ from adaos.services.runtime_executor import runtime_default_executor_snapshot
 
 DEFERRABLE_OWNERS = frozenset({
     "builder.work_plan", "builder.trial_rework",
-    "builder.detached_execution",
+    "builder.detached_execution", "builder.catalog_metadata",
     "applications.registry_sync", "applications.auto_update", "applications.publication",
     "applications.materialization_background",
 })
