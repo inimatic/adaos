@@ -4,8 +4,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from . import semantic_edit_requests, semantic_options
+from .attended_model_scope import discover_copy_scope, parse_copy_suggestion
 from .dialogue_ingress import router_topic_context
 from .semantic_admission import SemanticAdmissionService
+from .surface import builder_turn_decision
 
 
 def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -> dict | None:
@@ -21,8 +23,9 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
             or turn.get("ingress_route_id") != "voice_chat"
             or not actor or actor != turn.get("user_ref") or not actor.startswith("user:")):
         return None
-    parsed = semantic_edit_requests.parse_request(turn["text"])
-    if parsed is None:
+    literal = semantic_edit_requests.parse_request(turn["text"])
+    suggestion = parse_copy_suggestion(turn["text"]) if literal is None else None
+    if literal is None and suggestion is None:
         return None
 
     from adaos.sdk import access, chat
@@ -40,28 +43,47 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
         return stop("dialogue_cancelled", "Подготовка изменения остановлена. Прототип не менялся.",
                     "Change preparation was stopped. The Prototype was not edited.")
 
+    def hint(reason):
+        return {**reply, "disposition": "input_required", "reason": reason,
+                "message": builder_turn_decision(reason, locale)}
+
     service = SemanticAdmissionService.from_context()
     try:
         head = service.graph.workflow._committed_prototype_publication("scenario", identity, include_snapshot=False)
         if head is None:
-            return None
+            return hint("copy_suggestion_needs_prototype") if suggestion is not None else None
         if cancelled is not None and cancelled.is_set():
             return cancelled_reply()
         if not focus.get("prototype_revision") or head["seed"]["revision"] != focus["prototype_revision"]:
             return stop("prototype_changed", "Прототип сменился. Откройте текущую редакцию и повторите запрос.",
                         "The Prototype changed. Open the current revision and repeat your request.")
         access.require("workspace.write")
+        proposal = None
+        if suggestion is not None:
+            # Keep inference inside the admitted skill execution. Only the
+            # subsequent interaction uses the Router's ledger context.
+            proposal = _propose_copy(service, turn, head, suggestion, cancelled=cancelled)
+            reply["model_calls"] = proposal.get("model_calls", 0)
+            if proposal["status"] == "cancelled":
+                return cancelled_reply()
+            if proposal["status"] != "review_ready":
+                return hint(proposal["reason"])
         with router_topic_context(source_id=source_id):
-            result = semantic_options.present_verbatim_review(service, project_ref=project, instruction=turn["text"],
-                source_message_id=source_id, expected_revision=focus["prototype_revision"],
-                conversation_id=turn["conversation_id"], thread_id=turn["thread_id"],
-                webspace_id=turn["webspace_id"], principal_scope=[actor], locale=locale)
+            address = {"conversation_id": turn["conversation_id"], "thread_id": turn["thread_id"],
+                       "webspace_id": turn["webspace_id"], "principal_scope": [actor], "locale": locale}
+            if proposal is not None:
+                decision = semantic_options.present_model_decision(service, project_ref=project,
+                    admission_id=proposal["admission_id"], **address)
+                result = {**decision, "status": "review_ready"}
+            else:
+                result = semantic_options.present_verbatim_review(service, project_ref=project, instruction=turn["text"],
+                    source_message_id=source_id, expected_revision=focus["prototype_revision"], **address)
             if result["status"] == "no_change":
                 return {**reply, "disposition": "no_change", "message": (
                     "В текущем прототипе уже так. Новая редакция не нужна." if russian else
                     "The current Prototype already matches. No new revision is needed.")}
             if result["status"] != "review_ready":
-                if parsed["kind"] == "undo":
+                if literal["kind"] == "undo":
                     return stop("explicit_inverse_required",
                         "У последнего изменения нет подходящего точного отменяющего действия. Опишите, что вернуть.",
                         "The last change has no matching exact reversal. Describe what you want to restore.")
@@ -86,3 +108,54 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
                if russian else "Your change is ready to review. Compare before and after in Pending Actions.")
     envelope = {**presentation["response_envelope"], "content": [{"type": "text", "text": message}], "actions": []}
     return {**reply, "disposition": "semantic_review_ready", "message": message, "response_envelope": envelope}
+
+
+def _propose_copy(service, turn, head, parsed, *, cancelled):
+    """Use the already selected personal provider for one admitted existing copy property."""
+    from adaos.sdk import ai
+    from adaos.sdk.builder.conversation import _dialog_model
+    from adaos.sdk.llm.llm_client import LlmJobWaitTimeout
+    from adaos.services.ai.chatgpt import AccountError
+    from adaos.services.root.client import RootHttpError
+
+    from .publication_edit_basis import PublicationEditBasis
+    from .semantic_proposer import SemanticProposer
+
+    if parsed["status"] != "parsed":
+        return parsed
+    project = turn["project_ref"]
+    identity = project.removeprefix("scenario:")
+    base = PublicationEditBasis.current(service.graph.workflow, identity)
+    if not base or base.publication_ref != head["publication_ref"]:
+        return {"status": "unavailable", "reason": "copy_suggestion_not_ready"}
+    scope = discover_copy_scope(base.document, parsed)
+    if scope["status"] != "scoped":
+        return scope
+    try:
+        model, profile, _selection_source = _dialog_model(("scenario", identity))
+    except ValueError:
+        return {"status": "unavailable", "reason": "copy_suggestion_select_chatgpt"}
+    if (not model or profile.get("resource_ref") != ai.RESOURCE_REF or not profile.get("binding_ref")
+            or profile.get("subscription_output_policy") != "provider_default"):
+        return {"status": "unavailable", "reason": "copy_suggestion_select_chatgpt"}
+    if cancelled is not None and cancelled.is_set():
+        return {"status": "cancelled"}
+    admission = service.begin(project_ref=project, instruction=turn["text"], source_message_id=turn["source_message_id"],
+        write_refs=scope["write_refs"], write_properties=scope["write_properties"], operation_kinds=["label.set"],
+        expected_publication_ref=base.publication_ref, expected_revision=base.revision, require_human_decision=True)
+    try:
+        prepared = SemanticProposer(service).propose(project_ref=project, admission_id=admission["admission_id"], model=model,
+            max_tokens=1024, timeout_s=150, reasoning_effort="low", output_mode=parsed["output_mode"],
+            ai_resource_ref=ai.RESOURCE_REF, ai_expected_binding=profile["binding_ref"], subscription_output_policy="provider_default")
+    except (AccountError, LlmJobWaitTimeout, RootHttpError, TimeoutError, ValueError):
+        from adaos.sdk.builder.semantic_ui import proposal_observation
+
+        observed = proposal_observation(project_ref=project, admission_id=admission["admission_id"])
+        return {"status": "unavailable", "reason": "copy_suggestion_not_ready", "model_calls": observed["model_calls"]}
+    calls = prepared["model_calls"]
+    if cancelled is not None and cancelled.is_set():
+        return {"status": "cancelled", "model_calls": calls}
+    if prepared["status"] not in {"review_ready", "options_ready"}:
+        reason = "copy_suggestion_not_ready" if prepared["status"] == "stale_contract" else "copy_suggestion_no_effect"
+        return {"status": "unavailable", "reason": reason, "model_calls": calls}
+    return {"status": "review_ready", "model_calls": calls, "admission_id": admission["admission_id"]}

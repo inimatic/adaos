@@ -33,17 +33,21 @@ class InstalledNativeEvolution:
         self.model_attempts += 1
         raise AssertionError("Isolated native evolution does not admit any new model request")
 
-    def register(self, *, preview: str, title: str):
-        from adaos.domain.personalization_access import ScopeRef, SubjectRef
-        from adaos.sdk import conversation
-        from adaos.sdk.builder import applications
+    def configure_dialogue(self):
         from adaos.sdk.builder import conversation as dialogue
-        from adaos.sdk.developer import compositions
-        from adaos.services.policy.caller import verified_caller
 
         # Fail closed even if an ambiguous or unexpected turn regresses to the
         # conversational model route. No credentials/model adapter are seeded.
         dialogue._dialog_model = self.forbid_model
+
+    def register(self, *, preview: str, title: str):
+        from adaos.domain.personalization_access import ScopeRef, SubjectRef
+        from adaos.sdk import conversation
+        from adaos.sdk.builder import applications
+        from adaos.sdk.developer import compositions
+        from adaos.services.policy.caller import verified_caller
+
+        self.configure_dialogue()
         actor = SubjectRef("user", "cw-preview-owner")
         with verified_caller(actor, ScopeRef("skill", "builder_skill")):
             compositions.create_for_existing_component(self.scenario, kind="scenario", component_id=self.scenario,

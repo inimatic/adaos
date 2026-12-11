@@ -41,6 +41,8 @@ parser.add_argument("--native-model-replay-proof", type=Path,
                     help="Independently witnessed native renderer digest for the exact retained PM result")
 parser.add_argument("--installed-native-evolution", action="store_true",
                     help="Review an ordinary Builder chat edit of a retained native app without inference")
+parser.add_argument("--installed-native-copy-suggestion", action="store_true",
+                    help="Use the same ordinary chat witness with one closed synthetic model response for scoped copy")
 parser.add_argument("--installed-native-model-review", type=Path,
                     help="Exercise installed Builder against the exact closed provider response and an independent Core replay receipt")
 parser.add_argument("--bound-decision-witness", action="store_true",
@@ -106,6 +108,8 @@ if args.installed_native_evolution and not (args.native_case == "independent_dir
         and args.builder_packages_dir and not args.decision_witness and not args.native_authoring_series
         and not args.activity_layout_experiment and not args.authorized_subscription and not args.automation_retry_witness):
     parser.error("Installed native evolution requires the retained independent directories and exact isolated Builder, without inference")
+if args.installed_native_copy_suggestion and not args.installed_native_evolution:
+    parser.error("Closed copy suggestion needs the ordinary installed evolution witness")
 if args.installed_native_model_review and not (args.native_case == "pm" and args.native_authority_case_dir
         and args.builder_packages_dir and not args.decision_witness and not args.native_authoring_series
         and not args.activity_layout_experiment and not args.authorized_subscription and not args.installed_native_evolution
@@ -202,7 +206,7 @@ if args.automation_retry_witness or args.installed_native_evolution or args.nati
     no_model=base/"qualification-model-execution-forbidden.exe"
     assert not no_model.exists()
     os.environ["ADAOS_CODEX_EXECUTABLE"]=str(no_model)
-if args.installed_native_model_review:
+if args.installed_native_model_review or args.installed_native_copy_suggestion:
     for key in ("ADAOS_AI_BRIDGE_URL", "ADAOS_AI_BRIDGE_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"):
         os.environ.pop(key, None)
 if args.native_authoring_series or args.installed_native_evolution or args.installed_native_model_review:
@@ -1189,6 +1193,10 @@ if args.installed_native_model_review:
     model_review = InstalledNativeModelReview(base, target_source, SCENARIO, authority_workflow, authority_projection,
         authority_case_dir, args.installed_native_model_review, ctx)
     evolution = model_review
+elif args.installed_native_copy_suggestion:
+    from installed_native_copy_suggestion import InstalledNativeCopySuggestion
+
+    evolution = InstalledNativeCopySuggestion(base, target_source, SCENARIO, authority_workflow, authority_projection, ctx)
 elif args.installed_native_evolution:
     from installed_native_evolution import InstalledNativeEvolution
 

@@ -17,6 +17,17 @@ def bytes_digest(text):
     return "sha256:" + sha256(text.encode("utf-8")).hexdigest()
 
 
+def install_isolated_personal_provider(ctx, base, provider):
+    from adaos.services.ai import service as ai_service
+    from adaos.services.personalization_runtime import current_user_id
+
+    owner = "user:" + current_user_id(ctx)
+    state = Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir()).resolve()
+    assert state.is_relative_to(base) and owner == "user:cw-preview-owner"
+    identity = sha256(owner.encode()).hexdigest()
+    ai_service._SERVICES[(str(state), owner)] = ai_service.AIService(state / "ai" / identity, owner, provider=provider)
+
+
 class RetainedSemanticProvider:
     """The only provider admitted by this runtime; never a model or network client."""
 
@@ -74,9 +85,6 @@ class InstalledNativeModelReview(InstalledNativeEvolution):
     request_id = "cw-installed-native-semantic-model-review"
 
     def __init__(self, base, source, scenario, workflow, projection, staged, independent, ctx):
-        from adaos.services.ai import service as ai_service
-        from adaos.services.personalization_runtime import current_user_id
-
         super().__init__(base, source, scenario, workflow, projection)
         for path in (staged, independent):
             assert {".tmp", "tmp"}.intersection(path.resolve().parts) and not path.resolve().is_relative_to(base)
@@ -85,11 +93,7 @@ class InstalledNativeModelReview(InstalledNativeEvolution):
         self.provider = RetainedSemanticProvider(retained, proof, projection)
         self.expected = proof["after"]
         self.baseline_change = self._change()
-        owner = "user:" + current_user_id(ctx)
-        state = Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir()).resolve()
-        assert state.is_relative_to(base) and owner == "user:cw-preview-owner"
-        identity = sha256(owner.encode()).hexdigest()
-        ai_service._SERVICES[(str(state), owner)] = ai_service.AIService(state / "ai" / identity, owner, provider=self.provider)
+        install_isolated_personal_provider(ctx, base, self.provider)
 
     def _change(self):
         return self.workflow.prototype_edit_context("scenario", self.scenario, include_intake=True)["change"]

@@ -150,6 +150,22 @@ _TURN_DECISIONS = {
                                       "ru": "Публичный поиск недоступен у выбранной модели. Другой тариф и действия приложения не запускались. Повторите поиск позже или выберите модель с поддержкой поиска."},
     "project_catalog_busy": {"en": "The application catalog is being updated. Your request is retained in Builder intake; its project could not be verified yet. No model or work was started. Repeat the request in the selected project when the catalog is ready.",
                              "ru": "Каталог приложений обновляется. Запрос сохранён во входящем диалоге Builder: пока нельзя проверить проект. Модель и работа не запускались. Повторите запрос в выбранном проекте, когда каталог будет готов."},
+    "name_copy_target_and_language": {"en": 'Name one visible element in quotes and specify a language. For example: Suggest a shorter title for the view "Equipment" in English.',
+                                     "ru": "Укажите одну видимую надпись в кавычках и язык. Например: Предложи короткое название для вида «Оборудование» на русском."},
+    "copy_target_not_found": {"en": "I could not find that label in the current Prototype. Copy the visible text and say whether it is a view, section or field.",
+                              "ru": "Такой надписи нет в текущем прототипе. Скопируйте видимый текст и укажите, где он находится: в названии вида, раздела или поля."},
+    "copy_target_ambiguous": {"en": "Several elements use that label. Specify a unique visible title or inspect the exact element in Pro. No suggestion was requested yet.",
+                              "ru": "Эта надпись встречается в нескольких местах. Укажите уникальное название или выберите точный элемент в Pro. Запрос к модели не отправлялся."},
+    "copy_target_not_independently_editable": {"en": "This label cannot be changed on its own. Ask for a reviewed Prototype update rather than changing the shared text silently.",
+                                                "ru": "Эту надпись нельзя изменить отдельно. Запросите обновление прототипа с проверкой, чтобы общий текст не менялся незаметно."},
+    "copy_suggestion_needs_prototype": {"en": "Open a Prototype edition first. A suggestion must refer to an existing label.",
+                                        "ru": "Сначала откройте редакцию прототипа. Для предложения нужна существующая надпись."},
+    "copy_suggestion_select_chatgpt": {"en": "Select your connected ChatGPT model in Development to request a title suggestion. The Prototype has not changed.",
+                                       "ru": "Чтобы получить предложение для надписи, выберите подключённую модель ChatGPT в настройках разработки. Прототип не изменён."},
+    "copy_suggestion_no_effect": {"en": "There is no applicable change for the selected label. Clarify what you want the new wording to convey.",
+                                  "ru": "Для выбранной надписи нет подходящего изменения. Уточните, что должен передавать новый текст."},
+    "copy_suggestion_not_ready": {"en": "The suggestion is not ready to review. The Prototype has not changed.",
+                                  "ru": "Предложение не готово к проверке. Прототип не изменён."},
 }
 
 
