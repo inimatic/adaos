@@ -1221,6 +1221,14 @@ def apply_storage_cleanup_plan(
             continue
         current_manifest = _read_json(_manifest_path(source))
         current_status = str((current_manifest or {}).get("status") or "").strip().lower()
+        required_status = candidate.get("required_manifest_status")
+        if required_status and (
+            (current_manifest or {}).get("schema") != MANIFEST_SCHEMA or current_status != required_status
+        ):
+            item["status"] = "skipped"
+            item["reason"] = "required_manifest_status_changed"
+            _write_job(base, job)
+            continue
         if current_manifest and bool(current_manifest.get("pinned")):
             item["status"] = "skipped"
             item["reason"] = "manifest_pinned_after_plan"
