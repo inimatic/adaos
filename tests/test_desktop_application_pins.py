@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -42,6 +43,15 @@ def pins(tmp_path, monkeypatch):
         get_application=app, get_release=lambda _, digest: releases[digest], release_has_component=lambda *_, **__: True,
         list_application_access_grants=lambda application_id, subject_ref: [item for item in grants
             if item.application_id == application_id and item.subject_ref == subject_ref])
+    def channel_catalog(**_kwargs):
+        grouped = {}
+        for selection in store.list_runtime_selections():
+            grouped.setdefault(selection.application_id, []).append(selection)
+        return tuple(SimpleNamespace(
+            application_id=identity, selected_edition=values[0],
+            placement=lambda room, values=values: next((item for item in values if item.webspace_id == room), None),
+        ) for identity, values in grouped.items()), ()
+    store.runtime_channel_catalog_snapshot = channel_catalog
     monkeypatch.setattr(desktop_applications, 'get_application_service', lambda _: SimpleNamespace(store=store))
     writes = []
     snapshot = SimpleNamespace(pinned_applications=['scenario:private'],
@@ -140,6 +150,52 @@ def test_first_temporary_beta_is_pinnable_without_a_stable_installation(pins, mo
     assert pins.store.list_runtime_selections()[0].webspace_id == 'other'  # no effect on runtime placement
     pins.grants.clear()
     assert desktop_applications.desktop_application_choices('desk', pins.user) == []  # grants still govern access
+
+
+def test_unplaced_native_beta_is_pinnable_without_fabricating_runtime_placement(pins):
+    from adaos.domain.application import RuntimeSelection
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.services.artifact_pipeline.trial_activation import TRIAL_ACTIVATION_SCHEMA, TrialActivationStore
+
+    ctx = get_ctx()
+    state = Path(getattr(ctx, 'authority_state_dir', None) or ctx.paths.state_dir())
+    digest = 'sha256:' + 'a' * 64
+    channel = ApplicationRuntimeChannel(state, 'allowed')
+    placement = channel.select(RuntimeSelection(
+        webspace_id='former', application_id='allowed', source='local_trial',
+        release_digest=digest, runtime_root_ref='trial:candidate', revision=1,
+    ), expected_revision=0)
+    assert channel.detach_placement(placement, expected_channel=channel.read_snapshot().review_payload()) == 'detached'
+    unplaced = channel.read_snapshot()
+    assert unplaced.selected_edition is not None and unplaced.placements == ()
+    native_store = ApplicationStore(state)
+    pins.store.runtime_channel_catalog_snapshot = native_store.runtime_channel_catalog_snapshot
+    pins.store.list_runtime_selections = native_store.list_runtime_selections
+    assert pins.store.list_runtime_selections() == ()
+    original = pins.store.list_installations()
+    pins.store.list_installations = lambda: [item for item in original if item.application_id != 'allowed']
+    get_release = pins.store.get_release
+    pins.store.get_release = lambda application_id, release: get_release(
+        application_id, 'allowed' if application_id == 'allowed' and release == digest else release)
+    activation = TrialActivationStore(state / 'artifact_pipeline/trial-activations')
+    fact = activation.save({'schema': TRIAL_ACTIVATION_SCHEMA, 'status': 'active',
+        'candidate_ref': {'candidate_id': 'candidate', 'release_digest': digest},
+        'expires_at': (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat()})
+
+    assert [item['application_id'] for item in desktop_applications.desktop_application_choices('desk', pins.user)] == ['allowed']
+    assert desktop_applications.set_desktop_application_pins('desk', ['allowed'], pins.user)[0]['pinned']
+    assert channel.read_snapshot() == unplaced
+    grant = pins.grants.pop()
+    assert desktop_applications.desktop_application_choices('desk', pins.user) == []
+    pins.grants.append(grant)
+    activation.save({**fact, 'expires_at': (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()})
+    assert desktop_applications.desktop_application_choices('desk', pins.user) == []
+    before = list(pins.writes)
+    with pytest.raises(CallerAccessDenied):
+        desktop_applications.set_desktop_application_pins('desk', ['allowed'], pins.user)
+    assert pins.writes == before and channel.read_snapshot() == unplaced
 
 
 def test_checklist_does_not_offer_a_scenario_missing_from_the_selected_release(pins):

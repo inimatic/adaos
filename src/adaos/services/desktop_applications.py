@@ -95,23 +95,29 @@ def desktop_application_choices(webspace_id: str, principal) -> list[dict]:
         raise ValueError('desktop_not_found')
     pins = set(row.pinned_applications_overlay if row.has_pinned_applications_overlay
                else (row.installed_overlay or {}).get('apps', []))
-    selections = store.list_runtime_selections()
+    snapshots, _ = store.runtime_channel_catalog_snapshot(include_pending=False)
+    channels = {snapshot.application_id: snapshot for snapshot in snapshots}
     installed = {item.application_id: item for item in store.list_installations()
                  if item.status in {'active', 'updating', 'degraded'}}
     # A first local Beta may not have a Stable installation at all. Its
-    # selected immutable edition is already a normal application to pin.
-    application_ids = set(installed) | {item.application_id for item in selections if item.source == 'local_trial'}
+    # selected immutable edition is already a normal application to pin,
+    # even when there are no placements anywhere. Never use another
+    # room's attachment as the representative selection.
+    application_ids = set(installed) | {
+        snapshot.application_id for snapshot in snapshots
+        if snapshot.selected_edition is not None and snapshot.selected_edition.source == 'local_trial'
+    }
     items = []
     for application_id in sorted(application_ids):
         installation = installed.get(application_id)
         app = store.get_application(application_id)
         if app.lifecycle != 'active' or app.kind != 'application':
             continue
-        selected = next((item for item in selections if item.application_id == app.application_id
-                         and item.webspace_id == webspace_id), None)
-        if selected is None:
-            selected = next((item for item in selections if item.application_id == app.application_id
-                             and item.source == 'local_trial'), None)
+        channel = channels.get(application_id)
+        selected = channel.placement(webspace_id) if channel is not None else None
+        if (selected is None and channel is not None and channel.selected_edition is not None
+                and channel.selected_edition.source == 'local_trial'):
+            selected = channel.selected_edition
         if selected is not None and selected.source == 'local_trial':
             admission = observe_runtime_admission(state, selected, store=store)
             if trial_launcher_blocker(admission):
