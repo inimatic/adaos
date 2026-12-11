@@ -1,5 +1,6 @@
 """Typed information is a presentation, not a fictitious resource/editor."""
 import copy
+import json
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -157,3 +158,67 @@ def test_unavailable_future_moment_has_navigation_but_no_invented_body_or_data()
         compile_design(task,invalid)
     legacy=seal({**task,'activity_design_profile':PROFILE_V1})
     assert not Draft202012Validator(proposal_contract(legacy)).is_valid(design)
+
+
+def test_managed_information_title_edit_preserves_activity_message_template_and_exact_owner(tmp_path):
+    from adaos.sdk.builder import semantic_ui as sdk
+    from adaos.services.builder.semantic_graph import SemanticGraphService
+    from adaos.services.builder.semantic_admission import SemanticAdmissionService, PROPOSAL_SCHEMA
+    from adaos.services.builder.semantic_proposer import provider_contract
+    from adaos.services.builder.workflow import BuilderWorkflowService
+
+    candidate,brief=information_candidate()
+    result=compile_semantic_prototype_candidate(candidate,brief=brief,project_ref='project:information-readiness')
+    before=result['semantic_document']
+    root=tmp_path/'scenarios'/'information-readiness'
+    skills=tmp_path/'skills'
+    root.mkdir(parents=True);skills.mkdir()
+    files={'semantic.webui.json':before, 'webui.json':result['webui'],
+           'scenario.json':{'id':root.name,'version':'0.1.0','ui':{'manifest':'webui.json'}},
+           'ui_revisions/001.json':{},
+           **{f'assets/i18n/{locale}.json':messages for locale,messages in result['locale_dictionaries'].items()}}
+    for name,value in files.items():
+        path=root/name;path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text(json.dumps(value,ensure_ascii=False),encoding='utf-8')
+    (root/'ui_revisions/current.txt').write_text('001\n',encoding='utf-8')
+    (root/'scenario.yaml').write_text(f'id: {root.name}\nversion: 0.1.0\n',encoding='utf-8')
+    workflow=BuilderWorkflowService(skills,root.parent,state_dir=tmp_path/'state')
+    workflow.transition('scenario',root.name,'plan_change_set',metadata={'change_set_id':'presentation-change',
+        'request':'Change only the displayed name of the readiness summary.',
+        'issues':[{'issue_id':'presentation','title':'Display name','lane':'prototype',
+                   'acceptance_criteria':['Keep the summary facts and meaning of the message unchanged.']}]})
+    graph=SemanticGraphService(workflow);admission=SemanticAdmissionService(graph)
+    project='scenario:'+root.name
+    ref='surface:readiness-summary';summary='surface:review-criteria'
+    inspected=graph.inspect(project_ref=project)
+    assert inspected['status']=='verified'
+    refs={row['ref']:row for row in inspected['refs']}
+    assert set(refs[summary]['supported_writes'])=={'title.en','title.ru'}
+    assert refs[ref]['presentation_dependents']==[{'ref':'activity:readiness',
+        'path':'$.layout.activity.goal.parameters[0].surface_ref','relation':'activity.copy_parameter'}]
+    packet=admission.begin(project_ref=project,instruction='Use exactly Room readiness / Готовность зала as the displayed name.',
+        source_message_id='source-1',write_refs=[ref],write_properties={ref:['title.en','title.ru']},
+        operation_kinds=['label.set'],max_ops=2)
+    source=packet['authoring_discovery']['source']
+    assert next(row for row in source['families'] if row['contract_id']=='ui.workspace_observation')['version']=='1.6.0'
+    assert 'item.details' in packet['authoring_discovery']['required_closure']
+    proposal={'schema':PROPOSAL_SCHEMA,'status':'proposed','message':'','ops':[
+        {'kind':'label.set','ref':ref,'locale':'en','text':'Room readiness'},
+        {'kind':'label.set','ref':ref,'locale':'ru','text':'Готовность зала'}]}
+    Draft202012Validator(provider_contract(packet)).validate(proposal)
+    planned=admission.prepare(project_ref=project,admission_id=packet['admission_id'],proposal=proposal)
+    transaction=graph.apply(planned['request'])
+    after=json.loads((root/'semantic.webui.json').read_text(encoding='utf-8'))
+    expected=copy.deepcopy(before)
+    expected['capability_surfaces'][0]['title'].update(en='Room readiness',ru='Готовность зала')
+    assert after==expected
+    assert sdk.replay(after,transaction['inverse_ops'],write_refs=[ref])['semantic_document']==before
+    assert graph.apply(planned['request'])['replayed'] is True
+    runtime=json.loads((root/'webui.json').read_text(encoding='utf-8'))
+    def goal(webui):
+        return next(row for row in flatten_widgets(webui['ui']['application']['desktop']['pageSchema']['widgets'])
+                    if row['id']=='activity-readiness-goal')['inputs']['description_i18n']
+    old,new=goal(result['webui']),goal(runtime)
+    assert new['key']==old['key'] and new['translations']==old['translations']
+    assert new['dataParams']['event']['value']['translations']=={'en':'Room readiness','ru':'Готовность зала'}
+    assert graph.inspect(project_ref=project)['status']=='verified'

@@ -48,6 +48,7 @@ def compiler_digest():
         'builder.semantic_prototype_candidate.v1.schema.json', 'builder.semantic_prototype_candidate.v2.schema.json'))
     paths.extend([abi / 'ui.collection_editor.contract.v1.json', abi / 'ui.collection_editor.contract.v1.5.0.json',
                   abi / 'ui.workspace_observation.contract.v1.json', abi / 'ui.workspace_observation.contract.v1.1.0.json',
+                  *(abi / f'ui.workspace_observation.contract.v{version}.json' for version in ('1.2.0','1.4.0','1.5.0','1.6.0','1.7.0')),
                   abi / 'ui.workspace_preview.v1.schema.json',
                   abi / 'ui.component_contract.v1.schema.json', abi / 'webui.v1.schema.json', abi / 'ui.task_progress.v1.schema.json',
                   source.parent / 'ui_component_contracts.py'])
@@ -199,10 +200,8 @@ class SemanticAdmissionService:
             surface_edit = any(mask['ref'].startswith('surface:') for mask in masks)
             if surface_edit:
                 record['context']['read_scope'] = 'descriptors_for_admitted_fixture_surface_and_existing_properties'
-            from adaos.services.ui_component_contracts import workspace_profile_version
-            record['component_snapshot'] = component_family_snapshot(workspace_profile_version(
-                (surface['capability_ref'] for surface in document.get('capability_surfaces', [])),
-                activity=document.get('layout', {}).get('activity') or False)) if surface_edit else project_component_contract()
+            from .semantic_surfaces import document_workspace_contract
+            record['component_snapshot'] = component_family_snapshot(document_workspace_contract(document)['version']) if surface_edit else project_component_contract()
             from .authoring_discovery import component_authoring_discovery
             record['authoring_discovery'] = component_authoring_discovery(document, masks, record['component_snapshot'],
                 editable=gate['capabilities']['can_edit_prototype'])

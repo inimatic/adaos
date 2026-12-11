@@ -38,6 +38,15 @@ def admitted_fixture_surface_refs(brief: Mapping[str, Any] | None) -> set[str]:
     return admitted_workspace_surface_refs(brief)
 
 
+def document_workspace_contract(document: Mapping[str, Any]) -> dict[str, Any]:
+    """Editing and discovery must use the same qualified family as compilation."""
+    version = workspace_profile_version(
+        (surface["capability_ref"] for surface in document.get("capability_surfaces", [])),
+        activity=(document.get("layout") or {}).get("activity") or False,
+    )
+    return load_workspace_component_contract(version)
+
+
 def surface_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any] | None, locales: list[str],
                              *, candidate_refs: set[str] | None = None) -> None:
     admitted=admitted_fixture_surface_refs(brief)

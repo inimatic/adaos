@@ -107,8 +107,8 @@ def guard_values(document, ref):
 
 def fixture_surface(document: Mapping[str, Any], ref: str) -> dict[str, Any]:
     kind, _, identity = ref.partition(":")
-    from .semantic_surfaces import load_workspace_component_contract
-    mappings = load_workspace_component_contract()["surface_mappings"]
+    from .semantic_surfaces import document_workspace_contract
+    mappings = document_workspace_contract(document)["surface_mappings"]
     matches = [surface for surface in document.get("capability_surfaces", [])
                if kind == "surface" and surface["id"] == identity
                and surface.get("binding_mode") == "fixture" and surface["capability_ref"] in mappings]

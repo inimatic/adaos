@@ -20,7 +20,7 @@ def field_ref(resource_id: str, identity: str) -> str:
 
 def semantic_refs(document: Mapping[str, Any]) -> list[dict[str, Any]]:
     from .semantic_graph import INSPECTION_PROPERTY, supports_field_order, scope_property
-    from .semantic_surfaces import load_workspace_component_contract
+    from .semantic_surfaces import document_workspace_contract
     from .semantic_graph_model import semantic_document_to_graph
     nodes = []
     keys = Counter()
@@ -100,7 +100,7 @@ def semantic_refs(document: Mapping[str, Any]) -> list[dict[str, Any]]:
             [f"view:{view['id']}", *[field_ref(view['resource_ref'], ref) for ref in fields]],
             ['guard.when.value'] if isinstance(guard.get('when'), Mapping) and set(guard['when']) == {'field_ref', 'operator', 'value'}
                 and guard['when']['operator'] == 'equals' else [])
-    mappings = load_workspace_component_contract()["surface_mappings"]
+    mappings = document_workspace_contract(document)["surface_mappings"]
     for surface in document.get("capability_surfaces", []):
         if surface.get("binding_mode") != "fixture" or surface["capability_ref"] not in mappings:
             continue
@@ -116,11 +116,20 @@ def semantic_refs(document: Mapping[str, Any]) -> list[dict[str, Any]]:
     graph = semantic_document_to_graph(document)
     visible = {item['ref'] for item in nodes}
     graph_dependencies: dict[str, set[str]] = {ref: set() for ref in visible}
+    copy_dependents: dict[str, list[dict[str, Any]]] = {}
     for edge in graph['edges']:
         if edge['dependency'] and edge['source'] in visible and edge['target'] in visible:
             graph_dependencies[edge['source']].add(edge['target'])
+        if edge['relation'] == 'activity.copy_parameter' and edge['target'] in visible:
+            # These are read-only consequences of changing a displayed value,
+            # never authority to rewrite the referencing message or moment.
+            copy_dependents.setdefault(edge['target'], []).append({
+                'ref': edge['source'], 'path': edge['path'], 'relation': edge['relation'],
+            })
     for node in nodes:
         node['dependencies'] = sorted(graph_dependencies[node['ref']])
+        if node['ref'] in copy_dependents:
+            node['presentation_dependents'] = copy_dependents[node['ref']]
     if len(nodes) > 1024 or len({item['ref'] for item in nodes}) != len(nodes):
         raise BuilderWorkflowError('semantic reference inventory exceeds capacity or has duplicate refs')
     for node in nodes:

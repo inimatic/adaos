@@ -60,9 +60,9 @@ def component_authoring_discovery(document, masks, snapshot, *, editable: bool) 
                 required.add('ui.queryToolbar')
         elif mask['ref'].startswith('surface:'):
             from .semantic_graph import fixture_surface
-            from adaos.services.ui_component_contracts import load_workspace_component_contract
+            from .semantic_surfaces import document_workspace_contract
             surface = fixture_surface(document, mask['ref'])
-            declaration = load_workspace_component_contract()
+            declaration = document_workspace_contract(document)
             selected = declaration["surface_mappings"][surface["capability_ref"]]["mapping_id"]
             mapping = next(item for item in declaration["mappings"] if item["id"] == selected)
             known = {unit["id"] for unit in snapshot["retrieval_units"]}
