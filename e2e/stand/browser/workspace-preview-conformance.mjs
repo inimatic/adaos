@@ -11,6 +11,7 @@ const runtime = new URL(process.env.ADAOS_CW_PREVIEW_RUNTIME_AUTHORITY || 'http:
 const installed = process.env.ADAOS_CW_BUILDER_DELIVERY === '1'
 const activityAdoption = process.env.ADAOS_CW_ACTIVITY_ADOPTION === '1'
 const activityCopyAdoption = process.env.ADAOS_CW_ACTIVITY_COPY_ADOPTION === '1'
+const geometryAdoption = process.env.ADAOS_CW_GEOMETRY_ADOPTION === '1'
 const activityNative = process.env.ADAOS_CW_ACTIVITY_NATIVE === '1'
 const activityNativeCopy = process.env.ADAOS_CW_ACTIVITY_NATIVE_COPY === '1'
 const resumeInstalled = process.env.ADAOS_CW_BUILDER_DELIVERY_RESUME === '1'
@@ -30,6 +31,7 @@ assert.ok(!studioNative||(authorityNative&&['builder','pm'].includes(nativeCase)
 assert.ok(!installedNative||(!installed&&['builder','pm'].includes(nativeCase)))
 assert.ok(!activityAdoption||(installed&&!nativeCase&&!installedNative&&!automationRetry&&!decisionWitness))
 assert.ok(!activityCopyAdoption || activityAdoption)
+assert.ok(!geometryAdoption || activityCopyAdoption)
 assert.ok(!activityNative||(!installed&&!installedNative&&!authorityNative&&!decisionWitness&&['builder','pm'].includes(nativeCase)))
 assert.ok(!activityNativeCopy||(activityNative&&nativeCase==='builder'))
 const hostScenario = installed||installedNative||automationRetry?'builder':boundDecision?'pm_reference':'cw_preview_host'
@@ -868,6 +870,61 @@ async function installedActivityDelivery(){
   const child=await snapshot(frame)
   assert.equal(child.fingerprint,'prototype_sha256_'+exact.receipts.at(-1).observed.destination.expected_ui_digest.slice(7))
   assert.ok(child.ready)
+  let resizedGeometry
+  if(geometryAdoption){
+    // Resize presentation only: exercise the real ready child and prove that
+    // its mounted frame and local interaction survive both axes unchanged.
+    const conversation=page.locator('ada-workspace-layout [data-region-id="conversation"]').first()
+    const separator=page.locator('ada-workspace-layout .workspace-separator:enabled').first()
+    const viewportGrip=panel.locator('.preview-resize')
+    await viewportGrip.waitFor({timeout:15000})
+    await separator.waitFor({timeout:15000})
+    const beforeWidth=Math.round((await conversation.boundingBox()).width)
+    const beforeHeight=Math.round((await panel.locator('iframe').boundingBox()).height)
+    const exactFrame=frame
+    await frame.locator('[data-webui-widget-id="recipe-add"] [data-command-id="add"]').click({timeout:15000})
+    await frame.getByText('Салат с огурцом',{exact:true}).waitFor({timeout:10000})
+    const start=await separator.boundingBox()
+    await page.mouse.move(start.x+start.width/2,start.y+Math.min(start.height/2,100))
+    await page.mouse.down();await page.mouse.move(start.x+start.width/2+100,start.y+Math.min(start.height/2,100),{steps:8});await page.mouse.up()
+    const width=Math.round((await conversation.boundingBox()).width)
+    assert.ok(width>=beforeWidth+80,`Horizontal pane must grow: ${beforeWidth} -> ${width}`)
+    const saveShared=async()=>{
+      const controls=page.locator('.geometry-controls:visible').first()
+      await controls.waitFor({timeout:15000})
+      const select=controls.locator('select')
+      assert.equal(await select.count(),2)
+      await select.nth(0).selectOption('all');await select.nth(1).selectOption('all')
+      const ticket=controls.locator('input[type=checkbox]')
+      await ticket.waitFor({timeout:10000});assert.equal(await ticket.isChecked(),false)
+      // Real scoped preference, but never create a ticket merely by saving.
+      const save=controls.locator('.geometry-scope button').first()
+      await save.waitFor({state:'visible',timeout:15000})
+      await save.click({timeout:15000})
+      await controls.locator('.geometry-feedback button').waitFor({timeout:15000})
+      await controls.locator('.geometry-feedback button').click()
+    }
+    await saveShared()
+    await viewportGrip.press('Shift+ArrowUp');await viewportGrip.press('Shift+ArrowUp')
+    const height=Math.round((await panel.locator('iframe').boundingBox()).height)
+    assert.ok(height<=beforeHeight-80&&height>=280,`Vertical viewport must shrink: ${beforeHeight} -> ${height}`)
+    await saveShared()
+    assert.equal(await (await panel.locator('iframe').elementHandle()).contentFrame(),exactFrame)
+    await exactFrame.getByText('Салат с огурцом',{exact:true}).waitFor({timeout:10000})
+    const prefs=(await api('/api/personalization/current-user/preferences')).preferences
+    const rules=Object.entries(prefs).filter(([key])=>key.startsWith('ui.surface_size.v1:')).map(([,value])=>value)
+    assert.ok(rules.some(rule=>rule.id==='conversation'&&rule.axis==='width'&&rule.extentPx===width&&rule.webspace==='*'))
+    assert.ok(rules.some(rule=>rule.id==='design-preview-inline'&&rule.axis==='height'&&rule.extentPx===height&&rule.webspace==='*'))
+    assert.deepEqual((await work()).activity,before.activity)
+    assert.deepEqual((await api('/fixture/receipts')).preview_target,exact.preview_target)
+    await page.screenshot({path:path.join(output,'builder-activity-resized-workspace.png'),animations:'disabled'})
+    // Passive capacity changes do not write the clamped geometry.
+    await page.setViewportSize({width:740,height:400})
+    await page.setViewportSize({width:1440,height:960})
+    await page.waitForFunction(expected=>Math.abs(document.querySelector('ada-workspace-layout [data-region-id="conversation"]').getBoundingClientRect().width-expected)<2,width)
+    assert.deepEqual((await api('/api/personalization/current-user/preferences')).preferences,prefs)
+    resizedGeometry={beforeWidth,width,beforeHeight,height,exactFramePreserved:true,localInteractionPreserved:true,passiveClampUnchanged:true}
+  }
   await page.screenshot({path:path.join(output,'builder-activity-prototype-wide.png'),animations:'disabled'})
   await page.setViewportSize({width:1405,height:1227})
   await page.screenshot({path:path.join(output,'builder-activity-prototype-reference-scale.png'),animations:'disabled'})
@@ -946,11 +1003,25 @@ async function installedActivityDelivery(){
   assert.deepEqual(after.preview_target,exact.preview_target)
   assert.equal(after.receipts.length,exact.receipts.length)
   await compact.context.close();active=undefined
+  if(geometryAdoption){
+    const reopened=await openPage(1440,960,{lang:'ru',theme:'dark'})
+    await reopened.page.locator('[data-webui-widget-id="design-preview-inline"] [data-preview-status="ready"]').waitFor({timeout:90000})
+    await reopened.page.waitForFunction(expected=>{
+      const conversation=document.querySelector('ada-workspace-layout [data-region-id="conversation"]')
+      const preview=document.querySelector('[data-webui-widget-id="design-preview-inline"] iframe')
+      return !!conversation&&!!preview&&Math.abs(conversation.getBoundingClientRect().width-expected.width)<2&&Math.abs(preview.getBoundingClientRect().height-expected.height)<2
+    },resizedGeometry,{timeout:15000})
+    await reopened.page.screenshot({path:path.join(output,'builder-activity-resized-restored.png'),animations:'disabled'})
+    resizedGeometry.restoredNewContext=true
+    assert.deepEqual((await work()).activity,before.activity)
+    await reopened.context.close();active=undefined
+  }
   checks.push({check:'actual_installed_source_activity_owner_and_local_recipe_preview',release,geometry,
     exactPreview:exact.receipts.at(-1).observed.destination,child,ownerBefore:before.activity,
     ownerGenerationUnchanged:true,localRecipeInteractions:true,unsentDraft:true,typedCopyFromExistingState:activityCopyAdoption,
     adaptiveDisclosure:{annotatedWidth:1440,captionlessWidth:975,selectorWidths:[740,390],
       statusReadable:true,inspectedCurrentIndependent:true,futureDisabled:true},
+    ...(geometryAdoption?{resizedGeometry}:{}),
     compactHeaderControlWidths:controls,realHumanAcceptance:false})
 }
 async function nativeActivityDelivery(){
