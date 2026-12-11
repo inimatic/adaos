@@ -35,6 +35,8 @@ parser.add_argument("--builder-packages-dir", type=Path,
                     help="Optional exact local package closures from qualify_builder_workbench_packages.py")
 parser.add_argument("--decision-witness", action="store_true",
                     help="Expose an actual local semantic-option owner decision and a stale address")
+parser.add_argument("--native-option-review-case", type=Path,
+                    help="Review the exact retained native PM follow-up through canonical human decisions")
 parser.add_argument("--bound-decision-witness", action="store_true",
                     help="Render the exact Automation-derived PM decision port through its production scoped read")
 parser.add_argument("--bound-preview-witness", action="store_true",
@@ -98,7 +100,11 @@ if (bool(args.native_case_dir or args.native_authority_case_dir or args.native_a
         or sum(bool(value) for value in (args.native_case_dir, args.native_authority_case_dir, args.native_activity_case_dir)) > 1
         or (args.builder_packages_dir and (args.native_case or args.decision_witness) and not args.activity_layout_installed)):
     parser.error("Native/decision witness options belong to the separate ordinary host")
-if args.native_activity_case_dir and (args.native_case not in {"builder", "pm", "workshop", "builder_content", "builder_fields"} or args.decision_witness or args.studio_witness):
+if args.native_option_review_case and not (args.native_case == "pm" and args.native_activity_case_dir
+        and args.decision_witness and not args.bound_decision_witness and not args.studio_witness):
+    parser.error("Native option review requires the ordinary PM source and canonical decision witness")
+if args.native_activity_case_dir and (args.native_case not in {"builder", "pm", "workshop", "builder_content", "builder_fields"}
+        or (args.decision_witness and not args.native_option_review_case) or args.studio_witness):
     parser.error("Native activity inspection requires its own ordinary Builder or PM fixture")
 if args.native_case in {"workshop","builder_content"} and not args.native_activity_case_dir:
     parser.error("These cases require the raw-source activity inspection fixture")
@@ -617,10 +623,10 @@ if (native_activity_verdict and native_activity_verdict.get("authoring_profile")
     host_webui["ui"]["application"]["desktop"]["pageSchema"]["widgets"][1]["inputs"]={
         "viewportSize":{"minPx":280,"preferredPx":640,"maxPx":960,"remember":True,"preferenceMode":"scoped"}}
 if args.decision_witness:
-    for kind in ("stale", "current"):
+    for kind in (("stale", "refine", "current") if args.native_option_review_case else ("stale", "current")):
         host_webui["ui"]["application"]["desktop"]["pageSchema"]["widgets"].append({
             "id":"host-decision-"+kind, "type":"feedback.taskProgress","area":"main",
-            "title": "Retained outdated decision" if kind=="stale" else "Exact current owner decision",
+            "title": {"stale":"Retained outdated decision", "refine":"First proposal for review", "current":"Exact current owner decision"}[kind],
             "inputs":{"taskKey":"task"}, "dataSource":{"kind":"api","url":"/fixture/decision-observation/"+kind,
                 "method":"GET","cacheTtlMs":0}})
 if not args.builder_packages_dir and not args.bound_decision_witness:
@@ -659,14 +665,10 @@ class DecisionWitness:
     ref = "surface:editions"
     actor = "user:cw-preview-owner"
     def __init__(self):
-        from adaos.services import conversation_interactions as interactions, conversation_store
         from adaos.services.builder.semantic_prototype import compile_semantic_prototype
         from adaos.services.builder.workflow import BuilderWorkflowService
         from adaos.services.builder.semantic_graph import SemanticGraphService, INSPECTION_PROPERTY, INSPECTION_SELECTION
         from adaos.services.builder.semantic_admission import SemanticAdmissionService, PROPOSAL_SCHEMA
-        from adaos.services.builder.semantic_options import present_options
-        from adaos.services.pending_action_projection import project_pending_action_from_store, task_review_reference
-        from adaos.services.builder_context import digest
         fixture = ROOT / "tests/fixtures/composable_workspaces"
         self.before = json.loads((fixture / "builder.semantic.webui.json").read_text(encoding="utf-8"))
         brief = json.loads((fixture / "builder.brief.json").read_text(encoding="utf-8"))
@@ -687,19 +689,29 @@ class DecisionWitness:
                 "acceptance_criteria":["Owner observations and every record remain unchanged."]}]})
         self.admission = SemanticAdmissionService(SemanticGraphService(self.workflow))
         self.project_ref = "scenario:"+self.identity
-        self.principal = {"kind":"user","id":"cw-preview-owner","actor_id":self.actor}
-        self.digest = digest
-        self.ids, self.addresses, self.options, self.dispatches = {}, {}, {}, []
         proposals = [{"schema":PROPOSAL_SCHEMA,"status":"proposed","message":label,
             "ops":[{"kind":INSPECTION_SELECTION,"ref":self.ref,"value":value}]}
             for label,value in (("Inspect prior exact edition initially","artifact-old-r1"),("Start with no inspection",None))]
+        self._presentation(proposals, instruction="Choose between inspecting the retained old edition and starting without selection; keep current edition and owner facts unchanged.",
+            write_refs=[self.ref], write_properties={self.ref:[INSPECTION_PROPERTY]}, operation_kinds=[INSPECTION_SELECTION])
+
+    def _presentation(self, proposals, *, instruction, write_refs, write_properties, operation_kinds,
+                      kinds=("stale", "current"), max_ops=1, locale="en"):
+        from adaos.services import conversation_interactions as interactions, conversation_store
+        from adaos.services.builder.semantic_options import present_options
+        from adaos.services.pending_action_projection import project_pending_action_from_store, task_review_reference
+        from adaos.services.builder_context import digest
+        self.principal = {"kind":"user","id":"cw-preview-owner","actor_id":self.actor}
+        self.digest = digest
+        self.ids, self.addresses, self.options, self.dispatches = {}, {}, {}, []
         profile = interactions.standard_capability_profile("web")
-        for kind in ("stale","current"):
-            packet = self.admission.begin(project_ref=self.project_ref, instruction="Choose between inspecting the retained old edition and starting without selection; keep current edition and owner facts unchanged.",
-                source_message_id="cw-options-"+kind, write_refs=[self.ref],write_properties={self.ref:[INSPECTION_PROPERTY]},
-                operation_kinds=[INSPECTION_SELECTION])
+        for kind in kinds:
+            packet = self.admission.begin(project_ref=self.project_ref, instruction=instruction,
+                source_message_id="cw-options-"+kind, write_refs=write_refs,write_properties=write_properties,
+                operation_kinds=operation_kinds,max_ops=max_ops)
             bound = present_options(self.admission,project_ref=self.project_ref,admission_id=packet["admission_id"],
-                proposals=proposals,conversation_id="cw-semantic-option-dialogue",principal_scope=[self.actor],webspace_id="desktop")
+                proposals=proposals,conversation_id="cw-semantic-option-dialogue",principal_scope=[self.actor],
+                webspace_id="desktop",locale=locale)
             interaction = bound["interaction"]
             interactions.negotiate_presentation(interaction,profile)
             identity = interaction["interaction_id"]
@@ -791,9 +803,13 @@ class DecisionWitness:
         # Use the actual durable owner executor. It validates the consumed
         # command, assurance, current generation, option set and operation hash.
         result=await asyncio.to_thread(execute_response,self.admission,identity,response["response_id"])
+        self._after_response(result)
         self.dispatches.append({"interaction_id":identity,"response_id":response["response_id"],"status":result["status"],
             "dispatch_id":result["dispatch_id"],"outcome":result.get("outcome")})
         write_json(base / "decision-receipt.json",self.receipt())
+
+    def _after_response(self, result):
+        pass
 
     def projection(self,kind):
         from adaos.services.pending_action_projection import project_pending_action_from_store
@@ -816,12 +832,17 @@ class DecisionWitness:
             "next_action":address}
 
     def receipt(self):
-        from adaos.services import conversation_store
         after=json.loads((self.root / "semantic.webui.json").read_text(encoding="utf-8"))
         expected=copy.deepcopy(self.before)
         selected=next(row for row in after["capability_surfaces"] if row["id"]=="editions")["fixture"]["initial_selection_ref"]
         surface=next(row for row in expected["capability_surfaces"] if row["id"]=="editions")
         surface["fixture"]["initial_selection_ref"]=surface["proof"]["selected_ref"]=selected
+        return {"revision":self.workflow.current_prototype_revision("scenario",self.identity),"semantic_before":self.digest(self.before),
+            "semantic_now":self.digest(after),"selection":selected,"only_local_selection_changed":after==expected,
+            **self._decisions()}
+
+    def _decisions(self):
+        from adaos.services import conversation_store
         projections={}
         for kind,identity in self.ids.items():
             interaction=conversation_store.get_interaction(identity)
@@ -838,11 +859,95 @@ class DecisionWitness:
                 "subject_digest":projection["subject_digest"],"plan_digest":projection["plan_digest"],
                 "response_id":response_id,"actor_id":(response or {}).get("actor_id"),"dispatch_status":(dispatch or {}).get("status"),
                 "dispatch_id":(dispatch or {}).get("dispatch_id"),"attempt_count":(dispatch or {}).get("attempt_count")}
-        return {"revision":self.workflow.current_prototype_revision("scenario",self.identity),"semantic_before":self.digest(self.before),
-            "semantic_now":self.digest(after),"selection":selected,"only_local_selection_changed":after==expected,
-            "projections":projections,"addresses":copy.deepcopy(self.addresses),"dispatches":copy.deepcopy(self.dispatches),
+        return {"projections":projections,"addresses":copy.deepcopy(self.addresses),"dispatches":copy.deepcopy(self.dispatches),
             "options":{key:[{"option_id":row["option_id"],"description":row["description"],"operation_digest":row["operation_digest"]}
                             for row in val["options"]] for key,val in self.options.items()}}
+
+
+class NativeOptionReviewWitness(DecisionWitness):
+    """Replay the original Builder model output; only the real browser can adopt it."""
+
+    def __init__(self):
+        from adaos.services.builder.semantic_admission import SemanticAdmissionService
+        from adaos.services.builder.semantic_graph import SemanticGraphService
+        from adaos.services.builder.workflow import BuilderWorkflowService
+        from adaos.services.builder_context import digest
+
+        path = args.native_option_review_case.resolve()
+        assert ".tmp" in path.parts or "tmp" in path.parts
+        read = lambda name: json.loads((path / name).read_text("utf-8"))
+        baseline, expected = read("compiled.json"), read("followup-compiled.json")
+        actual = read("followup-proposal.json")
+        retained = read("followup-admission.json")
+        replay = read("followup-local-recheck.json")
+        self.identity = SCENARIO
+        self.project_ref = "scenario:" + self.identity
+        self.root = target_source
+        self.before = baseline["semantic_document"]
+        self.expected = expected["semantic_document"]
+        self.proposal = actual["proposal"]
+        self.instruction = actual["request"]["source_request"]["instruction"]
+        self.original_job = actual["root_job_id"]
+        self.before_digest = digest(self.before)
+        self.expected_artifact = read("followup-transaction.json")["artifact_digest"]
+        assert actual["model_calls"] == 1 and replay["retained_actual_proposal"] and replay["job_id"] == self.original_job
+        assert actual["request"]["project_ref"] == self.project_ref and actual["request"]["source_revision"] == "001"
+        assert retained["base_hash"] == self.before_digest == actual["request"]["base_hash"] == baseline["semantic_digest"]
+        assert reference == baseline["webui"] and replay["verdict"]["semantic_digest"] == digest(self.expected)
+        assert read("followup-transaction.json")["semantic_digest"] == digest(self.expected)
+        self.workflow = BuilderWorkflowService(Path(ctx.paths.dev_skills_dir()), Path(ctx.paths.dev_scenarios_dir()),
+            state_dir=Path(ctx.paths.state_dir()))
+        write_json(self.root / "semantic.webui.json", self.before)
+        write_json(self.root / "scenario.json", {"id":self.identity,"version":"0.1.0","ui":{"manifest":"webui.json"}})
+        planned = self.workflow.transition("scenario", self.identity, "plan_change_set", metadata={
+            "change_set_id":"cw-native-proposal-review", "request":self.instruction,
+            "issues":[{"issue_id":"presentation","title":"Local inspection and translated context", "lane":"prototype",
+                "acceptance_criteria":["Keep parallel operations, records, accepted meaning, and the message template unchanged."]}],
+            "prototype_acceptance_required": True})["workflow"]
+        self.before_generation = planned["generation"]
+        self.admission = SemanticAdmissionService(SemanticGraphService(self.workflow))
+        # The compared alternative is only a smaller projection of the retained
+        # Builder suggestion. Never hand-author a new app, operation or value.
+        labels_only = {**self.proposal, "message":"Update only the translated context; keep the starting selection",
+            "ops":[op for op in self.proposal["ops"] if op["kind"] == "label.set"]}
+        assert 0 < len(labels_only["ops"]) < len(self.proposal["ops"])
+        self._presentation([self.proposal, labels_only], instruction=self.instruction,
+            write_refs=[row["ref"] for row in retained["write_masks"]],
+            write_properties={row["ref"]:row["properties"] for row in retained["write_masks"]},
+            operation_kinds=retained["operation_kinds"], max_ops=retained["max_ops"],
+            kinds=("stale", "refine", "current"))
+        assert next(row for row in self.options["current"]["options"] if row["ordinal"]==1)["semantic_digest"] == digest(self.expected)
+
+    def _after_response(self, result):
+        if result["status"] == "succeeded":
+            outcome = result["outcome"]
+            assert outcome["revision"] == "002" and outcome["semantic_digest"] == self.digest(self.expected)
+            assert outcome["artifact_digest"] == self.expected_artifact
+            revision_sources["002"] = json.loads((self.root / "ui_revisions/002.json").read_text("utf-8"))["after_webui"]
+
+    def receipt(self):
+        # Observe the completed owner dispatch first. Sampling mutable source
+        # first could combine the predecessor document and a later terminal
+        # dispatch in one fixture polling response.
+        decisions = self._decisions()
+        state = self.workflow.describe("scenario", self.identity)
+        revision = self.workflow.current_prototype_revision("scenario", self.identity)
+        document = json.loads((self.root / "semantic.webui.json").read_text("utf-8"))
+        context = lambda source: next(surface for surface in source["capability_surfaces"] if surface["id"]=="project_context")["title"]
+        result = {"scenario":self.identity, "revision":revision, "generation":state["generation"],
+            "initial_generation":self.before_generation, "semantic_before":self.before_digest,
+            "semantic_now":self.digest(document), "expected_successor":self.digest(self.expected),
+            "proposal_digest":self.digest(self.proposal), "retained_model_job":self.original_job,
+            "context_initial":context(self.before), "context_observed":context(document),
+            "only_reviewed_changes":document == self.expected,
+            "automation_started":bool((state.get("automation") or {}).get("head_task_id")),
+            "prototype_accepted":bool(state["prototype"].get("acceptance")),
+            "release_changed":bool((state.get("publication") or {}).get("release_record")),
+            "provider_calls":0, **decisions}
+        if revision != "001":
+            result["artifact_digest"] = self.digest(json.loads((self.root / "webui.json").read_text("utf-8")))
+            result["matches_retained_artifact"] = result["artifact_digest"] == self.expected_artifact
+        return result
 
 
 decision = None
@@ -1152,7 +1257,7 @@ async def initialize():
         router_service = RouterService(ctx.bus,base)
         await router_service.start()
     if args.decision_witness:
-        decision=DecisionWitness()
+        decision=NativeOptionReviewWitness() if args.native_option_review_case else DecisionWitness()
         if args.bound_decision_witness:
             preview_address=await materialize("002",advertise=False) if args.bound_preview_witness else None
             decision.materialize_bound_host(preview_address)
