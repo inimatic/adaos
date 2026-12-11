@@ -25,7 +25,10 @@
               "properties": {
                 "name": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,31}$" },
                 "surface_ref": { "type": "string", "pattern": "^surface:[A-Za-z0-9_.-]+$", "maxLength": 160 },
-                "field": { "enum": ["title", "fixture.text", "fixture.label", "fixture.value"] },
+                "field": { "anyOf": [
+                  { "enum": ["title", "fixture.text", "fixture.label", "fixture.value"] },
+                  { "type": "string", "pattern": "^fixture\\.fields\\.[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\\.value$" }
+                ] },
                 "binding_mode": { "const": "fixture" }
               }
             }

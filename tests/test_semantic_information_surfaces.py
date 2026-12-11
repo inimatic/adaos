@@ -22,12 +22,20 @@ from adaos.services.ui_widget_inputs import flatten_widgets,widget_input_finding
 from test_activity_design_proposal import prepared,tr
 
 
-def information_candidate():
+def information_candidate(*, field_values=False):
     intent,_,task,base,design=prepared()
     design['surface_plan'][0]['capability_ref']='item.details'
     design['surface_plan'].append({'id':'review-criteria','capability_ref':'ui.list.summary','region_role':'result',
         'source_clause_refs':['clause:001'],'purpose':'Read independent sample criteria without selection'})
     design['activity']['moments'][0]['focal_refs'].append('surface:review-criteria')
+    if field_values:
+        from adaos.services.builder.activity_design_proposal import PROFILE_V3
+        task=seal({**task,'activity_design_profile':PROFILE_V3})
+        design['activity']['goal']={'kind':'message','translations':tr(
+            'For {audience}; tables: {count}; ready: {ready}; permission: {handoff}',
+            'Для {audience}; столов: {count}; готовность: {ready}; разрешение: {handoff}'),
+            'parameters':[{'name':name,'surface_ref':'surface:readiness-summary','field':f'fixture.fields.{name}.value'}
+                          for name in ('audience','count','ready','handoff')]}
     _,brief=admit_interpretation(task,{**base,'activity_design':design},intent)
     fields={'id':'readiness-summary','capability_ref':'item.details','region_role':'result',
         'title':tr('Your idea','Ваш замысел'),'binding_mode':'fixture','binding_contract':'adaos.ui.workspace_field_stack_fixture.v1',
@@ -222,3 +230,74 @@ def test_managed_information_title_edit_preserves_activity_message_template_and_
     assert new['key']==old['key'] and new['translations']==old['translations']
     assert new['dataParams']['event']['value']['translations']=={'en':'Room readiness','ru':'Готовность зала'}
     assert graph.inspect(project_ref=project)['status']=='verified'
+
+
+def test_contextual_copy_uses_exact_stable_field_values_not_the_card_title_or_a_new_source():
+    from adaos.services.builder.semantic_activity import accepted_presentation_copy_handoff
+    from adaos.services.builder.semantic_graph_model import semantic_document_to_graph,semantic_graph_to_document
+    candidate,brief=information_candidate(field_values=True)
+    compiled=compile_semantic_prototype_candidate(candidate,brief=brief,project_ref='project:information-readiness')
+    def copy_spec(result):
+        page=result['webui']['ui']['application']['desktop']['pageSchema']
+        return next(row for row in flatten_widgets(page['widgets']) if row['id']=='activity-readiness-goal')['inputs']
+    inputs=copy_spec(compiled);spec=inputs['description_i18n']
+    assert spec['dataParams']['audience']['value']['translations']=={'en':'Volunteers','ru':'Волонтёры'}
+    assert spec['dataParams']['count']['value']==3
+    assert spec['dataParams']['ready']['value'] is False
+    assert spec['dataParams']['handoff']['value']['translations']=={'en':'Not observed','ru':'Нет наблюдения'}
+    assert inputs['description']=='For Volunteers; tables: 3; ready: false; permission: Not observed'
+    assert compiled['contract_lowering']['workspace_family']['source']['version']=='1.8.0'
+    assert not compiled['automation_requirements']
+    # Reorder the actual fields and change exactly one illustrative data value.
+    changed=copy.deepcopy(candidate)
+    fields=changed['capability_surfaces'][0]['fixture']['fields']
+    fields.reverse()
+    next(row for row in fields if row['id']=='audience')['value']=tr('Families','Семьи')
+    successor=compile_semantic_prototype_candidate(changed,brief=brief,project_ref='project:information-readiness')
+    updated=copy_spec(successor)['description_i18n']
+    expected=copy.deepcopy(spec);expected['dataParams']['audience']['value']['translations']=tr('Families','Семьи')
+    assert updated==expected and not successor['automation_requirements']
+    assert compiled['semantic_document']['layout']==successor['semantic_document']['layout']
+    graph=semantic_document_to_graph(successor['semantic_document'],brief=brief)
+    assert semantic_graph_to_document(graph,brief=brief)==successor['semantic_document']
+    accepted={'decision':'accepted','revision':'001','webui_digest':'sha256:'+'a'*64,
+              'admitted_meaning':{'semantic_digest':successor['semantic_digest'],'publication_ref':'prototype-publication:'+'b'*24},
+              'automation_requirements':[]}
+    handoff=accepted_presentation_copy_handoff(successor['semantic_document'],accepted)
+    assert {p['field'] for p in handoff['message_sources'][0]['parameters']}=={
+        'fixture.fields.audience.value','fixture.fields.count.value','fixture.fields.ready.value','fixture.fields.handoff.value'}
+    assert handoff['automation_requirement_refs']==[]
+
+
+def test_field_parameter_refuses_missing_identity_wrong_role_and_old_authoring_wire():
+    from adaos.services.builder.activity_design_proposal import PROFILE_V3,compile_design,proposal_contract
+    candidate,brief=information_candidate(field_values=True)
+    fields=candidate['capability_surfaces'][0]['fixture']['fields']
+    fields.pop(0);candidate['capability_surfaces'][0]['proof']['field_count']=len(fields)
+    with pytest.raises(BuilderWorkflowError,match='stable field identity'):
+        compile_semantic_prototype_candidate(candidate,brief=brief)
+    intent,_,task,base,design=prepared()
+    design['activity']['goal']['parameters'][0]['field']='fixture.fields.0.value'
+    assert not Draft202012Validator(proposal_contract(task)).is_valid(design)
+    upgraded=seal({**task,'activity_design_profile':PROFILE_V3})
+    assert Draft202012Validator(proposal_contract(upgraded)).is_valid(design)
+    # A planned markdown surface cannot be treated as a typed field owner.
+    with pytest.raises(ValueError,match='planned scalar port'):
+        compile_design(upgraded,design)
+
+
+def test_field_value_authoring_wire_discriminates_group_layout_parameters():
+    from adaos.services.builder.activity_design_proposal import PROFILE_V3,proposal_contract
+    _,_,task,_,design=prepared()
+    task=seal({**task,'activity_design_profile':PROFILE_V3})
+    group={'id':'readiness','title':tr('Readiness','Готовность'),'layout':'stack','columns':None,
+           'expanded':None,'surface_ids':['readiness-summary']}
+    design['groups']=[group]
+    validator=Draft202012Validator(proposal_contract(task,provider=True))
+    assert validator.is_valid(design)
+    for change in ({'columns':1},{'expanded':True},{'layout':'grid'},{'layout':'disclosure'}):
+        invalid=copy.deepcopy(design);invalid['groups'][0].update(change)
+        assert not validator.is_valid(invalid)
+    for change in ({'layout':'grid','columns':2},{'layout':'disclosure','expanded':True},{'layout':'section'}):
+        valid=copy.deepcopy(design);valid['groups'][0].update(change)
+        assert validator.is_valid(valid)

@@ -20,7 +20,9 @@ from adaos.services.builder_context import digest
 
 PROFILE_V1 = "activity-observation-v1"
 PROFILE = "activity-observation-v2"
-PROFILES = frozenset({PROFILE_V1, PROFILE})
+PROFILE_V3 = "activity-observation-v3"
+CORE_LAYOUT_PROFILES = frozenset({PROFILE, PROFILE_V3})
+PROFILES = frozenset({PROFILE_V1, *CORE_LAYOUT_PROFILES})
 PROPOSAL_SCHEMA = "adaos.builder.activity_design_proposal.v1"
 CANDIDATE_SCHEMA = "adaos.builder.activity_design_candidate.v1"
 CORE_LAYOUT_MODE = "core_owned_v1"
@@ -34,7 +36,9 @@ def proposal_contract(task: Mapping[str, Any], *, provider: bool = False) -> dic
     """Reuse the actual Activity grammar, not another prose/layout checklist."""
     from .semantic_activity import activity_definition_shapes
     definitions = _definitions()
-    defs = activity_definition_shapes(definitions, geometry=False,deferred_content=task.get("activity_design_profile")==PROFILE)
+    defs = activity_definition_shapes(definitions, geometry=False,
+        deferred_content=task.get("activity_design_profile") in CORE_LAYOUT_PROFILES,
+        field_values=task.get("activity_design_profile")==PROFILE_V3)
     # Core, not the model, chooses the navigation-only lowering marker.
     defs["activityExperience"]["properties"].pop("deferred_content",None)
     # Canonical JSON Schema permits an enum/const without an explicit type.
@@ -54,7 +58,7 @@ def proposal_contract(task: Mapping[str, Any], *, provider: bool = False) -> dic
     activity = defs["activityExperience"]["properties"]
     activity["header_region_ref"] = {"type": "string", "const": "toolbar"}
     activity["focus_region_ref"] = {"type": "string", "const": "result"}
-    if task.get("activity_design_profile") == PROFILE:
+    if task.get("activity_design_profile") in CORE_LAYOUT_PROFILES:
         # An independent focus does not acquire a synthetic journey merely
         # because several owners are observed. The wire grammar itself now
         # discriminates the two forms, not just post-generation validation.
@@ -95,6 +99,19 @@ def proposal_contract(task: Mapping[str, Any], *, provider: bool = False) -> dic
             "expanded": {"type": ["boolean", "null"]},
             "surface_ids": {"type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": True,
                             "items": {"$ref": "#/$defs/activityId"}}}}
+    if task.get("activity_design_profile")==PROFILE_V3:
+        # Encode the existing UI composition invariants on the strict
+        # authoring wire. A stack cannot accidentally declare grid columns,
+        # nor can a grid acquire a disclosure state by free-text guessing.
+        group=defs["activityDesignGroup"]
+        branches=[]
+        for layouts,columns,expanded in ((["stack","section"],{"type":"null"},{"type":"null"}),
+                (["grid"],{"type":"integer","minimum":1,"maximum":3},{"type":"null"}),
+                (["disclosure"],{"type":"null"},{"type":"boolean"})):
+            branch=copy.deepcopy(group)
+            branch["properties"].update(layout={"type":"string","enum":layouts},columns=columns,expanded=expanded)
+            branches.append(branch)
+        defs["activityDesignGroup"]={"anyOf":branches}
     return {"type": "object", "additionalProperties": False, "$defs": defs,
         "description": "Separate reversible presentation proposal for the same source. No new product requirements, effects, owner decisions or data ports.",
         "required": ["schema", "activity", "surface_plan", "groups", "audience", "outcome"], "properties": {
@@ -117,7 +134,7 @@ def project_interpretation_contract(contract: dict[str, Any], task: Mapping[str,
     contract["$defs"].update(definitions)
     contract["properties"]["activity_design"] = design
     contract["required"].append("activity_design")
-    if task.get("activity_design_profile")==PROFILE:
+    if task.get("activity_design_profile") in CORE_LAYOUT_PROFILES:
         # This explicitly selected lane has no business resource records or
         # writes. Its observation values remain source-linked UI/information
         # requirements and fixture ports, not persisted record attributes.
@@ -135,16 +152,18 @@ def design_guidance(profile=PROFILE) -> dict[str, Any]:
         "surfaces": {"ui.chat": "Persistent project companion in dialogue, local unsent draft only.",
                      "ui.list": "Exact collection inspection with fixture evidence, independent current and selected identity; no record edits.",
                      **({"item.details":"Typed labelled read-only fields about the person's outcome or evidence. Use scalar or localized values; null is unobserved. No editor or selection.",
-                         "ui.list.summary":"Read-only ordered criteria/plan/result rows with optional numbering and inert badge, where no independent selection is needed. Do not add an inspection cursor."} if profile==PROFILE else {}),
+                         "ui.list.summary":"Read-only ordered criteria/plan/result rows with optional numbering and inert badge, where no independent selection is needed. Do not add an inspection cursor."} if profile in CORE_LAYOUT_PROFILES else {}),
                      "feedback.taskProgress": "Independent observed operation or explicitly unbound decision; no command.",
                      "static.markdown": "Read-only explanation or summary. Source parameters are existing fixture values, not new data stores.",
                      "visual.metricTile": "An observed source value, not inferred business success.",
                      "visual.workspacePreview": "An unbound Preview placeholder only; no invented runtime destination."},
         "composition": "Use header_region_ref=toolbar and focus_region_ref=result. Declare each surface exactly once. A single chat companion, if requested, belongs in dialogue; diagnostics may be inspector-only. Every result surface belongs to exactly one moment focal/support/decision role, directly or inside one result group. A group reference is group:<id>; other refs are surface:<id>. Do not repeat a grouped surface in a moment. Never add a resource view, command or other authority. Core chooses viewport bounds, adaptive modes and user-controlled geometry." + (
-            " An eligible moment always needs focal work. An explicitly unavailable future moment may have empty focal_refs and supporting_refs and decision=null; Core will retain its essential navigation observation without inventing a hidden result." if profile==PROFILE else ""),
-        "copy": "For fixed instructions return bilingual en/ru. For context-dependent display text use kind=message, bilingual translations with {name} placeholders, and parameters referencing already planned surface data (title; static.markdown fixture.text; visual.metricTile fixture.label or fixture.value). Separate reusable instructions from data and never turn a sample phrase into a requirement. Keep contextual values out of fixed language where practical.",
+            " An eligible moment always needs focal work. An explicitly unavailable future moment may have empty focal_refs and supporting_refs and decision=null; Core will retain its essential navigation observation without inventing a hidden result." if profile in CORE_LAYOUT_PROFILES else "") + (
+            " Only grid groups declare columns (1–3); only disclosure groups declare expanded; for stack/section both are null." if profile==PROFILE_V3 else ""),
+        "copy": "For fixed instructions return bilingual en/ru. For context-dependent display text use kind=message, bilingual translations with {name} placeholders, and parameters referencing already planned surface data (title; static.markdown fixture.text; visual.metricTile fixture.label or fixture.value). Separate reusable instructions from data and never turn a sample phrase into a requirement. Keep contextual values out of fixed language where practical." + (
+            " For a value displayed in item.details, reserve the stable field ID and reference field=fixture.fields.<id>.value (for example fixture.fields.application_name.value). The subsequent candidate must supply that exact field, not duplicate its value in a card's title or a message template. This selector is allowed only on the planned read-only field stack; no array indices, arbitrary expressions, or new external data ports. Null is explicitly unobserved." if profile==PROFILE_V3 else ""),
         "source": "Each planned surface cites one or more exact source clause IDs, with a short purpose. Audience/outcome may be null; if explicit, use an exact source quote. Do not move presentation choices into requirements/facts/operations. An explicit locale-qualified display_label_lists entry is literal presentation evidence: retain the exact list in a UI/collection requirement and cite it from one planned collection, never invent record fields from its words. Describe requested observation/inspection as information/UI as appropriate; do not invent a persisted business state or mutation merely because a preview includes a local cursor/draft. Distinct required source behaviors and verification remain in the ordinary grounded interpretation." + (
-            " In this observation-only profile facts and transitions are empty. Retain current/eligible/status/evidence observations in exact source-linked information/UI/data_state requirements and the planned read-only fixture port; never encode them as business resource fields with invented boolean literals. If actual records or mutations are required, this profile is insufficient." if profile==PROFILE else ""),
+            " In this observation-only profile facts and transitions are empty. Retain current/eligible/status/evidence observations in exact source-linked information/UI/data_state requirements and the planned read-only fixture port; never encode them as business resource fields with invented boolean literals. If actual records or mutations are required, this profile is insufficient." if profile in CORE_LAYOUT_PROFILES else ""),
     }
 
 
@@ -154,7 +173,7 @@ def _region(identity, role, priority, scroll, minimum=None, preferred=None, maxi
 
 
 def _surface_plan_refs(context):
-    from .semantic_activity import activity_text_slots, moment_members
+    from .semantic_activity import activity_text_slots, moment_members, field_value_identity
     candidate = context["design_candidate"]
     rows = candidate["surface_plan"]
     surfaces = {"surface:" + row["id"]: row for row in rows}
@@ -192,7 +211,8 @@ def _surface_plan_refs(context):
             allowed = {"title"}
             if surface["capability_ref"] == "static.markdown": allowed.add("fixture.text")
             if surface["capability_ref"] == "visual.metricTile": allowed.update(("fixture.label", "fixture.value"))
-            if parameter["field"] not in allowed:
+            if (parameter["field"] not in allowed and not (surface["capability_ref"]=="item.details"
+                    and field_value_identity(parameter["field"]) is not None)):
                 raise ValueError("Activity message parameter is not a planned scalar port")
     expected_geometry = {"region_refs": ["dialogue"] if chats else [], "viewport_refs": [
         ref for ref, row in surfaces.items() if row["capability_ref"] == "visual.workspacePreview"]}
@@ -267,7 +287,7 @@ def compile_design(task: Mapping[str, Any], proposal: Mapping[str, Any]) -> tupl
     rows = copy.deepcopy(proposal["surface_plan"])
     display_literals = _display_literals(task["source"]["statement"],task["source"]["digest"],rows)
     activity = copy.deepcopy(proposal["activity"])
-    if task["activity_design_profile"]==PROFILE and any(not moment["focal_refs"] for moment in activity["moments"]):
+    if task["activity_design_profile"] in CORE_LAYOUT_PROFILES and any(not moment["focal_refs"] for moment in activity["moments"]):
         activity["deferred_content"]="navigation_only"
     companion = any(row["region_role"] == "dialogue" for row in rows)
     inspector = any(row["region_role"] == "inspector" for row in rows)
@@ -302,7 +322,7 @@ def compile_design(task: Mapping[str, Any], proposal: Mapping[str, Any]) -> tupl
         "initial_selection":None,"capability_refs":capabilities,"functional_only":True,"functional_surface_refs":capabilities,"acceptance":[],
         "design_candidate": {"schema": CANDIDATE_SCHEMA,"source_digest":task["source"]["digest"],"proposal_digest":proposal_digest,
                              "proposal_ref":"activity-design:"+proposal_digest[7:31],"review_state":"proposal","surface_plan":rows,
-                             **({"candidate_layout_mode":CORE_LAYOUT_MODE} if task["activity_design_profile"]==PROFILE else {}),
+                             **({"candidate_layout_mode":CORE_LAYOUT_MODE} if task["activity_design_profile"] in CORE_LAYOUT_PROFILES else {}),
                              **({"display_literals":display_literals} if display_literals else {})}}
     from adaos.services.builder_intent import _validated_interface_context
     return _validated_interface_context(context), knowledge

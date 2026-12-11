@@ -385,8 +385,8 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
             or (request.get("dynamic_request") or {}).get("reviewed_prototype_plan")):
         raise TaskInterpretationRejected([{"code":"task.activity_design_scope_invalid","gate":"G0","owner":"source_admission",
             "detail":"A new activity proposal needs an explicitly enabled fresh semantic TaskSpec, not retained source or revision replacement"}])
-    from .activity_design_proposal import PROFILE as CORE_ACTIVITY_PROFILE
-    if metadata.get("builder_activity_design_profile")==CORE_ACTIVITY_PROFILE:
+    from .activity_design_proposal import CORE_LAYOUT_PROFILES
+    if metadata.get("builder_activity_design_profile") in CORE_LAYOUT_PROFILES:
         # The first Core-layout wire is a fresh primary-only profile. A
         # repair route must not reintroduce model-authored layout authority.
         if metadata.get("builder_candidate_repair_limit") not in {None,0}:
@@ -449,7 +449,7 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     intent, seed, task = source["intent"], source["brief"], source["task_spec"]
     from .source_literals import source_preflight_findings
     source_findings = source_preflight_findings(task)
-    if task.get("activity_design_profile")==CORE_ACTIVITY_PROFILE:
+    if task.get("activity_design_profile") in CORE_LAYOUT_PROFILES:
         from .source_literals import literal_inventory
         if literal_inventory(task)["atoms"]:
             source_findings.append({"code":"task.activity_record_profile_required","gate":"G0","owner":"source_admission",

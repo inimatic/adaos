@@ -48,8 +48,28 @@ def activity_uses_geometry(activity: Mapping[str, Any]) -> bool:
     return isinstance(activity.get("geometry"), Mapping)
 
 
+_FIELD_VALUE = re.compile(r"^fixture\.fields\.([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\.value$")
+
+
+def field_value_identity(selector: str) -> str | None:
+    """One existing field by stable identity, never an array index or expression."""
+    match = _FIELD_VALUE.fullmatch(selector)
+    return match.group(1) if match else None
+
+
+def activity_uses_field_values(activity: Mapping[str, Any]) -> bool:
+    return any(field_value_identity(parameter["field"]) is not None
+               for _, _, value in activity_text_slots(activity) for parameter in value.get("parameters") or [])
+
+
+def _legacy_parameter_field(message: dict[str, Any]) -> None:
+    field = message["properties"]["parameters"]["items"]["properties"]
+    if "anyOf" in field["field"]:
+        field["field"] = copy.deepcopy(field["field"]["anyOf"][0])
+
+
 def activity_definition_shapes(definitions: Mapping[str, Any], *, geometry: bool = False,
-                               deferred_content: bool = False) -> dict[str, Any]:
+                               deferred_content: bool = False, field_values: bool = False) -> dict[str, Any]:
     """The new optional projection may not change the retained 1.3/1.4 pins."""
     shapes = {name: copy.deepcopy(definitions[name]) for name in ACTIVITY_DEFINITIONS}
     if not geometry:
@@ -58,6 +78,8 @@ def activity_definition_shapes(definitions: Mapping[str, Any], *, geometry: bool
     if not deferred_content:
         shapes["activityExperience"]["properties"].pop("deferred_content",None)
         shapes["activityMoment"]["properties"]["focal_refs"]["minItems"]=1
+    if not field_values:
+        _legacy_parameter_field(shapes["activityText"]["anyOf"][1])
     return shapes
 
 
@@ -73,9 +95,22 @@ def _parameter_value(parameter, owners, locales):
     surface = owners.get(parameter["surface_ref"])
     if surface is None or surface.get("binding_mode") != "fixture":
         raise ValueError("Message parameter must reference an existing fixture surface")
-    value = surface
-    for field in parameter["field"].split("."):
-        value = value.get(field) if isinstance(value, Mapping) else None
+    identity = field_value_identity(parameter["field"])
+    if identity is not None:
+        if surface.get("capability_ref") != "item.details":
+            raise ValueError("Field value parameter requires its admitted read-only field stack")
+        matches = [row for row in surface["fixture"]["fields"] if row["id"] == identity]
+        if len(matches) != 1:
+            raise ValueError("Field value parameter must resolve one stable field identity")
+        value = matches[0]["value"]
+        if value is None:
+            # Explicitly unobserved is different from a missing field. It
+            # has the same local presentation fallback as the field stack.
+            return {"translations": {locale: {"en":"Not observed","ru":"Нет наблюдения"}[locale] for locale in locales}}
+    else:
+        value = surface
+        for field in parameter["field"].split("."):
+            value = value.get(field) if isinstance(value, Mapping) else None
     if isinstance(value, Mapping) and value and set(value) <= {"key", "en", "ru"}:
         if not all(isinstance(value.get(locale), str) and value[locale].strip() for locale in locales):
             raise ValueError("Localized message parameter lacks a template locale")
@@ -224,6 +259,8 @@ def activity_provider_profile(
     literal = branches[0] if len(branches) == 1 else {"anyOf": branches}
     if activity_uses_messages(activity):
         message = copy.deepcopy(full_text["anyOf"][1])
+        if not activity_uses_field_values(activity):
+            _legacy_parameter_field(message)
         message["properties"]["translations"] = copy.deepcopy(literal)
         contract["$defs"]["activityText"] = {"anyOf": [*branches, message]}
     else:
