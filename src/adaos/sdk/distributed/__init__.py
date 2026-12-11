@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Iterable, Mapping
+from typing import Annotated, Iterable, Literal, Mapping, TypedDict
 
 from adaos.domain.distributed_operations import TopologyPlan, TopologyPlanStep
 from adaos.domain.distributed_runtime import (
     Dataset,
     DistributedRoute,
+    LogicalServiceBinding,
     Partition,
     Replica,
     ServiceDefinition,
@@ -19,6 +20,7 @@ from adaos.domain.distributed_runtime import (
     TransferRecord,
 )
 from adaos.sdk.core._ctx import require_ctx
+from adaos.sdk.core.contracts import public_contract
 from adaos.services.distributed_runtime import (
     AuthenticatedTransferSink,
     AuthenticatedTransferSource,
@@ -321,6 +323,111 @@ def explain_route(dataset_id: str, partition_ids: Iterable[str]) -> dict:
     )
 
 
+class LogicalBindingObservation(TypedDict):
+    schema: Literal["adaos.distributed.logical_binding.v1"]
+    application_ref: str
+    project_release_digest: str
+    workspace_ref: str
+    capability_ref: str
+    capability_version: str
+    capability_digest: str
+    binding_definition_ref: str
+    binding_definition_digest: str
+    binding_instance_ref: str
+    binding_instance_revision_digest: str
+    delivery_digest: str
+    component_ref: str
+    package_digest: str
+    scope_kind: Literal["stateless"]
+
+
+class LogicalCandidateObservation(TypedDict):
+    instance_id: str
+    node_id: str
+    activation_id: str
+    deployment_id: str
+    release_digest: str
+    package_digest: str
+    runtime_generation: int
+    topology_generation: int
+    instance_revision: int
+    deployment_revision: int
+    lease_id: str
+    lease_valid_until: str
+    node_facts_digest: str
+    transport: Literal["local", "member"]
+
+
+class LogicalBlockedObservation(TypedDict):
+    instance_id: str
+    reason: str
+
+
+class LogicalServiceObservation(TypedDict):
+    schema: Literal["adaos.distributed.logical_service_observation.v1"]
+    state: Literal["ready", "unavailable"]
+    binding: LogicalBindingObservation
+    binding_digest: str
+    requirement_ref: str
+    operation_id: str
+    group_id: str
+    group_revision: int
+    topology_generation: int
+    locality: Literal["local", "remote_allowed"]
+    candidates: Annotated[list[LogicalCandidateObservation], {"maxItems": 1000}]
+    blocked: Annotated[list[LogicalBlockedObservation], {"maxItems": 1000}]
+    selected_instance_id: str | None
+    execution_authority: Literal[False]
+
+
+@public_contract(
+    capabilities=("distributed.topology.inspect",),
+    effects=(),
+    errors=("invalid_logical_service_address", "logical_service_observation_operator_only", "logical_service_observer_not_configured",
+            "logical_service_authority_unavailable", "logical_group_binding_mismatch",
+            "logical_group_unavailable", "logical_service_definition_mismatch",
+            "logical_requirement_policy_unavailable", "logical_privacy_policy_unsupported",
+            "logical_membership_observation_incomplete", "logical_membership_observation_changed",
+            "logical_binding_or_group_changed", "logical_activation_observation_incomplete",
+            "logical_activation_observation_changed", "logical_route_owner_changed",
+            "logical_group_capacity_inconsistent", "addressed_node_inventory_unavailable"),
+    boundedness={"kind": "addressed_current_stateless_group", "maximum_items": 1000},
+    stability="experimental",
+    runtime_support={"authority": "existing_internal_skill_topology_inspection",
+                     "required_capability": "distributed.topology.inspect",
+                     "application_delegation": "unsupported",
+                     "read_modes": ["current"], "state_space": "unsupported",
+                     "route_grant": False, "execution_or_mutation_authority": False,
+                     "remote_placement_observation": True, "remote_invocation": False},
+)
+def observe_logical_service(
+    group_id: Annotated[str, {"minLength": 1, "maxLength": 500}], *,
+    application_ref: Annotated[str, {"pattern": "^application:", "maxLength": 300}],
+    project_release_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}],
+    capability_ref: Annotated[str, {"pattern": "^capability:", "maxLength": 300}],
+    operation_id: Annotated[str, {"minLength": 1, "maxLength": 200}],
+    requirement_ref: Annotated[str, {"pattern": "^requirement:", "maxLength": 300}] | None = None,
+) -> LogicalServiceObservation:
+    """Observe one exact logical stateless service with current topology inspection.
+
+    The group is a logical address, not an instance or node selector. The
+    existing internal skill capability admits inspection only. No delegated
+    Application caller may borrow that operator profile, and the result is
+    never a route token or permission to invoke the selected member.
+    """
+    from adaos.services.policy.caller import current_caller
+    from adaos.services.policy.invocation import current_envelope
+
+    if current_caller() is not None or current_envelope() is not None:
+        raise PermissionError("logical_service_observation_operator_only")
+    principal = _principal(("distributed.topology.inspect",))
+    return get_distributed_runtime().observe_logical_service(
+        group_id=group_id, application_ref=application_ref,
+        project_release_digest=project_release_digest, capability_ref=capability_ref,
+        operation_id=operation_id, principal=principal, requirement_ref=requirement_ref,
+    ).to_dict()
+
+
 OPERATOR_PROJECTION_SCHEMA = "adaos.distributed.operator_projection.v2"
 
 
@@ -331,6 +438,8 @@ __all__ = [
     "Dataset",
     "DistributedInspection",
     "DistributedRoute",
+    "LogicalServiceBinding",
+    "LogicalServiceObservation",
     "OPERATOR_PROJECTION_SCHEMA",
     "Partition",
     "Replica",
@@ -360,6 +469,7 @@ __all__ = [
     "inspect",
     "invoke",
     "observe_replica",
+    "observe_logical_service",
     "plan_replica_change",
     "plan_rebalance",
     "put_partition",

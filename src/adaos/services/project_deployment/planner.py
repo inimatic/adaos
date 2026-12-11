@@ -89,7 +89,7 @@ class ProjectDeploymentPlanner:
         for node in sorted(inventory, key=lambda item: item.node_id):
             if node.subnet_id != desired.subnet_id:
                 continue
-            reason = self._node_rejection(desired, placement, node, reserved={})
+            reason = self.node_rejection(desired, placement, node, reserved={})
             if reason is not None:
                 rejected.append({"node_id": node.node_id, "reason": reason})
                 continue
@@ -369,7 +369,7 @@ class ProjectDeploymentPlanner:
             if node is None:
                 rejection_codes.add("node_missing")
                 continue
-            reason = self._node_rejection(
+            reason = self.node_rejection(
                 desired,
                 placement,
                 node,
@@ -395,13 +395,14 @@ class ProjectDeploymentPlanner:
         return eligible, reason
 
     @staticmethod
-    def _node_rejection(
+    def node_rejection(
         desired: ProjectDeployment,
         placement: ComponentPlacementPolicy,
         node: NodeInventoryRecord,
         *,
         reserved: Mapping[str, int],
     ) -> str | None:
+        """Evaluate one exact node against the existing deployment constraints."""
         if node.trust_state != "trusted":
             return "node_untrusted"
         if not node.online:

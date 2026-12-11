@@ -681,12 +681,7 @@ class SemanticResolver:
                 for item in candidate.state_contracts
             ),
         ]
-        policy_digest = canonical_payload_digest(
-            {
-                "policy_constraints": requirement.to_dict()["policy_constraints"],
-                "evidence_threshold": requirement.to_dict()["evidence_threshold"],
-            }
-        )
+        policy_digest = requirement.policy_digest
         return ApplicationResolution.create(
             resolution_ref=f"application-resolution:{token_payload['semantic_revision_digest'].split(':', 1)[-1][:16]}/{target_mode}/{token}",
             semantic_revision_digest=semantic_revision_digest,

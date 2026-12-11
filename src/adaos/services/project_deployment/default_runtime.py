@@ -690,14 +690,16 @@ def _snapshot() -> Mapping[str, Any]:
 
 
 def _addressed_member_snapshot(ctx: AgentContext, node_id: str) -> Mapping[str, Any] | None:
-    from adaos.services.access_links import member_departure
+    from adaos.services.access_links import authorize_link
     from adaos.services.agent_context import use_ctx
     from adaos.services.subnet.link_manager import peek_member_deployment_snapshot
 
-    # Reuse the same terminal member-departure owner as SubnetDirectory.
-    # A connected transport is not permission to revive a removed member.
+    # Reuse actual current link admission (including departure, explicit
+    # denial, revocation and expiry). An already connected transport cannot
+    # turn the previous handshake's allow into current route eligibility.
     with use_ctx(ctx):
-        if member_departure(node_id) is not None:
+        allowed, _reason = authorize_link("member", node_id)
+        if not allowed:
             return None
     return peek_member_deployment_snapshot(node_id)
 
@@ -806,12 +808,18 @@ def configure_default_distributed_runtimes(
             deployment if authoritative else None,
             client_only=not authoritative,
         )
+        from adaos.services.applications.cbs_activation import NativeApplicationCBSActivationService
+        binding_owner = (NativeApplicationCBSActivationService(
+            state_dir=state_dir, workspace_root=Path(current.paths.workspace_dir()), package_store=package_store)
+            if authoritative else None)
         distributed = configure_distributed_runtime(
             releases=releases,
             inventory=inventory,
             state_dir=state_dir,
             deployment_store=deployment.store,
             projection_publisher=_publisher(ctx=current, topic="distributed.topology.projection"),
+            local_node_id=str(conf.node_id),
+            logical_binding_observer=binding_owner.observe_current_binding if binding_owner is not None else None,
         )
         deployment.admission_policy = lambda desired, release_plan: (
             distributed.project_release_admission_warnings(

@@ -4,7 +4,7 @@ import hashlib
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from threading import RLock
-from typing import Any, Callable, Iterable, Mapping, Protocol, TypeVar
+from typing import Any, Callable, Iterable, Mapping, Protocol, TypeVar, TYPE_CHECKING
 
 from adaos.domain.distributed_runtime import (
     Dataset,
@@ -29,6 +29,10 @@ from .operations import TopologyAdapter, TopologyExecutor
 from .relation_observation import DistributedObservationUnavailable, ReplicaObservationIndex
 from .service_invocation import ServiceInvocationAdapter
 from .store import DistributedRuntimeStore
+
+if TYPE_CHECKING:
+    from adaos.services.applications.cbs_activation import ActiveApplicationBindingObservation
+    from .logical_service import LogicalServiceRouteObservation
 
 
 class DistributedRuntimeError(RuntimeError):
@@ -112,6 +116,8 @@ class DistributedRuntime:
     service_invoker: ServiceInvocationAdapter | None = None
     projection_publisher: Callable[[Mapping[str, Any]], Any] | None = None
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
+    local_node_id: str | None = None
+    logical_binding_observer: Callable[..., ActiveApplicationBindingObservation] | None = None
     _membership_lock: RLock = field(default_factory=RLock, init=False, repr=False)
 
     def define_service(
@@ -204,6 +210,18 @@ class DistributedRuntime:
             actor_ref=principal.actor_ref,
         )
         return result
+
+    def observe_logical_service(
+        self, *, group_id: str, application_ref: str, project_release_digest: str,
+        capability_ref: str, operation_id: str, principal: DistributedPrincipal,
+        requirement_ref: str | None = None,
+    ) -> LogicalServiceRouteObservation:
+        """Observe the current eligible stateless binding, never invoke it."""
+        from .logical_service import observe_logical_service
+
+        return observe_logical_service(self, group_id=group_id, application_ref=application_ref,
+            project_release_digest=project_release_digest, capability_ref=capability_ref,
+            operation_id=operation_id, principal=principal, requirement_ref=requirement_ref)
 
     def save_topology_plan(
         self, plan: TopologyPlan, *, principal: DistributedPrincipal
@@ -670,6 +688,9 @@ class DistributedRuntime:
         definition = self.store.get_definition(
             group.definition_id, group.definition_version
         )
+        logical = group.logical_binding
+        if logical is not None and not logical.matches_definition(definition):
+            raise DistributedRuntimeError("logical_service_definition_mismatch")
         try:
             previous_group = self.store.get_group(group.group_id)
         except FileNotFoundError:
@@ -677,6 +698,12 @@ class DistributedRuntime:
         if previous_group is not None:
             if previous_group.definition_id != group.definition_id:
                 raise DistributedRuntimeError("service_group_definition_changed")
+            if ((previous_group.logical_binding is not None or logical is not None)
+                    and (previous_group.route_policy != group.route_policy
+                         or previous_group.placement != group.placement
+                         or previous_group.desired_instances != group.desired_instances)
+                    and group.desired_generation <= previous_group.desired_generation):
+                raise DistributedRuntimeError("logical_service_binding_change_requires_new_generation")
             if previous_group.definition_version != group.definition_version:
                 previous_definition = self.store.get_definition(
                     previous_group.definition_id,
@@ -760,9 +787,18 @@ class DistributedRuntime:
             or group.desired_generation != instance.topology_generation
         ):
             raise DistributedRuntimeError("service_registration_incompatible")
+        logical = group.logical_binding
+        if logical is not None and (not logical.matches_definition(definition)
+                or instance.release_digest != logical.project_release_digest
+                or instance.component_ref != logical.component_ref
+                or activation.package_digest != logical.package_digest):
+            raise DistributedRuntimeError("logical_service_registration_binding_mismatch")
         deployment = self.deployment_store.get_deployment(activation.deployment_id)
         if deployment.release_digest != instance.release_digest:
             raise DistributedRuntimeError("deployment_release_mismatch")
+        if logical is not None and (deployment.project_ref != "project:" + logical.application_ref.removeprefix("application:")
+                or logical.workspace_ref != f"workspace:{deployment.subnet_id}"):
+            raise DistributedRuntimeError("logical_service_registration_scope_mismatch")
         release = self.releases.get_release(
             deployment.project_ref.split(":", 1)[-1], deployment.release_digest
         )

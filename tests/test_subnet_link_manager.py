@@ -40,10 +40,11 @@ def test_addressed_deployment_snapshot_requires_current_physical_link(monkeypatc
     monkeypatch.setattr(mod, "_HUB_MANAGER", manager)
     first = mod.HubMemberLink(node_id="node-first", websocket=object())
     snapshot = {"node_id": "node-first", "subnet_id": "home", "ready": True,
-                "captured_at": 123.0, "deployment": {"protocols": {"distributed_runtime": "1"}},
+                "captured_at": 123.0, "deployment": {"protocols": {"distributed_runtime": "1"}, "capabilities": []},
                 "desktop_catalog": {"not_a_deployment_fact": True}}
     first.node_snapshot = snapshot
     first.last_snapshot_at = 123.0
+    mod._record_deployment_snapshot(first, snapshot)
     manager._links[first.node_id] = first
     manager._member_snapshots[first.node_id] = dict(snapshot)
     def fail_inventory():
@@ -58,9 +59,20 @@ def test_addressed_deployment_snapshot_requires_current_physical_link(monkeypatc
     replacement = mod.HubMemberLink(node_id=first.node_id, websocket=object())
     manager._links[first.node_id] = replacement
     assert mod.peek_member_deployment_snapshot(first.node_id) is None
+    # A new partial report may populate the legacy merged UI snapshot,
+    # but cannot inherit its previous physical link's deployment.
+    replacement.node_snapshot = dict(snapshot)
+    replacement.last_snapshot_at = 123.5
+    mod._record_deployment_snapshot(replacement, {"node_id": first.node_id, "ready": True, "captured_at": 123.5})
+    assert mod.peek_member_deployment_snapshot(first.node_id) is None
     replacement.node_snapshot = {**snapshot, "ready": False}
     replacement.last_snapshot_at = 124.0
+    mod._record_deployment_snapshot(replacement, replacement.node_snapshot)
     assert mod.peek_member_deployment_snapshot(first.node_id)["node_snapshot"]["ready"] is False
+    mod._record_deployment_snapshot(replacement, {"desktop_catalog": {}, "captured_at": 125.0})
+    assert mod.peek_member_deployment_snapshot(first.node_id) is not None
+    mod._record_deployment_snapshot(replacement, {"ready": True, "captured_at": 126.0})
+    assert mod.peek_member_deployment_snapshot(first.node_id) is None
     manager._links.pop(first.node_id)
     assert mod.peek_member_deployment_snapshot(first.node_id) is None
 

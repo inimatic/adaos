@@ -10,6 +10,7 @@ from adaos.domain.artifact_release import canonical_payload_digest
 SERVICE_DEFINITION_SCHEMA_V1 = "adaos.distributed.service_definition.v1"
 SERVICE_DEFINITION_SCHEMA = "adaos.distributed.service_definition.v2"
 SERVICE_GROUP_SCHEMA = "adaos.distributed.service_group.v1"
+LOGICAL_BINDING_SCHEMA = "adaos.distributed.logical_binding.v1"
 SERVICE_INSTANCE_SCHEMA = "adaos.distributed.service_instance.v1"
 TOPOLOGY_LEASE_SCHEMA = "adaos.distributed.topology_lease.v1"
 DATASET_SCHEMA = "adaos.distributed.dataset.v1"
@@ -398,6 +399,84 @@ class ServiceDefinition:
 
 
 @dataclass(frozen=True, slots=True)
+class LogicalServiceBinding:
+    """Owner-declared stateless logical relation, independent of Node/instance.
+
+    The existing ServiceGroup owns this desired relation. It is not a
+    grant, current eligibility decision, physical endpoint or state-space
+    migration rule. A current CBS binding must independently match it.
+    """
+
+    application_ref: str
+    project_release_digest: str
+    workspace_ref: str
+    capability_ref: str
+    capability_version: str
+    capability_digest: str
+    binding_definition_ref: str
+    binding_definition_digest: str
+    binding_instance_ref: str
+    binding_instance_revision_digest: str
+    delivery_digest: str
+    component_ref: str
+    package_digest: str
+    scope_kind: str = "stateless"
+
+    def __post_init__(self) -> None:
+        for field_name, prefix in (("application_ref", "application:"), ("workspace_ref", "workspace:"),
+                                  ("capability_ref", "capability:"), ("binding_definition_ref", "binding-definition:"),
+                                  ("binding_instance_ref", "binding-instance:")):
+            value = _token(getattr(self, field_name), field_name, max_length=300)
+            if not value.startswith(prefix) or value == prefix:
+                raise DistributedContractError(f"{field_name} has invalid logical identity")
+            object.__setattr__(self, field_name, value)
+        for field_name in ("project_release_digest", "capability_digest", "binding_definition_digest",
+                           "binding_instance_revision_digest", "delivery_digest", "package_digest"):
+            object.__setattr__(self, field_name, _digest(getattr(self, field_name), field_name))
+        if not isinstance(self.capability_version, str):
+            raise DistributedContractError("capability_version must be a string")
+        object.__setattr__(self, "capability_version", _token(self.capability_version, "capability_version", max_length=80))
+        component = _component_ref(self.component_ref)
+        if not component.startswith("skill:") or self.scope_kind != "stateless":
+            raise DistributedContractError("v1 logical service binding requires a stateless skill")
+        object.__setattr__(self, "component_ref", component)
+
+    def matches_definition(self, definition: ServiceDefinition) -> bool:
+        return (definition.topology_mode == "multi_instance"
+                and self.component_ref in definition.compatible_components
+                and self.capability_ref in definition.provided_contracts
+                and definition.accepts_release(self.project_release_digest))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": LOGICAL_BINDING_SCHEMA,
+            "application_ref": self.application_ref,
+            "project_release_digest": self.project_release_digest,
+            "workspace_ref": self.workspace_ref,
+            "capability_ref": self.capability_ref,
+            "capability_version": self.capability_version,
+            "capability_digest": self.capability_digest,
+            "binding_definition_ref": self.binding_definition_ref,
+            "binding_definition_digest": self.binding_definition_digest,
+            "binding_instance_ref": self.binding_instance_ref,
+            "binding_instance_revision_digest": self.binding_instance_revision_digest,
+            "delivery_digest": self.delivery_digest,
+            "component_ref": self.component_ref,
+            "package_digest": self.package_digest,
+            "scope_kind": self.scope_kind,
+        }
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "LogicalServiceBinding":
+        fields = {"schema", "application_ref", "project_release_digest", "workspace_ref",
+                  "capability_ref", "capability_version", "capability_digest", "binding_definition_ref",
+                  "binding_definition_digest", "binding_instance_ref", "binding_instance_revision_digest",
+                  "delivery_digest", "component_ref", "package_digest", "scope_kind"}
+        payload = _strict(value, schema=LOGICAL_BINDING_SCHEMA, fields=fields, field_name="LogicalServiceBinding")
+        return cls(**{key: payload[key] for key in fields if key != "schema"})
+
+
+@dataclass(frozen=True, slots=True)
 class ServiceGroup:
     group_id: str
     definition_id: str
@@ -444,7 +523,21 @@ class ServiceGroup:
             "linked_datasets",
             _texts(list(self.linked_datasets), "linked_datasets"),
         )
-        object.__setattr__(self, "route_policy", dict(self.route_policy))
+        policy = dict(self.route_policy)
+        if "logical_binding" in policy:
+            logical = LogicalServiceBinding.from_mapping(policy["logical_binding"])
+            if authority != "none" or self.linked_datasets:
+                raise DistributedContractError("stateless logical binding cannot name data or fenced authority")
+            if (set(policy).difference({"logical_binding", "locality"})
+                    or policy.get("locality", "remote_allowed") not in {"local", "remote_allowed"}):
+                raise DistributedContractError("unsupported logical service route policy")
+            per_node = self.placement.get("max_instances_per_node", 1)
+            label = self.placement.get("anti_affinity_label", "")
+            if (set(self.placement).difference({"max_instances_per_node", "anti_affinity_label"})
+                    or type(per_node) is not int or per_node < 1 or not isinstance(label, str)):
+                raise DistributedContractError("unsupported logical service placement policy")
+            policy["logical_binding"] = logical.to_dict()
+        object.__setattr__(self, "route_policy", policy)
         object.__setattr__(
             self,
             "desired_revision",
@@ -483,6 +576,11 @@ class ServiceGroup:
             "observed_revision": self.observed_revision,
             "status": self.status,
         }
+
+    @property
+    def logical_binding(self) -> LogicalServiceBinding | None:
+        raw = self.route_policy.get("logical_binding")
+        return LogicalServiceBinding.from_mapping(raw) if raw is not None else None
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "ServiceGroup":
@@ -1696,6 +1794,8 @@ __all__ = [
     "DistributedContractError",
     "DistributedRoute",
     "INSTANCE_STATES",
+    "LOGICAL_BINDING_SCHEMA",
+    "LogicalServiceBinding",
     "PARTITION_SCHEMA",
     "Partition",
     "REPLICA_LIFECYCLES",

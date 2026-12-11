@@ -644,6 +644,54 @@ def test_exact_cbs_admission_address_rejects_different_self_verified_record(tmp_
         service.get_exact(first["application_ref"], first["admission_digest"])
 
 
+def test_legacy_active_binding_has_no_remote_policy_without_exact_requirement(tmp_path):
+    plan, packages = _release(tmp_path)
+    state, workspace = tmp_path / "state", tmp_path / "workspace"
+    compilation = _compilation()
+    compilation["application_ref"] = "application:mail_client"
+    compilation["compilation_digest"] = canonical_payload_digest(
+        {key: value for key, value in compilation.items() if key != "compilation_digest"})
+    admissions = NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW)
+    admitted = admissions.admit(application_ref="application:mail_client", compilation=compilation,
+        release_plan=plan, package_store=packages, workspace_ref="workspace:home")
+    # Actual previously supported immutable admission format, with only
+    # the selected requirement/policy digest, not its retained payload.
+    legacy = {key: value for key, value in admitted.items() if key not in {"requirements", "admission_digest"}}
+    legacy["admission_digest"] = canonical_payload_digest(legacy)
+    admissions._put(legacy)
+    owner = NativeApplicationCBSActivationService(state, workspace, packages, now=lambda: FIXED_NOW)
+    owner.activate(admission=legacy, release_plan=plan, application_id="mail_client",
+        idempotency_key="legacy-binding-policy", actor_ref="user:owner")
+    address = dict(application_ref="application:mail_client", project_release_digest=plan.release.release_digest,
+        capability_ref="capability:mail.messages.manage", operation_id="list_messages")
+    before = owner.observe_current_binding(**address)
+    assert before.requirement is None
+    # Exact source already belonging to the committed admission, not a
+    # new current compilation or an inferred remote locality.
+    ApplicationCBSService(state).register(compilation, make_current=False)
+    current = owner.observe_current_binding(**address)
+    assert current.requirement.to_dict()["policy_constraints"]["locality"] == "remote_allowed"
+    assert current.binding_digest == before.binding_digest
+
+
+def test_admitted_requirement_policy_cannot_change_its_realized_resolution(tmp_path):
+    from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionError
+
+    plan, packages = _release(tmp_path)
+    admission = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW).admit(
+        application_ref="scenario:mail_client", compilation=_compilation(), release_plan=plan,
+        package_store=packages, workspace_ref="workspace:home")
+    tampered = copy.deepcopy(admission)
+    raw = tampered["requirements"][0]
+    values = {key: value for key, value in raw.items() if key not in {"schema", "requirement_digest"}}
+    values["policy_constraints"] = {**values["policy_constraints"], "locality": "remote_allowed"}
+    tampered["requirements"][0] = ApplicationRequirement.create(**values).to_dict()
+    tampered.pop("admission_digest")
+    tampered["admission_digest"] = canonical_payload_digest(tampered)
+    with pytest.raises(NativeApplicationCBSAdmissionError, match="requirement policy mismatch"):
+        NativeApplicationCBSAdmissionService._validate_record(tampered, application_ref="scenario:mail_client")
+
+
 def test_auto_reconciliation_restores_an_admitted_missing_provider_from_the_release_transport(tmp_path):
     plan, upstream = _release(tmp_path)
     state = tmp_path / "state"

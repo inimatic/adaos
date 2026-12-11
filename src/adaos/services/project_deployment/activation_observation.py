@@ -12,6 +12,7 @@ from typing import Sequence, TYPE_CHECKING
 from adaos.domain.project_deployment import ComponentActivation
 from adaos.services.registry.owner_relation_observation import (
     OwnerRelationLayout, OwnerRelationObservationIndex, OwnerRelationObservationUnavailable,
+    OwnerRelationReadCut,
 )
 
 if TYPE_CHECKING:
@@ -32,6 +33,7 @@ class ActivationObservations:
     partial: frozenset[str] = field(default_factory=frozenset)
     unavailable: frozenset[str] = field(default_factory=frozenset)
     profile: str = "addressed"
+    cut: OwnerRelationReadCut | None = None
 
 
 class ActivationObservationIndex(OwnerRelationObservationIndex[ComponentActivation]):
@@ -57,7 +59,7 @@ class ActivationObservationIndex(OwnerRelationObservationIndex[ComponentActivati
         observed = super().read(deployment_ids, limit_per_scope=limit_per_deployment)
         if observed is None:
             return None
-        return ActivationObservations(observed.records, observed.partial, observed.unavailable, observed.profile)
+        return ActivationObservations(observed.records, observed.partial, observed.unavailable, observed.profile, observed.cut)
 
 
 def reconcile_activation_observation(owner, *, cancelled=lambda: False) -> dict:

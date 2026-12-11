@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -384,7 +385,7 @@ class ApplicationCBSService:
         """Return one exact immutable compilation instead of the latest pointer."""
 
         digest = str(compilation_digest or "").strip().lower()
-        if not digest.startswith("sha256:") or len(digest) != 71:
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise ApplicationCBSConflict("CBS compilation digest is invalid")
         path = (
             self.root

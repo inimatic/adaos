@@ -606,6 +606,9 @@ class HubMemberLink:
     last_runtime_status_at: float | None = None
     last_snapshot_fingerprint: str | None = None
     node_snapshot: dict[str, Any] = field(default_factory=dict)
+    # Current explicit deployment report on this physical link only. The
+    # general merged node_snapshot may contain retained previous-link facts.
+    deployment_snapshot: dict[str, Any] = field(default_factory=dict)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending_rpc: Dict[str, asyncio.Future] = field(default_factory=dict)
     send_seq: int = 0
@@ -1137,6 +1140,7 @@ class HubLinkManager:
         if not link:
             return {"ok": False, "error": "member_not_connected"}
         incoming = dict(status or {})
+        _record_deployment_snapshot(link, incoming)
         previous = link.node_snapshot if isinstance(link.node_snapshot, dict) and link.node_snapshot else {}
         if not previous:
             previous = dict(self._member_snapshots.get(node_id) or {})
@@ -1857,6 +1861,30 @@ def peek_hub_link_manager_snapshot() -> dict[str, Any]:
     return manager.snapshot() if manager is not None else {}
 
 
+def _record_deployment_snapshot(link: HubMemberLink, incoming: dict[str, Any]) -> None:
+    # A catalog-only heartbeat does not change deployment eligibility. A
+    # relevant but incomplete new report invalidates the previous complete
+    # one; it cannot qualify a retained previous-link deployment.
+    relevant = {"node_id", "subnet_id", "ready", "draining", "build", "environment", "deployment"}
+    if not relevant.intersection(incoming):
+        return
+    deployment = incoming.get("deployment")
+    captured = incoming.get("captured_at")
+    if (incoming.get("node_id") != link.node_id or not incoming.get("subnet_id")
+            or type(incoming.get("ready")) is not bool
+            or incoming.get("draining") is True and incoming["ready"]
+            or not isinstance(deployment, dict)
+            or not isinstance(deployment.get("protocols"), dict)
+            or not isinstance(deployment.get("capabilities"), list)
+            or isinstance(captured, bool) or not isinstance(captured, (int, float))
+            or not 0 < captured < 1_000_000_000_000):
+        link.deployment_snapshot = {}
+        return
+    link.deployment_snapshot = {key: incoming[key] for key in
+        ("node_id", "subnet_id", "captured_at", "ready", "role", "build", "environment", "deployment")
+        if key in incoming}
+
+
 def peek_member_deployment_snapshot(node_id: str) -> dict[str, Any] | None:
     """Address one existing authenticated live link, without diagnostics.
 
@@ -1869,15 +1897,15 @@ def peek_member_deployment_snapshot(node_id: str) -> dict[str, Any] | None:
     if manager is None:
         return None
     link = manager._links.get(node_id)
-    if link is None or link.last_snapshot_at is None or not link.node_snapshot:
+    if link is None or not link.deployment_snapshot:
         return None
-    snapshot = link.node_snapshot
+    snapshot = link.deployment_snapshot
     # Only fields consumed by the existing typed deployment inventory
     # adapter; no other members or application/catalog/business payloads.
     projected = {key: snapshot[key] for key in
                  ("node_id", "subnet_id", "captured_at", "ready", "role", "build", "environment", "deployment")
                  if key in snapshot}
-    if manager._links.get(node_id) is not link or link.node_snapshot is not snapshot:
+    if manager._links.get(node_id) is not link or link.deployment_snapshot is not snapshot:
         return None
     return {"node_id": link.node_id, "connected": True, "connected_at": link.connected_at,
             "node_snapshot": projected}

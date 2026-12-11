@@ -11,6 +11,7 @@ transaction.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,10 +20,12 @@ from typing import Any, Callable, Iterable, Mapping
 from adaos.domain.artifact_release import ArtifactPackageRef, WorkspaceLock, canonical_payload_digest
 from adaos.domain.capability_binding_state import (
     ApplicationResolution,
+    ApplicationRequirement,
     BindingDefinition,
     BindingDelivery,
     BindingInstance,
     CapabilityContract,
+    version_satisfies,
 )
 from adaos.services.artifact_pipeline.activation import (
     ActivationError,
@@ -70,6 +73,7 @@ class ActiveApplicationBindingObservation:
     delivery: BindingDelivery
     instance: BindingInstance
     package: ArtifactPackageRef
+    requirement: ApplicationRequirement | None = None
 
     @property
     def binding_digest(self) -> str:
@@ -92,10 +96,10 @@ class ActiveApplicationBindingObservation:
 
 
 def _digest_token(value: str) -> str:
-    token = str(value or "").removeprefix("sha256:")
-    if len(token) != 64:
+    digest = str(value or "")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise NativeApplicationCBSActivationError("CBS digest identity is invalid")
-    return token
+    return digest.removeprefix("sha256:")
 
 
 def _deduplicate(
@@ -490,6 +494,23 @@ class NativeApplicationCBSActivationService:
             if len(matches) != 1:
                 raise CurrentCBSBindingUnavailable("logical_binding_ambiguous" if matches else "logical_binding_absent")
             resolution, value, primary = matches[0]
+            raw_requirements = admission.get("requirements")
+            if raw_requirements is None:
+                # Pre-extension admissions can still use the exact existing
+                # immutable compilation, never a latest/current candidate.
+                from .cbs import ApplicationCBSService
+                compilation = ApplicationCBSService(self.state_dir).inspect_digest(
+                    application_ref, admission["compilation_digest"])
+                raw_requirements = compilation["requirements"] if compilation is not None else None
+            requirement = None
+            if raw_requirements is not None:
+                matching = [ApplicationRequirement.from_mapping(item) for item in raw_requirements
+                            if item.get("requirement_ref") == value["requirement_ref"]]
+                if (len(matching) != 1 or matching[0].digest != value["requirement_digest"]
+                        or matching[0].capability_ref != capability_ref
+                        or matching[0].policy_digest != value["policy_digest"]):
+                    raise CurrentCBSBindingUnavailable("binding_requirement_policy_mismatch")
+                requirement = matching[0]
             if value["state_attachments"] or any(item["kind"] == "state" for item in value["selected_contracts"]):
                 raise CurrentCBSBindingUnavailable("state_space_routing_not_qualified")
             if any(item["status"] != "admissible" for item in value["evidence"]):
@@ -514,6 +535,8 @@ class NativeApplicationCBSActivationService:
                     or delivery.package_digest != value["delivery"]["package_digest"]
                     or delivery_value["physical_member"] != value["delivery"]["physical_member"]):
                 raise CurrentCBSBindingUnavailable("contract_delivery_mismatch")
+            if requirement is not None and not version_satisfies(capability.version, requirement.to_dict()["contract_range"]):
+                raise CurrentCBSBindingUnavailable("binding_requirement_policy_mismatch")
             if contract["state_ports"] or definition_value["state_support"]:
                 raise CurrentCBSBindingUnavailable("state_space_routing_not_qualified")
             if sum(item["operation_id"] == operation_id for item in contract["operations"]) != 1:
@@ -554,7 +577,7 @@ class NativeApplicationCBSActivationService:
             return ActiveApplicationBindingObservation(
                 application_ref, project_release_digest, lock_digest, lock.lock_revision,
                 str(cbs["application_resolution_digest"]), admission["admission_digest"],
-                resolution, capability, operation_id, definition, delivery, instance, packages[0],
+                resolution, capability, operation_id, definition, delivery, instance, packages[0], requirement,
             )
         except CurrentCBSBindingUnavailable:
             raise

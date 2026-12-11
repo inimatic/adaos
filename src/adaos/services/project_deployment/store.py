@@ -365,9 +365,10 @@ class ProjectDeploymentStore:
                 yield record
 
     def observe_activations(
-        self, deployment_ids: Sequence[str], *, limit_per_deployment: int = 200
+        self, deployment_ids: Sequence[str], *, limit_per_deployment: int = 200,
+        require_addressed: bool = False,
     ) -> ActivationObservations:
-        from .activation_observation import ActivationObservationIndex, ActivationObservations
+        from .activation_observation import ActivationObservationIndex, ActivationObservations, ActivationObservationUnavailable
 
         requested = tuple(sorted(set(deployment_ids)))
         limit = min(1000, max(1, int(limit_per_deployment)))
@@ -376,6 +377,8 @@ class ProjectDeploymentStore:
         observed = ActivationObservationIndex(self).read(requested, limit_per_deployment=limit)
         if observed is not None:
             return observed
+        if require_addressed:
+            raise ActivationObservationUnavailable("activation_observation_unprepared")
         # Migration compatibility only, before a current profile is prepared.
         # One pass for the entire batch, not one inventory pass per application
         # or per page of activation history. Pending/dirty prepared profiles

@@ -15,13 +15,64 @@
     "authority_policy": { "enum": ["none", "singleton_fenced"] },
     "placement": { "type": "object" },
     "linked_datasets": { "$ref": "#/$defs/stringSet" },
-    "route_policy": { "type": "object" },
+    "route_policy": {
+      "type": "object",
+      "properties": { "logical_binding": { "$ref": "#/$defs/logicalBinding" } }
+    },
     "desired_revision": { "type": "integer", "minimum": 1 },
     "observed_revision": { "type": "integer", "minimum": 0 },
     "status": { "enum": ["pending", "ready", "degraded", "unavailable", "reconciling", "removed"] }
   },
+  "allOf": [
+    {
+      "if": { "properties": { "route_policy": { "required": ["logical_binding"] } } },
+      "then": {
+        "properties": {
+          "authority_policy": { "const": "none" },
+          "linked_datasets": { "maxItems": 0 },
+          "placement": {
+            "additionalProperties": false,
+            "properties": {
+              "max_instances_per_node": { "type": "integer", "minimum": 1 },
+              "anti_affinity_label": { "type": "string" }
+            }
+          },
+          "route_policy": {
+            "additionalProperties": false,
+            "properties": {
+              "logical_binding": { "$ref": "#/$defs/logicalBinding" },
+              "locality": { "enum": ["local", "remote_allowed"] }
+            }
+          }
+        }
+      }
+    }
+  ],
   "$defs": {
     "token": { "type": "string", "minLength": 1, "maxLength": 500 },
-    "stringSet": { "type": "array", "maxItems": 200, "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 300 } }
+    "stringSet": { "type": "array", "maxItems": 200, "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 300 } },
+    "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "logicalBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "application_ref", "project_release_digest", "workspace_ref", "capability_ref", "capability_version", "capability_digest", "binding_definition_ref", "binding_definition_digest", "binding_instance_ref", "binding_instance_revision_digest", "delivery_digest", "component_ref", "package_digest", "scope_kind"],
+      "properties": {
+        "schema": { "const": "adaos.distributed.logical_binding.v1" },
+        "application_ref": { "type": "string", "pattern": "^application:.+$", "maxLength": 300 },
+        "project_release_digest": { "$ref": "#/$defs/digest" },
+        "workspace_ref": { "type": "string", "pattern": "^workspace:.+$", "maxLength": 300 },
+        "capability_ref": { "type": "string", "pattern": "^capability:.+$", "maxLength": 300 },
+        "capability_version": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "capability_digest": { "$ref": "#/$defs/digest" },
+        "binding_definition_ref": { "type": "string", "pattern": "^binding-definition:.+$", "maxLength": 300 },
+        "binding_definition_digest": { "$ref": "#/$defs/digest" },
+        "binding_instance_ref": { "type": "string", "pattern": "^binding-instance:.+$", "maxLength": 300 },
+        "binding_instance_revision_digest": { "$ref": "#/$defs/digest" },
+        "delivery_digest": { "$ref": "#/$defs/digest" },
+        "component_ref": { "type": "string", "pattern": "^skill:[a-z0-9][a-z0-9_.-]*$" },
+        "package_digest": { "$ref": "#/$defs/digest" },
+        "scope_kind": { "const": "stateless" }
+      }
+    }
   }
 }

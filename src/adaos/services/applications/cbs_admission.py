@@ -678,6 +678,10 @@ class NativeApplicationCBSAdmissionService:
             "requirements_total": len(requirements),
             "requirements_resolved": len(resolutions),
             "status": "admitted" if len(resolutions) == len(requirements) else "unresolved",
+            # Retain the exact immutable requirement/policy inputs in the
+            # admitted release closure, including imported semantic sources.
+            # This is not a new current policy/grant decision.
+            "requirements": [item.to_dict() for item in requirements],
             "resolutions": resolutions,
             "plans": plans,
             "binding_instance_records": [
@@ -745,6 +749,27 @@ class NativeApplicationCBSAdmissionService:
             raise NativeApplicationCBSAdmissionError("invalid CBS requirement counters")
         if (record.get("status") == "admitted") != (resolved == total):
             raise NativeApplicationCBSAdmissionError("CBS admission status is inconsistent")
+        raw_requirements = record.get("requirements")
+        if "requirements" in record:
+            if (not isinstance(raw_requirements, list) or len(raw_requirements) != total
+                    or any(not isinstance(item, Mapping) for item in raw_requirements)):
+                raise NativeApplicationCBSAdmissionError("CBS admission requirements are malformed")
+            requirements = [ApplicationRequirement.from_mapping(item) for item in raw_requirements]
+            by_ref = {item.requirement_ref: item for item in requirements}
+            resolutions = record.get("resolutions")
+            if (len(by_ref) != total or not isinstance(resolutions, list)
+                    or len(resolutions) != resolved
+                    or any(not isinstance(item, Mapping) for item in resolutions)):
+                raise NativeApplicationCBSAdmissionError("CBS admission requirements differ from resolutions")
+            selected_refs = set()
+            for resolution in resolutions:
+                ref = resolution.get("requirement_ref")
+                requirement = by_ref.get(ref) if isinstance(ref, str) else None
+                if (requirement is None or ref in selected_refs
+                        or resolution.get("requirement_digest") != requirement.digest
+                        or resolution.get("policy_digest") != requirement.policy_digest):
+                    raise NativeApplicationCBSAdmissionError("CBS admission requirement policy mismatch")
+                selected_refs.add(ref)
         raw_instances = record.get("binding_instance_records")
         if raw_instances is not None:
             if not isinstance(raw_instances, list) or any(
