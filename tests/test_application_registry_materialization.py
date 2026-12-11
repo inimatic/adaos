@@ -316,7 +316,7 @@ def test_desktop_catalog_reads_current_inventory_and_keeps_exact_release_launche
     runtime = webspace_runtime.WebspaceScenarioRuntime(ctx)
     entries = runtime._list_desktop_scenarios("workspace", webspace_id="desktop")
     assert [entry[0] for entry in entries] == ["editor"]
-    assert entries[0][-1] == app.application_id
+    assert entries[0][4:] == (app.application_id, value.release_digest)
     # Current cache hit checks its cut and matching witnesses, not all apps.
     monkeypatch.setattr(ApplicationStore, "get_application", explode)
     assert runtime._list_desktop_scenarios("workspace", webspace_id="desktop") == entries
@@ -371,7 +371,8 @@ def test_cold_desktop_uses_prepared_static_release_and_definition_facts(tmp_path
     monkeypatch.setattr(ApplicationStore, "get_verified_release_projection", forbidden)
     monkeypatch.setattr(ApplicationRegistryProjection, "list_workspace_projects", forbidden)
     entries = runtime._list_desktop_scenarios("workspace", webspace_id="first-touch", require_addressed=True)
-    assert len(entries) == 1 and entries[0][0] == "editor" and entries[0][-1] == app.application_id
+    assert len(entries) == 1 and entries[0][0] == "editor" and entries[0][4:] == (
+        app.application_id, value.release_digest)
     assert runtime._list_desktop_scenarios("workspace", webspace_id="another-cold-room", require_addressed=True) == entries
 
 

@@ -8,13 +8,116 @@ from __future__ import annotations
 
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Literal, Mapping
+from typing import TYPE_CHECKING, Any, Literal, Mapping
 import sqlite3
 import time
 
+if TYPE_CHECKING:
+    from adaos.domain.application import ApplicationReleaseExpectation
+    from adaos.services.desktop_access import DesktopPrincipal
+
 
 SCHEMA = "adaos.webspace.application_switches.v1"
+LAUNCHER_SCHEMA = "adaos.webspace.application_launcher.v1"
 MAX_ENTRIES = 16
+
+
+def observe_application_launcher(webspace_id: str, scenario_id: str,
+                                 expectation: ApplicationReleaseExpectation,
+                                 principal: DesktopPrincipal) -> dict[str, Any]:
+    """Read one exact current local launcher, without a runtime placement or Open.
+
+    The caller already knows the immutable release from its desktop catalog.
+    A changed or unavailable selection returns no substituted release/owner
+    identity. The ordinary Open still verifies the actual current precondition.
+    """
+    from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.lifecycle import trial_launcher_blocker
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.applications.runtime_channel import RuntimeChannelConflict
+    from adaos.services.applications.runtime_selection import addressed_scenario_release_observation
+    from adaos.services.applications.store import ApplicationStore, ApplicationStoreError
+    from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
+    from adaos.services.desktop_access import DesktopAccessService
+    from adaos.services.desktop_applications import application_launcher_access_allowed
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    def status(state: str, reason: str) -> dict[str, Any]:
+        return {"schema": LAUNCHER_SCHEMA, "webspace_id": webspace_id, "scenario_id": scenario_id,
+                "state": state, "reason": reason, "observed_at": time.time()}
+
+    ctx = get_ctx()
+    state_dir = Path(ctx.paths.state_dir())
+    store = ApplicationStore(state_dir)
+    policy = DesktopAccessService()
+    release = None
+    release_bytes = None
+    # Authorize the exact requested release before discovering its active
+    # channel for a delegated subject. Unknown/missing/denied releases are
+    # indistinguishable to an unentitled caller.
+    with policy.access.read_batch():
+        row = policy.require_attachment_manifest(principal, webspace_id)
+        subjects = policy._subjects(principal)
+        if row.is_dev or row.effective_source_mode != "workspace":
+            return status("unavailable", "launcher_profile_unavailable")
+        if policy.access.owner not in subjects:
+            try:
+                release, release_bytes = store._verified_release_record(
+                    expectation.application_id, expectation.release_digest)
+            except (OSError, ValueError, ApplicationStoreError) as exc:
+                raise CallerAccessDenied("desktop_application_unavailable") from exc
+            try:
+                allowed = application_launcher_access_allowed(store, release, principal, policy, webspace_id)
+            except (NavigationProjectionUnavailable, ApplicationStoreError, OSError, ValueError) as exc:
+                raise CallerAccessDenied("desktop_application_unavailable") from exc
+            if not allowed:
+                raise CallerAccessDenied("desktop_application_unavailable")
+    cuts: list[tuple[int, str | None]] = []
+    try:
+        observed = addressed_scenario_release_observation(
+            ctx, webspace_id, scenario_id, workspace_is_dev=False, discovery_cut_sink=cuts,
+        )
+    except (NavigationProjectionUnavailable, RuntimeChannelConflict, TrialRuntimeUnavailable,
+            ApplicationStoreError, OSError, ValueError):
+        return status("changing", "launcher_authority_unavailable")
+    if observed is None or not expectation.matches(observed.authority.application_id,
+                                                   observed.authority.release_digest):
+        return status("changing", "launcher_release_changed")
+    if release_bytes is not None and observed.release.source_bytes_digest != release_bytes:
+        return status("changing", "launcher_release_changed")
+    # The Desktop subject/session/device and per-Application read law are
+    # current again before disclosure, not a grant cached from another room.
+    with policy.access.read_batch():
+        current = policy.require_attachment_manifest(principal, webspace_id)
+        if current.workspace_id != row.workspace_id or current.is_dev or current.effective_source_mode != "workspace":
+            return status("changing", "workspace_scope_changed")
+        if policy._subjects(principal) != subjects:
+            raise CallerAccessDenied("desktop_application_unavailable")
+        if release is not None:
+            try:
+                allowed = application_launcher_access_allowed(store, release, principal, policy, webspace_id)
+            except (NavigationProjectionUnavailable, ApplicationStoreError, OSError, ValueError):
+                return status("unavailable", "launcher_access_unavailable")
+            if not allowed:
+                raise CallerAccessDenied("desktop_application_unavailable")
+    try:
+        if trial_launcher_blocker(observed.admission(state_dir, store)):
+            return status("unavailable", "launcher_admission_unavailable")
+        navigation = ApplicationRegistryProjection(state_dir).navigation
+        if len(cuts) != 1 or not navigation.catalog_cut_current(cuts[0][0], epoch_id=cuts[0][1]):
+            return status("changing", "launcher_cut_changed")
+    except (NavigationProjectionUnavailable, RuntimeChannelConflict, TrialRuntimeUnavailable,
+            ApplicationStoreError, OSError, ValueError):
+        return status("changing", "launcher_authority_unavailable")
+    placement = ("placed" if isinstance(observed.authority, RuntimeSelection) else
+                 "logical" if isinstance(observed.authority, SelectedRuntimeEdition) else "installed")
+    return {"schema": LAUNCHER_SCHEMA, "webspace_id": webspace_id, "scenario_id": scenario_id,
+            "state": "ready", "observed_at": time.time(),
+            "open_precondition": "application_runtime_authority.v1",
+            "application_id": expectation.application_id, "release_digest": expectation.release_digest,
+            "runtime_authority_digest": observed.digest, "placement_state": placement}
 
 
 SwitchObservationCondition = Literal[

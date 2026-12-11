@@ -6728,6 +6728,52 @@ async def node_yjs_application_switches(webspace_id: str) -> dict[str, Any]:
     return result
 
 
+@router.get("/yjs/webspaces/{webspace_id}/application-launchers/{scenario_id}", dependencies=[Depends(require_desktop_caller)])
+async def node_yjs_application_launcher_observation(
+    webspace_id: str, scenario_id: str,
+    application_id: str = Query(...), release_digest: str = Query(...),
+) -> dict[str, Any]:
+    """Observe the exact current local Open precondition, without launching."""
+    from adaos.domain.application import ApplicationContractError, ApplicationReleaseExpectation
+    from adaos.services.runtime_executor import run_runtime_interactive
+    from adaos.services.scenario.application_switch_observation import observe_application_launcher
+
+    try:
+        expectation = ApplicationReleaseExpectation(application_id, release_digest)
+    except ApplicationContractError as exc:
+        raise HTTPException(status_code=400, detail="invalid_application_release_expectation") from exc
+    scenario = str(scenario_id or "").strip()
+    if not scenario or len(scenario) > 256 or scenario != scenario_id:
+        raise HTTPException(status_code=400, detail="invalid_application_launcher")
+    from adaos.apps.api.desktop_access import current_switch_ingress_timing
+
+    target = _coerce_node_webspace_id(webspace_id)
+    principal = current_desktop_principal()
+    submitted = time.perf_counter()
+    ingress = current_switch_ingress_timing()
+    timings: dict[str, float] = {}
+    if ingress is not None:
+        timings.update({f"ingress.{phase}": duration for phase, duration in ingress.phases_ms.items()})
+        timings["ingress.total"] = round((ingress.finished - ingress.started) * 1000, 3)
+
+    def read():
+        started = time.perf_counter()
+        timings["interactive_queue"] = round((started - submitted) * 1000, 3)
+        try:
+            return observe_application_launcher(target, scenario, expectation, principal)
+        finally:
+            timings["launcher_observation"] = round((time.perf_counter() - started) * 1000, 3)
+
+    result = await run_runtime_interactive(read)
+    elapsed = (time.perf_counter() - submitted) * 1000
+    if ingress is not None:
+        timings["authenticated_core_total"] = round((time.perf_counter() - ingress.started) * 1000, 3)
+    if result.get("state") == "changing" or max(elapsed, timings.get("authenticated_core_total", 0.0)) >= 250:
+        _log.info("application launcher observation slow webspace=%s state=%s total_ms=%.3f reason=%s phases_ms=%s",
+                  target, result.get("state"), elapsed, result.get("reason"), timings)
+    return result
+
+
 @router.get("/yjs/webspaces/{webspace_id}/materialization", dependencies=[Depends(require_desktop_caller)])
 async def node_yjs_webspace_materialization_state(
     webspace_id: str,

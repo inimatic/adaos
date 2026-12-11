@@ -836,7 +836,9 @@ def observed_scenario_open_authority(
 @observe_read("application.scenario_open_authority")
 def addressed_scenario_release_observation(ctx: AgentContext, webspace_id: str, scenario_id: str,
                                            *, workspace_is_dev: bool | None = None,
-                                           observe_admission: bool = False) -> RuntimeAuthorityObservation | None:
+                                           observe_admission: bool = False,
+                                           discovery_cut_sink: list[tuple[int, str | None]] | None = None,
+                                           ) -> RuntimeAuthorityObservation | None:
     """Read the current selected release witness; do not warm or attach a runtime.
 
     Explicit Open follows the admitted Application channel even before its
@@ -877,6 +879,10 @@ def addressed_scenario_release_observation(ctx: AgentContext, webspace_id: str, 
     with read_phase("component_cut_recheck"):
         if not navigation.catalog_cut_current(cut.generation, epoch_id=cut.epoch_id):
             raise TrialRuntimeUnavailable("Application component projection changed")
+    if discovery_cut_sink is not None:
+        # A passive caller may recheck this discovery cut before disclosure.
+        # Do not retain a logical precondition as the placed fast-path witness.
+        discovery_cut_sink.append((cut.generation, cut.epoch_id))
     if (result is not None and isinstance(result.authority, RuntimeSelection)
             and result.channel.snapshot is not None and not result.channel.snapshot.legacy
             and cut.epoch_id):

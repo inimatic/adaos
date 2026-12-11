@@ -110,6 +110,7 @@ def test_project_publishes_only_its_declared_primary_entrypoint(desktop_catalog)
     catalog.projects.append(project())
     assert [entry[0] for entry in catalog.list()] == ["builder"]
     assert catalog.list()[0][4] == "builder"
+    assert len(catalog.list()[0]) == 5  # no immutable release witness
 
 
 def test_hidden_project_and_non_entrypoint_primary_cannot_publish(desktop_catalog):
@@ -134,7 +135,7 @@ def test_installation_publishes_one_application_without_workspace_copies(desktop
     catalog = desktop_catalog
     catalog.install()
     assert [entry[0] for entry in catalog.list()] == ["builder"]
-    catalog.list()
+    assert len(catalog.list()[0]) == 5  # explicit native compatibility, not the prepared addressed profile
     assert catalog.reads == [("builder", "installed")]
 
 
@@ -285,12 +286,33 @@ def test_resolver_rejects_scenario_contributions_and_stale_pins(monkeypatch):
         live_state={"catalog": {"apps": [rogue,
             {"id": "node:old:scenario:orphan", "scenario_id": "orphan"},
             {"id": "node:member:scenario:editor", "scenario_id": "editor", "application_id": "editor-app"}]}},
-        desktop_scenarios=[("builder", "Builder", "construct-outline", "", "builder")],
+        desktop_scenarios=[("builder", "Builder", "construct-outline", "", "builder", "sha256:" + "a"*64)],
     ))
     apps = {item["id"]: item for item in resolved.catalog["apps"]}
     assert set(apps) == {"scenario:builder", "modal-app", "node:member:scenario:editor"}
     assert apps["scenario:builder"]["title"] == "Builder"
     assert apps["scenario:builder"]["application_id"] == "builder"
+    assert apps["scenario:builder"]["application_release_digest"] == "sha256:" + "a"*64
+    assert "application_release_digest" not in apps["node:member:scenario:editor"]
+
+
+def test_only_prepared_launcher_advertises_release_observation_not_compatibility_trial_metadata(monkeypatch):
+    monkeypatch.setattr(webspace_runtime, "_local_node_id", lambda: "local")
+    runtime = webspace_runtime.WebspaceScenarioRuntime(get_ctx())
+    earlier = "sha256:" + "a" * 64
+    current = "sha256:" + "b" * 64
+    trial = {"id": "scenario:builder", "scenario_id": "builder", "title": "Builder Trial",
+             "application_id": "builder", "runtime_selection": {"release_digest": earlier}}
+
+    def resolve(entries):
+        result = runtime.resolve_webspace(webspace_runtime.WebspaceResolverInputs(
+            webspace_id="desktop", scenario_id="web_desktop", source_mode="workspace",
+            metadata={"trial_apps": [trial]}, desktop_scenarios=entries,
+        ))
+        return next(item for item in result.catalog["apps"] if item["id"] == "scenario:builder")
+
+    assert "application_release_digest" not in resolve([])
+    assert resolve([("builder", "Builder", "construct-outline", "", "builder", current)])["application_release_digest"] == current
 
 
 def test_trial_launcher_publishes_one_primary_and_omits_missing_release_member(desktop_catalog, monkeypatch):

@@ -1109,6 +1109,8 @@ class WebspaceResolutionService:
                                 "icon": icon,
                                 **({"iconText": desktop_scenario[3]} if len(desktop_scenario) > 3 and desktop_scenario[3] else {}),
                                 **({"application_id": desktop_scenario[4]} if len(desktop_scenario) > 4 else {}),
+                                **({"application_release_digest": desktop_scenario[5]}
+                                   if len(desktop_scenario) > 5 and desktop_scenario[5] and source_mode != "dev" else {}),
                                 "scenario_id": sid,
                             },
                             source=f"scenario:{sid}",

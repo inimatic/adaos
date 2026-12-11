@@ -1,5 +1,7 @@
 from collections import OrderedDict
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +11,154 @@ from adaos.services.scenario.application_switch_observation import observe_appli
 from adaos.services.scenario.webspace_components.cache import WebspaceCacheState
 from adaos.services.skill import service_supervisor
 from adaos.services.yjs import projection_convergence as convergence
+
+
+@pytest.fixture
+def native_launcher(monkeypatch, tmp_path):
+    from adaos.domain.application import ApplicationReleaseExpectation, RuntimeSelection
+    from adaos.domain.personalization_access import SubjectRef
+    from adaos.services import personalization_runtime
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications import ApplicationAccessService, ApplicationService, ApplicationStore
+    from adaos.services.artifact_pipeline.trial_activation import TRIAL_ACTIVATION_SCHEMA, TrialActivationStore
+    from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
+    from adaos.services.personalization_access import PersonalizationAccessService, PersonalizationAccessStore
+    from adaos.services.workspaces import index
+    from test_application_access_service import _application, _profile, _roles
+    from test_application_registry_navigation import application, installation, release
+
+    ctx = get_ctx()
+    state = Path(ctx.paths.state_dir())
+    store = ApplicationStore(state)
+    service = ApplicationService(store)
+    app = service.register(_application())
+    profile = _profile()
+    base = release(app, "family_tasks", declared=False)
+    project = replace(base.project_release, permissions=profile.flat_permissions, release_digest=None).seal()
+    beta = service.register_release(replace(base, project_release=project,
+        accepted_candidate_id="candidate-launcher-family", permission_profile=profile,
+        application_roles=_roles(profile), provenance_refs=(project.release_digest,), lifecycle="trial"))
+    first = store.save_runtime_selection(RuntimeSelection(
+        webspace_id="former-room", application_id=beta.application_id, source="local_trial",
+        release_digest=beta.release_digest, runtime_root_ref="trial:" + beta.accepted_candidate_id, revision=1,
+    ), expected_revision=0)
+    assert store.detach_runtime_placement(first) == "detached"
+    activation = TrialActivationStore(state / "artifact_pipeline/trial-activations")
+    fact = activation.save({"schema": TRIAL_ACTIVATION_SCHEMA, "status": "active",
+        "candidate_ref": {"candidate_id": beta.accepted_candidate_id, "release_digest": beta.release_digest},
+        "expires_at": (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat()})
+
+    stable_app = application("stable_launcher", "stable_screen")
+    stable = release(stable_app, "stable_screen")
+    store.save_application(stable_app, expected_revision=0)
+    store.put_release(stable)
+    store.save_installation(installation(stable), expected_revision=0)
+    room = "launcher-observation-room"
+    index.ensure_workspace(room)
+    policy = DesktopAccessService(PersonalizationAccessService(PersonalizationAccessStore(tmp_path / "launcher-access.json"),
+        owner=SubjectRef("user", "launcher-owner")))
+    owner = DesktopPrincipal(policy.access.owner)
+    visitor = DesktopPrincipal(SubjectRef("user", "launcher-visitor"))
+    policy.share(owner, room, visitor.actor)
+    monkeypatch.setattr(personalization_runtime, "personalization_access_service", lambda *_: policy.access)
+    access = ApplicationAccessService(service)
+    grant = access.grant_access(beta.application_id, release_digest=beta.release_digest,
+        subject_ref=visitor.actor.ref(), application_roles=("viewer",),
+        permission_ceiling=("workspace.read",), issuer_ref=owner.actor.ref(), idempotency_key="launcher-grant")
+    nav = ApplicationRegistryProjection(state).navigation
+    nav.rebuild(store)
+    return SimpleNamespace(ctx=ctx, store=store, nav=nav, room=room, owner=owner, visitor=visitor,
+        policy=policy, beta=beta, stable=stable, grant=grant, access=access, activation=activation, fact=fact,
+        expectation=ApplicationReleaseExpectation(beta.application_id, beta.release_digest))
+
+
+def test_addressed_launcher_observes_logical_and_placed_owner_without_effect(native_launcher):
+    from adaos.services.applications.runtime_selection import addressed_scenario_release_observation
+    from adaos.services.scenario.application_switch_observation import observe_application_launcher
+    r = native_launcher
+    channel = r.store.read_application_runtime_channel(r.beta.application_id)
+    assert channel.placements == ()
+    native = addressed_scenario_release_observation(r.ctx, r.room, "family_tasks", workspace_is_dev=False)
+    before_fence = convergence.current_navigation_fence(r.room)
+    result = observe_application_launcher(r.room, "family_tasks", r.expectation, r.owner)
+    assert result["state"] == "ready" and result["placement_state"] == "logical"
+    assert result["runtime_authority_digest"] == native.digest
+    assert r.store.read_application_runtime_channel(r.beta.application_id) == channel
+    assert convergence.current_navigation_fence(r.room) == before_fence
+    # An actual independent owner placement changes the observation; the
+    # passive launcher read still neither creates nor changes that placement.
+    placement = r.store.save_runtime_selection(channel.selected_edition.place(r.room, revision=1),
+        expected_revision=0, join_existing=True, expected_edition_revision=channel.edition_revision)
+    addressed = r.store.read_application_runtime_channel(r.beta.application_id)
+    native_after = addressed_scenario_release_observation(r.ctx, r.room, "family_tasks", workspace_is_dev=False)
+    placed = observe_application_launcher(r.room, "family_tasks", r.expectation, r.owner)
+    assert placed["state"] == "ready" and placed["placement_state"] == "placed"
+    assert placed["runtime_authority_digest"] == native_after.digest != result["runtime_authority_digest"]
+    assert addressed.placement(r.room) == placement and r.store.read_application_runtime_channel(r.beta.application_id) == addressed
+
+
+def test_addressed_launcher_does_not_substitute_release_or_fabricate_installed_placement(native_launcher):
+    from adaos.domain.application import ApplicationReleaseExpectation
+    from adaos.services.applications.runtime_selection import addressed_scenario_release_observation
+    from adaos.services.scenario.application_switch_observation import observe_application_launcher
+    r = native_launcher
+    wrong = ApplicationReleaseExpectation(r.beta.application_id, "sha256:" + "f"*64)
+    result = observe_application_launcher(r.room, "family_tasks", wrong, r.owner)
+    assert result["state"] == "changing" and "runtime_authority_digest" not in result and "release_digest" not in result
+    expectation = ApplicationReleaseExpectation(r.stable.application_id, r.stable.release_digest)
+    native = addressed_scenario_release_observation(r.ctx, r.room, "stable_screen", workspace_is_dev=False)
+    before = r.store.read_application_runtime_channel(r.stable.application_id)
+    stable = observe_application_launcher(r.room, "stable_screen", expectation, r.owner)
+    assert stable["state"] == "ready" and stable["placement_state"] == "installed"
+    assert stable["runtime_authority_digest"] == native.digest
+    assert r.store.read_application_runtime_channel(r.stable.application_id) == before
+
+
+def test_addressed_launcher_current_delegated_policy_precedes_native_discovery(native_launcher, monkeypatch):
+    from adaos.domain.application import ApplicationReleaseExpectation
+    from adaos.services.applications import runtime_selection
+    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.scenario.application_switch_observation import observe_application_launcher
+    r = native_launcher
+    assert observe_application_launcher(r.room, "family_tasks", r.expectation, r.visitor)["state"] == "ready"
+    r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision, issuer_ref=r.owner.actor.ref())
+    monkeypatch.setattr(runtime_selection, "addressed_scenario_release_observation",
+                        lambda *_a, **_k: pytest.fail("denied subject reached native channel discovery"))
+    with pytest.raises(CallerAccessDenied, match="desktop_application_unavailable"):
+        observe_application_launcher(r.room, "family_tasks", r.expectation, r.visitor)
+    with pytest.raises(CallerAccessDenied, match="desktop_application_unavailable"):
+        observe_application_launcher(r.room, "family_tasks",
+            ApplicationReleaseExpectation(r.beta.application_id, "sha256:"+"f"*64), r.visitor)
+
+
+@pytest.mark.parametrize("changed", ["grant", "cut", "expiry"])
+def test_addressed_launcher_rechecks_current_authority_and_policy_before_disclosure(native_launcher, monkeypatch, changed):
+    from adaos.services.applications import runtime_selection
+    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.scenario.application_switch_observation import observe_application_launcher
+    r = native_launcher
+    original = runtime_selection.addressed_scenario_release_observation
+    def observe_and_change(*a, **kw):
+        result = original(*a, **kw)
+        if changed == "grant":
+            r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision, issuer_ref=r.owner.actor.ref())
+        elif changed == "cut":
+            app = r.store.get_application(r.beta.application_id)
+            r.store.save_application(replace(app, revision=app.revision+1, display={"title": "changed"}),
+                                     expected_revision=app.revision)
+        else:
+            r.activation.save({**r.fact, "expires_at": (datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()})
+        return result
+    monkeypatch.setattr(runtime_selection, "addressed_scenario_release_observation", observe_and_change)
+    if changed == "grant":
+        with pytest.raises(CallerAccessDenied, match="desktop_application_unavailable"):
+            observe_application_launcher(r.room, "family_tasks", r.expectation, r.visitor)
+    else:
+        result = observe_application_launcher(r.room, "family_tasks", r.expectation, r.owner)
+        assert result["state"] == ("changing" if changed == "cut" else "unavailable")
+        assert "runtime_authority_digest" not in result
+    assert r.store.read_application_runtime_channel(r.beta.application_id).placements == ()
 
 
 @pytest.fixture

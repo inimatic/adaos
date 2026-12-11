@@ -6487,6 +6487,7 @@ class WebspaceScenarioRuntime:
                             {
                                 "id": application_id,
                                 "primary_ref": f"scenario:{component_id}",
+                                "application_release_digest": release_digest,
                                 "title": str(catalog.get("title") or application_id),
                                 "icon": declared_icon,
                                 "icon_defined": bool(declared_icon),
@@ -6684,11 +6685,19 @@ class WebspaceScenarioRuntime:
                     or scenario_id
                 )
                 icon = str(project.get("icon") or "apps-outline").strip() or "apps-outline"
+                # Only the selected immutable Application release on the
+                # prepared addressed profile advertises the caller precondition.
+                # Standalone compatibility and Workspace/DEV projects do not
+                # claim support for the addressed launcher observation.
+                release_digest = (str(project.get("application_release_digest") or "")
+                                  if indexed_inventory is not None and selected_project[0][0] >= 2
+                                  and space != "dev" else "")
                 if not project.get("icon_defined", bool(project.get("icon"))):
                     from adaos.services.applications.presentation import icon_fallback
-                    entries.append((scenario_id, title, icon, icon_fallback(title)["iconText"], str(project["id"])))
+                    entry = (scenario_id, title, icon, icon_fallback(title)["iconText"], str(project["id"]))
                 else:
-                    entries.append((scenario_id, title, icon, "", str(project["id"])))
+                    entry = (scenario_id, title, icon, "", str(project["id"]))
+                entries.append((*entry, release_digest) if release_digest else entry)
             timings["launcher_merge"] = _elapsed_ms(phase_started)
             phase_started = time.perf_counter()
             # A concurrent installation or Trial change invalidates the read as

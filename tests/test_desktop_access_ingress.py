@@ -114,6 +114,29 @@ def test_switch_observation_records_actual_ingress_and_handler_phases(authority,
     assert phases["authenticated_core_total"] >= phases["ingress.total"]
 
 
+def test_addressed_launcher_observation_uses_verified_desktop_ingress(authority, monkeypatch):
+    from adaos.apps.api import node_api
+    from adaos.services.scenario import application_switch_observation
+    seen = []
+    digest = "sha256:" + "a"*64
+    def observe(room, scenario, expectation, principal):
+        seen.append((room, scenario, expectation.application_id, expectation.release_digest, principal.actor.ref()))
+        return {"state": "ready"}
+    monkeypatch.setattr(application_switch_observation, "observe_application_launcher", observe)
+    app = FastAPI()
+    app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/application-launchers/{scenario_id}",
+                      node_api.node_yjs_application_launcher_observation,
+                      dependencies=[Depends(require_desktop_caller)])
+    path = "/api/node/yjs/webspaces/a/application-launchers/editor"
+    with TestClient(app) as client:
+        params = {"application_id":"editor", "release_digest":digest}
+        assert client.get(path, params=params).status_code == 401
+        headers = {"X-AdaOS-Token":"owner-node-secret"}
+        assert client.get(path, params={**params,"release_digest":"invalid"}, headers=headers).status_code == 400
+        assert client.get(path, params=params, headers=headers).json() == {"state":"ready"}
+    assert seen == [("a", "editor", "editor", digest, authority.access.owner.ref())]
+
+
 @pytest.fixture
 def client(authority):
     app = FastAPI()

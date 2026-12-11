@@ -108,14 +108,17 @@ page.on('pageerror', error => report.errors.push({kind:'pageerror',type:error.na
 // Keep the observation request distinct from the navigation/paint budget.
 // Only record the contract state and HTTP outcome, never headers or cookies.
 const switchReads = new Map()
+const launcherReads = new Map()
 const rebuildReads = new Map()
 report.rebuildReads = []
+report.launcherReads = []
 const openIntents = new Map()
 const recordOpenIntent = (payload, transport) => {
   if ((!requireBoundRuntime && !coldLauncherProbe) || !payload || typeof payload !== 'object' ||
       typeof payload.navigation_id !== 'string') return
   const rows = openIntents.get(payload.navigation_id) || []
-  rows.push({transport, scenario_id:payload.scenario_id, expected_application_id:payload.expected_application_id,
+  rows.push({transport, observedAtMs:performance.now(), request_source:payload.request_source,
+    scenario_id:payload.scenario_id, expected_application_id:payload.expected_application_id,
     expected_release_digest:payload.expected_release_digest, expected_runtime_authority_digest:payload.expected_runtime_authority_digest})
   openIntents.set(payload.navigation_id, rows)
 }
@@ -129,6 +132,7 @@ page.on('websocket', ws => ws.on('framesent', frame => {
 report.switchReads = []
 const isSwitchRead = request => new URL(request.url()).pathname.endsWith('/application-switches')
 const isRebuildRead = request => new URL(request.url()).pathname==='/api/node/yjs/webspaces/'+encodeURIComponent(room)+'/rebuild'
+const launcherPrefix='/api/node/yjs/webspaces/'+encodeURIComponent(room)+'/application-launchers/'
 page.on('request', request => {
   if ((requireBoundRuntime || coldLauncherProbe) && request.method()==='POST' &&
       new URL(request.url()).pathname==='/api/node/yjs/webspaces/'+encodeURIComponent(room)+'/scenario') {
@@ -139,13 +143,34 @@ page.on('request', request => {
     switchReads.set(request,row)
     report.switchReads.push(row)
   }
+  if (coldLauncherProbe && request.method()==='GET') {
+    const url=new URL(request.url())
+    if (url.pathname.startsWith(launcherPrefix)) {
+      const row={startedAt:new Date().toISOString(), started:performance.now(),
+        scenario_id:decodeURIComponent(url.pathname.slice(launcherPrefix.length)),
+        expected_application_id:url.searchParams.get('application_id'),
+        expected_release_digest:url.searchParams.get('release_digest')}
+      launcherReads.set(request,row)
+      report.launcherReads.push(row)
+    }
+  }
   if (requireBoundRuntime && isRebuildRead(request)) {
     const row={startedAt:new Date().toISOString(),started:performance.now()}
     rebuildReads.set(request,row)
     report.rebuildReads.push(row)
   }
 })
+page.on('response', response => {
+  const row=launcherReads.get(response.request())
+  if(row) row.responseAtMs=performance.now()
+})
 page.on('requestfailed', request => {
+  const launcher=launcherReads.get(request)
+  if(launcher) {
+    launcher.durationMs=performance.now()-launcher.started
+    launcher.outcome='request_failed'
+    launcherReads.delete(request)
+  }
   const rebuild=rebuildReads.get(request)
   if (rebuild) {
     rebuild.durationMs=performance.now()-rebuild.started
@@ -159,6 +184,18 @@ page.on('requestfailed', request => {
   switchReads.delete(request)
 })
 page.on('requestfinished', async request => {
+  const launcher=launcherReads.get(request)
+  if(launcher) {
+    launcher.durationMs=performance.now()-launcher.started
+    launcherReads.delete(request)
+    try {
+      const response=await request.response()
+      launcher.http=response?.status()
+      const body=await response?.json()
+      for(const key of ['schema','webspace_id','scenario_id','state','reason','open_precondition',
+        'application_id','release_digest','runtime_authority_digest','placement_state']) launcher['observed_'+key]=body?.[key]
+    } catch { launcher.outcome='response_unavailable' }
+  }
   const rebuild=rebuildReads.get(request)
   if (rebuild) {
     rebuild.durationMs=performance.now()-rebuild.started
@@ -529,9 +566,19 @@ async function probeColdLauncher(target) {
       intent.expected_release_digest===target.release_digest)
     row.observedLogicalBoundWire=row.observedReleaseBoundWire && typeof target.runtime_authority_digest==='string' &&
       row.openIntents.every(intent=>intent.expected_runtime_authority_digest===target.runtime_authority_digest)
-    // The normal Home launcher may still use the legacy unbound Open.
-    // Retain this distinction rather than label an observed exact result
-    // as a qualified caller precondition that was never on the wire.
+    // Distinguish an exact eventual owner result, a bound Open, and the
+    // actual passive addressed observation that preceded the Open. The
+    // driver does not synthesize any of these browser requests.
+    row.launcherReads=report.launcherReads.filter(read=>read.started>=started)
+    const firstOpenMs=Math.min(...row.openIntents.map(intent=>intent.observedAtMs))
+    row.observedLauncherReadBeforeOpen=row.observedLogicalBoundWire && row.launcherReads.some(read=>
+      read.responseAtMs<=firstOpenMs && read.http===200 && read.scenario_id===target.scenario_id &&
+      read.expected_application_id===target.application_id && read.expected_release_digest===target.release_digest &&
+      read.observed_schema==='adaos.webspace.application_launcher.v1' && read.observed_webspace_id===room &&
+      read.observed_scenario_id===target.scenario_id && read.observed_state==='ready' &&
+      read.observed_open_precondition==='application_runtime_authority.v1' && read.observed_placement_state==='logical' &&
+      read.observed_application_id===target.application_id && read.observed_release_digest===target.release_digest &&
+      read.observed_runtime_authority_digest===target.runtime_authority_digest)
     row.ready=true
   } catch(error) {
     row.ready=false

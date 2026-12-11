@@ -54,7 +54,7 @@ def resolve_home_application(application_id: str) -> dict:
     raise ValueError('home_application_unavailable')
 
 
-def _application_available(store, release, principal, policy, webspace_id: str) -> bool:
+def application_launcher_access_allowed(store, release, principal, policy, webspace_id: str) -> bool:
     """Observe existing Application grants; pinning never creates access."""
     from adaos.domain.application_access import evaluate_application_access
 
@@ -138,7 +138,7 @@ def _require_current_pin_effect(observation: _DesktopPinObservation, principal, 
                         and trial_launcher_blocker(observe_runtime_admission(
                             observation.state_dir, selected, store=store))):
                     raise CallerAccessDenied('desktop_application_unavailable')
-                if not _application_available(store, candidate.release, principal, policy, webspace_id):
+                if not application_launcher_access_allowed(store, candidate.release, principal, policy, webspace_id):
                     raise CallerAccessDenied('desktop_application_unavailable')
     except NavigationProjectionUnavailable as exc:
         raise DesktopPinChoicesUnavailable(str(exc)) from exc
@@ -238,7 +238,7 @@ def _observe_desktop_application_choices(webspace_id: str, principal) -> _Deskto
             continue
         digest = selected.release_digest if selected is not None else installation.installed_release_digest
         release = store.get_release(app.application_id, digest)
-        if not _application_available(store, release, principal, policy, webspace_id):
+        if not application_launcher_access_allowed(store, release, principal, policy, webspace_id):
             continue
         status, declared, _ = declared_release_entrypoints(release.project_release)
         entrypoints = effective_release_entrypoints(app.entrypoints, status=status, release_entrypoints=declared)
