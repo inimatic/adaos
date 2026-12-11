@@ -684,6 +684,10 @@ async function probeColdLauncher(target) {
       read.observed_open_precondition==='application_runtime_authority.v1' && read.observed_placement_state==='logical' &&
       read.observed_application_id===target.application_id && read.observed_release_digest===target.release_digest &&
       read.observed_runtime_authority_digest===target.runtime_authority_digest)
+    if (target.runtime_authority_digest !== undefined) {
+      assert.equal(row.openIntents.length,1,'expected exactly one bound cold Open')
+      assert.ok(row.observedLauncherReadBeforeOpen,'cold Home did not observe the expected logical launcher before Open')
+    }
     row.ready=true
   } catch(error) {
     row.ready=false

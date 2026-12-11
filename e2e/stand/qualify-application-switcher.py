@@ -77,7 +77,7 @@ def main() -> int:
     parser.add_argument("--trace-exact-provider-wire", action="store_true",
                         help="Retain redacted issue/tool HTTP outcomes and timings for the exact target scenarios")
     parser.add_argument("--cold-launcher-probe", action="store_true",
-                        help="Click a task-owned Home launcher once, without an API Open or warmup")
+                        help="Click a task-owned Home launcher once; any supplied authority digest must match GET and Open")
     args = parser.parse_args()
     if args.require_bound_runtime:
         args.require_runtime_authority = True
