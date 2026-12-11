@@ -209,6 +209,36 @@ _ORDER = re.compile(
     r'|поряд(?:ок|ке|ка)\s+(?:столбцов|колонок|полей)'
     r'|в\s+(?:(?:этом|таком|следующем|указанном|прежнем)\s+)?порядке)\b', re.I)
 
+_NONAUTHORITATIVE_DISPLAY_PREFIX = re.compile(
+    r"\b(?:not|never|don['’]t|cannot|if|when|unless|examples?|for\s+instance"
+    r"|не|нельзя|никогда|если|когда|пример\w*|например)\b", re.I)
+_DISPLAY_EXAMPLE_ABBREVIATION = re.compile(r'\b(?:e\.g\.|напр\.)$', re.I)
+_DISPLAY_POSTCONDITION = re.compile(
+    r'^\s*,?\s*(?:(?:only\s+)?(?:if|when|unless)|(?:только\s+)?(?:если|когда)'
+    r'|(?:is\s+)?(?:optional|not\s+required)|не\s+обязательн\w*)\b', re.I)
+
+
+def display_directive_scope(text, outside, start, end):
+    """License a bounded unquoted direct naming/ordering match in its sentence.
+
+    The match often starts at the verb: inspecting only an isolated prefix
+    such as "Do not " lost its governing negation. Conversely, another
+    complete sentence or a word inside a quoted label is not its operator.
+    """
+    from .source_literals import _parts
+
+    if not outside[start]:
+        return None
+    begin, stop = next((a, b) for a, b in _parts(text, '.!?\n') if a <= start < b)
+    if end > stop:
+        return None
+    visible = ''.join(char if outside[i] else ' ' for i, char in enumerate(text))
+    if (_NONAUTHORITATIVE_DISPLAY_PREFIX.search(visible[begin:start])
+            or _DISPLAY_EXAMPLE_ABBREVIATION.search(visible[:begin])
+            or _DISPLAY_POSTCONDITION.match(visible[end:stop])):
+        return None
+    return begin, stop
+
 
 def contract():
     return {
@@ -237,19 +267,16 @@ def contract():
 
 def field_order_evidence(statement):
     from .source_relations import _unquoted
-    from .source_operators import record_head_operator
-    from .source_literals import _parts
     rows = []
     for clause in source_clauses(statement):
         text = clause['text']
         outside = _unquoted(text)
         for match in _ORDER.finditer(text):
-            begin, end = next((a, b) for a, b in _parts(text, '.!?\n') if a <= match.start() < b)
+            scope = display_directive_scope(text, outside, match.start(), match.end())
+            if scope is None:
+                continue
+            begin, end = scope
             prefix = text[begin:match.start()]
-            if not outside[match.start()] or record_head_operator(text[begin:end], source_start=clause['start'] + begin):
-                continue
-            if re.search(r'\b(?:example|e\.g\.|for\s+instance|if|when|пример|например|если|когда)\b', prefix, re.I):
-                continue
             if re.search(r'\b(?:any|arbitrary|unspecified|no\s+required|любой|произвольн\w*)\s*$', prefix, re.I):
                 continue
             if re.search(r'\b(?:arbitrary|optional|unspecified|not\s+(?:required|specified)|произвольн\w*|не\s+задан\w*)\b',
@@ -263,20 +290,15 @@ def field_order_evidence(statement):
 def display_directive_evidence(statement):
     from .semantic_ui_constraints import source_targets
     from .source_relations import _unquoted, _label
-    from .source_operators import record_head_operator
-    from .source_literals import _parts
     rows = source_targets(statement)
     pattern = re.compile(
         r'\b(?:table|collection|view|list|directory|таблиц\w*|коллекци\w*|представлени\w*|спис\w*|справочник\w*)\s+'
         r'(?:titled|named|called|с\s+(?:названием|заголовком)|под\s+названием)\s+'
-        r'(?P<literal>"(?:\\.|[^"\\])*"|«[^»]+»|“[^”]+”|`[^`]+`|[\w.-]+)', re.I)
+        r'(?P<literal>"(?:\\.|[^"\\])*"|«[^»]+»|“[^”]+”|`[^`]+`|[\w-]+(?:\.[\w-]+)*)', re.I)
     for clause in source_clauses(statement):
         text = clause['text']; outside = _unquoted(text)
         for match in pattern.finditer(text):
-            begin, end = next((a, b) for a, b in _parts(text, '.!?\n') if a <= match.start() < b)
-            if not outside[match.start()] or record_head_operator(text[begin:end], source_start=clause['start'] + begin):
-                continue
-            if re.search(r'\b(?:example|e\.g\.|if|when|например|если|когда)\b', text[begin:match.start()], re.I):
+            if display_directive_scope(text, outside, match.start(), match.end()) is None:
                 continue
             rows.append({'kind': 'view_title', 'subject': '', 'values': [_label(match['literal'])],
                          'clause_ids': [clause['id']]})
@@ -286,8 +308,6 @@ def display_directive_evidence(statement):
 def _preserves_prior_label(row, clauses, retained_constraints):
     """Preservation can retain exact authority, never invent another owner/value."""
     from .source_relations import _unquoted
-    from .source_operators import record_head_operator
-    from .source_literals import _parts
     if not any(all(prior.get(key) == row.get(key) for key in ('kind', 'subject', 'values'))
                for prior in retained_constraints):
         return False
@@ -296,11 +316,10 @@ def _preserves_prior_label(row, clauses, retained_constraints):
         text = clauses.get(ref, {}).get('text', '')
         outside = _unquoted(text)
         for match in preserve.finditer(text):
-            begin, end = next((a, b) for a, b in _parts(text, '.!?\n') if a <= match.start() < b)
-            prefix, suffix = text[begin:match.start()], text[match.end():end]
-            if (not outside[match.start()] or record_head_operator(text[begin:end], source_start=begin)
-                    or re.search(r'\b(?:not|never|if|when|example|не|если|когда|например)\b', prefix, re.I)):
+            scope = display_directive_scope(text, outside, match.start(), match.end())
+            if scope is None:
                 continue
+            suffix = text[match.end():scope[1]]
             if all(str(value) in suffix for value in row.get('values', [])):
                 return True
     return False

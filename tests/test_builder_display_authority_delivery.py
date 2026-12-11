@@ -42,11 +42,19 @@ def project(text, *, retained=None):
     ('Покажи раздел для приборов. Запись R1: label "Поверка".', set()),
     ('Add a directory titled "Instruments".', {"view_title"}),
     ('Do not set the title of the existing table to "Instruments".', set()),
+    ('Please do not add a directory titled "Instruments".', set()),
     ('Добавь таблицу с названием «Приборы».', {"view_title"}),
     ("Show columns in this order: asset_id, model.", {"field_order"}),
     ("Покажи поля в следующем порядке: asset_id, model.", {"field_order"}),
     ('Rename the field model to "Instrument model".', {"field_label"}),
     ('Set the caption for the model field to "Instrument model".', {"field_label"}),
+    ('Do not rename field model to "Instrument model".', set()),
+    ('Don’t label field model as "Instrument model".', set()),
+    ('We should not rename field model to "Instrument model".', set()),
+    ('Пожалуйста, не меняй подпись поля model на «Модель».', set()),
+    ('Label field model as "Instrument model" only if confirmed.', set()),
+    ('For example, show a directory named Instruments.', set()),
+    ('E.g. show a directory named Instruments.', set()),
     ('Use any field order. For example, show columns in this order: asset_id, model.', set()),
     ('If approved, keep the existing table "Instruments".', set()),
     ("Record R1: note 'Show columns in this order: asset_id, model.'", set()),
@@ -72,6 +80,7 @@ def test_prior_copy_is_not_redeclared_unless_frozen_authority_and_a_matching_req
     assert "view_title" in typed_kinds(project('Keep the existing table "Queue".', retained=brief)[3])
     assert "view_title" not in typed_kinds(project('Keep the existing table "Queue".')[3])
     for text in ('Keep the existing table "Other".', 'Add a Queue directory.', 'Do not keep the existing table "Queue".',
+                 'Please don’t keep the existing table "Queue".',
                  'If approved, keep the existing table "Queue".'):
         assert "view_title" not in typed_kinds(project(text, retained=brief)[3])
 
@@ -108,6 +117,54 @@ def test_wire_category_is_not_authority_to_guess_the_literal_or_an_unrelated_cla
     with pytest.raises(TaskInterpretationRejected) as refused:
         admit_interpretation(task, value, intent)
     assert any(row["code"] == "task.constraint_authority_unproved" for row in refused.value.findings)
+
+
+def test_negative_caption_never_materializes_as_an_exact_display_obligation():
+    intent, task, value, packet = project('Do not rename field model to "Instrument model".')
+    _, brief = admit_interpretation(task, value, intent)
+    assert brief["task_contract"]["requirements"]
+    assert not any(item["kind"] in KINDS for item in brief["task_contract"]["constraints"])
+    assert not brief["task_contract"]["facts"] and not brief["operations"]
+    value["constraints"] = [{"kind": "field_label", "subject": "model", "values": ["Instrument model"],
+                             "clause_ids": ["clause:001"]}]
+    assert not Draft202012Validator(packet["wire_schema"]).is_valid(wire(value))
+    with pytest.raises(TaskInterpretationRejected) as refused:
+        admit_interpretation(task, value, intent)
+    assert any(row["code"] == "task.constraint_authority_unproved" for row in refused.value.findings)
+
+
+def test_positive_caption_after_negative_sentence_cannot_lend_authority_backwards():
+    from adaos.services.builder.semantic_ui_constraints import source_targets
+    text = 'Do not rename field model to "Instruments". Label field owner as "Owner. Not model".'
+    intent, task, value, packet = project(text)
+    [legitimate] = source_targets(text)
+    assert legitimate["subject"] == "owner" and legitimate["values"] == ["Owner. Not model"]
+    value["constraints"] = [legitimate]
+    Draft202012Validator(packet["wire_schema"]).validate(wire(value))
+    _, brief = admit_interpretation(task, value, intent)
+    assert {tuple(row["values"]) for row in brief["task_contract"]["constraints"] if row["kind"] == "field_label"} == {
+        ("Owner. Not model",)
+    }
+    value["constraints"].append({**legitimate, "subject": "model", "values": ["Instruments"]})
+    with pytest.raises(TaskInterpretationRejected) as refused:
+        admit_interpretation(task, value, intent)
+    assert any(row["code"] == "task.constraint_authority_unproved" for row in refused.value.findings)
+
+
+@pytest.mark.parametrize(("statement", "title"), (
+    ("Add a directory named Instruments.", "Instruments"),
+    ("Add a directory named Work.Queue.", "Work.Queue"),
+    ('Add a directory named "Work.Queue.".', "Work.Queue."),
+))
+def test_explicit_title_distinguishes_sentence_punctuation_from_quoted_caption(statement, title):
+    from adaos.services.builder.interpretation_boundary import display_directive_evidence
+    intent, task, value, packet = project(statement)
+    [row] = display_directive_evidence(statement)
+    assert row["values"] == [title]
+    value["constraints"] = [row]
+    Draft202012Validator(packet["wire_schema"]).validate(wire(value))
+    _, brief = admit_interpretation(task, value, intent)
+    assert any(item["kind"] == "view_title" and item["values"] == [title] for item in brief["task_contract"]["constraints"])
 
 
 def test_explanatory_copy_and_locale_remain_separate_from_title_authority():
