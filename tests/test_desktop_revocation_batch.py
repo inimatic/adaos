@@ -1,4 +1,7 @@
 import asyncio
+from contextlib import contextmanager
+import logging
+import sqlite3
 import threading
 import time
 
@@ -7,7 +10,9 @@ import pytest
 from adaos.domain.personalization_access import SubjectRef
 from adaos.services import desktop_access as desktop
 from adaos.services import personalization_runtime, runtime_executor
-from adaos.services.personalization_access import PersonalizationAccessService, PersonalizationAccessStore
+from adaos.services.personalization_access import (
+    PersonalizationAccessError, PersonalizationAccessService, PersonalizationAccessStore,
+)
 from adaos.services.policy.caller import CallerAccessDenied
 from adaos.services.workspaces import index
 
@@ -78,6 +83,73 @@ def test_revocation_phase_observation_separates_native_work_from_delivery(policy
     assert phases["completion_delivery_ms"] >= 30
     assert phases["native_execution_ms"] >= 0
     assert phases["enqueue_to_delivery_max_ms"] >= phases["native_queue_ms"] + phases["completion_delivery_ms"]
+
+
+def test_native_access_phases_distinguish_policy_snapshot_from_workspace_read(policy, monkeypatch, caplog):
+    owner = desktop.DesktopPrincipal(policy.access.owner)
+    checks = tuple(desktop._DesktopAccessCheck(owner, room, False)
+                   for room in ("desktop", "missing-private-room"))
+    clock = [0.0]
+    monkeypatch.setattr(desktop.time, "perf_counter", lambda: clock[0])
+    read_batch = policy.access.read_batch
+    active = [0]
+    catalog_reads = []
+
+    @contextmanager
+    def measured_snapshot():
+        if active[0] == 0:
+            clock[0] += 0.3
+        active[0] += 1
+        try:
+            with read_batch():
+                yield
+        finally:
+            active[0] -= 1
+
+    def measured_catalog(ids):
+        catalog_reads.append(set(ids))
+        clock[0] += 2.1
+        return {"desktop"}
+
+    monkeypatch.setattr(policy.access, "read_batch", measured_snapshot)
+    monkeypatch.setattr(index, "existing_workspace_ids", measured_catalog)
+    logger = logging.getLogger(desktop.__name__)
+    monkeypatch.setattr(logger, "handlers", [*logger.handlers, caplog.handler])
+    with caplog.at_level(logging.INFO, logger=desktop.__name__):
+        result = desktop._check_desktop_access_batch(checks)
+        frame = desktop._check_desktop_frame_access_batch(checks)
+
+    # Existing policy and attachment semantics, including a missing address.
+    assert result[checks[0]] is None and isinstance(result[checks[1]], CallerAccessDenied)
+    assert all(error is None for error in frame.values())
+    assert catalog_reads == [{"desktop", "missing-private-room"}]
+    native = [r for r in caplog.records if "Desktop native access observation" in r.msg]
+    assert len(native) == 2
+    assert native[0].args[1] is True and native[0].args[3] is None
+    assert native[0].args[-1]["policy_snapshot"] == 300
+    assert native[0].args[-1]["workspace_existence"] == 2100
+    assert native[1].args[1] is False and native[1].args[3] is None
+    assert native[1].args[-1]["policy_snapshot"] == 300
+    assert "workspace_existence" not in native[1].args[-1]
+    assert "missing-private-room" not in caplog.text
+
+
+def test_native_access_incomplete_workspace_observation_retains_fail_closed_error(policy, monkeypatch, caplog):
+    check = desktop._DesktopAccessCheck(desktop.DesktopPrincipal(policy.access.owner), "desktop", False)
+
+    def unavailable(_ids):
+        raise sqlite3.OperationalError("private owner error")
+
+    monkeypatch.setattr(index, "existing_workspace_ids", unavailable)
+    logger = logging.getLogger(desktop.__name__)
+    monkeypatch.setattr(logger, "handlers", [*logger.handlers, caplog.handler])
+    with caplog.at_level(logging.INFO, logger=desktop.__name__):
+        with pytest.raises(PersonalizationAccessError, match="workspace_catalog_unavailable"):
+            desktop._check_desktop_access_batch((check,))
+    native = [r for r in caplog.records if "Desktop native access observation" in r.msg]
+    assert len(native) == 1 and native[0].args[3] == "workspace_existence"
+    assert "workspace_existence" in native[0].args[-1]
+    assert "private owner error" not in caplog.text
 
 
 def test_cancelled_dispatched_revocation_waiter_is_observed_without_late_allow(policy, monkeypatch):

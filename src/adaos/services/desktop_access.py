@@ -424,31 +424,63 @@ def _check_desktop_access_batch(checks: tuple[_DesktopAccessCheck, ...], *,
     No cached allow result escapes a batch. A request arriving after dispatch
     is never attached to the earlier observation, even for the same subject.
     """
-    service = DesktopAccessService()
-    result: dict[_DesktopAccessCheck, Exception | None] = {}
-    with service.access.read_batch():
-        for check in checks:
-            try:
-                service.require(check.principal, check.desktop_id,
-                                administer=check.administer if check.desktop_id is None else False)
-                result[check] = None
-            except PersonalizationAccessError:
-                raise
-            except (PermissionError, ValueError, RuntimeError) as exc:
-                result[check] = exc
-    desktops = {check.desktop_id for check, error in result.items()
-                if error is None and check.desktop_id is not None}
-    if desktops and require_existing:
-        from adaos.services.workspaces.index import existing_workspace_ids
+    started = phase_started = time.perf_counter()
+    phase = "service_resolution"
+    phases: dict[str, float] = {}
+    completed = False
 
-        try:
-            existing = existing_workspace_ids(desktops)
-        except (sqlite3.Error, OSError) as exc:
-            raise PersonalizationAccessError("workspace_catalog_unavailable") from exc
-        for check, error in result.items():
-            if error is None and check.desktop_id is not None and check.desktop_id not in existing:
-                result[check] = CallerAccessDenied("desktop_access_denied")
-    return result
+    def advance(next_phase: str) -> None:
+        nonlocal phase, phase_started
+        now = time.perf_counter()
+        phases[phase] = round((now - phase_started) * 1000, 3)
+        phase, phase_started = next_phase, now
+
+    try:
+        service = DesktopAccessService()
+        result: dict[_DesktopAccessCheck, Exception | None] = {}
+        advance("policy_snapshot")
+        with service.access.read_batch():
+            advance("policy_checks")
+            for check in checks:
+                try:
+                    service.require(check.principal, check.desktop_id,
+                                    administer=check.administer if check.desktop_id is None else False)
+                    result[check] = None
+                except PersonalizationAccessError:
+                    raise
+                except (PermissionError, ValueError, RuntimeError) as exc:
+                    result[check] = exc
+            advance("policy_exit")
+        advance("workspace_prepare")
+        desktops = {check.desktop_id for check, error in result.items()
+                    if error is None and check.desktop_id is not None}
+        if desktops and require_existing:
+            from adaos.services.workspaces.index import existing_workspace_ids
+
+            advance("workspace_existence")
+            try:
+                existing = existing_workspace_ids(desktops)
+            except (sqlite3.Error, OSError) as exc:
+                raise PersonalizationAccessError("workspace_catalog_unavailable") from exc
+            advance("workspace_result")
+            for check, error in result.items():
+                if error is None and check.desktop_id is not None and check.desktop_id not in existing:
+                    result[check] = CallerAccessDenied("desktop_access_denied")
+        completed = True
+        return result
+    finally:
+        # The outer coordinator already measures queue and result delivery.
+        # Attribute long *native* execution to the same existing owner reads,
+        # including a failed stage, without another observation or any inputs.
+        finished = time.perf_counter()
+        elapsed_ms = (finished - started) * 1000
+        if elapsed_ms >= 250 or not completed:
+            phases[phase] = round((finished - phase_started) * 1000, 3)
+            logging.getLogger(__name__).info(
+                "Desktop native access observation checks=%d require_existing=%s "
+                "elapsed_ms=%.3f incomplete_phase=%s phases_ms=%s",
+                len(checks), require_existing, elapsed_ms, None if completed else phase, phases,
+            )
 
 
 def _check_desktop_frame_access_batch(checks: tuple[_DesktopAccessCheck, ...]) -> dict[_DesktopAccessCheck, Exception | None]:
