@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 _lock = threading.RLock()
 _projections: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_origin_recoveries: dict[str, _RestoredProjectionOrigin] = {}
 _repairs: OrderedDict[tuple[str, str, str], float] = OrderedDict()
 _navigations: OrderedDict[str, str] = OrderedDict()
 _navigation_requests: OrderedDict[tuple[str, str], _NavigationRequest] = OrderedDict()
@@ -596,6 +597,35 @@ def runtime_refresh_basis(webspace: str) -> dict[str, Any]:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class _RestoredProjectionOrigin:
+    generation: str
+    payload_hash: str
+    navigation_fence: str | None
+
+
+@contextmanager
+def restore_projection_origin(webspace: str, scenario_id: str):
+    """Reserve one resolver refresh for a restored projection's exact cut."""
+    recovery = None
+    with _lock:
+        basis = runtime_refresh_basis(webspace)
+        published = _projections.get(webspace) or {}
+        if (basis["ready"] and basis["scenario_id"] == scenario_id and basis["generation"]
+                and published.get("complete") is True and published.get("payload_hash")
+                and published.get("_launch_surfaces") is None and webspace not in _origin_recoveries):
+            recovery = _RestoredProjectionOrigin(
+                basis["generation"], published["payload_hash"], basis["navigation_fence"],
+            )
+            _origin_recoveries[webspace] = recovery
+    try:
+        yield basis if recovery is not None else None
+    finally:
+        with _lock:
+            if recovery is not None and _origin_recoveries.get(webspace) is recovery:
+                _origin_recoveries.pop(webspace, None)
+
+
 @contextmanager
 def runtime_refresh_status_write(webspace: str, expected_fence: str | None):
     """Serialize refresh status/apply with a newer navigation claim."""
@@ -781,7 +811,8 @@ def publish(
                 # have separate eviction lifecycles.
                 _navigation_requests[key] = replace(record, projected=True, staged_generation=None)
         while len(_projections) > _MAX_WEBSPACES:
-            _projections.popitem(last=False)
+            evicted, _ = _projections.popitem(last=False)
+            _origin_recoveries.pop(evicted, None)
 
 
 def acknowledge(webspace: str, client: str, receipt: Mapping[str, Any]) -> dict[str, Any]:
@@ -854,6 +885,11 @@ def invocation_surface(
             raise InvocationAdmissionError("context_stale", "materialization_rebuilding")
         surfaces = current.get("_launch_surfaces")
         if surfaces is None:
+            recovery = _origin_recoveries.get(webspace)
+            if (recovery is not None and recovery.generation == generation
+                    and recovery.payload_hash == current.get("payload_hash")
+                    and recovery.navigation_fence == current_navigation_fence(webspace)):
+                raise InvocationAdmissionError("context_stale", "materialization_rebuilding")
             raise InvocationAdmissionError("context_missing", "materialization_origin_unqualified")
         identity = current["identity"]
         launcher = None

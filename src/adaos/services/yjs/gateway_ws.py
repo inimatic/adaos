@@ -1402,6 +1402,7 @@ class DiagnosticYRoom(YRoom):
 
     def __init__(self, ready: bool = True, ystore: Any | None = None, log: logging.Logger | None = None):
         super().__init__(ready=ready, ystore=ystore, log=log)
+        self._restored_scenario_for_origin: str | None = None
         self._diag_pending_send_tasks = 0
         self._diag_pending_store_tasks = 0
         self._diag_peak_buffer_used = 0
@@ -2106,9 +2107,39 @@ class DiagnosticYRoom(YRoom):
         finally:
             self.clients = [client for client in self.clients if client != websocket]
 
+    async def _recover_restored_launch_origin(self, scenario_id: str) -> None:
+        from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+        from adaos.services.scenario.webspace_runtime import rebuild_webspace_from_sources
+        from adaos.services.yjs.projection_convergence import restore_projection_origin, retained_projection_contract
+
+        if not runtime_shared_state_write_authorized():
+            return
+        webspace_id = self._diag_room_id()
+        try:
+            with restore_projection_origin(webspace_id, scenario_id) as basis:
+                if basis is not None:
+                    async with asyncio.timeout(_YWS_ROOM_BOOTSTRAP_STEP_TIMEOUT_S or None):
+                        await rebuild_webspace_from_sources(
+                            webspace_id,
+                            action="runtime_selection_refresh",
+                            source_of_truth="restored_room",
+                            scenario_id=scenario_id,
+                            scenario_resolution="active_projection",
+                            refresh_basis=basis,
+                        )
+        except Exception:
+            _ylog.warning("restored room origin refresh failed webspace=%s", webspace_id, exc_info=True)
+        if retained_projection_contract(webspace_id, scenario_id) is not None:
+            self._restored_scenario_for_origin = None
+
     async def serve(self, websocket: YWebsocket):
         if sync is None or process_sync_message is None or read_sync_message is None:
             raise RuntimeError("ypy_websocket.yutils sync helpers are unavailable")
+        restored_scenario = self._restored_scenario_for_origin
+        if restored_scenario is not None and self._task_group is not None:
+            # Scope one native resolver refresh to the live room's lifetime.
+            # The restored view can complete its transport handshake in parallel.
+            self._task_group.start_soon(self._recover_restored_launch_origin, restored_scenario)
         async with self._serve_client_task_group(websocket) as tg:
             # In the server-authoritative protocol the browser opens the
             # handshake with STEP1 and the server answers with one complete
@@ -7429,6 +7460,8 @@ class WorkspaceWebsocketServer(WebsocketServer):
                             data.set(txn, "webspaces", {"schema": "adaos.workspace_catalog.v1", "version": 1,
                                 "items": [row for row in rows if isinstance(row, dict) and row.get("id") == webspace_id]})
                         room.ready = self.rooms_ready
+                        if space == "workspace" and (seed_result or {}).get("room_effective_reused"):
+                            room._restored_scenario_for_origin = target_scenario_id
                         self.rooms[name] = room
                         _mark_room_created(webspace_id, room)
                         _mark_room_bootstrap_finished(webspace_id, bootstrap_attempt_id, state="ready")

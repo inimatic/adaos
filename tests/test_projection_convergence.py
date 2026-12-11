@@ -546,6 +546,46 @@ def test_persisted_ready_navigation_can_complete_after_core_restart():
     assert convergence.snapshot('cold')['state'] == 'unpublished'
 
 
+def test_restored_projection_origin_wait_is_exact_and_does_not_grant_launch():
+    from adaos.domain.invocation import InvocationAdmissionError
+
+    webspace, scenario = "cold-origin", "applications"
+    restored = contract("restored") | {
+        "navigation_id": "nav:before-restart",
+        "identity": {"schema": "adaos.materialization.identity.v1", "webspace_id": webspace,
+                     "scenario_id": scenario, "user_id": "guest"},
+    }
+
+    def assert_refused(generation, reason):
+        with pytest.raises(InvocationAdmissionError) as failure:
+            convergence.invocation_surface(webspace, generation, scenario)
+        assert failure.value.reason == reason
+
+    convergence.publish(webspace, restored)
+    assert_refused("restored", "materialization_origin_unqualified")
+    with convergence.restore_projection_origin(webspace, scenario) as basis:
+        assert basis == convergence.runtime_refresh_basis(webspace)
+        assert_refused("restored", "materialization_rebuilding")
+        # A concurrent attach shares the same resolver observation.
+        with convergence.restore_projection_origin(webspace, scenario) as concurrent:
+            assert concurrent is None
+        convergence.publish(webspace, restored)
+        assert_refused("restored", "materialization_rebuilding")
+        convergence.publish(webspace, {**restored, "generation": "other", "payload_hash": "different"})
+        assert_refused("other", "materialization_origin_unqualified")
+    assert_refused("other", "materialization_origin_unqualified")
+
+    convergence.publish(webspace, restored)
+    with convergence.restore_projection_origin(webspace, scenario) as basis:
+        assert basis["navigation_fence"] == "nav:before-restart"
+        convergence.publish(webspace, restored, launch_surfaces=[])
+        observed = convergence.invocation_surface(webspace, "restored", scenario)
+        assert observed.generation == "restored"
+        assert convergence.current_navigation_fence(webspace) == "nav:before-restart"
+    with convergence.restore_projection_origin(webspace, scenario) as unnecessary:
+        assert unnecessary is None
+
+
 def test_obsolete_read_is_fenced_without_cancelling_a_business_operation():
     from fastapi import HTTPException
     from adaos.apps.api.tool_bridge import ToolCall, _reject_obsolete_projection_read
