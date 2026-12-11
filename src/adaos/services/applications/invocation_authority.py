@@ -18,7 +18,7 @@ from adaos.domain.invocation import (
     ApplicationEditionExecutionIdentity, ApplicationExecutionIdentity, InvocationAdmissionError, RuntimeClosureProviderIdentity,
 )
 from adaos.services.application_registry_projection import ApplicationRegistryProjectionError
-from .lifecycle import observe_runtime_admission
+from .lifecycle import observe_runtime_admission, workspace_release_kind
 from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
 from .store import ApplicationStore, ApplicationStoreError
 
@@ -116,7 +116,9 @@ class ApplicationInvocationAuthority:
     def _verified_release_facts(self, selection: RuntimeSelection | SelectedRuntimeEdition):
         """The same exact release/admission law for scoped and logical owner identities."""
         application_id = selection.application_id
-        if self.store.get_application(application_id).application_id != application_id:
+        workspace = selection.runtime_root_ref == "workspace"
+        # The Workspace channel-set read below validates the current definition.
+        if not workspace and self.store.get_application(application_id).application_id != application_id:
             raise InvocationAdmissionError("authority_invalid", "application_identity_mismatch")
         release = self.store.get_release(application_id, selection.release_digest)
         interface = self.navigation.release_interface(
@@ -147,8 +149,14 @@ class ApplicationInvocationAuthority:
         )
         if selection.source == "stable_installation" and exact_installation is None:
             raise InvocationAdmissionError("context_stale", "installation_changed")
+        workspace_kind = (
+            workspace_release_kind(self.store, application_id, selection.release_digest,
+                                   verified_lifecycle=release.lifecycle)
+            if workspace and exact_installation is not None else None
+        )
         if observe_runtime_admission(
             self.state_dir, selection, store=self.store, installation=installation,
+            workspace_kind=workspace_kind,
         ).get("admission") not in {"admitted", "expiring"}:
             raise InvocationAdmissionError("authority_invalid", "runtime_admission_unavailable")
         return release, interface, {

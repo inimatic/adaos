@@ -100,6 +100,34 @@ def test_addressed_recheck_refuses_changed_installation(graph):
         authority.recheck(identity)
 
 
+def test_workspace_invocation_checks_definition_and_release_once_per_observation(graph, monkeypatch):
+    store, authority, app, value, *_ = graph
+    counts = {"definition": 0, "release": 0}
+    get_application = store.get_application
+    get_release = store.get_release
+
+    def observe_application(application_id):
+        counts["definition"] += 1
+        return get_application(application_id)
+
+    def observe_release(application_id, release_digest):
+        counts["release"] += 1
+        return get_release(application_id, release_digest)
+
+    monkeypatch.setattr(store, "get_application", observe_application)
+    monkeypatch.setattr(store, "get_release", observe_release)
+
+    selected = authority.selected("desktop", app.application_id)
+    assert selected.identity.release_digest == value.release_digest
+    assert counts == {"definition": 1, "release": 1}
+    assert authority.recheck(selected.identity).identity == selected.identity
+    assert counts == {"definition": 2, "release": 2}
+
+    store._current_path("definitions", app.application_id).unlink()
+    with pytest.raises(InvocationAdmissionError, match="owner_read_unavailable"):
+        authority.recheck(selected.identity)
+
+
 def test_exact_dependency_does_not_substitute_another_package(graph):
     store, authority, app, value, provider, provider_release = graph
     new = release(provider, "provider", supporting=("skill:worker",), version="2.0.0")
