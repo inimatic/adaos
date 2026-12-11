@@ -8,6 +8,8 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { chromium } from './node_modules/playwright/index.mjs'
+import { observeSwitchProviderWire } from './application-switch-provider-wire.mjs'
+import { switchPresentationQualification } from './browser-data-readiness.mjs'
 
 const api = process.env.ADAOS_E2E_API || 'http://127.0.0.1:8777'
 const client = process.env.ADAOS_E2E_CLIENT || 'http://127.0.0.1:8100'
@@ -21,6 +23,7 @@ const warmupPairs = Number(process.env.ADAOS_E2E_WARMUP_PAIRS || 2)
 const compact = process.env.ADAOS_E2E_COMPACT === '1'
 const requireBoundRuntime = process.env.ADAOS_E2E_REQUIRE_BOUND_RUNTIME === '1'
 const qualifyPresentation = process.env.ADAOS_E2E_QUALIFY_PRESENTATION === '1'
+const traceExactProviderWire = process.env.ADAOS_E2E_TRACE_EXACT_PROVIDER_WIRE === '1'
 const transportRepublishProbe = process.env.ADAOS_E2E_TRANSPORT_REPUBLISH_PROBE === '1'
 const coldLauncherProbe = process.env.ADAOS_E2E_COLD_LAUNCHER_PROBE === '1'
 const viewport = compact ? {width:390,height:844} : {width:1440,height:900}
@@ -104,6 +107,15 @@ await page.route('**/*', route => {
 })
 await page.routeWebSocket(url=>!localHost(url.href),
   route=>route.close({code:1008,reason:'outside local qualification'}))
+const providerOrigins = [new URL(api).origin, new URL(client).origin]
+const physicalRuntimePort = startup.runtime?.runtime_port
+if (Number.isInteger(physicalRuntimePort) && physicalRuntimePort > 0 && physicalRuntimePort <= 65535) {
+  const physical = new URL(api)
+  physical.port = String(physicalRuntimePort)
+  providerOrigins.push(physical.origin)
+}
+const finishProviderWire = traceExactProviderWire
+  ? observeSwitchProviderWire(page, {origins:providerOrigins, room, cases}) : null
 page.on('pageerror', error => report.errors.push({kind:'pageerror',type:error.name||'Error'}))
 // Keep the observation request distinct from the navigation/paint budget.
 // Only record the contract state and HTTP outcome, never headers or cookies.
@@ -476,6 +488,7 @@ async function switchTo(target, warmup, index) {
       row.boundRuntimeAuthorityDigest=observation.rebuild.runtime_authority_digest
       openIntents.delete(convergence.navigation_id)
     }
+    if (finishProviderWire) row.generation=observation.convergence?.generation
     row.resolver=observation.rebuild?.resolver
       ? Object.fromEntries(['source','cache_hit','core_cache_hit','materialization_cache_source']
           .filter(key=>key in observation.rebuild.resolver).map(key=>[key,observation.rebuild.resolver[key]])) : {}
@@ -726,6 +739,7 @@ try {
   report.failure={type:error?.name||'Error',message:String(error?.message||'').slice(0,300)}
   console.error(report.failure.type, report.failure.message)
 } finally {
+  if (finishProviderWire) report.exactProviderWire=await finishProviderWire(report.samples)
   const groups={}
   for(const sample of report.samples.filter(row=>row.ready && !row.warmup)) {
     const key=[sample.target,sample.viewState,sample.resolver?.materialization_cache_source||'unobserved',
@@ -756,13 +770,14 @@ try {
     presentationStates:Object.fromEntries([...new Set(rows.map(row=>row.presentation?.final?.state||'unobserved'))]
       .map(state=>[state,rows.filter(row=>(row.presentation?.final?.state||'unobserved')===state).length])),
   }))
-  const measured=report.samples.filter(row=>!row.warmup)
-  report.presentationQualification={requested:qualifyPresentation,measured:measured.length,
-    rendererReady:measured.filter(row=>row.presentation?.final?.rendererReady===true).length,
-    currentDataReady:measured.filter(row=>row.presentation?.final?.state==='current_data_ready').length,
-    rendererOnly:measured.filter(row=>row.presentation?.final?.state==='renderer_only').length,
-    complete:qualifyPresentation && measured.length===(coldLauncherProbe?1:pairs*2) &&
-      measured.every(row=>row.ready && row.presentation?.final?.state==='current_data_ready')}
+  report.presentationQualification=switchPresentationQualification(
+    report.samples, report.expectedMeasuredSamples, qualifyPresentation)
+  if (report.ok && qualifyPresentation && !report.presentationQualification.complete) {
+    report.ok=false
+    report.failure={type:'PresentationQualificationIncomplete',
+      message:`Only ${report.presentationQualification.currentDataReady}/${report.expectedMeasuredSamples} measured presentations had current data`}
+    console.error(report.failure.type, report.failure.message)
+  }
   report.finishedAt=new Date().toISOString()
   await checkpoint()
   await browser.close()

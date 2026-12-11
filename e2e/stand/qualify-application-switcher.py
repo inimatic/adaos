@@ -73,7 +73,9 @@ def main() -> int:
     parser.add_argument("--transport-republish-probe", action="store_true",
                         help="Verify a transport-only repair after the warmup, before measured switches")
     parser.add_argument("--qualify-presentation", action="store_true",
-                        help="Separately wait for current target renderer and declared data-source readiness")
+                        help="Require every measured target to render with current declared data")
+    parser.add_argument("--trace-exact-provider-wire", action="store_true",
+                        help="Retain redacted issue/tool HTTP outcomes and timings for the exact target scenarios")
     parser.add_argument("--cold-launcher-probe", action="store_true",
                         help="Click a task-owned Home launcher once, without an API Open or warmup")
     args = parser.parse_args()
@@ -132,6 +134,7 @@ def main() -> int:
         "client_entry_html_digest": hashlib.sha256(index.read_bytes()).hexdigest(),
         "cases": cases, "actions": [], "switch_reads": [], "ok": False,
         "qualify_presentation": args.qualify_presentation,
+        "trace_exact_provider_wire": args.trace_exact_provider_wire,
         "cold_launcher_probe": args.cold_launcher_probe,
     }
     receipt = output / "preparation.json"
@@ -186,6 +189,7 @@ def main() -> int:
                "ADAOS_E2E_COMPACT": "1" if args.compact else "0",
                "ADAOS_E2E_REQUIRE_BOUND_RUNTIME": "1" if args.require_bound_runtime else "0",
                "ADAOS_E2E_QUALIFY_PRESENTATION": "1" if args.qualify_presentation else "0",
+               "ADAOS_E2E_TRACE_EXACT_PROVIDER_WIRE": "1" if args.trace_exact_provider_wire else "0",
                "ADAOS_E2E_TRANSPORT_REPUBLISH_PROBE": "1" if args.transport_republish_probe else "0",
                "ADAOS_E2E_COLD_LAUNCHER_PROBE": "1" if args.cold_launcher_probe else "0"}
         with (output / "browser.log").open("wb") as log:
