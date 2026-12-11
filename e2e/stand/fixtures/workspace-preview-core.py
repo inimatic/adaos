@@ -429,8 +429,11 @@ else:
     if native_primary is not None: revision_sources["001"] = native_primary
     if native_activity_locales: revision_sources = {"001": reference}
     for revision, webui in revision_sources.items():
-        write_json(target_source / "ui_revisions" / (revision + ".json"), {"schema":"adaos.builder.ui_revision.v1",
-            "scenario_id":SCENARIO,"revision":revision,"after_webui":webui})
+        revision_value = {"schema":"adaos.builder.ui_revision.v1",
+            "scenario_id":SCENARIO,"revision":revision,"after_webui":webui}
+        if native_activity_locales:
+            revision_value["locale_dictionaries"] = native_activity_locales
+        write_json(target_source / "ui_revisions" / (revision + ".json"), revision_value)
     (target_source / "ui_revisions/current.txt").write_text("001\n" if native_activity_locales else "002\n", encoding="utf-8")
 if args.automation_retry_witness:
     # A typed synthetic source project, not an installed or published business.

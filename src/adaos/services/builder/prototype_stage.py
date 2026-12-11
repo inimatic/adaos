@@ -17,6 +17,7 @@ PROTOTYPE_STAGE_CONTRACT = {
         "quality": "simplicity, richness and polish are non-blocking review dimensions unless explicitly requested or necessary for usability",
         "clarification": "ask about ambiguity that changes the primary outcome or authority; leave reversible design choices to a working first prototype and human review",
         "limits": "do not add screens or requirements to fill the output budget; do not omit explicit outcomes to minimize output",
+        "copy": "Interface messages, captions and fixture parameter values are presentation, not functional requirements. Use explicit localized templates and existing data refs; defer only a reviewed business requirement, never the nouns inside a caption.",
     },
     "executable_now": [
         "collection browsing, selection and detail disclosure",

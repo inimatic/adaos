@@ -161,6 +161,12 @@
             "key": { "type": "string", "minLength": 1 },
             "fallback": { "type": "string" },
             "params": { "type": "object", "additionalProperties": true },
+            "dataParams": {
+              "type": "object", "maxProperties": 8,
+              "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,31}$" },
+              "additionalProperties": { "$ref": "#/$defs/i18nDataParameter" },
+              "description": "Named presentation-only parameters from literal fixture values or already observed local state/record fields. No read or command is created."
+            },
             "translations": {
               "type": "object",
               "minProperties": 1,
@@ -169,6 +175,25 @@
             }
           }
         }
+      ]
+    },
+    "i18nDataValue": {
+      "anyOf": [
+        { "type": ["string", "number", "boolean"] },
+        { "type": "object", "additionalProperties": false, "required": ["translations"],
+          "properties": { "translations": { "type": "object", "minProperties": 1,
+            "propertyNames": { "type": "string", "minLength": 2 },
+            "additionalProperties": { "type": "string", "minLength": 1 } } } }
+      ]
+    },
+    "i18nDataParameter": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["source", "value"],
+          "properties": { "source": { "const": "literal" }, "value": { "$ref": "#/$defs/i18nDataValue" } } },
+        { "type": "object", "additionalProperties": false, "required": ["source", "path", "fallback"],
+          "properties": { "source": { "enum": ["state", "record"] },
+            "path": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]*(\\.[A-Za-z_][A-Za-z0-9_-]*){0,7}$", "maxLength": 128 },
+            "fallback": { "$ref": "#/$defs/i18nDataValue" } } }
       ]
     },
     "nluDescriptor": {

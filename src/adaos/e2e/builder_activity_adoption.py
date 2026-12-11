@@ -154,6 +154,7 @@ def migrate_builder_webui(value: Mapping[str, Any]) -> tuple[dict[str, Any], dic
             button["visibleIf"] = pro
         elif button["id"] == "data-profile":
             button["visibleIf"] = _or(pro, current["prototype"])
+            button.update(_local(tr("Data for review", "Данные для проверки"), "label"))
         elif button["id"] == "applications":
             button.update(_local(tr("My applications", "Мои приложения"), "label"))
     # Existing profile selector remains reachable in Pro. A simple two-state
@@ -183,6 +184,7 @@ def migrate_builder_webui(value: Mapping[str, Any]) -> tuple[dict[str, Any], dic
         {"key": "data_profile.label", **_local(tr("Preview data", "Данные Preview"), "label")},
     ]
     owner["inputs"]["statusStrip"] = True
+    owner["inputs"]["showReadState"] = True
     pro_identity = {"id": "activity-builder-pro-identity", "area": "toolbar", "type": "item.details", "visibleIf": pro,
                     "dataSource": {"kind": "static", "value": "$state.workbench"},
                     "inputs": {"presentation": "header", "statusStrip": True,
@@ -278,10 +280,20 @@ def migrate_builder_webui(value: Mapping[str, Any]) -> tuple[dict[str, Any], dic
     lifecycle_actions = pro_or("builder-core-lifecycle-actions", current["try"], current["release"])
     clarification = pro_or("model-clarification-actions", _and(current["build"], "$state.workbench.clarification.pending"))
     clarification["area"] = "main"
+    decision_guide = {
+        "idea": tr("Clarify the intended result before agreeing to its design.", "Уточните ожидаемый результат, прежде чем согласовывать дизайн."),
+        "prototype": tr("If the design suits you, confirm the exact reviewed revision. This is not installation or publication.",
+                        "Если дизайн подходит, подтвердите точную редакцию. Это не установка и не публикация."),
+        "build": tr("Review the observed implementation result and any question before continuing.",
+                    "Проверьте результат создания и ответьте на необходимые вопросы перед продолжением."),
+        "try": tr("Review the actual verification and the separate private Beta before accepting its trial.",
+                  "Проверьте результат и отдельную приватную Beta перед принятием пробной версии."),
+        "release": tr("Choose the intended access and edition explicitly; another release channel does not follow automatically.",
+                      "Явно выберите доступ и версию. Другой канал выпуска не включается автоматически."),
+    }
     decision_children = [
         _group("activity-builder-question-" + row["id"], "main", surface="plain",
-               title=row["decision"], description=tr("This decision belongs to the existing workflow.",
-                    "Решение относится к текущей редакции и существующему процессу."),
+               title=row["decision"], description=decision_guide[row["id"]],
                visible=current[row["id"]])
         for row in BUILDER_ACTIVITY_DESIGN
     ]
@@ -303,6 +315,19 @@ def migrate_builder_webui(value: Mapping[str, Any]) -> tuple[dict[str, Any], dic
     headings = [_group("activity-builder-moment-" + row["id"], "main", surface="plain", heading="page",
                        title=row["purpose"], description=row["guidance"], visible=viewed[row["id"]])
                 for row in BUILDER_ACTIVITY_DESIGN]
+    # A reusable interface message, not domain-specific prose or a new data
+    # service. The parameters use exact existing workbench stateBindings.
+    prototype_heading = next(row for row in headings if row["id"] == "activity-builder-moment-prototype")
+    prototype_heading["inputs"]["description_i18n"] = {
+        "translations": tr("Review the Prototype of “{application}”, revision {revision}, using the selected data. Check whether the design suits you.",
+                           "Проверьте прототип «{application}», редакция {revision}, на выбранных данных. Убедитесь, что дизайн вам подходит."),
+        "dataParams": {
+            "application": {"source": "state", "path": "applicationTitle",
+                            "fallback": {"translations": tr("application", "приложение")}},
+            "revision": {"source": "state", "path": "workbench.prototype_revision",
+                         "fallback": "—"},
+        },
+    }
     moved = {"design-workbench-header", "design-revision-identity", "design-preview-commands", "design-preview-inline",
              "design-primary-actions", "builder-core-lifecycle-actions", "model-clarification-actions", *companion_ids}
     remaining = [by_id[row["id"]] for row in original if row["id"] not in moved]
@@ -481,6 +506,11 @@ def test_purposeful_activity_navigation_retains_exact_owner_and_local_inspection
     assert widgets["design-current-work"]["dataSource"]["name"] == "builder_sdk_control_skill.get_workbench"
     assert widgets["design-current-work"]["inputs"]["stateBindings"]["workbench"] == "view"
     assert widgets["activity-builder-return-current"]["actions"][0]["params"] == {"activityInspectedMoment": None}
+    message = widgets["activity-builder-moment-prototype"]["inputs"]["description_i18n"]
+    assert set(message["dataParams"]) == {"application", "revision"}
+    assert message["dataParams"]["application"]["path"] == "applicationTitle"
+    assert message["dataParams"]["revision"]["path"] == "workbench.prototype_revision"
+    assert widgets["design-current-work"]["inputs"]["showReadState"] is True
     for identity in ("design-conversation-side-task", "design-conversation-full-task"):
         conversation = widgets[identity]["inputs"]["conversation"]
         assert conversation["label"] == "$state.selectedProjectId"

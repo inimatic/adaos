@@ -10,7 +10,9 @@ const core = new URL(process.env.ADAOS_CW_PREVIEW_CORE_URL || 'http://127.0.0.1:
 const runtime = new URL(process.env.ADAOS_CW_PREVIEW_RUNTIME_AUTHORITY || 'http://127.0.0.1:8778/')
 const installed = process.env.ADAOS_CW_BUILDER_DELIVERY === '1'
 const activityAdoption = process.env.ADAOS_CW_ACTIVITY_ADOPTION === '1'
+const activityCopyAdoption = process.env.ADAOS_CW_ACTIVITY_COPY_ADOPTION === '1'
 const activityNative = process.env.ADAOS_CW_ACTIVITY_NATIVE === '1'
+const activityNativeCopy = process.env.ADAOS_CW_ACTIVITY_NATIVE_COPY === '1'
 const resumeInstalled = process.env.ADAOS_CW_BUILDER_DELIVERY_RESUME === '1'
 const installedNative = process.env.ADAOS_CW_INSTALLED_NATIVE === '1'
 const automationRetry = process.env.ADAOS_CW_AUTOMATION_RETRY === '1'
@@ -27,7 +29,9 @@ assert.ok(!structuralNative||(authorityNative&&nativeCase==='pm'))
 assert.ok(!studioNative||(authorityNative&&['builder','pm'].includes(nativeCase)&&!structuralNative))
 assert.ok(!installedNative||(!installed&&['builder','pm'].includes(nativeCase)))
 assert.ok(!activityAdoption||(installed&&!nativeCase&&!installedNative&&!automationRetry&&!decisionWitness))
+assert.ok(!activityCopyAdoption || activityAdoption)
 assert.ok(!activityNative||(!installed&&!installedNative&&!authorityNative&&!decisionWitness&&['builder','pm'].includes(nativeCase)))
+assert.ok(!activityNativeCopy||(activityNative&&nativeCase==='builder'))
 const hostScenario = installed||installedNative||automationRetry?'builder':boundDecision?'pm_reference':'cw_preview_host'
 const previewWidget = installed||installedNative?'design-preview-inline':'host-preview'
 const targetScenario = nativeCase?'cw_native_'+nativeCase:'builder_reference'
@@ -848,6 +852,7 @@ async function installedActivityDelivery(){
   await companion.waitFor({timeout:15000})
   assert.equal(await companion.getByLabel('Conversation model',{exact:true}).isVisible(),false)
   await companion.getByText('Рецепты и покупки',{exact:true}).waitFor({timeout:15000})
+  if(activityCopyAdoption)await page.getByText('Проверьте прототип «Рецепты и покупки», редакция 002, на выбранных данных. Убедитесь, что дизайн вам подходит.',{exact:true}).waitFor({timeout:15000})
   const geometry=await page.locator('ada-workspace-layout').first().evaluate(el=>{
     const result=el.querySelector('[data-region-id="main"]')?.getBoundingClientRect()
     const dialogue=el.querySelector('[data-region-id="conversation"]')?.getBoundingClientRect()
@@ -862,6 +867,11 @@ async function installedActivityDelivery(){
   assert.equal(child.fingerprint,'prototype_sha256_'+exact.receipts.at(-1).observed.destination.expected_ui_digest.slice(7))
   assert.ok(child.ready)
   await page.screenshot({path:path.join(output,'builder-activity-prototype-wide.png'),animations:'disabled'})
+  await page.setViewportSize({width:1405,height:1227})
+  await page.screenshot({path:path.join(output,'builder-activity-prototype-reference-scale.png'),animations:'disabled'})
+  await page.setViewportSize({width:1440,height:960})
+  await page.locator('[data-webui-widget-id="activity-builder-decision"]').scrollIntoViewIfNeeded()
+  await page.screenshot({path:path.join(output,'builder-activity-decision-wide.png'),animations:'disabled'})
   await step('idea').click()
   await page.locator('[data-webui-widget-id="activity-builder-idea-card"]:visible').waitFor({timeout:15000})
   assert.equal(await step('prototype').getAttribute('aria-current'),'step')
@@ -891,6 +901,9 @@ async function installedActivityDelivery(){
   const compact=await openPage(390,844,{lang:'ru',theme:'dark'})
   await compact.page.locator('[data-webui-widget-id="activity-builder-steps"] [aria-current="step"]').waitFor({timeout:90000})
   await compact.page.locator('[data-region-peer="conversation"]').waitFor({timeout:15000})
+  const controls=await compact.page.locator('[data-webui-widget-id="activity-builder-goal"] header.group-header > ada-page-widget-host').evaluateAll(nodes=>nodes.map(node=>node.getBoundingClientRect().width))
+  if(activityCopyAdoption)assert.ok(controls.length>=3&&controls.every(width=>width>=149),'Compact page header controls have readable widths')
+  await compact.page.locator('[data-webui-widget-id="design-preview-inline"] [data-preview-status="ready"]').waitFor({timeout:90000})
   await compact.page.screenshot({path:path.join(output,'builder-activity-prototype-390.png'),animations:'disabled'})
   await compact.page.locator('[data-region-peer="conversation"]').click()
   const draft=compact.page.locator('[data-webui-widget-id="design-conversation-side-task"] textarea')
@@ -906,7 +919,8 @@ async function installedActivityDelivery(){
   await compact.context.close();active=undefined
   checks.push({check:'actual_installed_source_activity_owner_and_local_recipe_preview',release,geometry,
     exactPreview:exact.receipts.at(-1).observed.destination,child,ownerBefore:before.activity,
-    ownerGenerationUnchanged:true,localRecipeInteractions:true,unsentDraft:true,realHumanAcceptance:false})
+    ownerGenerationUnchanged:true,localRecipeInteractions:true,unsentDraft:true,typedCopyFromExistingState:activityCopyAdoption,
+    compactHeaderControlWidths:controls,realHumanAcceptance:false})
 }
 async function nativeActivityDelivery(){
   for(const width of [1440,390]){
@@ -941,6 +955,8 @@ async function nativeActivityDelivery(){
       await step('prototype').waitFor({timeout:15000})
       assert.equal(await step('prototype').getAttribute('aria-current'),'step')
       assert.equal(await step('build').isDisabled(),true)
+      if(activityNativeCopy)await widget(root+'-prototype-heading')
+        .getByText('Проверьте: Меню на неделю, Список покупок. Это прототип на тестовых данных.',{exact:true}).waitFor({timeout:15000})
       await widget('sample-menu').locator('[data-focus-ref="rice"]').click()
       await widget('sample-menu-inspection').getByText('sample:meal:rice',{exact:true}).waitFor({timeout:15000})
       await page.screenshot({path:path.join(output,`native-activity-${nativeCase}-prototype-${width}.png`),animations:'disabled'})
@@ -953,6 +969,7 @@ async function nativeActivityDelivery(){
       await widget(root+'-idea-return').locator('[data-command-id="return"]').click()
       await widget(root+'-prototype-decision').waitFor({timeout:15000})
     }else{
+      await widget(root+'-launch-heading').getByText('Соберите результат для запуска',{exact:true}).waitFor({timeout:15000})
       assert.equal(await widget('pm-operation').locator('[data-task-id="operation-build-9"]').getAttribute('data-task-status'),'running')
       assert.equal(await widget('pm-site-operation').locator('[data-task-id="operation-site-12"]').getAttribute('data-task-status'),'completed')
       assert.equal(await widget('pm-next').locator('[data-task-id="external-acceptance-unbound"]').getAttribute('data-task-status'),'unknown')
@@ -975,7 +992,7 @@ async function nativeActivityDelivery(){
     if(await peer('dialogue').isVisible())await peer('dialogue').click()
     assert.equal(await chat.inputValue({timeout:15000}),'Неотправленное уточнение (образец)')
     assert.deepEqual((await api('/fixture/receipts')).preview_target,receipt.preview_target)
-    checks.push({check:'actual_model_activity_source_in_exact_isolated_preview',case:nativeCase,width,geometry,
+    checks.push({check:'actual_model_activity_source_in_exact_isolated_preview',case:nativeCase,width,geometry,typedCopy:activityNativeCopy,
       owner:exact,inspectedSource:observed,unsentDraft:true,humanAcceptance:false})
     await context.close();active=undefined
   }

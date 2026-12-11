@@ -8,7 +8,9 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft202012Validator
 
-from adaos.e2e.activity_experience_conformance import activity_reference, reviewed_activity_native_task, native_activity_oracle
+from adaos.e2e.activity_experience_conformance import (
+    activity_reference, reviewed_activity_native_task, native_activity_oracle, parameterized_activity_reference,
+)
 from adaos.e2e.composable_workspace_conformance import native_reference_candidate, native_workspace_generation_inputs
 from adaos.services.builder.semantic_activity import ACTIVITY_DEFINITIONS
 from adaos.services.builder.semantic_graph_model import semantic_document_to_graph, semantic_graph_to_document, semantic_graph_dependency_closure
@@ -196,6 +198,60 @@ def test_native_qualification_has_closed_reviewed_design_and_independent_oracle(
     altered["capability_gaps"] = ["unresolved"]
     with pytest.raises(ValueError, match="effect authority"):
         native_activity_oracle(ROOT, name, {"semantic_document": altered}, brief)
+
+
+@pytest.mark.parametrize("name", ["builder", "pm"])
+def test_parameterized_copy_has_exact_data_dependencies_and_no_automation(name, tmp_path):
+    candidate, brief = parameterized_activity_reference(ROOT, name)
+    prepared, _, wire, submissions = native_workspace_generation_inputs(brief, journal_dir=tmp_path)
+    strict = native_reference_candidate(candidate, prepared)
+    Draft202012Validator(wire["format"]["schema"]).validate(strict)
+    result = compile_semantic_prototype_candidate(strict, brief=prepared["prototype_brief"])
+    doc = result["semantic_document"]
+    assert submissions == 1 and result["validation"]["ok"]
+    assert result["contract_lowering"]["workspace_family"]["source"]["version"] == "1.4.0"
+    assert not result["automation_requirements"] and not doc["automation_requirements"]
+    graph = semantic_document_to_graph(doc, brief=prepared["prototype_brief"])
+    assert semantic_graph_to_document(graph, brief=prepared["prototype_brief"]) == doc
+    assert len([edge for edge in graph["edges"] if edge["relation"] == "activity.copy_parameter"]) == 2
+    page = page_of(result)
+    identifier = "activity-create-app-prototype-heading" if name == "builder" else "activity-first-user-launch-heading"
+    spec = next(row for row in page["widgets"] if row["id"] == identifier)["inputs"]["description_i18n"]
+    assert set(spec["translations"]) == {"en","ru"} and len(spec["dataParams"]) == 2
+    assert all(row["source"] == "literal" and "translations" in row["value"] for row in spec["dataParams"].values())
+    raw = json.loads((ROOT / "src/adaos/abi/webui.v1.schema.json").read_text("utf-8"))
+    Draft202012Validator(raw).validate(result["webui"])
+    # Changing the contextual value is a data/source edit, not a new
+    # functional job. The interface message identity and template stay exact.
+    edited = copy.deepcopy(strict)
+    target = "sample-menu" if name == "builder" else "pm-operation"
+    surface = next(row for row in edited["capability_surfaces"] if row["id"] == target)
+    surface["title"] = {"en": "Another reviewed sample", "ru": "Другой пример"}
+    updated = compile_semantic_prototype_candidate(edited, brief=prepared["prototype_brief"])
+    other = next(row for row in page_of(updated)["widgets"] if row["id"] == identifier)["inputs"]["description_i18n"]
+    assert spec["key"] == other["key"] and spec["translations"] == other["translations"]
+    assert spec["dataParams"] != other["dataParams"]
+    assert updated["automation_requirements"] == result["automation_requirements"]
+
+
+@pytest.mark.parametrize("fault", ["unused", "missing_locale_parameter", "duplicate", "absent_source", "bad_field"])
+def test_parameterized_copy_rejects_ambiguous_or_invented_sources(fault):
+    candidate, brief = parameterized_activity_reference(ROOT, "builder")
+    doc = compile_semantic_prototype_candidate(candidate, brief=brief)["semantic_document"]
+    message = doc["layout"]["activity"]["moments"][1]["guidance"]
+    if fault == "unused":
+        message["parameters"].append({"name":"unused","surface_ref":"surface:sample-menu","field":"title"})
+    elif fault == "missing_locale_parameter":
+        message["translations"]["ru"] = "Только {result}"
+    elif fault == "duplicate":
+        message["parameters"].append(copy.deepcopy(message["parameters"][0]))
+    elif fault == "absent_source":
+        message["parameters"][0]["surface_ref"] = "surface:invented-service"
+    elif fault == "bad_field":
+        message["parameters"][0]["field"] = "fixture.value"
+    with pytest.raises(SemanticPrototypeValidationError) as exc:
+        validate_semantic_prototype(doc)
+    assert any(row["code"] == "semantic.activity_copy_binding_invalid" for row in exc.value.findings)
 
 
 def test_raw_steps_are_bounded_to_local_inspection_and_bands_do_not_hide_peers(compiled):

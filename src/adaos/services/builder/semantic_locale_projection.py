@@ -12,8 +12,8 @@ from typing import Any, Mapping
 
 _MAX_DICTIONARY_BYTES = 1024 * 1024
 _LOCALES = ("en", "ru")
-_DISPLAY_SPEC_FIELDS = {"key", "fallback", "params", "translations"}
-_INERT_BRANCHES = {"dataSource", "actions", "initialState", "params", "dictionary"}
+_DISPLAY_SPEC_FIELDS = {"key", "fallback", "params", "translations", "dataParams"}
+_INERT_BRANCHES = {"dataSource", "actions", "initialState", "params", "dataParams", "dictionary"}
 
 
 def read_semantic_locale_dictionaries(root: Path) -> dict[str, dict[str, str]]:

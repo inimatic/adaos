@@ -180,23 +180,70 @@ def activity_reference(root: Path, name: str) -> tuple[dict[str, Any], dict[str,
     return candidate, brief
 
 
-def reviewed_activity_native_task(root: Path, name: str, project_ref: str):
+def parameterized_activity_reference(root: Path, name: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Same experience with message templates separated from existing content."""
+    candidate, previous = activity_reference(root, name)
+    activity = candidate["layout"]["activity"]
+    if name == "builder":
+        moment = next(row for row in activity["moments"] if row["id"] == "prototype")
+        moment["guidance"] = {
+            "kind": "message",
+            "translations": tr("Review: {result}, {secondary}. This is a Prototype on test data.",
+                               "Проверьте: {result}, {secondary}. Это прототип на тестовых данных."),
+            "parameters": [
+                {"name": "result", "surface_ref": "surface:sample-menu", "field": "title"},
+                {"name": "secondary", "surface_ref": "surface:sample-shopping", "field": "title"},
+            ],
+        }
+        # A generic question contains no data dependencies.
+        moment["decision"]["question"] = {
+            "kind": "message", "translations": tr("Does this design work for you?", "Такой дизайн вам подходит?"),
+            "parameters": [],
+        }
+    elif name == "pm":
+        activity["moments"][0]["guidance"] = {
+            "kind": "message",
+            "translations": tr("Review each result independently: {app}, {site}.",
+                               "Проверьте каждый результат независимо: {app}, {site}."),
+            "parameters": [
+                {"name": "app", "surface_ref": "surface:pm-operation", "field": "title"},
+                {"name": "site", "surface_ref": "surface:pm-site-operation", "field": "title"},
+            ],
+        }
+    else:
+        raise ValueError("Unknown parameterized reference")
+    interface = copy.deepcopy(previous["interface_context"])
+    interface["layout"] = copy.deepcopy(candidate["layout"])
+    return candidate, compile_prototype_brief(capture_intent(previous["problem"]["value"]), interface_context=interface)
+
+
+def reviewed_activity_native_task(root: Path, name: str, project_ref: str, *, parameterized=False):
     """Only reviewed design and task facts enter the native authoring input.
 
     Do not supply the retained candidate, its proof objects or compiled WebUI
     to the model. The independently retained source is used by the oracle.
     """
-    _, reference = activity_reference(root, name)
+    _, reference = parameterized_activity_reference(root, name) if parameterized else activity_reference(root, name)
     design = copy.deepcopy(reference["interface_context"])
     shared = [
         ("experience", "Preserve the reviewed activity, all moment and surface refs, independent current and inspected state, and companion placement exactly. The selected activity profile permits up to 24 surfaces, superseding the legacy default of 8."),
         ("authority", "All observations are bilingual illustrative fixtures. Do not introduce resource commands, live owner bindings, actual approval, payments, or publication."),
     ]
+    if parameterized:
+        shared.append(("copy", "Preserve typed localized message templates and their named parameter source refs/fields exactly. Vary contextual values only in the declared surface data. A phrase or sample value creates no new Automation obligation."))
     if name == "builder":
         statement = ("Create an English and Russian fixture-only Builder review workspace for a family recipe planner, "
                      "showing Idea as agreed, Prototype P02 as the current design review, Build, Try and Release as unavailable, "
                      "an example weekly menu and shopping list, and a persistent illustrative conversation with a local unsent draft; "
                      "all interactions inspect local sample data only, no live owner action.")
+        if parameterized:
+            # Explicitly distinguish the companion's existing local editor
+            # from a request to model an independent persisted business state.
+            statement = ("Create an English and Russian fixture-only Builder review workspace for a family recipe planner, "
+                         "showing Idea as agreed, Prototype P02 as the current design review, Build, Try and Release as unavailable, "
+                         "an example weekly menu and shopping list, and an inline companion with illustrative chat history and a local draft editor; "
+                         "the unsent draft is presentation-only browser state, not a business record or new storage requirement; "
+                         "all interactions inspect local sample data only, no live owner action.")
         facts = [
             ("conversation", "In dialogue use builder-dialogue as ui.chat, two messages: user wants meal planning and one shopping list; Builder offers test data for design review, not a live Preview."),
             ("idea", "In result use builder-authority and first-results as static.markdown: recipes and shopping for the family, three first outcomes (week menu, automatically updated shopping list, comfortable phone use)."),
@@ -232,7 +279,7 @@ def native_activity_oracle(root: Path, name: str, result: dict[str, Any], brief:
     document = result["semantic_document"]
     if document["layout"] != brief["interface_context"]["layout"]:
         raise ValueError("Actual model changed the reviewed activity design")
-    if any(document[key] for key in ("resources", "views", "commands", "relationships")) or document.get("capability_gaps"):
+    if any(document[key] for key in ("resources", "views", "commands", "relationships")) or document.get("capability_gaps") or document.get("automation_requirements"):
         raise ValueError("Activity witness gained effect authority or unresolved gaps")
     actual = {row["id"]: row for row in document["capability_surfaces"]}
     expected = {row["id"]: row for row in reference["capability_surfaces"]}

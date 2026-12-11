@@ -295,7 +295,7 @@ def compile_capability_surfaces(
     widget_ids = {str(widget.get("id") or "") for widget in existing}
     checks: list[dict[str, Any]] = []
     workspace_projection = project_workspace_component_contract(workspace_profile_version((surface["capability_ref"] for surface in document.get("capability_surfaces") or []),
-        activity=bool(document["layout"].get("activity")))) if any(
+        activity=document["layout"].get("activity") or False)) if any(
         surface.get("capability_ref") != "visual.sitePreview" for surface in document.get("capability_surfaces") or []) else None
     legacy_surfaces = []
 

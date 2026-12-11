@@ -13062,6 +13062,8 @@ def test_worker_binds_exact_external_mcp_contracts_and_prototype_identity(
     assert "Exact external MCP contracts" in prompt
     assert "Do not invoke or reimplement the Builder browser-feedback gate" in prompt
     assert "do not try to recreate its canonicalization" in prompt
+    assert "Prototype-only fixture values and the nouns in" in prompt
+    assert "only from an accepted functional obligation or an existing reviewed binding" in prompt
 
 
 @pytest.mark.parametrize("continuation", [False, True])

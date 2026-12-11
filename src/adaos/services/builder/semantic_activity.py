@@ -21,6 +21,90 @@ ACTIVITY_DEFINITIONS = (
     "activityFixtureMoment",
 )
 
+def activity_text_slots(activity: Mapping[str, Any]):
+    """Enumerate only text slots; retain their exact semantic owner and path."""
+    yield None, ".goal", activity["goal"]
+    for index, moment in enumerate(activity["moments"]):
+        prefix = f".moments[{index}]"
+        for key in ("label", "caption", "purpose", "guidance"):
+            if moment.get(key) is not None:
+                yield moment["id"], prefix + "." + key, moment[key]
+        if moment.get("decision"):
+            for key in ("question", "guidance"):
+                if moment["decision"].get(key) is not None:
+                    yield moment["id"], prefix + ".decision." + key, moment["decision"][key]
+    if activity.get("observation"):
+        for index, row in enumerate(activity["observation"]["states"]):
+            yield None, f".observation.states[{index}].status_label", row["status_label"]
+
+
+def activity_uses_messages(activity: Mapping[str, Any]) -> bool:
+    return any(value.get("kind") == "message" for _, _, value in activity_text_slots(activity))
+
+
+def legacy_activity_text_shape(definition: Mapping[str, Any]) -> dict[str, Any]:
+    """Exact previous (1.3) authority and grammar, not the newer union."""
+    return copy.deepcopy(definition["anyOf"][0] if "properties" not in definition else definition)
+
+
+_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]{0,31})\}")
+
+
+def _parameter_value(parameter, owners, locales):
+    surface = owners.get(parameter["surface_ref"])
+    if surface is None or surface.get("binding_mode") != "fixture":
+        raise ValueError("Message parameter must reference an existing fixture surface")
+    value = surface
+    for field in parameter["field"].split("."):
+        value = value.get(field) if isinstance(value, Mapping) else None
+    if isinstance(value, Mapping) and value and set(value) <= {"key", "en", "ru"}:
+        if not all(isinstance(value.get(locale), str) and value[locale].strip() for locale in locales):
+            raise ValueError("Localized message parameter lacks a template locale")
+        return {"translations": {locale: value[locale] for locale in ("en", "ru") if locale in value}}
+    if isinstance(value, (str, bool, int, float)):
+        return value
+    raise ValueError("Message parameter field is not an existing scalar/localized value")
+
+
+def _render_message(template, parameters, locale):
+    def replace(match):
+        value = parameters[match.group(1)]["value"]
+        if isinstance(value, Mapping):
+            return value["translations"][locale]
+        return str(value).lower() if isinstance(value, bool) else str(value)
+    return _PLACEHOLDER.sub(replace, template)
+
+
+def _activity_copy(value, owners):
+    if value.get("kind") != "message":
+        return dict(value), {}
+    translations = dict(value["translations"])
+    parameters = {parameter["name"]: {"source": "literal",
+        "value": _parameter_value(parameter, owners, translations)}
+        for parameter in value["parameters"]}
+    return translations, parameters
+
+
+def activity_copy_findings(activity, owners):
+    findings = []
+    for _, path, value in activity_text_slots(activity):
+        if value.get("kind") != "message":
+            continue
+        parameters = value["parameters"]
+        names = {parameter["name"] for parameter in parameters}
+        if len(names) != len(parameters) or any(
+            set(_PLACEHOLDER.findall(text)) != names or "{" in _PLACEHOLDER.sub("", text) or "}" in _PLACEHOLDER.sub("", text)
+            for text in value["translations"].values()
+        ):
+            findings.append((path, "Each message locale must use exactly its uniquely declared parameters", ()))
+        if owners is not None:
+            for index, parameter in enumerate(parameters):
+                try:
+                    _parameter_value(parameter, owners, value["translations"])
+                except ValueError as exc:
+                    findings.append((path + f".parameters[{index}]", str(exc), (parameter["surface_ref"],)))
+    return findings
+
 
 def activity_provider_profile(
     contract: dict[str, Any], brief: Mapping[str, Any] | None, locales: list[str],
@@ -58,12 +142,19 @@ def activity_provider_profile(
             for child in value:
                 yield from text_signatures(child)
 
-    text = contract["$defs"]["activityText"]
+    full_text = contract["$defs"]["activityText"]
+    text = legacy_activity_text_shape(full_text)
     signatures = sorted(set(text_signatures(activity))) or [tuple(locales)]
     branches = [{"type": "object", "additionalProperties": False, "required": list(signature),
                  "properties": {locale: text["properties"][locale] for locale in signature}}
                 for signature in signatures]
-    contract["$defs"]["activityText"] = branches[0] if len(branches) == 1 else {"anyOf": branches}
+    literal = branches[0] if len(branches) == 1 else {"anyOf": branches}
+    if activity_uses_messages(activity):
+        message = copy.deepcopy(full_text["anyOf"][1])
+        message["properties"]["translations"] = copy.deepcopy(literal)
+        contract["$defs"]["activityText"] = {"anyOf": [*branches, message]}
+    else:
+        contract["$defs"]["activityText"] = literal
 
 
 def activity_refs(layout: Mapping[str, Any]) -> dict[str, dict[str, str]]:
@@ -157,6 +248,10 @@ def normalize_activity_members(layout: Any, view_ids: Mapping[str, str], surface
     for moment in activity["moments"]:
         for _, members in moment_members(moment):
             members[:] = [normalize(ref) for ref in members]
+    for _, _, value in activity_text_slots(activity):
+        if value.get("kind") == "message":
+            for parameter in value["parameters"]:
+                parameter["surface_ref"] = normalize(parameter["surface_ref"])
 
 
 def activity_layout_findings(
@@ -172,6 +267,9 @@ def activity_layout_findings(
     def report(code: str, path: str, detail: str, *refs: str) -> None:
         findings.append({"code": "semantic.activity_" + code, "path": "$.layout.activity" + path,
                          "detail": detail, "semantic_refs": [activity_ref, *refs]})
+
+    for path, detail, refs in activity_copy_findings(activity, owners):
+        report("copy_binding_invalid", path, detail, *refs)
 
     regions = {row["id"]: row for row in layout.get("regions") or []}
     header, focus = activity["header_region_ref"], activity["focus_region_ref"]
@@ -274,7 +372,16 @@ def compile_activity_experience(
     by_ref = {f"surface:{row['id']}": row for row in document.get("capability_surfaces") or []}
 
     def text(value, key):
-        return localize({"key": f"activity.{document['document_id']}.{activity['id']}.{key}", **value}, dictionaries)
+        translations, parameters = _activity_copy(value, by_ref)
+        fallback, spec = localize({"key": f"activity.{document['document_id']}.{activity['id']}.{key}", **translations}, dictionaries)
+        if value.get("kind") == "message":
+            # Keep the message key and templates separate from the data. The
+            # scalar fallback also works in an older renderer; it is not an
+            # additional authored requirement.
+            spec.update(translations=translations, dataParams=parameters)
+            locale = next(code for code in dictionaries if code in translations)
+            fallback = _render_message(translations[locale], parameters, locale)
+        return fallback, spec
 
     def path(identifier):
         return prefix + ".widgets.@" + identifier
@@ -378,7 +485,8 @@ def compile_activity_experience(
         base = root + "-" + identity
         moment_paths = []
         if observation and eligible and identity != current:
-            current_label = next(row["label"] for row in activity["moments"] if row["id"] == current)
+            current_label, current_parameters = _activity_copy(next(row["label"] for row in activity["moments"] if row["id"] == current), by_ref)
+            current_label = {code: _render_message(value, current_parameters, code) for code, value in current_label.items()} if current_parameters else current_label
             message = {code: template.format(label=current_label.get(code) or next(iter(current_label.values())))
                        for code, template in (("en", "You are inspecting a different moment. Current work: {label}."),
                                               ("ru", "Вы просматриваете другой этап. Текущая работа: {label}."))}

@@ -22,12 +22,18 @@ WORKSPACE_CONTRACT_PATH = CONTRACT_PATH.with_name("ui.workspace_observation.cont
 _RETAINED_WORKSPACE_CONTRACTS = {
     "1.1.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.1.0.json"),
     "1.2.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.2.0.json"),
+    # 1.4 is opt-in for reviewed typed-copy activity designs. The default
+    # 1.3 declaration remains exactly the already qualified family.
+    "1.4.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.4.0.json"),
 }
 
 
-def workspace_profile_version(surface_refs, *, activity: bool = False) -> str:
+def workspace_profile_version(surface_refs, *, activity: bool | Mapping[str, Any] = False) -> str:
     """Use the original exact qualified profile unless a reviewed new port needs more."""
     if activity:
+        from .builder.semantic_activity import activity_uses_messages
+        if isinstance(activity, Mapping) and activity_uses_messages(activity):
+            return "1.4.0"
         return "1.3.0"
     return "1.2.0" if "visual.workspacePreview" in set(surface_refs) else "1.1.0"
 
@@ -191,7 +197,8 @@ def validate_component_contract(value: Mapping[str, Any]) -> dict[str, Any]:
 
 
 @lru_cache(maxsize=8)
-def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str | None = None) -> str:
+def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str | None = None,
+                        typed_copy: bool = False) -> str:
     # Retain all three typed forms of the accepted composition contract.
     shapes = {}
     for name, text in (("semantic", canonical), ("candidate", candidate), ("brief", brief)):
@@ -199,21 +206,29 @@ def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str
         from .builder.semantic_workspace import WORKSPACE_DEFINITIONS
         shapes[name] = {key: definitions[key] for key in WORKSPACE_DEFINITIONS}
         if runtime is not None:
-            from .builder.semantic_activity import ACTIVITY_DEFINITIONS
+            from .builder.semantic_activity import ACTIVITY_DEFINITIONS, legacy_activity_text_shape
             shapes[name].update({key: definitions[key] for key in ACTIVITY_DEFINITIONS})
+            if not typed_copy:
+                shapes[name]["activityText"] = legacy_activity_text_shape(definitions["activityText"])
     if not shapes["semantic"] or not shapes["candidate"] or not shapes["brief"]:
         raise ValueError("component_contract.workspace_composition_unresolved")
     if runtime is not None:
         definitions = json.loads(runtime)["$defs"]
         shapes["runtime"] = {name: definitions[name] for name in ("groupInputs", "stepsListInputs", "fieldPath", "i18nTextSpec")}
+        if typed_copy:
+            shapes["runtime"].update({name: definitions[name] for name in ("i18nDataParameter", "i18nDataValue")})
+        else:
+            shapes["runtime"]["i18nTextSpec"] = copy.deepcopy(definitions["i18nTextSpec"])
+            shapes["runtime"]["i18nTextSpec"]["oneOf"][1]["properties"].pop("dataParams", None)
         shapes["runtime"]["layoutRegion.placement"] = definitions["layoutRegion"]["properties"]["placement"]
     return canonical_payload_digest(shapes)
 
 
-def _workspace_composition_grammar_digest(*, activity: bool = False) -> str:
+def _workspace_composition_grammar_digest(*, activity: bool = False, typed_copy: bool = False) -> str:
     return _composition_digest(*(CONTRACT_PATH.with_name(name).read_text(encoding="utf-8") for name in (
         "webui.semantic.v2.schema.json", "builder.semantic_prototype_candidate.v2.schema.json",
-        "builder.prototype_brief.v1.schema.json")), runtime=CONTRACT_PATH.with_name("webui.v1.schema.json").read_text(encoding="utf-8") if activity else None)
+        "builder.prototype_brief.v1.schema.json")), runtime=CONTRACT_PATH.with_name("webui.v1.schema.json").read_text(encoding="utf-8") if activity else None,
+        typed_copy=typed_copy)
 
 
 def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -227,7 +242,8 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
     if surface_contracts:
         provenance["semantic_surface_grammar_digest"] = canonical_payload_digest(surface_contracts)
         if contract["contract_id"] == "ui.workspace_observation":
-            provenance["workspace_composition_grammar_digest"] = _workspace_composition_grammar_digest(activity=contract["version"] == "1.3.0")
+            provenance["workspace_composition_grammar_digest"] = _workspace_composition_grammar_digest(
+                activity=contract["version"] in {"1.3.0", "1.4.0"}, typed_copy=contract["version"] == "1.4.0")
     units = []
     for component in contract["components"]:
         identity = component["id"]
@@ -251,11 +267,14 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
                 content["composition_authoring_bounds"] = provider_schema_bounds({
                     "$defs": {name: definitions[name] for name in WORKSPACE_DEFINITIONS}
                 })
-                if contract["version"] == "1.3.0":
-                    from .builder.semantic_activity import ACTIVITY_DEFINITIONS
+                if contract["version"] in {"1.3.0", "1.4.0"}:
+                    from .builder.semantic_activity import ACTIVITY_DEFINITIONS, legacy_activity_text_shape
+                    shapes = {name: definitions[name] for name in ACTIVITY_DEFINITIONS}
+                    if contract["version"] == "1.3.0":
+                        shapes["activityText"] = legacy_activity_text_shape(definitions["activityText"])
                     content["activity_authoring_bounds"] = provider_schema_bounds({
                         "properties": {"capability_surfaces": {"maxItems": 24}},
-                        "$defs": {name: definitions[name] for name in ACTIVITY_DEFINITIONS}
+                        "$defs": shapes
                     })
         locator = {"descriptor_id": "ui_capability_catalog", "item_id": identity,
                    "expected_source_digest": source_digest}
@@ -380,7 +399,7 @@ def component_context_for_workspace(brief: Mapping[str, Any] | None) -> dict[str
     surfaces = admitted_workspace_surface_refs(brief)
     if not surfaces and not isinstance(composition, Mapping) and not isinstance(activity, Mapping):
         return None
-    version = workspace_profile_version(surfaces, activity=isinstance(activity, Mapping))
+    version = workspace_profile_version(surfaces, activity=activity if isinstance(activity, Mapping) else False)
     declaration = load_workspace_component_contract(version)
     snapshot = component_family_snapshot(version)
     # Retain the existing resource family because a mixed document may also
@@ -751,7 +770,7 @@ def _workspace_lowering_receipt(document: Mapping[str, Any], webui: Mapping[str,
     if not surfaces and not composition and not activity:
         return None
     projection = project_workspace_component_contract(workspace_profile_version(
-        (surface["capability_ref"] for surface in surfaces), activity=bool(activity)))
+        (surface["capability_ref"] for surface in surfaces), activity=activity or False))
     mappings = {item["id"]: item for item in projection["mappings"]}
     relations = []
     page = webui["ui"]["application"]["desktop"]["pageSchema"]

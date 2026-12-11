@@ -415,10 +415,15 @@ export interface WebUiListMetaField {
 export type WebUiActionButtonKind = 'primary' | 'secondary' | 'warning' | 'danger'
 export type WebUiActionButtonFill = 'solid' | 'outline' | 'clear'
 
+export type WebUiI18nDataValue = string | number | boolean | { translations: Readonly<Record<string, string>> }
+export type WebUiI18nDataParameter =
+  | { source: 'literal'; value: WebUiI18nDataValue }
+  | { source: 'state' | 'record'; path: string; fallback: WebUiI18nDataValue }
 export type WebUiI18nTextSpec = string | {
   key?: string
   fallback?: string
   params?: Readonly<Record<string, unknown>>
+  dataParams?: Readonly<Record<string, WebUiI18nDataParameter>>
   translations?: Readonly<Record<string, string>>
 }
 

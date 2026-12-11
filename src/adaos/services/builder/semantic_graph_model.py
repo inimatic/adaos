@@ -376,7 +376,7 @@ def semantic_document_to_graph(document: Mapping[str, Any], *, brief: Mapping[st
                 add_known_dependency(ref, "peer.region", f"region:{member['region_ref']}", f"$.members[{ordinal}].region_ref", ordinal)
 
     if activity is not None:
-        from .semantic_activity import moment_members
+        from .semantic_activity import moment_members, activity_text_slots
         activity_ref = f"activity:{activity['id']}"
         for field in ("header_region_ref", "focus_region_ref"):
             add_known_dependency(activity_ref, "activity.region", f"region:{activity[field]}", f"$.{field}")
@@ -394,6 +394,13 @@ def semantic_document_to_graph(document: Mapping[str, Any], *, brief: Mapping[st
             for slot, members in moment_members(moment):
                 for ordinal, member in enumerate(members):
                     add_known_dependency(ref, "moment.member", member, f"$.{slot}[{ordinal}]", ordinal)
+        for moment_id, path, value in activity_text_slots(activity):
+            if value.get("kind") != "message":
+                continue
+            owner = f"moment:{moment_id}" if moment_id else activity_ref
+            for ordinal, parameter in enumerate(value["parameters"]):
+                add_known_dependency(owner, "activity.copy_parameter", parameter["surface_ref"],
+                                     f"$.layout.activity{path}.parameters[{ordinal}].surface_ref", ordinal)
 
     # Preserve the dependency semantics already used by bounded semantic
     # admission.  Containment answers where a field is serialized; these

@@ -12845,6 +12845,15 @@ may update manifest versions after candidate checks. Never pin raw manifest
 bytes, raw SHA-256 values, `version`, or `updated_at` in package tests; validate
 the accepted UI semantics or a canonical projection that excludes release
 bookkeeping.
+
+Localized interface messages and their named data parameters are a
+presentation contract. Preserve their message identities, locales and
+declared data dependencies. Prototype-only fixture values and the nouns in
+a caption are not new implementation requirements. Realize a data source
+only from an accepted functional obligation or an existing reviewed binding;
+do not invent business rules, integrations or tools to satisfy display copy.
+If a required authoritative value is unavailable, disclose that gap rather
+than substituting a fabricated production fact.
 """
         resource_implementation_section = resource_implementation_section.replace(
             "`prototype-resource-handoff.json`",

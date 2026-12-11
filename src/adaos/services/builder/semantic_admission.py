@@ -202,7 +202,7 @@ class SemanticAdmissionService:
             from adaos.services.ui_component_contracts import workspace_profile_version
             record['component_snapshot'] = component_family_snapshot(workspace_profile_version(
                 (surface['capability_ref'] for surface in document.get('capability_surfaces', [])),
-                activity=bool(document.get('layout', {}).get('activity')))) if surface_edit else project_component_contract()
+                activity=document.get('layout', {}).get('activity') or False)) if surface_edit else project_component_contract()
             from .authoring_discovery import component_authoring_discovery
             record['authoring_discovery'] = component_authoring_discovery(document, masks, record['component_snapshot'],
                 editable=gate['capabilities']['can_edit_prototype'])

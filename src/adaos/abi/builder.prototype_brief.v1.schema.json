@@ -361,32 +361,111 @@
       "pattern": "^[a-z][a-z0-9_-]{0,63}$"
     },
     "activityText": {
-      "type": "object",
-      "additionalProperties": false,
       "anyOf": [
         {
-          "required": [
-            "en"
-          ]
+          "type": "object",
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": [
+                "en"
+              ]
+            },
+            {
+              "required": [
+                "ru"
+              ]
+            }
+          ],
+          "properties": {
+            "en": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            "ru": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            }
+          }
         },
         {
+          "type": "object",
+          "additionalProperties": false,
           "required": [
-            "ru"
-          ]
+            "kind",
+            "translations",
+            "parameters"
+          ],
+          "properties": {
+            "kind": {
+              "const": "message"
+            },
+            "translations": {
+              "type": "object",
+              "additionalProperties": false,
+              "anyOf": [
+                {
+                  "required": [
+                    "en"
+                  ]
+                },
+                {
+                  "required": [
+                    "ru"
+                  ]
+                }
+              ],
+              "properties": {
+                "en": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 400
+                },
+                "ru": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 400
+                }
+              }
+            },
+            "parameters": {
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "surface_ref",
+                  "field"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,31}$"
+                  },
+                  "surface_ref": {
+                    "type": "string",
+                    "pattern": "^surface:[A-Za-z0-9_.-]+$",
+                    "maxLength": 160
+                  },
+                  "field": {
+                    "enum": [
+                      "title",
+                      "fixture.text",
+                      "fixture.label",
+                      "fixture.value"
+                    ]
+                  }
+                }
+              },
+              "description": "Existing fixture surface data. Never a new data-source or Automation obligation."
+            }
+          }
         }
-      ],
-      "properties": {
-        "en": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 400
-        },
-        "ru": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 400
-        }
-      }
+      ]
     },
     "activityMemberRef": {
       "type": "string",
