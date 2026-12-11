@@ -3765,7 +3765,8 @@ class SkillManager:
         bypass_yjs_guard: bool = False,
     ) -> Any:
         from adaos.services.policy.invocation import (
-            current_envelope, invocation_execution_scope, invocation_is_executing, mark_invocation_accepted,
+            bind_accepted_executor_facts, current_envelope, invocation_execution_scope,
+            invocation_is_executing, mark_invocation_accepted,
         )
 
         envelope = current_envelope()
@@ -3994,8 +3995,8 @@ class SkillManager:
                 if envelope is not None:
                     # This runs in the actual executing worker under both
                     # Application leases (also after an HTTP timeout).
-                    verify_component_binding(self, envelope.binding)
-                    verify_current_invocation_access(ctx, envelope)
+                    execution_contract = verify_component_binding(self, envelope.binding)
+                    execution_grant = verify_current_invocation_access(ctx, envelope)
                     self._load_runtime_data_projections(data, skill_name=name)
                     durable_acceptance = mark_invocation_accepted()
                     if durable_acceptance:
@@ -4003,9 +4004,10 @@ class SkillManager:
                         # writer. Recheck current policy at the actual effect
                         # boundary rather than treat durable acceptance as
                         # a reusable allow decision.
-                        verify_current_invocation_access(ctx, envelope)
+                        execution_grant = verify_current_invocation_access(ctx, envelope)
                     if envelope.control.deadline_at is not None and time.time() >= envelope.control.deadline_at:
                         raise InvocationAdmissionError("deadline_exceeded", "deadline_before_handler")
+                    bind_accepted_executor_facts(execution_contract, execution_grant)
                 step_started = time.perf_counter()
                 result = execute_tool(
                     skill_dir,

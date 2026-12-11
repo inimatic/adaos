@@ -9,15 +9,24 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator, Mapping
 
 from adaos.domain.invocation import InvocationAdmissionError, InvocationEnvelope
 
 if TYPE_CHECKING:
+    from adaos.domain.application_access import ApplicationAccessGrant
     from adaos.domain.event_envelope import InvocationRef
+
+
+@dataclass(frozen=True, slots=True)
+class _AcceptedExecutorFacts:
+    """Owner facts from the actual worker fence, not SDK-supplied authority."""
+
+    component_permissions: tuple[str, ...]
+    grant: ApplicationAccessGrant
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +35,7 @@ class _InvocationState:
     envelope: InvocationEnvelope | None = None
     executing: bool = False
     attempt: Any = None
+    executor_facts: _AcceptedExecutorFacts | None = None
 
 
 _INVOCATION: ContextVar[_InvocationState | None] = ContextVar(
@@ -106,6 +116,48 @@ def mark_invocation_accepted() -> bool:
         raise InvocationAdmissionError("authority_invalid", "invocation_attempt_missing")
     value.attempt.accept()
     return getattr(value.attempt, "journal", None) is not None
+
+
+def bind_accepted_executor_facts(
+    contract: Mapping[str, Any], grant: ApplicationAccessGrant,
+) -> None:
+    """Bind the rechecked local declaration and grant to this accepted attempt.
+
+    These are secondary SDK operation policy inputs, not permission IDs
+    added to the envelope. They never authorize generic sdk.access.require.
+    """
+    from adaos.domain.artifact_release import canonical_payload_digest
+
+    value = _INVOCATION.get()
+    envelope = current_envelope()
+    if (
+        value is None or envelope is None or not invocation_is_accepted()
+        or value.executor_facts is not None
+        or canonical_payload_digest(dict(contract)) != envelope.binding.contract_digest
+        or contract.get("side_effects") != envelope.effect
+        or grant.grant_id != envelope.grant_ref
+        or grant.revision != envelope.grant_revision
+        or grant.application_id != envelope.application.application_id
+        or grant.subject_ref != envelope.principal.subject.ref()
+        or grant.reviewed_permission_profile_digest != envelope.application.permission_profile_digest
+        or grant.status != "active"
+    ):
+        raise InvocationAdmissionError("authority_invalid", "executor_policy_facts_mismatch")
+    _INVOCATION.set(replace(
+        value, executor_facts=_AcceptedExecutorFacts(
+            tuple(contract["permissions"]), grant,
+        ),
+    ))
+
+
+def current_accepted_executor_facts() -> _AcceptedExecutorFacts | None:
+    value = _INVOCATION.get()
+    return (
+        value.executor_facts
+        if value is not None and invocation_is_accepted()
+        and value.attempt.snapshot().outcome == "accepted"
+        else None
+    )
 
 
 @contextmanager

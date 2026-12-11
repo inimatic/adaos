@@ -90,13 +90,13 @@ def finish_generation_failure(*, journal_dir, request_id: str, outcome: str,
 
 def generation_publication_projection(*, publication_ref: str) -> dict[str, Any]:
     """Read canonical accepted UI/meaning for delivery without source recompile."""
-    from adaos.sdk import access
+    from adaos.sdk.core.authoring import _require_authoring_access
     from adaos.sdk.builder.workflow import _service
     from adaos.services.builder.generation_authoring import (
         generation_publication_projection as project,
     )
 
-    access.require('applications.develop')
+    _require_authoring_access(effect="observe")
     return project(_service(), publication_ref=publication_ref)
 
 
@@ -317,7 +317,8 @@ def add_reference(*, project_ref: str, name: str, media_type: str, text: str) ->
 def reference_context(*, project_ref: str, receipts: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Verify exact project ownership and content before adding model input."""
     from adaos.sdk import access
-    access.require('applications.develop')
+    from adaos.sdk.core.authoring import _require_authoring_access
+    _require_authoring_access(effect="observe")
     access.require('workspace.read')
     from adaos.services.builder.reference_artifacts import BuilderReferenceArtifacts
     return BuilderReferenceArtifacts().resolve(project_ref=project_ref, receipts=receipts)

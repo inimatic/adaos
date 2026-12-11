@@ -407,6 +407,14 @@ def build_context_packet(
     enforce_context_coverage: bool = False,
     persist: bool = False,
 ) -> dict[str, Any]:
+    # The observation entry point also has a legacy persistence option.
+    # It needs a separately qualified mutation, never a read admission.
+    if persist:
+        from adaos.services.policy.invocation import current_envelope
+        from adaos.sdk.core.authoring import _require_authoring_access
+
+        if current_envelope() is not None:
+            _require_authoring_access(effect="mutate")
     return dict(
         _service().build_context_packet(
             object_type,

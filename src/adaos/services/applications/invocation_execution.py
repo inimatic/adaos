@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
+from adaos.domain.application_access import ApplicationAccessGrant
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.invocation import (
     ComponentBinding, InvocationAdmissionError, InvocationEnvelope, InvocationLaunch, InvocationPrincipal,
@@ -241,7 +242,7 @@ def prepare_component_binding(
 def verify_component_binding(
     manager: Any, binding: ComponentBinding, *,
     status: Mapping[str, Any] | None = None, manifest: dict[str, Any] | None = None,
-) -> None:
+) -> dict[str, Any]:
     """Recheck at the receiver/actual execution fence, not a cached allow."""
     skill_name = binding.component_ref.removeprefix("skill:")
     public_tool = binding.entry_point.removeprefix(skill_name + ".")
@@ -253,15 +254,17 @@ def verify_component_binding(
         version=binding.package_version, package_digest=binding.package_digest,
         package_manifest_digest=binding.package_manifest_digest,
     )
+    contract = tool_contract_from_manifest(manifest, public_tool)
     if (
         slot_ref != binding.runtime_slot_ref
         or canonical_payload_digest(manifest) != binding.resolved_manifest_digest
-        or canonical_payload_digest(tool_contract_from_manifest(manifest, public_tool)) != binding.contract_digest
+        or canonical_payload_digest(contract) != binding.contract_digest
     ):
         raise InvocationAdmissionError("binding_mismatch", "runtime_contract_changed")
+    return contract
 
 
-def verify_current_invocation_access(ctx: Any, envelope: InvocationEnvelope) -> None:
+def verify_current_invocation_access(ctx: Any, envelope: InvocationEnvelope) -> ApplicationAccessGrant:
     """Fence the actual acceptance point against changed current policy inputs.
 
     The original evaluator observed the entire addressed subject grant set,
@@ -322,6 +325,7 @@ def verify_current_invocation_access(ctx: Any, envelope: InvocationEnvelope) -> 
             and datetime.fromisoformat(grant.expires_at.replace("Z", "+00:00")) <= datetime.now(timezone.utc)
         ):
             raise InvocationAdmissionError("not_authorized", "application_grant_no_longer_current")
+        return grant
     except InvocationAdmissionError:
         raise
     except CallerAccessDenied as exc:
