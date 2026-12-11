@@ -32,6 +32,21 @@ from adaos.services.project_deployment.default_runtime import (
 )
 
 
+def test_addressed_member_inventory_observes_existing_departure_owner(monkeypatch):
+    from adaos.services import access_links
+    from adaos.services.subnet import link_manager
+
+    ctx = get_ctx()
+    monkeypatch.setattr(access_links, "member_departure", lambda node_id: {"node_id": node_id})
+    monkeypatch.setattr(link_manager, "peek_member_deployment_snapshot",
+        lambda *_: pytest.fail("departed member must not be a route candidate"))
+    assert default_runtime._addressed_member_snapshot(ctx, "departed-node") is None
+    witness = {"node_id": "current-node", "node_snapshot": {}}
+    monkeypatch.setattr(access_links, "member_departure", lambda _: None)
+    monkeypatch.setattr(link_manager, "peek_member_deployment_snapshot", lambda _: witness)
+    assert default_runtime._addressed_member_snapshot(ctx, "current-node") is witness
+
+
 def test_cached_release_provider_fetches_and_verifies_missing_packages() -> None:
     package = SimpleNamespace(digest="sha256:" + "a" * 64, key="skill:demo")
     plan = SimpleNamespace(packages=(package,))

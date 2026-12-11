@@ -1857,6 +1857,32 @@ def peek_hub_link_manager_snapshot() -> dict[str, Any]:
     return manager.snapshot() if manager is not None else {}
 
 
+def peek_member_deployment_snapshot(node_id: str) -> dict[str, Any] | None:
+    """Address one existing authenticated live link, without diagnostics.
+
+    A reconnect must supply its own snapshot; the previous link's retained
+    status/catalog is not current deployment eligibility. The caller still
+    observes the existing member-departure/access law and actual receiver
+    activation/lease before using this bounded inventory observation.
+    """
+    manager = _HUB_MANAGER
+    if manager is None:
+        return None
+    link = manager._links.get(node_id)
+    if link is None or link.last_snapshot_at is None or not link.node_snapshot:
+        return None
+    snapshot = link.node_snapshot
+    # Only fields consumed by the existing typed deployment inventory
+    # adapter; no other members or application/catalog/business payloads.
+    projected = {key: snapshot[key] for key in
+                 ("node_id", "subnet_id", "captured_at", "ready", "role", "build", "environment", "deployment")
+                 if key in snapshot}
+    if manager._links.get(node_id) is not link or link.node_snapshot is not snapshot:
+        return None
+    return {"node_id": link.node_id, "connected": True, "connected_at": link.connected_at,
+            "node_snapshot": projected}
+
+
 def peek_member_runtime_reports() -> dict[str, Any]:
     """Read existing member observations without diagnostics or network I/O.
 

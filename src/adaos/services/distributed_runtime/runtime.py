@@ -26,6 +26,7 @@ from adaos.services.project_deployment.store import ProjectDeploymentStore
 from .authorization import DistributedPrincipal
 from .projections import build_distributed_projection, observe_service_groups
 from .operations import TopologyAdapter, TopologyExecutor
+from .relation_observation import DistributedObservationUnavailable, ReplicaObservationIndex
 from .service_invocation import ServiceInvocationAdapter
 from .store import DistributedRuntimeStore
 
@@ -705,10 +706,7 @@ class DistributedRuntime:
                     )
                 active_releases: set[str] = set()
                 now = self.clock()
-                for instance in _all_pages(
-                    self.store.list_instances,
-                    group_id=previous_group.group_id,
-                ):
+                for instance in self._group_members(previous_group.group_id):
                     try:
                         lease = self.store.get_lease(instance.lease_id)
                     except FileNotFoundError:
@@ -1239,32 +1237,50 @@ class DistributedRuntime:
         )
         if not requested:
             raise DistributedRuntimeError("route_requires_partitions")
+        if len(requested) > 200:
+            raise DistributedRuntimeError("route_partition_limit_exceeded")
         now = self.clock()
         endpoints: list[RouteEndpoint] = []
         unavailable: list[str] = []
         topology_generation = 1
         topology_revision = 1
         stale_used = False
+        partitions = {}
+        partition_witnesses = {}
         for partition_id in requested:
             try:
                 partition = self.store.get_partition(partition_id)
             except FileNotFoundError:
-                unavailable.append(partition_id)
+                partition_witnesses[partition_id] = None
                 continue
+            partition_witnesses[partition_id] = partition
             if partition.dataset_id != dataset_id or partition.status in {
                 "unavailable",
                 "removed",
             }:
+                continue
+            partitions[partition_id] = partition
+        # Discover only the addressed valid partitions in one owner cut.
+        # An unfinished/partial relation is not a partial business-data
+        # result and must never grant a route from an incomplete inventory.
+        try:
+            observed = self.store.observe_replicas(tuple(partitions), limit_per_partition=1000)
+        except DistributedObservationUnavailable as exc:
+            raise DistributedRuntimeError("replica_observation_unavailable") from exc
+        if observed.partial or observed.unavailable:
+            raise DistributedRuntimeError("replica_observation_incomplete")
+        selected_witnesses: list[tuple[Replica, ServiceInstance, TopologyLease]] = []
+        for partition_id in requested:
+            partition = partitions.get(partition_id)
+            if partition is None:
                 unavailable.append(partition_id)
                 continue
             topology_generation = max(
                 topology_generation, partition.topology_generation
             )
             topology_revision = max(topology_revision, partition.revision)
-            eligible: list[tuple[Replica, ServiceInstance]] = []
-            for replica in _all_pages(
-                self.store.list_replicas, partition_id=partition_id
-            ):
+            eligible: list[tuple[Replica, ServiceInstance, TopologyLease]] = []
+            for replica in observed.records[partition_id]:
                 if replica.lifecycle not in {"ready", "stale"}:
                     continue
                 if replica.content_state in {"unknown", "unavailable"}:
@@ -1280,7 +1296,7 @@ class DistributedRuntime:
                     continue
                 try:
                     instance = self.store.get_instance(replica.instance_id)
-                    self._require_active_membership(instance)
+                    membership = self._require_active_membership(instance)
                 except (FileNotFoundError, DistributedRuntimeError):
                     continue
                 if (
@@ -1298,7 +1314,7 @@ class DistributedRuntime:
                         )
                     except StaleAuthorityEpochError:
                         continue
-                eligible.append((replica, instance))
+                eligible.append((replica, instance, membership))
             if not eligible:
                 unavailable.append(partition_id)
                 continue
@@ -1310,7 +1326,8 @@ class DistributedRuntime:
                     pair[0].replica_id,
                 )
             )
-            for priority, (replica, instance) in enumerate(eligible):
+            for priority, (replica, instance, membership) in enumerate(eligible):
+                selected_witnesses.append((replica, instance, membership))
                 stale_used = stale_used or replica.lifecycle == "stale"
                 endpoints.append(
                     RouteEndpoint(
@@ -1354,7 +1371,33 @@ class DistributedRuntime:
             created_at=_iso(now),
             expires_at=_iso(now + timedelta(seconds=ttl)),
         )
-        result = self.store.put_route(route)
+        def verify_current() -> None:
+            # Only the prepared profile can recheck complete membership
+            # without a second inventory scan. Use the existing route writer
+            # admission, not an earlier optimistic grant or new transaction.
+            try:
+                if (not ReplicaObservationIndex(self.store).cut_current(observed.cut)
+                        or self.store.get_dataset(dataset_id) != dataset
+                        or self.clock() >= _utc(route.expires_at)):
+                    raise DistributedRuntimeError("route_owner_changed")
+                for identity, witness in partition_witnesses.items():
+                    try:
+                        current = self.store.get_partition(identity)
+                    except FileNotFoundError:
+                        current = None
+                    if current != witness:
+                        raise DistributedRuntimeError("route_owner_changed")
+                for replica, instance, membership in selected_witnesses:
+                    if (self.store.get_replica(replica.replica_id) != replica
+                            or self.store.get_instance(instance.instance_id) != instance
+                            or self._require_active_membership(instance) != membership):
+                        raise DistributedRuntimeError("route_owner_changed")
+                    if replica.role == "authority":
+                        self.assert_authority(scope_ref=f"partition:{replica.partition_id}",
+                            instance_id=instance.instance_id, epoch=replica.authority_epoch)
+            except (DistributedObservationUnavailable, FileNotFoundError) as exc:
+                raise DistributedRuntimeError("route_owner_changed") from exc
+        result = self.store.put_route(route, **({"verify_current": verify_current} if observed.cut is not None else {}))
         self.store.append_audit(
             "route.authorization.granted",
             route_id=result.route_id,
@@ -1551,6 +1594,16 @@ class DistributedRuntime:
             raise DistributedRuntimeError("instance_membership_not_active")
         return lease
 
+    def _group_members(self, group_id: str) -> tuple[ServiceInstance, ...]:
+        """Current group members; a dirty prepared cut cannot prove capacity."""
+        try:
+            observed = self.store.observe_instances((group_id,), limit_per_group=1000)
+        except DistributedObservationUnavailable as exc:
+            raise DistributedRuntimeError("instance_observation_unavailable") from exc
+        if observed.partial or observed.unavailable:
+            raise DistributedRuntimeError("instance_observation_incomplete")
+        return observed.records[group_id]
+
     def _admit_placement(
         self,
         group: ServiceGroup,
@@ -1558,7 +1611,7 @@ class DistributedRuntime:
         *,
         node: NodeInventoryRecord,
     ) -> None:
-        existing = _all_pages(self.store.list_instances, group_id=group.group_id)
+        existing = self._group_members(group.group_id)
         active = [item for item in existing if self._occupies_capacity(item)]
         if not any(item.instance_id == candidate.instance_id for item in active):
             if len(active) >= group.desired_instances:

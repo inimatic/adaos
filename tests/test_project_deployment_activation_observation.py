@@ -219,6 +219,42 @@ def test_unprepared_compatibility_batch_scans_once_and_remains_explicit(tmp_path
     assert not ActivationObservationIndex(store).path.exists()
 
 
+def test_existing_v2_relation_layout_is_read_without_migration_or_rebuild(tmp_path, monkeypatch):
+    import sqlite3
+
+    store = ProjectDeploymentStore(state_dir=tmp_path)
+    first = store.put_activation(activation("first"))
+    index = ActivationObservationIndex(store)
+    # Exact previous persisted schema and owner watermark, not a new
+    # prepared projection built by the shared implementation.
+    stamp = store.activation_inventory_revision()
+    with sqlite3.connect(index.path) as connection:
+        connection.executescript("""
+            CREATE TABLE observation_state(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                version INTEGER NOT NULL, ready INTEGER NOT NULL,
+                generation INTEGER NOT NULL, mtime_ns INTEGER, ctime_ns INTEGER,
+                pending_token TEXT, pending_deployment_id TEXT, epoch_id TEXT
+            );
+            CREATE TABLE activation_ref(
+                deployment_id TEXT NOT NULL, activation_id TEXT NOT NULL,
+                PRIMARY KEY(deployment_id, activation_id)
+            );
+            CREATE TABLE deployment_cut(deployment_id TEXT PRIMARY KEY, generation INTEGER NOT NULL);
+        """)
+        connection.execute("INSERT INTO observation_state VALUES(1,2,1,9,?,?,NULL,NULL,'retained-epoch')", stamp)
+        connection.execute("INSERT INTO activation_ref VALUES(?,?)", (first.deployment_id, first.activation_id))
+        connection.execute("INSERT INTO deployment_cut VALUES(?,3)", (first.deployment_id,))
+    monkeypatch.setattr(store, "iter_authoritative_activations", fail_scan)
+    assert index.work_state() == "ready"
+    assert store.observe_activations((first.deployment_id,)).records[first.deployment_id] == (first,)
+    assert index.diagnostics()["generation"] == 9
+    changed = store.put_activation(replace(first, status="inactive"))
+    assert store.observe_activations((first.deployment_id,)).records[first.deployment_id] == (changed,)
+    with sqlite3.connect(index.path) as connection:
+        assert connection.execute("SELECT version,epoch_id FROM observation_state").fetchone() == (2, "retained-epoch")
+
+
 def test_existing_reconciliation_rail_prepares_once_and_obeys_owner_write_admission(tmp_path, monkeypatch):
     from adaos.services import runtime_identity
 

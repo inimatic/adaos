@@ -35,6 +35,36 @@ if "ypy_websocket" not in sys.modules:
 from adaos.services.subnet import link_manager as mod  # noqa: E402
 
 
+def test_addressed_deployment_snapshot_requires_current_physical_link(monkeypatch):
+    manager = mod.HubLinkManager()
+    monkeypatch.setattr(mod, "_HUB_MANAGER", manager)
+    first = mod.HubMemberLink(node_id="node-first", websocket=object())
+    snapshot = {"node_id": "node-first", "subnet_id": "home", "ready": True,
+                "captured_at": 123.0, "deployment": {"protocols": {"distributed_runtime": "1"}},
+                "desktop_catalog": {"not_a_deployment_fact": True}}
+    first.node_snapshot = snapshot
+    first.last_snapshot_at = 123.0
+    manager._links[first.node_id] = first
+    manager._member_snapshots[first.node_id] = dict(snapshot)
+    def fail_inventory():
+        raise AssertionError("addressed snapshot enumerated the whole member inventory")
+    monkeypatch.setattr(manager, "snapshot", fail_inventory)
+    observed = mod.peek_member_deployment_snapshot(first.node_id)
+    assert observed["node_id"] == first.node_id and observed["connected"]
+    assert observed["node_snapshot"]["deployment"] == snapshot["deployment"]
+    assert "desktop_catalog" not in observed["node_snapshot"]
+    assert mod.peek_member_deployment_snapshot("unrelated") is None
+    # Retained old reports are not current on another physical link.
+    replacement = mod.HubMemberLink(node_id=first.node_id, websocket=object())
+    manager._links[first.node_id] = replacement
+    assert mod.peek_member_deployment_snapshot(first.node_id) is None
+    replacement.node_snapshot = {**snapshot, "ready": False}
+    replacement.last_snapshot_at = 124.0
+    assert mod.peek_member_deployment_snapshot(first.node_id)["node_snapshot"]["ready"] is False
+    manager._links.pop(first.node_id)
+    assert mod.peek_member_deployment_snapshot(first.node_id) is None
+
+
 class _FakeBus:
     def __init__(self) -> None:
         self.events = []

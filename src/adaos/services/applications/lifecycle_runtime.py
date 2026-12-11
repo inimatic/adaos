@@ -205,6 +205,7 @@ async def _reconcile(owner):
     from .finalization_runtime import reconcile_finalizations
     from .promotion_reconciliation import reconcile_completed_workspace_promotions
     from adaos.services.project_deployment.activation_observation import reconcile_activation_observation
+    from adaos.services.distributed_runtime.relation_observation import reconcile_distributed_observations
 
     recovered_requests = False
     navigation_stop = Event()
@@ -220,6 +221,10 @@ async def _reconcile(owner):
                 await asyncio.to_thread(reconcile_activation_observation, owner, cancelled=navigation_stop.is_set)
             except Exception:
                 _LOG.warning("Deployment activation observation reconciliation deferred", exc_info=True)
+            try:
+                await asyncio.to_thread(reconcile_distributed_observations, owner, cancelled=navigation_stop.is_set)
+            except Exception:
+                _LOG.warning("Distributed relation observation reconciliation deferred", exc_info=True)
             try:
                 await asyncio.to_thread(reconcile_completed_workspace_promotions, owner)
                 await asyncio.to_thread(reconcile_finalizations, owner)

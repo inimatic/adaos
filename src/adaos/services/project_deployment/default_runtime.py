@@ -689,6 +689,19 @@ def _snapshot() -> Mapping[str, Any]:
         return {}
 
 
+def _addressed_member_snapshot(ctx: AgentContext, node_id: str) -> Mapping[str, Any] | None:
+    from adaos.services.access_links import member_departure
+    from adaos.services.agent_context import use_ctx
+    from adaos.services.subnet.link_manager import peek_member_deployment_snapshot
+
+    # Reuse the same terminal member-departure owner as SubnetDirectory.
+    # A connected transport is not permission to revive a removed member.
+    with use_ctx(ctx):
+        if member_departure(node_id) is not None:
+            return None
+    return peek_member_deployment_snapshot(node_id)
+
+
 def _publisher(ctx: AgentContext, topic: str):
     def publish(payload: Mapping[str, Any]) -> None:
         try:
@@ -744,6 +757,8 @@ def configure_default_distributed_runtimes(
         inventory = SnapshotNodeInventoryProvider(
             _snapshot,
             local_records=lambda: (local_node_inventory_record(current),),
+            local_node_id=str(conf.node_id),
+            member_provider=lambda node_id: _addressed_member_snapshot(current, node_id),
         )
         local_adapter = LocalComponentDeploymentAdapter(
             local_node_id=str(conf.node_id),

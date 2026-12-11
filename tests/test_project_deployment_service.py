@@ -1515,6 +1515,36 @@ def test_subnet_snapshot_inventory_requires_explicit_deployment_capabilities() -
     assert records[0].endpoints[0].role == "display"
 
 
+def test_addressed_inventory_uses_exact_live_member_not_global_snapshot():
+    from adaos.services.project_deployment.inventory import NodeInventoryObservationUnavailable
+
+    member = {
+        "node_id": "node-b", "connected": True,
+        "node_snapshot": {"node_id": "node-b", "subnet_id": "home", "ready": True,
+            "captured_at": 1_787_165_000.0, "role": "member",
+            "deployment": {"architecture": "aarch64", "runtime_version": "0.1.900",
+                "capabilities": ["media.catalog"], "protocols": {"distributed_runtime": "1"}}},
+    }
+    seen = []
+    def get(node_id):
+        seen.append(node_id)
+        return member if node_id == "node-b" else None
+    def no_inventory():
+        pytest.fail("addressed node observation enumerated the member inventory")
+    provider = SnapshotNodeInventoryProvider(no_inventory, member_provider=get)
+    baseline = SnapshotNodeInventoryProvider(lambda: {"members": [member]}).list_nodes("home")[0]
+    assert provider.get_node("home", "node-b") == baseline
+    assert provider.get_node("home", "absent") is None
+    assert seen == ["node-b", "absent"]
+    with pytest.raises(NodeInventoryObservationUnavailable, match="member_node_identity_mismatch"):
+        provider.get_node("other-subnet", "node-b")
+    member["node_snapshot"]["node_id"] = "wrong-node"
+    with pytest.raises(NodeInventoryObservationUnavailable, match="member_node_identity_mismatch"):
+        provider.get_node("home", "node-b")
+    with pytest.raises(NodeInventoryObservationUnavailable, match="addressed_member_inventory_unavailable"):
+        SnapshotNodeInventoryProvider(no_inventory).get_node("home", "node-b")
+
+
 def test_placement_recommendations_are_bounded_explainable_and_read_only() -> None:
     release_plan = _release()
     desired = _deployment(release_plan)
