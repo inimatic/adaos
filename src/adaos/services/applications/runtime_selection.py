@@ -264,6 +264,10 @@ class RuntimeAuthorityObservation:
     installation: ApplicationInstallation | None
     webspace_id: str
     admission_fact: Mapping[str, Any] | None = None
+    # Private evidence of addressed component discovery at the current APREG
+    # epoch/generation. Not part of the runtime identity, nor an access lease.
+    # Only an exact native placement can use it at a later owner boundary.
+    component_cut: tuple[int, str] | None = None
 
     def matches_attachment(self, after: RuntimeAuthorityObservation) -> bool:
         """Recognize only the actual single-placement effect of this Open.
@@ -873,7 +877,54 @@ def addressed_scenario_release_observation(ctx: AgentContext, webspace_id: str, 
     with read_phase("component_cut_recheck"):
         if not navigation.catalog_cut_current(cut.generation, epoch_id=cut.epoch_id):
             raise TrialRuntimeUnavailable("Application component projection changed")
+    if (result is not None and isinstance(result.authority, RuntimeSelection)
+            and result.channel.snapshot is not None and not result.channel.snapshot.legacy
+            and cut.epoch_id):
+        result = replace(result, component_cut=(cut.generation, cut.epoch_id))
     return result
+
+
+@observe_read("application.bound_placed_scenario_authority")
+def recheck_bound_placed_scenario_release(
+    ctx: AgentContext, webspace_id: str, scenario_id: str,
+    application_id: str, release_digest: str, runtime_authority_digest: str,
+    component_cut: tuple[int, str],
+) -> bool | None:
+    """Recheck the bound native placement without repeating discovery.
+
+    An unchanged prepared registry cut proves only that the prior addressed
+    component discovery (including its ambiguity/dirty fences) still holds.
+    The actual Workspace, channel/transition, exact release bytes, installation
+    and dynamic admission are read again. A different projection cut requires
+    the full ordinary lookup; it is not permission to use an old witness.
+    """
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from .lifecycle import trial_launcher_blocker
+
+    with read_phase("workspace_classification"):
+        if application_workspace_is_dev(ctx, webspace_id) is not False:
+            return False
+    state = Path(ctx.paths.state_dir())
+    store = ApplicationStore(state)
+    with read_phase("native_channel"):
+        channel = ApplicationRuntimeChannel(state, application_id).observe_snapshot(include_pending=True)
+    snapshot = channel.snapshot
+    if snapshot is None or snapshot.legacy:
+        return False
+    placement = snapshot.placement(webspace_id)
+    if placement is None or placement.release_digest != release_digest:
+        return False
+    with read_phase("exact_release"):
+        release = store.observe_release_component(application_id, release_digest,
+                                                  kind="scenario", artifact_id=scenario_id)
+    observed = _runtime_authority_observation(store, placement, channel, release, webspace_id)
+    with read_phase("runtime_admission"):
+        admitted = trial_launcher_blocker(observed.admission(state, store)) is None
+    generation, epoch_id = component_cut
+    with read_phase("component_cut_recheck"):
+        if not ApplicationRegistryProjection(state).navigation.catalog_cut_current(generation, epoch_id=epoch_id):
+            return None
+    return admitted and observed.digest == runtime_authority_digest
 
 
 def addressed_scenario_release_authority(ctx: AgentContext, webspace_id: str, scenario_id: str,

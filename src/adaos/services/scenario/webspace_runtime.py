@@ -5692,9 +5692,13 @@ def _verify_expected_scenario_release(
     webspace_id: str, scenario_id: str, expectation: ApplicationReleaseExpectation,
     runtime_authority_digest: Any = _UNBOUND_RUNTIME_AUTHORITY,
     return_observation: bool = False,
+    *,
+    component_cut: tuple[int, str] | None = None,
 ) -> bool | RuntimeAuthorityObservation:
     from adaos.services.applications.lifecycle import trial_launcher_blocker
-    from adaos.services.applications.runtime_selection import addressed_scenario_release_observation
+    from adaos.services.applications.runtime_selection import (
+        addressed_scenario_release_observation, recheck_bound_placed_scenario_release,
+    )
     from adaos.services.applications.store import ApplicationStoreError
     from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.applications.runtime_channel import RuntimeChannelConflict
@@ -5702,6 +5706,14 @@ def _verify_expected_scenario_release(
 
     ctx = get_ctx()
     try:
+        if (component_cut is not None and not return_observation
+                and isinstance(runtime_authority_digest, str)):
+            current = recheck_bound_placed_scenario_release(
+                ctx, webspace_id, scenario_id, expectation.application_id,
+                expectation.release_digest, runtime_authority_digest, component_cut,
+            )
+            if current is not None:
+                return current
         observed = addressed_scenario_release_observation(ctx, webspace_id, scenario_id, observe_admission=True)
         if observed is None or not expectation.matches(observed.authority.application_id, observed.authority.release_digest):
             return False
@@ -5723,14 +5735,18 @@ async def require_current_navigation_release(
     webspace_id: str, request_id: str, scenario_id: str, identity: Any,
 ) -> None:
     """Recheck the exact intended release at the asynchronous owner boundary."""
-    from adaos.services.yjs.projection_convergence import navigation_target, require_navigation_release_identity
+    from adaos.services.yjs.projection_convergence import (
+        navigation_target, require_navigation_release_identity, navigation_runtime_authority_component_cut,
+    )
 
     target = navigation_target(webspace_id, request_id)
     if target is None or target.release_expectation is None:
         return
     require_navigation_release_identity(webspace_id, request_id, scenario_id, identity)
+    component_cut = navigation_runtime_authority_component_cut(webspace_id, request_id)
     if not await run_runtime_interactive(_verify_expected_scenario_release, webspace_id, scenario_id,
-                                         target.release_expectation, identity.get("runtime_authority_digest")):
+                                         target.release_expectation, identity.get("runtime_authority_digest"),
+                                         **({"component_cut": component_cut} if component_cut is not None else {})):
         raise ApplicationReleaseChanged()
     _raise_if_rebuild_request_superseded(webspace_id, request_id)
 

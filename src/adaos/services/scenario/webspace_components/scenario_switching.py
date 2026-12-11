@@ -547,6 +547,7 @@ class WebspaceScenarioSwitchingService:
                     bound_runtime_authority = await navigation_fenced_call(
                         webspace_id, bind_navigation_runtime_authority,
                         webspace_id, request_id, scenario_id, admitted_digest,
+                        component_cut=admitted.component_cut,
                     )
                 except ApplicationReleaseChanged:
                     return await reject_preflight(ApplicationReleaseChanged.code)

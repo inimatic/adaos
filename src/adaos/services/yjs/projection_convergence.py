@@ -70,6 +70,9 @@ class _NavigationRequest:
     # The admitted actual runtime witness is distinct from the immutable
     # caller intent (which may have named a not-yet-placed logical edition).
     runtime_authority_digest: str | None = None
+    # The immutable request may retain its successful discovery cut. It is
+    # useful only for a fresh native recheck under that same registry epoch.
+    runtime_authority_component_cut: tuple[int, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,8 +269,16 @@ def navigation_runtime_authority_digest(webspace: str, request_id: str | None) -
         return record.runtime_authority_digest if record is not None else None
 
 
+def navigation_runtime_authority_component_cut(
+    webspace: str, request_id: str | None,
+) -> tuple[int, str] | None:
+    with _lock:
+        record = _navigation_requests.get((webspace, request_id)) if request_id else None
+        return record.runtime_authority_component_cut if record is not None else None
+
+
 def bind_navigation_runtime_authority(webspace: str, request_id: str, scenario_id: str,
-                                      digest: str) -> str:
+                                      digest: str, *, component_cut: tuple[int, str] | None = None) -> str:
     """Bind the verified post-effect owner cut once, under current admission."""
     with navigation_commit(webspace, request_id), _lock:
         key = (webspace, request_id)
@@ -279,7 +290,16 @@ def bind_navigation_runtime_authority(webspace: str, request_id: str, scenario_i
                 or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
                 or record.runtime_authority_digest not in (None, digest)):
             raise ApplicationReleaseChanged()
-        _navigation_requests[key] = replace(record, runtime_authority_digest=digest)
+        if component_cut is not None and (
+            not isinstance(component_cut, tuple) or len(component_cut) != 2
+            or type(component_cut[0]) is not int or component_cut[0] < 0
+            or not isinstance(component_cut[1], str) or not component_cut[1]
+        ):
+            raise ApplicationReleaseChanged()
+        _navigation_requests[key] = replace(
+            record, runtime_authority_digest=digest,
+            runtime_authority_component_cut=component_cut or record.runtime_authority_component_cut,
+        )
         return digest
 
 

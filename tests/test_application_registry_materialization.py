@@ -659,8 +659,10 @@ def test_exact_open_reuses_one_native_channel_and_verified_release_read(tmp_path
     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
     from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
 
-    store, _, ctx, app, value = fixture_state(tmp_path)
+    store, nav, ctx, app, value = fixture_state(tmp_path)
     store.save_runtime_selection(selection(value, trial=False), expected_revision=0)
+    with nav._write() as con:
+        con.execute("UPDATE application_navigation_state SET epoch_id='bound-epoch' WHERE singleton=1")
     monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
     monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
     native, registry, release_reads = [], [], []
@@ -685,11 +687,97 @@ def test_exact_open_reuses_one_native_channel_and_verified_release_read(tmp_path
     monkeypatch.setattr(ApplicationRuntimeChannel, "pending_transitions",
                         lambda *_: pytest.fail("separate native journal read"))
     monkeypatch.setattr(ApplicationStore, "get_release", lambda *_: pytest.fail("duplicate exact release body"))
-    assert webspace_runtime._verify_expected_scenario_release(
-        "desktop", "editor", ApplicationReleaseExpectation(app.application_id, value.release_digest))
+    expectation = ApplicationReleaseExpectation(app.application_id, value.release_digest)
+    observed = webspace_runtime._verify_expected_scenario_release(
+        "desktop", "editor", expectation, return_observation=True)
+    assert observed.component_cut == (nav.current_generation(), "bound-epoch")
     assert native == [app.application_id]
-    assert registry == [True, True]
+    assert registry == [True, True, True]  # two Open reads and the independent test witness
     assert release_reads == [(app.application_id, value.release_digest)]
+    native.clear()
+    registry.clear()
+    release_reads.clear()
+    assert webspace_runtime._verify_expected_scenario_release(
+        "desktop", "editor", expectation, observed.digest, component_cut=observed.component_cut)
+    assert registry == [True]  # only the unchanged discovery cut, not a second candidate lookup
+    assert native == [app.application_id]
+    assert release_reads == [(app.application_id, value.release_digest)]
+
+
+def test_bound_placed_recheck_requires_fresh_owner_and_falls_back_on_changed_registry_cut(tmp_path, monkeypatch):
+    import json
+    from adaos.domain.application import ApplicationReleaseExpectation
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+
+    store, nav, ctx, app, value = fixture_state(tmp_path)
+    placed = store.save_runtime_selection(selection(value, trial=False), expected_revision=0)
+    with nav._write() as con:
+        con.execute("UPDATE application_navigation_state SET epoch_id='first-epoch' WHERE singleton=1")
+    monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
+    monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
+    expectation = ApplicationReleaseExpectation(app.application_id, value.release_digest)
+    observation = runtime_selection.addressed_scenario_release_observation(
+        ctx, "desktop", "editor", observe_admission=True)
+    assert observation.component_cut is not None
+    original = runtime_selection.addressed_scenario_release_observation
+    discoveries = []
+    def full_lookup(*args, **kwargs):
+        discoveries.append(True)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(runtime_selection, "addressed_scenario_release_observation", full_lookup)
+    def verify():
+        return webspace_runtime._verify_expected_scenario_release(
+            "desktop", "editor", expectation, observation.digest, component_cut=observation.component_cut)
+    assert verify() and not discoveries
+
+    # A different projection epoch with the same generation cannot certify
+    # the original discovery. The full owner lookup may independently prove it.
+    with nav._write() as con:
+        con.execute("UPDATE application_navigation_state SET epoch_id='new-epoch' WHERE singleton=1")
+    assert verify() and discoveries == [True]
+    observation = original(ctx, "desktop", "editor", observe_admission=True)
+    unrelated = application("unrelated_owner", "other_screen")
+    store.save_application(unrelated, expected_revision=0)
+    discoveries.clear()
+    assert verify() and discoveries == [True]
+    observation = original(ctx, "desktop", "editor", observe_admission=True)
+
+    # Dynamic admission and the actual native and release-byte witnesses
+    # are still read even when component discovery has not changed.
+    discoveries.clear()
+    with monkeypatch.context() as guard:
+        guard.setattr(runtime_selection.RuntimeAuthorityObservation, "admission",
+                      lambda *_: {"admission": "unavailable", "reason": "TrialExpired"})
+        assert not verify() and not discoveries
+    with monkeypatch.context() as guard:
+        guard.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: True)
+        assert not verify() and not discoveries
+        guard.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: None)
+        assert not verify() and not discoveries
+    raw = store._release_path(app.application_id, value.release_digest)
+    original_bytes = raw.read_bytes()
+    raw.write_text(json.dumps(json.loads(original_bytes), ensure_ascii=False, indent=4), encoding="utf8")
+    assert not verify() and not discoveries
+    raw.write_bytes(original_bytes)
+    assert verify() and not discoveries
+
+    # Even an actual same-placement ABA has advanced the native cut.
+    channel = ApplicationRuntimeChannel(store.state_dir, app.application_id)
+    snapshot = channel.read_snapshot()
+    assert channel.detach_placement(placed, expected_channel=snapshot.review_payload()) == "detached"
+    channel.select(placed, expected_revision=0, join_existing=True,
+                   expected_edition_revision=snapshot.edition_revision)
+    assert channel.read_snapshot().placement("desktop") == placed
+    assert not verify()
+    observation = original(ctx, "desktop", "editor", observe_admission=True)
+    # Another selected owner for the same component invalidates discovery.
+    duplicate = application("second_owner", "editor")
+    store.save_application(duplicate, expected_revision=0)
+    duplicate_release = release(duplicate)
+    store.put_release(duplicate_release)
+    store.save_runtime_selection(selection(duplicate_release, trial=False), expected_revision=0)
+    discoveries.clear()
+    assert not verify() and discoveries == [True]
 
 
 def test_implicit_installation_open_respects_native_pending_transition(tmp_path, monkeypatch):
@@ -833,10 +921,12 @@ async def test_switch_admission_binds_native_witness_before_any_rebuild(tmp_path
     from adaos.services.scenario.webspace_components.state import WebspaceTaskState
     from adaos.services.yjs import projection_convergence as convergence
 
-    store, _, ctx, app, value = fixture_state(tmp_path)
+    store, nav, ctx, app, value = fixture_state(tmp_path)
     room = "bound-runtime-" + case.replace("_", "-")
     first_room = "other" if case == "logical_v2" else room
     store.save_runtime_selection(selection(value, room=first_room, trial=False), expected_revision=0)
+    with nav._write() as con:
+        con.execute("UPDATE application_navigation_state SET epoch_id='switch-epoch' WHERE singleton=1")
     row = SimpleNamespace(is_dev=False, effective_kind="workspace", effective_source_mode="workspace",
                           effective_home_scenario="home")
     monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
@@ -884,6 +974,8 @@ async def test_switch_admission_binds_native_witness_before_any_rebuild(tmp_path
     assert result["accepted"] and len(planned) == 1
     assert result["runtime_authority_digest"] == after.digest
     assert convergence.navigation_runtime_authority_digest(room, request_id) == after.digest
+    assert after.component_cut is not None
+    assert convergence.navigation_runtime_authority_component_cut(room, request_id) == after.component_cut
     assert verify.call_count == (2 if case == "logical_v2" else 1)
     assert (before.digest != after.digest) is (case == "logical_v2")
     def identity(ref):
