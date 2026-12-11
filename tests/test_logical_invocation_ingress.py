@@ -17,7 +17,7 @@ from adaos.apps.api import tool_bridge
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.capability_binding_state import ApplicationRequirement
 from adaos.domain.distributed_runtime import ServiceDefinition, ServiceGroup, ServiceInstance
-from adaos.domain.invocation import InvocationEnvelope
+from adaos.domain.invocation import ComponentBinding, InvocationEnvelope
 from adaos.domain.personalization_access import SubjectRef
 from adaos.domain.project_deployment import ComponentActivation, ComponentPlacementPolicy, ProjectDeployment
 from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionService
@@ -433,12 +433,83 @@ def test_strict_logical_request_and_current_grant_precede_group_observation(logi
     assert logical_call(f, ref, context={"application_id": "desktop-host"}).status_code == 403
     assert logical_call(f, ref, group="unrelated-group").status_code == 503
     f.access.revoke_access(f.grant.grant_id, expected_revision=f.grant.revision, issuer_ref="user:owner")
+    async def no_local_manager(_):
+        pytest.fail("denied actor opened a local executor")
+    monkeypatch.setattr(tool_bridge, "_skill_manager_for_context", no_local_manager)
     monkeypatch.setattr(f.runtime.store, "get_group", lambda *_: pytest.fail("denied actor consulted topology"))
     monkeypatch.setattr(f.runtime.store, "observe_logical_groups", lambda *_a, **_kw: pytest.fail("denied actor consulted group relation"))
     denied = logical_call(f, ref, operation="value.write", key="denied-logical")
     assert denied.status_code == 403, denied.text
     assert logical_call(f, ref, operation="value.write", group=None, key="denied-auto-group").status_code == 403
     assert not count_path(f).exists()
+
+
+def test_prepared_logical_input_effect_and_idempotency_precede_topology(logical_executor, monkeypatch):
+    f = logical_executor
+    ref = issue_modal(f.world).ref
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid operation resolved an executor or reserved an attempt")
+    async def no_local_manager(_):
+        forbidden()
+    monkeypatch.setattr(tool_bridge, "_skill_manager_for_context", no_local_manager)
+    monkeypatch.setattr(f.runtime.store, "get_group", forbidden)
+    monkeypatch.setattr(InvocationJournal, "reserve", forbidden)
+
+    invalid = logical_call(f, ref, operation="value.write", args={"delay": "not-a-number"}, key="bad-input")
+    assert invalid.status_code == 422, invalid.text
+    assert invalid.json()["detail"]["reason"] == "input_schema_invalid:delay:type"
+    mismatch = f.client.post("/api/tools/invoke-capability", headers=owner_headers(),
+                             json=logical_body(ref, operation="value.write", key="wrong-effect") | {"intent": "read"})
+    assert mismatch.status_code == 409, mismatch.text
+    assert mismatch.json()["detail"]["error"] == "tool_intent_mismatch"
+    assert mismatch.json()["detail"]["runtime_status"] == "semantic_prepared"
+    assert mismatch.json()["detail"]["runtime_slot"] is None
+    no_intent = logical_call(f, ref, operation="value.write")
+    assert no_intent.status_code == 403, no_intent.text
+    assert no_intent.json()["detail"]["reason"] == "mutation_idempotency_required"
+    assert not count_path(f).exists()
+
+
+def test_prepared_actor_effect_then_route_then_physical_slot_and_worker(logical_executor, monkeypatch):
+    from adaos.services.applications import logical_invocation
+
+    f = logical_executor
+    phases = []
+    actual_gate = tool_bridge._enforce_runtime_action_gate
+    actual_select = logical_invocation.observe_local_logical_target
+    actual_manager = tool_bridge._skill_manager_for_context
+    actual_run = f.manager.run_tool
+
+    async def action_gate(**kwargs):
+        admitted = await actual_gate(**kwargs)
+        assert admitted["approval"]["source"] == "application_grant"
+        phases.append("actor-and-effect")
+        return admitted
+
+    def select(ctx, application, address, binding, **kwargs):
+        if not isinstance(binding, ComponentBinding):
+            assert phases == ["actor-and-effect"]
+            phases.append("semantic-route")
+        return actual_select(ctx, application, address, binding, **kwargs)
+
+    async def local_manager(ctx):
+        assert phases == ["actor-and-effect", "semantic-route"]
+        phases.append("local-slot")
+        return await actual_manager(ctx)
+
+    def run(*args, **kwargs):
+        assert isinstance(current_envelope().binding, ComponentBinding)
+        phases.append("worker")
+        return actual_run(*args, **kwargs)
+
+    monkeypatch.setattr(tool_bridge, "_enforce_runtime_action_gate", action_gate)
+    monkeypatch.setattr(logical_invocation, "observe_local_logical_target", select)
+    monkeypatch.setattr(tool_bridge, "_skill_manager_for_context", local_manager)
+    monkeypatch.setattr(f.manager, "run_tool", run)
+    response = logical_call(f, issue_modal(f.world).ref, operation="value.write", key="semantic-then-local")
+    assert response.status_code == 200, response.text
+    assert phases == ["actor-and-effect", "semantic-route", "local-slot", "worker"]
+    assert count_path(f).read_text() == "1"
 
 
 def test_actual_delegated_logical_call_preserves_actor_and_subject(logical_executor):
@@ -496,6 +567,32 @@ def test_old_admission_is_observable_but_not_an_operation_delivery(logical_execu
     assert response.status_code == 503 and response.json()["detail"]["reason"] == "logical_operation_delivery_unavailable"
 
 
+def test_old_authored_delivery_without_prepared_policy_still_requires_exact_local_slot(logical_executor, monkeypatch):
+    f = logical_executor
+    legacy = {key: value for key, value in f.admission.items() if key != "admission_digest"}
+    legacy["skill_operation_deliveries"] = [
+        {key: value for key, value in item.items() if key != "policy_contracts"}
+        for item in legacy["skill_operation_deliveries"]
+    ]
+    legacy["admission_digest"] = canonical_payload_digest(legacy)
+    f.admission_service._put(legacy)
+    f.owner.activate(admission=legacy, release_plan=f.plan, application_id=f.world.app.application_id,
+        idempotency_key="fixture-legacy-map-without-policy", actor_ref="user:owner")
+    active = f.owner.observe_current_binding(
+        application_ref=f.active.application_ref, project_release_digest=f.plan.release.release_digest,
+        capability_ref=CAP, operation_id="value.read",
+    )
+    assert active.operation_tool == "read" and active.operation_policy is None
+    ref = issue_modal(f.world).ref
+    response = logical_call(f, ref, args={"value": 4})
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["value"] == 4
+    monkeypatch.setattr(f.manager, "observe_active_runtime", lambda *_: ({}, {}))
+    unavailable = logical_call(f, ref)
+    assert unavailable.status_code == 503, unavailable.text
+    assert unavailable.json()["detail"]["reason"] == "resolved_manifest_unavailable"
+
+
 def test_remote_only_and_route_change_before_actual_acceptance_never_execute(logical_executor, monkeypatch):
     f = logical_executor
     ref = issue_modal(f.world).ref
@@ -510,9 +607,14 @@ def test_remote_only_and_route_change_before_actual_acceptance_never_execute(log
     assert response.json()["detail"]["reason"] == "logical_remote_invocation_not_qualified"
     assert response.json()["detail"]["attempt"]["accepted"] is False
     assert not count_path(f).exists()
+    async def no_local_manager(_):
+        pytest.fail("remote-only placement opened a local executor")
+    monkeypatch.setattr(tool_bridge, "_skill_manager_for_context", no_local_manager)
+    monkeypatch.setattr(InvocationJournal, "reserve", lambda *_: pytest.fail("remote-only placement reserved an attempt"))
     remote_only = logical_call(f, ref, operation="value.write", key="remote-only")
     assert remote_only.status_code == 503
     assert remote_only.json()["detail"]["reason"] == "logical_remote_invocation_not_qualified"
+    assert "attempt" not in remote_only.json()["detail"]
     resolved_remote = logical_call(f, ref, operation="value.write", group=None, key="resolved-remote-only")
     assert resolved_remote.status_code == 503
     assert resolved_remote.json()["detail"]["reason"] == "logical_remote_invocation_not_qualified"

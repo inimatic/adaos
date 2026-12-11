@@ -85,9 +85,9 @@ def prepare_logical_operation(
 
 def observe_local_logical_target(
     ctx: Any, application: ApplicationExecutionIdentity, address: LogicalOperationAddress,
-    binding: ComponentBinding, *, expected_binding_digest: str,
+    binding: ComponentBinding | ActiveApplicationBindingObservation, *, expected_binding_digest: str,
 ) -> LogicalInvocationTarget:
-    """Resolve placement only after current local IIA policy admission.
+    """Resolve placement only after current actor and IIA policy admission.
 
     A remote-only result does not enter the legacy instance executor or
     acquire a different caller. It remains unavailable until remote IIA is
@@ -106,15 +106,26 @@ def observe_local_logical_target(
         raise InvocationAdmissionError("binding_unavailable", reason) from exc
     current = observation.active_binding
     _require_operation(current)
-    if (
-        observation.binding_digest != expected_binding_digest
-        or current.package.key != binding.component_ref
-        or current.package.digest != binding.package_digest
-        or current.package.version != binding.package_version
-        or current.package.manifest_digest != binding.package_manifest_digest
-        or current.operation_entry_point != binding.entry_point
-        or binding.provider.runtime_root_ref != "workspace"
-    ):
+    if isinstance(binding, ComponentBinding):
+        matches = (
+            current.package.key == binding.component_ref
+            and current.package.digest == binding.package_digest
+            and current.package.version == binding.package_version
+            and current.package.manifest_digest == binding.package_manifest_digest
+            and current.operation_entry_point == binding.entry_point
+            and binding.provider.runtime_root_ref == "workspace"
+        )
+    else:
+        # Pre-routing semantics must still match the active native binding.
+        # This is not a physical slot or an alternate source of authority.
+        matches = (
+            current.package == binding.package
+            and current.operation_entry_point == binding.operation_entry_point
+            and binding.operation_policy is not None
+            and current.operation_policy is not None
+            and current.operation_policy.digest == binding.operation_policy.digest
+        )
+    if observation.binding_digest != expected_binding_digest or not matches:
         raise InvocationAdmissionError("binding_mismatch", "logical_operation_binding_changed")
     candidate = observation.selected
     if candidate is None:

@@ -114,11 +114,15 @@ def validate_component_input(
     Format checks use the local standard checker; references may resolve within
     this schema, never by fetching a document from the network.
     """
+    tool = manifest["tools"][public_tool]
+    validate_operation_input((tool.get("schema") or {}).get("input"), payload)
+
+
+def validate_operation_input(schema: Any, payload: Mapping[str, Any]) -> None:
+    """Apply the same input rule to an exact prepared or actual declaration."""
     from jsonschema.exceptions import SchemaError
     from referencing.exceptions import Unresolvable
 
-    tool = manifest["tools"][public_tool]
-    schema = (tool.get("schema") or {}).get("input")
     if schema is None or schema == {}:
         return
     if not isinstance(schema, (dict, bool)):
@@ -144,16 +148,45 @@ def validate_component_input(
 
 @dataclass(frozen=True, slots=True)
 class PreparedInvocation:
+    """Current launch and effect declaration, not an accepted execution."""
+
     launch: InvocationLaunch
     principal: InvocationPrincipal
     selected: SelectedAuthority
     requirement: ComponentRequirement
-    binding: ComponentBinding
+    # Only the exact prepared logical profile may enter policy evaluation
+    # without a runtime slot. An executable envelope always has a binding.
+    binding: ComponentBinding | None
     contract: Mapping[str, Any]
     deadline_at: float | None
     request: InvocationRequest
     logical_address: LogicalOperationAddress | None = None
     logical_binding: ActiveApplicationBindingObservation | None = None
+
+
+def _validate_logical_output_schema(schema: Any) -> None:
+    from jsonschema import Draft202012Validator
+    from jsonschema.exceptions import SchemaError
+
+    try:
+        Draft202012Validator.check_schema(schema)
+    except SchemaError as exc:
+        raise InvocationAdmissionError("binding_unavailable", "logical_output_schema_invalid") from exc
+
+
+def prepare_semantic_operation_contract(
+    requirement: ComponentRequirement, public_tool: str, logical_binding: ActiveApplicationBindingObservation,
+) -> dict[str, Any]:
+    """Project exact CBS policy for actor admission, without a local slot."""
+    if logical_binding.package != requirement.package or logical_binding.operation_tool != public_tool:
+        raise InvocationAdmissionError("binding_mismatch", "logical_operation_contract_changed")
+    if requirement.provider.identity.runtime_root_ref != "workspace" or logical_binding.operation_policy is None:
+        raise InvocationAdmissionError("binding_unavailable", "logical_operation_policy_unavailable")
+    contract = logical_binding.operation_policy.runtime_contract()
+    if not contract["side_effects"]:
+        raise InvocationAdmissionError("authority_invalid", "tool_effect_undeclared")
+    _validate_logical_output_schema(logical_binding.operation_contract["output_schema"])
+    return contract
 
 
 def _active_manifest(manager: Any, skill_name: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -233,9 +266,6 @@ def prepare_component_binding(
     if not contract["side_effects"]:
         raise InvocationAdmissionError("authority_invalid", "tool_effect_undeclared")
     if logical_binding is not None:
-        from jsonschema import Draft202012Validator
-        from jsonschema.exceptions import SchemaError
-
         operation = logical_binding.operation_contract
         schema = tools[public_tool].get("schema")
         if (
@@ -253,12 +283,8 @@ def prepare_component_binding(
             if canonical_payload_digest(contract) != prepared_policy.digest:
                 raise InvocationAdmissionError("binding_mismatch", "logical_operation_policy_changed")
             contract = prepared_policy.runtime_contract()
-        try:
-            # The authored mapping is immutable, but its executable schema
-            # must also be valid before any durable acceptance.
-            Draft202012Validator.check_schema(operation["output_schema"])
-        except SchemaError as exc:
-            raise InvocationAdmissionError("binding_unavailable", "logical_output_schema_invalid") from exc
+        # Also apply this check to old locally prepared deliveries.
+        _validate_logical_output_schema(operation["output_schema"])
     binding = ComponentBinding(
         component_ref=requirement.component_ref, package_digest=package.digest,
         package_version=package.version, entry_point=f"{skill_name}.{public_tool}",
