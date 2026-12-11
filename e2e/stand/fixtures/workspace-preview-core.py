@@ -48,6 +48,10 @@ parser.add_argument("--native-authority-case-dir", type=Path,
 parser.add_argument("--native-case", choices=("builder", "pm", "museum", "workshop", "builder_content", "builder_fields", "loan_returns", "loan_returns_context", "independent_directories"))
 parser.add_argument("--studio-witness", action="store_true",
                     help="Explore the native workbench's exact owner-held WebUI in ordinary UI Studio")
+parser.add_argument("--activity-layout-experiment", action="store_true",
+                    help="Admit preview-only proportion experiments through the exact native activity offer")
+parser.add_argument("--activity-layout-installed", action="store_true",
+                    help="Render the localized Pro comparison action of the installed Builder over an exact native activity")
 parser.add_argument("--native-authoring-series", type=Path,
                     help="Optional managed series for actual installed SDK authoring")
 parser.add_argument("--native-authoring-run-id")
@@ -62,6 +66,8 @@ parser.add_argument("--activity-content-witness", action="store_true",
                     help="Read real retained dialogue and exercise the synthetic owner journey's review states")
 parser.add_argument("--geometry-ticket-witness", action="store_true",
                     help="Admit normal Dev Ticket ingress exclusively in the isolated installed Builder")
+parser.add_argument("--cold-preview", action="store_true",
+                    help="Let the installed Builder action select its first exact Preview, rather than preselecting one in the witness")
 parser.add_argument("--advisory-reference",choices=("builder","pm"),
                     help="Compile an independently reviewed synthetic semantic advice reference")
 args = parser.parse_args()
@@ -69,6 +75,8 @@ if args.activity_content_witness and not args.activity_adoption_witness:
     parser.error("Activity content qualification is restricted to the isolated recipe Builder witness")
 if args.geometry_ticket_witness and not args.activity_content_witness:
     parser.error("Geometry feedback requires the separate isolated installed Builder witness")
+if args.cold_preview and (not args.activity_content_witness or args.geometry_ticket_witness):
+    parser.error("Cold Preview is its own isolated installed Builder case")
 if args.activity_adoption_witness and (not args.builder_packages_dir or args.native_authoring_series
         or args.native_case or args.decision_witness or args.automation_retry_witness):
     parser.error("Activity adoption requires its separate installed Builder conformance stand")
@@ -88,7 +96,7 @@ if args.port in (8777, 8778, 3030):
     parser.error("Do not listen on the developer runtime/Client ports")
 if (bool(args.native_case_dir or args.native_authority_case_dir or args.native_activity_case_dir) != bool(args.native_case)
         or sum(bool(value) for value in (args.native_case_dir, args.native_authority_case_dir, args.native_activity_case_dir)) > 1
-        or (args.builder_packages_dir and (args.native_case or args.decision_witness))):
+        or (args.builder_packages_dir and (args.native_case or args.decision_witness) and not args.activity_layout_installed)):
     parser.error("Native/decision witness options belong to the separate ordinary host")
 if args.native_activity_case_dir and (args.native_case not in {"builder", "pm", "workshop", "builder_content", "builder_fields"} or args.decision_witness or args.studio_witness):
     parser.error("Native activity inspection requires its own ordinary Builder or PM fixture")
@@ -102,6 +110,12 @@ if args.native_case == "independent_directories" and (not args.native_authority_
     parser.error("Independent directories require their exact ordinary committed native owner publication")
 if args.studio_witness and (not args.native_authority_case_dir or args.native_case not in {"builder","pm"}):
     parser.error("UI Studio qualification needs a retained native workbench")
+if args.activity_layout_experiment and (args.studio_witness or not args.native_authority_case_dir or args.native_case!="builder_fields"):
+    parser.error("Activity proportions require the exact retained native Builder activity")
+if args.activity_layout_installed and (not args.activity_layout_experiment or not args.builder_packages_dir
+        or args.decision_witness or args.native_authoring_series or args.activity_adoption_witness
+        or args.automation_retry_witness or args.advisory_reference):
+    parser.error("Installed activity proportions require the exact local Builder closure and one native source")
 if args.native_authoring_series and not (args.builder_packages_dir and args.native_authoring_run_id
         and args.authorized_subscription):
     parser.error("Installed native authoring requires exact packages and explicit subscription authorization")
@@ -532,10 +546,11 @@ if args.native_authority_case_dir:
                     "choice_captions":captions}
             native_activity_verdict["runtime_directories"]=native_directory_bindings
         write_json(base / "native-activity-owner-source-proof.json",native_activity_verdict)
-    if args.studio_witness:
+    if args.studio_witness or args.activity_layout_experiment:
         from adaos.services.builder.ui_studio import BuilderUIStudioService
         studio=BuilderUIStudioService.from_context()
         owner_before_studio=authority_workflow.describe("scenario",SCENARIO)
+    if args.studio_witness:
         widgets=authority_projection["webui"]["ui"]["application"]["desktop"]["pageSchema"]["widgets"]
         primary=next(row["id"] for row in widgets if row["area"]=="result")
         dialogue=next(row["id"] for row in widgets if row["type"]=="ui.chat")
@@ -1132,7 +1147,7 @@ async def materialize(revision: str, *, advertise: bool):
 async def initialize():
     global decision, router_service
     await gateway.start_y_server()
-    if args.bound_decision_witness or native_run or retry_witness or args.activity_content_witness:
+    if args.bound_decision_witness or native_run or retry_witness or args.activity_content_witness or args.activity_layout_installed:
         from adaos.services.router.service import RouterService
         router_service = RouterService(ctx.bus,base)
         await router_service.start()
@@ -1162,9 +1177,10 @@ async def initialize():
         service.set_active_draft(source_webspace_id="desktop",active_draft_id=None,runtime_scenario_id=SCENARIO,persist_projection=False)
         service.set_selected_project(source_webspace_id="desktop",object_type="scenario",object_id=SCENARIO,
                                      title="Isolated readiness check" if retry_witness else
+                                     authority_projection["semantic_document"]["title"]["ru"] if args.activity_layout_installed else
                                      "Рецепты и покупки (изолированный образец)" if args.activity_adoption_witness else "Conference translation (isolated fixture)",
                                      persist_projection=False)
-        await installed.activate("current" if native_run or retry_witness else "previous")
+        await installed.activate("current" if native_run or retry_witness or args.activity_layout_installed else "previous")
         if args.activity_adoption_witness:
             # Real owner transitions on the stand's synthetic project; no
             # approval, Automation or publication is simulated as success.
@@ -1216,7 +1232,7 @@ async def initialize():
         if not host.get("ok") or not host.get("accepted") or host.get("scenario_id") != HOST:
             raise RuntimeError("Fixture host materialization failed: "+str(host))
         write_json(base / "host-reload-receipt.json",host)
-    if not args.bound_decision_witness and not args.resume_native_authoring:
+    if not args.bound_decision_witness and not args.resume_native_authoring and not args.cold_preview:
         await materialize(authority_projection["revision"] if authority_projection else "001" if args.native_case or args.advisory_reference else "002",advertise=True)
     if installed:
         await service.publish_projection("desktop")
@@ -1280,7 +1296,7 @@ if native_resource_binding is not None or native_directory_bindings is not None:
 if installed:
     from adaos.apps.api import tool_bridge
     app.include_router(tool_bridge.router,prefix='/api')
-if args.activity_content_witness:
+if args.activity_content_witness or args.activity_layout_installed:
     # The normal read/notification/subnet APIs are needed by the actual
     # conversation and edition widgets. The stand's network remains fenced.
     from adaos.apps.api import notifications, subnet_api, root_endpoints
@@ -1460,6 +1476,17 @@ def automation_retry_receipt(request:Request):
 @app.get('/fixture/preview-observation', dependencies=[Depends(require_token)])
 def observation(): return copy.deepcopy(advertised)
 
+@app.get('/fixture/cold-preview', dependencies=[Depends(require_token)])
+def cold_preview_observation():
+    if not args.cold_preview:
+        raise HTTPException(404)
+    from adaos.services.builder.workflow import BuilderWorkflowService
+    workflow=BuilderWorkflowService.from_context().describe("scenario",SCENARIO)
+    return {"observation":service.preview_inspection("desktop",SCENARIO),
+            "target":service.get_workspace_binding("desktop").get("preview_target"),
+            "owner":{key:workflow[key] for key in ("generation","prototype","automation","delivery")},
+            "fixture_materializations":len(receipts)}
+
 @app.get('/fixture/native-activity-proof', dependencies=[Depends(require_token)])
 def native_activity_proof():
     if native_activity_verdict is None: raise HTTPException(404)
@@ -1530,10 +1557,14 @@ async def revision(revision:str, advertise:bool=False):
     except ValueError as error: raise HTTPException(400,detail=str(error)) from error
 
 @app.post('/fixture/studio/{option}', dependencies=[Depends(require_token)])
-async def stage_studio(option:str):
-    if not studio_experiment or option not in {"result","dialogue"}:
+async def stage_studio(option:str, experiment_id:str|None=None):
+    experiment=studio_experiment
+    if args.activity_layout_experiment and experiment_id:
+        experiment=studio.inspect(experiment_id)
+        assert experiment["activity_layout_source_ref"]==authority_projection["publication_ref"]
+    if not experiment or option not in {"result","dialogue"}:
         raise HTTPException(404)
-    staged=studio.stage(studio_experiment["experiment_id"],option)
+    staged=studio.stage(experiment["experiment_id"],option)
     revision=staged["revision"]
     record=studio.read_staged_revision(SCENARIO,revision)
     original=authority_projection["webui"]
@@ -1552,7 +1583,7 @@ async def stage_studio(option:str):
     for key in ("generation","prototype","automation","delivery"):
         assert owner_after[key]==owner_before_studio[key], "Preview exploration changed the owning workflow"
     revision_sources[revision]=expected
-    proof={"experiment_id":studio_experiment["experiment_id"],"option":option,"revision":revision,
+    proof={"experiment_id":experiment["experiment_id"],"option":option,"revision":revision,
         "base_publication_ref":authority_projection["publication_ref"],"base_revision":authority_projection["revision"],
         "candidate_digest":record["patch"]["candidate_digest"],"authored_unchanged":True,"dialogue_widths":sizes,
         "accepted_before":bool(owner_before_studio["prototype"]["stable"]),

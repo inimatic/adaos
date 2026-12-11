@@ -13,6 +13,7 @@ const activityAdoption = process.env.ADAOS_CW_ACTIVITY_ADOPTION === '1'
 const activityCopyAdoption = process.env.ADAOS_CW_ACTIVITY_COPY_ADOPTION === '1'
 const geometryAdoption = process.env.ADAOS_CW_GEOMETRY_ADOPTION === '1'
 const geometryTicket = process.env.ADAOS_CW_GEOMETRY_TICKET_WITNESS === '1'
+const coldPreview = process.env.ADAOS_CW_COLD_PREVIEW === '1'
 const contentAdoption = process.env.ADAOS_CW_ACTIVITY_CONTENT_ADOPTION === '1'
 const decisionAdoption = process.env.ADAOS_CW_ACTIVITY_DECISION_ADOPTION === '1'
 const activityNative = process.env.ADAOS_CW_ACTIVITY_NATIVE === '1'
@@ -25,6 +26,8 @@ const nativeCase = process.env.ADAOS_CW_NATIVE_CASE || ''
 const authorityNative = process.env.ADAOS_CW_NATIVE_AUTHORITY === '1'
 const structuralNative = process.env.ADAOS_CW_NATIVE_STRUCTURAL === '1'
 const studioNative = process.env.ADAOS_CW_NATIVE_STUDIO === '1'
+const activityLayoutExperiment = process.env.ADAOS_CW_ACTIVITY_LAYOUT_EXPERIMENT === '1'
+const activityLayoutInstalled = process.env.ADAOS_CW_ACTIVITY_LAYOUT_INSTALLED === '1'
 const decisionWitness = process.env.ADAOS_CW_DECISION_WITNESS === '1'
 const decisionOnly = process.env.ADAOS_CW_DECISION_ONLY === '1'
 const boundDecision = process.env.ADAOS_CW_BOUND_DECISION === '1'
@@ -35,14 +38,17 @@ const nativeOrdinaryCase=nativeCase==='independent_directories'
 assert.ok(['','builder','pm','museum','workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase))
 assert.ok(!structuralNative||(authorityNative&&nativeCase==='pm'))
 assert.ok(!studioNative||(authorityNative&&['builder','pm'].includes(nativeCase)&&!structuralNative))
+assert.ok(!activityLayoutExperiment||(authorityNative&&activityNativeProposed&&nativeCase==='builder_fields'&&!studioNative))
+assert.ok(!activityLayoutInstalled||(activityLayoutExperiment&&installed&&!activityAdoption))
 assert.ok(!installedNative||(!installed&&['builder','pm'].includes(nativeCase)))
 assert.ok(!activityAdoption||(installed&&!nativeCase&&!installedNative&&!automationRetry&&!decisionWitness))
 assert.ok(!activityCopyAdoption || activityAdoption)
 assert.ok(!geometryAdoption || activityCopyAdoption)
 assert.ok(!contentAdoption || geometryAdoption)
 assert.ok(!geometryTicket || contentAdoption)
+assert.ok(!coldPreview || (contentAdoption&&!geometryTicket))
 assert.ok(!decisionAdoption || contentAdoption)
-assert.ok(!activityNative||(!installed&&!installedNative&&!decisionWitness&&['builder','pm','workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase)
+assert.ok(!activityNative||((!installed||activityLayoutInstalled)&&!installedNative&&!decisionWitness&&['builder','pm','workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase)
   &&(!authorityNative||activityNativeProposed&&(nativeCase==='builder_fields'||nativeResourceCase||nativeOrdinaryCase))))
 assert.ok(!activityNativeCopy||(activityNative&&nativeCase==='builder'))
 assert.ok(!activityNativeProposed||(activityNative&&!activityNativeCopy&&['builder','pm','workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase)))
@@ -1552,6 +1558,199 @@ async function advisoryCopyDelivery(){
   }
 }
 
+async function activityLayoutDelivery(){
+  const endpoint='/api/builder/ui-studio/activity-layout'
+  const initial=await api('/fixture/receipts'),source=initial.authority_publication
+  const sizePreferences=async()=>Object.fromEntries(Object.entries((await api('/api/personalization/current-user/preferences')).preferences)
+    .filter(([key])=>key.startsWith('ui.surface_size.v1:')||key.startsWith('ui.modal_size.v1:')))
+  const firstPreferences=await sizePreferences()
+  const offer=(await api(`${endpoint}?object_type=scenario&object_id=${targetScenario}`)).offer
+  assert.deepEqual(offer.address,{project_ref:source.project_ref,publication_ref:source.publication_ref,
+    revision:source.revision,semantic_digest:source.semantic_digest,webui_digest:source.webui_digest})
+  assert.equal(offer.adoption,'separate_experiment_only')
+  assert.equal(offer.meaning.kind,'journey');assert.equal(offer.meaning.focus_region_ref,'region:result')
+  assert.deepEqual(offer.realization.option_ids,['result','dialogue'])
+  const response=await api(endpoint+'/experiments','POST',offer.address)
+  assert.equal(response.model_calls,0)
+  const experiment=response.experiment
+  assert.equal(experiment.activity_layout_source_ref,source.publication_ref)
+  assert.deepEqual(experiment.options.filter(row=>row.evaluation.passed).map(row=>row.option_id),['result','dialogue'])
+  const id=experiment.experiment_id
+  const read=async({label,width,lang,staged})=>{
+    const compact=width===390
+    const {context,page}=await openPage(width,compact?844:960,{lang,theme:compact?'dark':'light'})
+    const panel=page.locator('[data-webui-widget-id="host-preview"]'),iframe=panel.locator('iframe')
+    await panel.locator('[data-preview-status="ready"]').waitFor({timeout:75000})
+    const child=await (await iframe.elementHandle()).contentFrame()
+    const widget=id=>child.locator(`[data-webui-widget-id=${JSON.stringify(id)}]`)
+    const heading=widget(offer.realization.primary_widget_id)
+    const result=child.locator('[data-region-peer="result"]')
+    if(await result.isVisible())await result.click()
+    await heading.waitFor({timeout:30000})
+    const before=await snapshot(child)
+    const receipts=await api('/fixture/receipts'),exact=receipts.receipts.at(-1).observed.destination
+    assert.equal(before.scenario,targetScenario)
+    assert.equal(before.revision,staged?.revision??source.revision)
+    assert.equal(before.fingerprint,'prototype_sha256_'+exact.expected_ui_digest.slice(7))
+    assert.equal(receipts.authority_head,source.revision)
+    if(staged){
+      assert.equal(receipts.studio_revision.base_publication_ref,source.publication_ref)
+      assert.equal(exact.expected_ui_digest,staged.materialized_ui_digest)
+      assert.equal(staged.authored_unchanged,true)
+    }
+    const names=await heading.getByRole('heading').allTextContents()
+    assert.equal(names.length,1)
+    const guidance=await heading.locator('.group-description').innerText()
+    const dialogue=child.locator('ada-workspace-layout [data-region-id="dialogue"]').first()
+    const plan=before.workspaces.find(row=>row.areas.some(area=>area.id==='dialogue')).areas.find(area=>area.id==='dialogue')
+    const preferred=plan.size.preferredPx
+    if(staged)assert.ok(staged.dialogue_widths.includes(preferred))
+    let measured=null
+    const chat=widget(offer.realization.companion_widget_id).locator('textarea')
+    if(compact){
+      const peer=child.locator('[data-region-peer="dialogue"]')
+      await iframe.scrollIntoViewIfNeeded({timeout:15000})
+      await peer.click();await chat.fill('Несохранённое уточнение')
+      await result.click();assert.equal((await heading.locator('.group-description').innerText()).trim(),guidance.trim())
+      await peer.click();assert.equal(await chat.inputValue(),'Несохранённое уточнение')
+      await result.click()
+    }else{
+      measured=Math.round((await dialogue.boundingBox()).width)
+      assert.ok(Math.abs(measured-preferred)<=2)
+      assert.equal(await chat.isVisible(),true)
+    }
+    assert.equal(await (await iframe.elementHandle()).contentFrame(),child)
+    assert.equal((await snapshot(child)).fingerprint,before.fingerprint)
+    await page.screenshot({path:path.join(output,`activity-layout-${label}-${width}.png`),animations:'disabled'})
+    await context.close();active=undefined
+    return {heading:names[0].trim(),guidance:guidance.trim(),preferred,measured,lang,width,exact,compactDraft:compact}
+  }
+  const original=await read({label:'original',width:1440,lang:'en'})
+  const originalCompact=await read({label:'original',width:390,lang:'ru'})
+  for(const [option,width] of [['result',1440],['dialogue',1440],['dialogue',390]]){
+    const staged=await api(`/fixture/studio/${option}?experiment_id=${encodeURIComponent(id)}`,'POST')
+    const lang=width===390?'ru':'en'
+    const observed=await read({label:option,width,lang,staged})
+    const expected=width===390?originalCompact:original
+    assert.equal(observed.heading,expected.heading);assert.equal(observed.guidance,expected.guidance)
+    assert.ok(option==='result'?observed.preferred<expected.preferred:observed.preferred>expected.preferred)
+    checks.push({check:'source_bound_activity_layout_alternative',option,observed,staged,
+      source:offer.address,semanticRoles:offer.meaning,essentialCopyUnchanged:true,ownerUnchanged:true,modelCalls:0})
+  }
+  await api(`/fixture/revision/${source.revision}?advertise=true`,'POST')
+  const restored=await api('/fixture/receipts')
+  assert.deepEqual(restored.authority_publication,source)
+  assert.deepEqual(await sizePreferences(),firstPreferences)
+}
+
+async function installedActivityLayoutDelivery(){
+  const project=`object_type=scenario&object_id=${targetScenario}`
+  const lifecycle=await api('/fixture/builder-delivery')
+  const release=lifecycle.current_lock.slots['cw-builder']
+  assert.equal(release.project_id,'adaos_builder')
+  const origin=(await api('/fixture/receipts')).authority_publication
+  const {offer}=await api(`/api/builder/ui-studio/activity-layout?${project}`)
+  assert.equal(offer.address.publication_ref,origin.publication_ref)
+  const {context,page}=await openPage(1440,960,{lang:'ru',theme:'dark'})
+  const mode=page.locator('[data-webui-widget-id="activity-builder-mode"] [data-command-id="detailed"]')
+  await mode.waitFor({timeout:75000})
+  assert.equal(await page.locator('[data-webui-widget-id="ui-studio-actions"] [data-command-id="activity-layout"]').isVisible(),false)
+  await mode.click()
+  await page.locator('[data-webui-widget-id="design-workbench-views"] [data-command-id="ui-studio"]').click({timeout:20000})
+  const action=page.locator('[data-webui-widget-id="ui-studio-actions"] [data-command-id="activity-layout"]')
+  await action.waitFor({timeout:30000})
+  assert.equal((await action.innerText()).trim(),'Сравнить ширину чата и результата')
+  const invocationName='builder_sdk_control_skill.create_ui_studio_activity_layout'
+  const previous=(await api(`/api/builder/ui-studio/state?${project}`)).experiment?.experiment_id??null
+  await action.click()
+  await page.waitForFunction(prior=>{
+    const text=document.querySelector('[data-webui-widget-id="ui-studio-state"]')?.textContent??''
+    const identity=text.match(/UIX-[A-F0-9]{12}/)?.[0]
+    return !!identity&&identity!==prior
+  },previous,{timeout:35000})
+  const table=page.locator('[data-webui-widget-id="ui-studio-options"]')
+  await table.getByText('Result focus',{exact:true}).waitFor({timeout:35000})
+  await table.getByText('Dialogue focus',{exact:true}).waitFor({timeout:20000})
+  const {experiment}=await api(`/api/builder/ui-studio/state?${project}`)
+  assert.equal(experiment.activity_layout_source_ref,origin.publication_ref)
+  assert.notEqual(experiment.experiment_id,previous)
+  assert.deepEqual(experiment.options.filter(row=>row.evaluation.passed).map(row=>row.option_id),['result','dialogue'])
+  await page.screenshot({path:path.join(output,'installed-builder-activity-proportions-ru.png'),animations:'disabled'})
+  const preview=table.locator('[data-command-id="preview-option"]')
+  await preview.waitFor({timeout:20000})
+  const [popup]=await Promise.all([context.waitForEvent('page',{timeout:25000}),preview.click({timeout:20000})])
+  const expected=`EXP-${experiment.experiment_id.slice(4)}-${experiment.selected_option_id.toUpperCase()}`
+  await popup.locator(`[data-webui-widget-id=${JSON.stringify(offer.realization.primary_widget_id)}]`).waitFor({timeout:90000})
+  const child=await snapshot(popup)
+  const after=(await api(`/api/builder/ui-studio/state?${project}`)).experiment
+  assert.equal(child.revision,expected);assert.equal(child.scenario,targetScenario)
+  assert.equal(after.staged_revision,expected)
+  const owner=await api('/fixture/receipts'),rebuild=owner.current_rebuild_receipt
+  // The actual open link belongs to the exact navigation operation, not
+  // the stand's separately advertised inline-Preview observation.
+  const live=await api(`/api/builder/workbench/review-preview?source_webspace_id=desktop&operation_id=${encodeURIComponent(rebuild.operation_id)}`)
+  assert.equal(live.destination.expected_revision,expected)
+  assert.equal(child.fingerprint,'prototype_sha256_'+live.destination.expected_ui_digest.slice(7))
+  assert.equal(child.fingerprint,rebuild.identity.source_fingerprint)
+  assert.equal(owner.authority_head,origin.revision)
+  await popup.screenshot({path:path.join(output,'installed-builder-activity-proportions-preview.png'),animations:'disabled'})
+  checks.push({check:'installed_builder_pro_activity_comparison_exact_preview',release:release.release_digest,
+    registryVersion:release.release,invocation:invocationName,experiment:experiment.experiment_id,preview:child,
+    source:offer.address,destination:live.destination,unpublished:true,modelCalls:0,ownerUnchanged:true})
+  await context.close();active=undefined
+}
+
+async function installedColdPreviewDelivery(){
+  const read=()=>api('/fixture/cold-preview')
+  const baseline=await read()
+  assert.notEqual(baseline.observation.status,'ready')
+  assert.equal(baseline.fixture_materializations,0)
+  await api('/fixture/builder-delivery/upgrade','POST')
+  const installedReceipt=await api('/fixture/builder-delivery')
+  const {context,page}=await openPage(1440,960,{lang:'ru',theme:'dark'})
+  const panel=page.locator('[data-webui-widget-id="design-preview-inline"]')
+  const iframe=panel.locator('iframe')
+  await panel.locator('[data-preview-status="not_selected"]').waitFor({timeout:75000})
+  assert.equal(await iframe.isVisible(),false)
+  const openButton=page.locator('[data-webui-widget-id="design-preview-commands"] [data-command-id="open"]')
+  await openButton.waitFor({timeout:15000})
+  const openSeparate=async()=>{
+    const [separate]=await Promise.all([context.waitForEvent('page',{timeout:35000}),openButton.click({timeout:15000})])
+    await separate.locator('[data-webui-widget-id="recipe-menu-cards"]').waitFor({timeout:75000})
+    return separate
+  }
+  const started=Date.now()
+  const first=await openSeparate()
+  await panel.locator('[data-preview-status="ready"]').waitFor({timeout:75000})
+  const firstReadyMs=Date.now()-started
+  const exact=await read()
+  const destination=exact.observation.destination
+  assert.equal(exact.observation.status,'ready');assert.equal(exact.fixture_materializations,0)
+  assert.equal(destination.expected_scenario_id,targetScenario)
+  assert.equal(destination.expected_revision,'002');assert.equal(destination.preview_stage,'prototype')
+  assert.equal((await snapshot(first)).fingerprint,'prototype_sha256_'+destination.expected_ui_digest.slice(7))
+  for(const key of ['prototype','automation','delivery'])assert.deepEqual(exact.owner[key],baseline.owner[key])
+  await first.close()
+  const child=await (await iframe.elementHandle()).contentFrame()
+  await child.locator('[data-webui-widget-id="recipe-add"] [data-command-id="add"]').click({timeout:20000})
+  await child.getByText('Салат с огурцом',{exact:true}).waitFor({timeout:10000})
+  const reopened=await openSeparate()
+  const final=await read()
+  assert.deepEqual(final.observation.destination,destination)
+  assert.equal(final.observation.operation_id,exact.observation.operation_id)
+  assert.deepEqual(final.owner,exact.owner)
+  assert.equal((await snapshot(reopened)).fingerprint,(await snapshot(child)).fingerprint)
+  assert.equal(await (await iframe.elementHandle()).contentFrame(),child)
+  await child.getByText('Салат с огурцом',{exact:true}).waitFor({timeout:10000})
+  await page.screenshot({path:path.join(output,'installed-builder-cold-preview-ready.png'),animations:'disabled'})
+  checks.push({check:'installed_builder_cold_open_and_exact_reopen',
+    release:installedReceipt.current_lock.slots['cw-builder'],firstReadyMs,destination,
+    initialStatus:baseline.observation.status,initialTarget:baseline.target??null,
+    independentLifecyclePreserved:true,selectedOnlyByUserAction:true,reopenedWithoutNewMaterialization:true,
+    exactInlineInteractionPreserved:true,fixtureMaterializations:final.fixture_materializations,humanAcceptance:false})
+  await context.close();active=undefined
+}
+
 async function nativeOrdinaryDelivery(){
   const proof=await api('/fixture/native-activity-proof')
   assert.equal(proof.automatic_selection.kind,'ordinary')
@@ -1798,12 +1997,18 @@ async function nativeResourceActivityDelivery(){
   }
 }
 try{
-  if(advisoryCase){
+  if(activityLayoutInstalled){
+    await installedActivityLayoutDelivery()
+  }else if(activityLayoutExperiment){
+    await activityLayoutDelivery()
+  }else if(advisoryCase){
     await advisoryCopyDelivery()
   }else if(automationRetry){
     await installedAutomationRetry()
   }else if(installedNative){
     await installedNativeDelivery()
+  }else if(coldPreview){
+    await installedColdPreviewDelivery()
   }else if(activityAdoption){
     await installedActivityDelivery()
   }else if(installed){
