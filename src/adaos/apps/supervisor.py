@@ -6604,7 +6604,8 @@ class SupervisorManager:
         reported_role = str(identity.get("transition_role") or "").strip().lower()
         reported_instance_id = str(identity.get("runtime_instance_id") or "").strip()
         expected_instance_id = str(self._managed_runtime_instance_id or "").strip()
-        if (not self.uses_checkout and not reported_slot) or not reported_role or not reported_instance_id:
+        installed_package = not self.uses_checkout and current_slot is None and self._managed_slot is None
+        if not reported_role or not reported_instance_id or (not self.uses_checkout and not installed_package and not reported_slot):
             return None
 
         self._managed_runtime_api_identity_observed_at = time.time()
@@ -6625,6 +6626,16 @@ class SupervisorManager:
                 and self._managed_checkout_receipt
                 and source.get("commit") == self._managed_checkout_receipt.get("commit")
                 and identity.get("shared_state_write_authorized") is True
+            )
+            return self._managed_runtime_api_identity_verified
+        if installed_package:
+            proc = self._proc
+            self._managed_runtime_api_identity_verified = bool(
+                self._managed_transition_role == "active"
+                and getattr(proc, "_adaos_runtime_instance_id", None) == expected_instance_id
+                and self._process_supervisor.installed_package_identity_matches(
+                    proc, identity, instance_id=expected_instance_id, runtime_port=self._managed_runtime_port,
+                )
             )
             return self._managed_runtime_api_identity_verified
         if not current_slot or not expected_instance_id:
@@ -7530,7 +7541,7 @@ class SupervisorManager:
                 "managed_cwd": managed_cwd,
                 "expected_managed_executable": expected_executable,
                 "expected_managed_cwd": expected_cwd,
-                "managed_matches_active_slot": None if self.uses_checkout else managed_matches_active_slot,
+                "managed_matches_active_slot": managed_matches_active_slot if current_slot else None,
                 "managed_matches_source": managed_matches_active_slot,
                 "managed_runtime_api_identity": {
                     "verified": bool(self._managed_runtime_api_identity_verified),
