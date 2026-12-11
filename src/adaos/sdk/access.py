@@ -48,6 +48,10 @@ def invocation() -> dict[str, Any] | None:
     an identifier for a retry or guessing the addressed webspace.
     ``conversation_actor_id`` identifies the author on a verified dialog
     transport when Core can bind the original turn to that author.
+    An admitted experimental logical capability call also carries
+    ``logical_target``: the exact capability, operation, requirement, logical
+    service group and binding digest. This is correlation, not a physical
+    route, execution grant or permission to invoke another operation.
     Outside trusted HTTP, dialog-transport or subnet-RPC ingress this returns None.
     """
 

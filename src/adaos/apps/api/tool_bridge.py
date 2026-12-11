@@ -29,7 +29,7 @@ from adaos.apps.api.invocation_context import (
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.invocation import (
     ApplicationEditionExecutionIdentity, InvocationAdmissionError, InvocationContractError, InvocationControl, InvocationEnvelope,
-    InvocationPrincipal, InvocationRequest, RuntimeClosureProviderIdentity, normalize_idempotency_key,
+    InvocationPrincipal, InvocationRequest, LogicalOperationAddress, RuntimeClosureProviderIdentity, normalize_idempotency_key,
     valid_invocation_context_ref,
 )
 from adaos.domain.personalization_access import ScopeRef
@@ -2189,6 +2189,36 @@ class ToolCall(BaseModel):
     model_config = {"extra": "ignore"}
 
 
+class LogicalLaunchContext(BaseModel):
+    """Only launch claims and the existing reviewed action approval."""
+
+    model_config = {"extra": "forbid", "strict": True}
+    webspace_id: str = Field(min_length=1, max_length=200)
+    scenario_id: str | None = Field(default=None, min_length=1, max_length=200)
+    projection_generation: str | None = Field(default=None, min_length=1, max_length=200)
+    application_id: str | None = Field(default=None, min_length=1, max_length=200)
+    application_release_digest: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
+    action_approval: Dict[str, Any] | None = None
+
+
+class LogicalCapabilityCall(BaseModel):
+    """An explicit, versioned logical call; never a compatibility ToolCall."""
+
+    model_config = {"extra": "forbid", "strict": True}
+    schema_id: Literal["adaos.invocation.capability_call.v1"] = Field(alias="schema")
+    group_id: str = Field(min_length=1, max_length=500)
+    capability_ref: str = Field(pattern=r"^capability:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$")
+    operation_id: str = Field(min_length=1, max_length=200, pattern=r"^[a-z][a-z0-9_.-]*$")
+    requirement_ref: str | None = Field(default=None, pattern=r"^requirement:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$")
+    invocation_context_ref: str = Field(pattern=r"^ic\.v1\.[A-Za-z0-9_-]{43}$")
+    context: LogicalLaunchContext
+    arguments: Dict[str, Any] | None = None
+    intent: Literal["read", "mutation"] | None = None
+    timeout: float | None = Field(default=None, gt=0, le=3600, allow_inf_nan=False)
+    request_id: str | None = Field(default=None, min_length=1, max_length=200)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=512)
+
+
 _DEV_ROLE_SIMULATION_SCHEMA = "adaos.dev_role_simulation.v1"
 
 
@@ -3003,6 +3033,12 @@ def _apply_application_runtime_headers(
 
 
 async def call_tool(body: ToolCall, request: Request, response: Response, ctx: AgentContext = Depends(get_ctx)):
+    # Preserve the established physical callable/HTTP body contract.
+    return await _call_tool_in_scope(body, request, response, ctx)
+
+
+async def _call_tool_in_scope(body: ToolCall, request: Request, response: Response, ctx: AgentContext,
+                              *, logical_address: LogicalOperationAddress | None = None):
     from adaos.services.policy.caller import verified_caller
     from adaos.services.policy.application import clear_application
     from adaos.services.policy.invocation import verified_invocation
@@ -3034,7 +3070,10 @@ async def call_tool(body: ToolCall, request: Request, response: Response, ctx: A
         zone_id=zone_id,
     ):
         try:
-            return await _call_tool_with_identity(body, request, response, ctx)
+            return await _call_tool_with_identity(
+                body, request, response, ctx,
+                **({"logical_address": logical_address} if logical_address is not None else {}),
+            )
         finally:
             clear_application()
 
@@ -3047,6 +3086,33 @@ async def _http_call_tool(body: ToolCall, request: Request, response: Response, 
     # binary egress callers. HTTP alone needs fully rendered response bytes;
     # returning those bytes avoids FastAPI's recursive owner-loop encoder.
     result = await call_tool(body, request, response, ctx)
+    if isinstance(result, Response):
+        return result
+    return await materialize_json_response(
+        result, status_code=response.status_code or 200, raw_headers=list(response.raw_headers),
+    )
+
+
+@router.post("/tools/invoke-capability", dependencies=[Depends(require_tool_caller)], name="invoke_capability")
+async def _http_invoke_capability(
+    body: LogicalCapabilityCall, request: Request, response: Response, ctx: AgentContext = Depends(get_ctx),
+):
+    from adaos.apps.api.response_work import materialize_json_response
+
+    try:
+        address = LogicalOperationAddress(
+            body.group_id, body.capability_ref, body.operation_id, body.requirement_ref,
+        )
+    except InvocationContractError as exc:
+        raise invocation_failure_http(InvocationAdmissionError("authority_invalid", "logical_address_invalid")) from exc
+    # The physical operation is selected only from the verified current
+    # Application's immutable CBS admission, never from this request.
+    transport = ToolCall(
+        tool="logical:unresolved", arguments=body.arguments, context=body.context.model_dump(exclude_none=True),
+        invocation_context_ref=body.invocation_context_ref, intent=body.intent, timeout=body.timeout,
+        idempotency_key=body.idempotency_key, request_id=body.request_id,
+    )
+    result = await _call_tool_in_scope(transport, request, response, ctx, logical_address=address)
     if isinstance(result, Response):
         return result
     return await materialize_json_response(
@@ -3696,6 +3762,7 @@ def _requested_invocation_context_ref(body: ToolCall, request: Request) -> str |
 
 async def _call_tool_from_launch(
     body: ToolCall, request: Request, response: Response, ctx: AgentContext, ref: str,
+    *, logical_address: LogicalOperationAddress | None = None,
 ):
     """Resolve one explicit Core launch before entering the common action gate."""
     from adaos.services.applications.runtime_selection import selected_trial_exact
@@ -3727,6 +3794,12 @@ async def _call_tool_from_launch(
         raise InvocationAdmissionError("binding_unavailable", "tool_identity_invalid")
     if not valid_invocation_context_ref(ref):
         raise InvocationAdmissionError("context_missing", "launch_reference_invalid")
+    if logical_address is not None and any(
+        key in source for source in (arguments, meta)
+        for key in ("node_id", "target_node_id", "node_target_id", "controller_endpoint_id", "controller_surface_instance_id",
+                    "controller_device_ref", "controller_playback_target_id")
+    ):
+        raise InvocationAdmissionError("authority_invalid", "logical_physical_route_override")
     from adaos.services.workspaces.index import get_workspace_kind
     try:
         workspace_kind = await asyncio.to_thread(get_workspace_kind, webspace)
@@ -3740,8 +3813,7 @@ async def _call_tool_from_launch(
         # Authenticate the caller before canonicalizing attacker-controlled
         # tool arguments. The byte limit bounds this work; it is not an
         # authorization check and must not run on the unauthenticated path.
-        normalized = InvocationRequest.bind(
-            arguments=arguments, operation_ref=f"tool:{skill}:{public_tool}",
+        claims = dict(
             invocation_context_ref=ref, webspace_id=webspace, scenario_id=context.get("scenario_id"),
             projection_generation=context.get("projection_generation"),
             application_id=context.get("application_id"),
@@ -3751,19 +3823,44 @@ async def _call_tool_from_launch(
             intent=body.intent, deadline_at=deadline_at,
         )
         service = invocation_context_service(ctx)
-        launch, selected = service.resolve(
-            normalized.invocation_context_ref, principal, webspace_id=normalized.webspace_id,
-            claimed_scenario_id=normalized.scenario_id,
-            claimed_generation=normalized.projection_generation,
-            claimed_application_id=normalized.application_id,
-            claimed_release_digest=normalized.application_release_digest,
-        )
-        requirement = service.authority.component(
-            selected, f"skill:{skill}", workspace_root=Path(ctx.paths.workspace_dir()),
-        )
-        return principal, normalized, launch, selected, requirement
+        resolved_skill, resolved_tool, logical_binding = skill, public_tool, None
+        if logical_address is None:
+            normalized = InvocationRequest.bind(
+                arguments=arguments, operation_ref=f"tool:{skill}:{public_tool}", **claims,
+            )
+            launch, selected = service.resolve(
+                normalized.invocation_context_ref, principal, webspace_id=normalized.webspace_id,
+                claimed_scenario_id=normalized.scenario_id,
+                claimed_generation=normalized.projection_generation,
+                claimed_application_id=normalized.application_id,
+                claimed_release_digest=normalized.application_release_digest,
+            )
+        else:
+            from adaos.services.applications.logical_invocation import prepare_logical_operation
 
-    principal, normalized_request, launch, selected, requirement = await asyncio.to_thread(resolve_authority)
+            # The strict logical request carries only bounded launch claims.
+            # Resolve that actual caller before consulting semantic delivery.
+            launch, selected = service.resolve(
+                ref, principal, webspace_id=webspace, claimed_scenario_id=claims["scenario_id"],
+                claimed_generation=claims["projection_generation"],
+                claimed_application_id=claims["application_id"],
+                claimed_release_digest=claims["application_release_digest"],
+            )
+            logical_binding = prepare_logical_operation(ctx, selected.identity, logical_address)
+            resolved_skill = logical_binding.package.artifact_id
+            resolved_tool = logical_binding.operation_tool
+            normalized = InvocationRequest.bind(
+                arguments=arguments, operation_ref=f"tool:{resolved_skill}:{resolved_tool}", **claims,
+            )
+        requirement = service.authority.component(
+            selected, f"skill:{resolved_skill}", workspace_root=Path(ctx.paths.workspace_dir()),
+        )
+        if logical_binding is not None and requirement.package != logical_binding.package:
+            raise InvocationAdmissionError("binding_mismatch", "logical_release_component_changed")
+        return principal, normalized, launch, selected, requirement, resolved_skill, resolved_tool, logical_binding
+
+    (principal, normalized_request, launch, selected, requirement,
+     skill, public_tool, logical_binding) = await asyncio.to_thread(resolve_authority)
     provider = requirement.provider.identity
     trial_runtime = None
     try:
@@ -3790,7 +3887,10 @@ async def _call_tool_from_launch(
             manager = await _ready_trial_manager_singleflight(trial_runtime, skill)
         else:
             manager = await _skill_manager_for_context(ctx)
-        binding, contract = await asyncio.to_thread(prepare_component_binding, manager, requirement, public_tool)
+        binding, contract = await asyncio.to_thread(
+            prepare_component_binding, manager, requirement, public_tool,
+            **({"logical_binding": logical_binding} if logical_binding is not None else {}),
+        )
     except InvocationAdmissionError:
         raise
     except (TrialRuntimeUnavailable, FileNotFoundError, RuntimeChannelConflict) as exc:
@@ -3821,10 +3921,10 @@ async def _call_tool_from_launch(
             }
         }
     body = body.model_copy(update={
-        "context": context, "arguments": arguments, "invocation_context_ref": ref,
+        "tool": f"{skill}:{public_tool}", "context": context, "arguments": arguments, "invocation_context_ref": ref,
     })
     prepared = PreparedInvocation(launch, principal, selected, requirement, binding, contract,
-                                  deadline_at, normalized_request)
+                                  deadline_at, normalized_request, logical_address, logical_binding)
     return await _call_tool_impl(
         body, request, response, ctx, trial_runtime=trial_runtime, resolved_manager=manager,
         implicit_dev_webspace=False, prepared_invocation=prepared,
@@ -3833,14 +3933,20 @@ async def _call_tool_from_launch(
     )
 
 
-async def _call_tool_with_identity(body: ToolCall, request: Request, response: Response, ctx: AgentContext):
+async def _call_tool_with_identity(body: ToolCall, request: Request, response: Response, ctx: AgentContext,
+                                   *, logical_address: LogicalOperationAddress | None = None):
     from adaos.apps.api.response_work import run_response_work
     try:
         ref = _requested_invocation_context_ref(body, request)
         if ref is not None:
             # Explicit context never falls through to the compatibility owner
             # heuristics or the pre-policy transport result cache below.
-            return await _call_tool_from_launch(body, request, response, ctx, ref)
+            return await _call_tool_from_launch(
+                body, request, response, ctx, ref,
+                **({"logical_address": logical_address} if logical_address is not None else {}),
+            )
+        if logical_address is not None:
+            raise InvocationAdmissionError("context_missing", "logical_launch_reference_required")
     except InvocationAdmissionError as exc:
         raise invocation_failure_http(exc) from exc
     except InvocationContractError as exc:
@@ -4194,6 +4300,8 @@ def _exact_idempotency_fingerprint(envelope: InvocationEnvelope, payload: Mappin
         "schema": "adaos.invocation.idempotency.v1",
         "actor": intent_actor(envelope.principal), "subject": envelope.principal.subject.ref(),
         "authority": authority, "binding": private["binding"], "input": semantic,
+        # Logical operation identity is not its transient physical route.
+        **({"logical_target": envelope.logical_target.projection()} if envelope.logical_target is not None else {}),
     })
 
 
@@ -4296,6 +4404,19 @@ async def _execute_exact_local_invocation(
         raise InvocationAdmissionError("authority_invalid", "mutation_idempotency_required")
     approval = _mapping(action_risk.get("approval"))
     approval_ref = _first_text(decision.get("approval_id"), approval.get("pending_action_id")) or None
+    logical_target = None
+    if prepared.logical_address is not None:
+        from adaos.services.applications.logical_invocation import observe_local_logical_target
+
+        if prepared.logical_binding is None:
+            raise InvocationAdmissionError("authority_invalid", "logical_operation_witness_missing")
+        # Current Application/access and action gates have completed. Only
+        # now consult topology and select a local target; no operator principal
+        # is manufactured and no remote/compatibility fallback is permitted.
+        logical_target = await anyio.to_thread.run_sync(lambda: observe_local_logical_target(
+            ctx, prepared.launch.application, prepared.logical_address, prepared.binding,
+            expected_binding_digest=prepared.logical_binding.binding_digest,
+        ))
     now = time.time()
     if prepared.deadline_at is not None and now >= prepared.deadline_at:
         raise InvocationAdmissionError("deadline_exceeded", "deadline_before_admission")
@@ -4321,6 +4442,7 @@ async def _execute_exact_local_invocation(
         ),
         admitted_by="node:" + (node_identity_token(getattr(getattr(ctx, "config", None), "node_id", "")) or "local"),
         grant_revision=int(verified["grant_revision"]), grant_set_digest=str(verified["grant_set_digest"]),
+        logical_target=logical_target,
     )
     skill, _, public_tool = body.tool.partition(":")
     fingerprint = await run_response_work(_exact_idempotency_fingerprint, envelope, payload)
@@ -4410,6 +4532,10 @@ async def _execute_exact_local_invocation(
         def normalize_result(value):
             from fastapi.encoders import jsonable_encoder
             plain = jsonable_encoder(value)
+            if prepared.logical_binding is not None:
+                from adaos.services.applications.invocation_execution import validate_logical_output
+
+                validate_logical_output(prepared.logical_binding, plain)
             return plain, canonical_payload_digest({"result": plain})
 
         result_value, result_digest = await run_response_work(normalize_result, result_value)

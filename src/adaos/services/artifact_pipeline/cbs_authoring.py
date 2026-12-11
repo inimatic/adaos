@@ -95,6 +95,10 @@ class CBSProviderCompilation:
     binding: BindingDefinition
     generated_files: Mapping[str, bytes]
     package_metadata: Mapping[str, Any]
+    # Derived from the verified compact descriptor and skill tool declarations.
+    # Not generated package metadata: existing immutable archives, portable
+    # capability definitions and BindingDelivery identities must not change.
+    operation_bindings: tuple[tuple[str, str], ...] = ()
 
 
 def compile_cbs_provider_files(
@@ -154,6 +158,7 @@ def compile_cbs_provider_files(
 
     capability_source = _mapping(descriptor["capability"], field="capability")
     operations: list[dict[str, Any]] = []
+    operation_bindings: list[tuple[str, str]] = []
     operation_ids: set[str] = set()
     referenced_tools: set[str] = set()
     for raw_operation in capability_source["operations"]:
@@ -183,6 +188,7 @@ def compile_cbs_provider_files(
             )
         operation_ids.add(operation_id)
         referenced_tools.add(tool_name)
+        operation_bindings.append((operation_id, tool_name))
         operations.append(
             {
                 "operation_id": operation_id,
@@ -329,6 +335,7 @@ def compile_cbs_provider_files(
         binding=binding,
         generated_files=generated_files,
         package_metadata=metadata,
+        operation_bindings=tuple(sorted(operation_bindings)),
     )
 
 

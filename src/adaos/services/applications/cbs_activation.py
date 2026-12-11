@@ -74,6 +74,18 @@ class ActiveApplicationBindingObservation:
     instance: BindingInstance
     package: ArtifactPackageRef
     requirement: ApplicationRequirement | None = None
+    operation_tool: str | None = None
+
+    @property
+    def operation_entry_point(self) -> str | None:
+        if self.operation_tool is None:
+            return None
+        return f"{self.package.artifact_id}.{self.operation_tool}"
+
+    @property
+    def operation_contract(self) -> dict[str, Any]:
+        return next(item for item in self.capability.to_dict()["operations"]
+                    if item["operation_id"] == self.operation_id)
 
     @property
     def binding_digest(self) -> str:
@@ -449,7 +461,7 @@ class NativeApplicationCBSActivationService:
                 or not isinstance(capability_ref, str) or not capability_ref.startswith("capability:")
                 or not isinstance(operation_id, str) or not operation_id):
             raise CurrentCBSBindingUnavailable("invalid_logical_binding_address")
-        from .cbs_admission import NativeApplicationCBSAdmissionService
+        from .cbs_admission import AdmittedSkillOperationDelivery, NativeApplicationCBSAdmissionService
 
         try:
             manager = self.activation_manager
@@ -550,6 +562,29 @@ class NativeApplicationCBSActivationService:
                            (package_value["kind"], package_value["id"], package_value["version"], package_value["digest"])]
             if len(packages) != 1:
                 raise CurrentCBSBindingUnavailable("binding_package_not_active")
+            # Only the exact admitted, package-verified authored mapping can
+            # select an executable tool. Older admissions remain observable;
+            # equal operation/tool names do not imply a delivery.
+            selected_maps = [
+                AdmittedSkillOperationDelivery.from_mapping(item)
+                for item in admission.get("skill_operation_deliveries") or ()
+                if item["resolution_digest"] == resolution.digest
+            ]
+            operation_tool = None
+            if selected_maps:
+                operation_map = selected_maps[0]
+                if (
+                    len(selected_maps) != 1
+                    or packages[0].kind != "skill"
+                    or operation_map.component_ref != packages[0].key
+                    or operation_map.package_digest != packages[0].digest
+                    or operation_map.delivery_digest != delivery.digest
+                    or definition_value["entry_protocol"] != "adaos.skill.tools.v1"
+                    or {item["operation_id"] for item in contract["operations"]}
+                       != {operation for operation, _ in operation_map.operations}
+                ):
+                    raise CurrentCBSBindingUnavailable("binding_operation_delivery_mismatch")
+                operation_tool = dict(operation_map.operations)[operation_id]
             if len(value["binding_instances"]) != 1:
                 raise CurrentCBSBindingUnavailable("logical_binding_instance_ambiguous")
             selected = value["binding_instances"][0]
@@ -577,7 +612,8 @@ class NativeApplicationCBSActivationService:
             return ActiveApplicationBindingObservation(
                 application_ref, project_release_digest, lock_digest, lock.lock_revision,
                 str(cbs["application_resolution_digest"]), admission["admission_digest"],
-                resolution, capability, operation_id, definition, delivery, instance, packages[0], requirement,
+                resolution, capability, operation_id, definition, delivery, instance, packages[0],
+                requirement, operation_tool,
             )
         except CurrentCBSBindingUnavailable:
             raise

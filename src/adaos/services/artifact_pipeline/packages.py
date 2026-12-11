@@ -234,6 +234,7 @@ class VerifiedArtifactPackage:
     file_names: tuple[str, ...]
     uncompressed_bytes: int
     binding_deliveries: tuple[BindingDelivery, ...] = ()
+    cbs_operation_bindings: tuple[tuple[str, str], ...] = ()
 
 
 def _normalized_member_name(value: str, *, error_type: type[RuntimeError]) -> str:
@@ -1173,6 +1174,9 @@ def _verify_artifact_package(
             binding_deliveries=binding_deliveries_for_package(
                 ref,
                 expected_cbs.package_metadata if expected_cbs is not None else None,
+            ),
+            cbs_operation_bindings=(
+                expected_cbs.operation_bindings if expected_cbs is not None else ()
             ),
         )
 

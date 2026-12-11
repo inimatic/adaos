@@ -21,6 +21,7 @@ from typing import Any, Callable, Mapping
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.capability_binding_state import (
     ApplicationRequirement,
+    ApplicationResolution,
     BindingDefinition,
     BindingDelivery,
     BindingInstance,
@@ -50,6 +51,90 @@ CBS_ADMISSION_POINTER_SCHEMA = "adaos.application.cbs_admission_pointer.v1"
 
 class NativeApplicationCBSAdmissionError(ValueError):
     """An exact release cannot be admitted against its semantic compilation."""
+
+
+@dataclass(frozen=True, slots=True)
+class AdmittedSkillOperationDelivery:
+    """Private prepared operation map for one selected immutable resolution.
+
+    The selected resolution already identifies its exact primary contract,
+    binding and package closure. This adds only the missing authored tool
+    mapping, not another contract, package store or invocation permission.
+    """
+
+    resolution_ref: str
+    resolution_digest: str
+    delivery_digest: str
+    package_digest: str
+    component_ref: str
+    operations: tuple[tuple[str, str], ...]
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.resolution_ref, str)
+            or not self.resolution_ref.startswith("application-resolution:")
+            or not isinstance(self.component_ref, str)
+            or not self.component_ref.startswith("skill:")
+            or any(not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                   for digest in (self.resolution_digest, self.delivery_digest, self.package_digest))
+            or not self.operations
+            or any(not isinstance(operation, str) or not re.fullmatch(r"[a-z][a-z0-9_.-]*", operation)
+                   or not isinstance(tool, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", tool)
+                   for operation, tool in self.operations)
+            or len({operation for operation, _ in self.operations}) != len(self.operations)
+            or len({tool for _, tool in self.operations}) != len(self.operations)
+            or self.operations != tuple(sorted(self.operations))
+        ):
+            raise NativeApplicationCBSAdmissionError("CBS skill operation delivery is malformed")
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "AdmittedSkillOperationDelivery":
+        if not isinstance(value, Mapping) or set(value) != {
+            "resolution_ref", "resolution_digest", "delivery_digest", "package_digest",
+            "component_ref", "operations",
+        }:
+            raise NativeApplicationCBSAdmissionError("CBS skill operation delivery is malformed")
+        operations = value["operations"]
+        if not isinstance(operations, list) or any(
+            not isinstance(item, Mapping) or set(item) != {"operation_id", "tool"}
+            for item in operations
+        ):
+            raise NativeApplicationCBSAdmissionError("CBS skill operation map is malformed")
+        return cls(
+            value["resolution_ref"], value["resolution_digest"], value["delivery_digest"],
+            value["package_digest"], value["component_ref"],
+            tuple((item["operation_id"], item["tool"]) for item in operations),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "resolution_ref": self.resolution_ref,
+            "resolution_digest": self.resolution_digest,
+            "delivery_digest": self.delivery_digest,
+            "package_digest": self.package_digest,
+            "component_ref": self.component_ref,
+            "operations": [
+                {"operation_id": operation, "tool": tool}
+                for operation, tool in self.operations
+            ],
+        }
+
+    def verify_resolution(self, resolution: ApplicationResolution) -> None:
+        value = resolution.to_dict()
+        packages = [
+            item for item in value["package_closure"]
+            if f"{item['kind']}:{item['id']}" == self.component_ref
+            and item["digest"] == self.package_digest
+        ]
+        if (
+            resolution.resolution_ref != self.resolution_ref
+            or resolution.digest != self.resolution_digest
+            or value["delivery"]["delivery_digest"] != self.delivery_digest
+            or value["delivery"]["package_digest"] != self.package_digest
+            or len(packages) != 1
+            or value["selected_contracts"][0]["kind"] != "capability"
+        ):
+            raise NativeApplicationCBSAdmissionError("CBS skill operation delivery differs from its resolution")
 
 
 def _key(value: str) -> str:
@@ -370,11 +455,16 @@ class NativeApplicationCBSAdmissionService:
             and current.get("workspace_ref") == workspace_ref
             and isinstance(current.get("binding_instance_records"), list)
         ):
+            # Retain the existing immutable admission. A pre-extension
+            # admission is not silently reissued (or activated) by a read or
+            # retry. Newly admitted release/requirement revisions prepare maps
+            # from the same verified package closure.
             return current
 
         contracts: list[CapabilityContract] = []
         bindings: list[BindingDefinition] = []
         deliveries: list[BindingDelivery] = []
+        verified_operation_maps: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {}
         scenario_packages = []
         logical_ui_packages = []
         presentation_ref = str(compilation.get("presentation_ref") or "").strip()
@@ -396,6 +486,15 @@ class NativeApplicationCBSAdmissionService:
             contracts.append(capability)
             bindings.append(binding)
             deliveries.extend(verified.binding_deliveries)
+            if (
+                verified.cbs_operation_bindings
+                and package.kind == "skill"
+                and binding.to_dict()["entry_protocol"] == "adaos.skill.tools.v1"
+            ):
+                for delivery in verified.binding_deliveries:
+                    verified_operation_maps[delivery.digest] = (
+                        package.key, capability.digest, verified.cbs_operation_bindings,
+                    )
 
         ui_requirements = [
             item
@@ -624,6 +723,7 @@ class NativeApplicationCBSAdmissionService:
         resolver = SemanticResolver(now=self.now)
         planner = ResolutionPlanner(now=self.now)
         resolutions = []
+        operation_deliveries: list[AdmittedSkillOperationDelivery] = []
         plans = []
         unresolved = []
         requirements = [
@@ -658,8 +758,21 @@ class NativeApplicationCBSAdmissionService:
                 )
                 continue
             plan = planner.build(resolution, current_lock=None)
-            resolutions.append(resolution.to_dict())
+            resolved = resolution.to_dict()
+            resolutions.append(resolved)
             plans.append(plan.to_dict())
+            delivery = resolved["delivery"]
+            operation_map = verified_operation_maps.get(delivery["delivery_digest"])
+            if operation_map is not None:
+                component_ref, capability_digest, operations = operation_map
+                if resolved["selected_contracts"][0]["digest"] != capability_digest:
+                    raise NativeApplicationCBSAdmissionError("CBS skill operation contract mismatch")
+                operation_delivery = AdmittedSkillOperationDelivery(
+                    resolution.resolution_ref, resolution.digest, delivery["delivery_digest"],
+                    delivery["package_digest"], component_ref, operations,
+                )
+                operation_delivery.verify_resolution(resolution)
+                operation_deliveries.append(operation_delivery)
 
         selected_instance_identities = {
             (str(item.get("ref") or ""), str(item.get("revision_digest") or ""))
@@ -683,6 +796,10 @@ class NativeApplicationCBSAdmissionService:
             # This is not a new current policy/grant decision.
             "requirements": [item.to_dict() for item in requirements],
             "resolutions": resolutions,
+            "skill_operation_deliveries": [
+                item.to_dict()
+                for item in sorted(operation_deliveries, key=lambda item: item.resolution_digest)
+            ],
             "plans": plans,
             "binding_instance_records": [
                 item.to_dict()
@@ -791,6 +908,25 @@ class NativeApplicationCBSAdmissionService:
                 raise NativeApplicationCBSAdmissionError(
                     "CBS admission BindingInstance records differ from resolutions"
                 )
+        if "skill_operation_deliveries" in record:
+            raw_deliveries = record["skill_operation_deliveries"]
+            if not isinstance(raw_deliveries, list):
+                raise NativeApplicationCBSAdmissionError("CBS skill operation deliveries are malformed")
+            resolutions = {
+                resolution.digest: resolution
+                for resolution in (
+                    ApplicationResolution.from_mapping(item)
+                    for item in record.get("resolutions") or ()
+                )
+            }
+            seen: set[str] = set()
+            for item in raw_deliveries:
+                delivery = AdmittedSkillOperationDelivery.from_mapping(item)
+                resolution = resolutions.get(delivery.resolution_digest)
+                if resolution is None or delivery.resolution_digest in seen:
+                    raise NativeApplicationCBSAdmissionError("CBS skill operation delivery is not uniquely selected")
+                delivery.verify_resolution(resolution)
+                seen.add(delivery.resolution_digest)
         return record
 
 

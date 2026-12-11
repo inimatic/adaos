@@ -1,0 +1,150 @@
+"""The local stateless CBS/IIA adapter over the existing owner and executor.
+
+The browser supplies only a logical address and a Core launch reference. A
+semantic delivery does not imply a current actor grant, and an eligible
+ServiceInstance does not imply executable authority. The ordinary local IIA
+admission/execution fence remains responsible for both.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.domain.invocation import (
+    ApplicationExecutionIdentity, ComponentBinding, InvocationAdmissionError,
+    InvocationEnvelope, LogicalInvocationTarget, LogicalOperationAddress,
+)
+from adaos.domain.node_identity import node_identity_token
+from adaos.services.distributed_runtime.logical_service import (
+    LogicalServiceRouteUnavailable, _observe_logical_service_owner,
+)
+from adaos.services.distributed_runtime.runtime import get_distributed_runtime
+from .cbs_activation import ActiveApplicationBindingObservation, CurrentCBSBindingUnavailable
+
+
+def _runtime(ctx: Any, application: ApplicationExecutionIdentity):
+    if application.runtime_source != "stable_installation" or application.runtime_root_ref != "workspace":
+        raise InvocationAdmissionError("binding_unavailable", "logical_production_workspace_required")
+    authority = getattr(ctx, "authority_context", None) or ctx
+    state = Path(getattr(ctx, "authority_state_dir", None) or authority.paths.state_dir()).resolve()
+    node = node_identity_token(getattr(getattr(authority, "config", None), "node_id", None))
+    try:
+        runtime = get_distributed_runtime()
+    except RuntimeError as exc:
+        raise InvocationAdmissionError("binding_unavailable", "logical_service_unavailable") from exc
+    if (
+        runtime.store.state_dir != state
+        or runtime.deployment_store.state_dir != state
+        or not node or node_identity_token(runtime.local_node_id) != node
+        or runtime.logical_binding_observer is None
+    ):
+        raise InvocationAdmissionError("binding_unavailable", "logical_service_authority_unavailable")
+    return runtime
+
+
+def _binding_address(application: ApplicationExecutionIdentity, address: LogicalOperationAddress) -> dict:
+    return {
+        "application_ref": f"application:{application.application_id}",
+        "project_release_digest": application.release_digest,
+        "capability_ref": address.capability_ref,
+        "operation_id": address.operation_id,
+        "requirement_ref": address.requirement_ref,
+    }
+
+
+def _require_operation(binding: ActiveApplicationBindingObservation) -> None:
+    if binding.package.kind != "skill" or binding.operation_tool is None or binding.requirement is None:
+        raise InvocationAdmissionError("binding_unavailable", "logical_operation_delivery_unavailable")
+    policy = binding.requirement.to_dict()["policy_constraints"]
+    if (
+        binding.instance.to_dict().get("tenant_ref") is not None
+        or policy.get("privacy", "application-declared") != "application-declared"
+        or policy.get("locality") not in {"local", "remote_allowed"}
+    ):
+        raise InvocationAdmissionError("binding_unavailable", "logical_scope_profile_not_qualified")
+
+
+def prepare_logical_operation(
+    ctx: Any, application: ApplicationExecutionIdentity, address: LogicalOperationAddress,
+) -> ActiveApplicationBindingObservation:
+    """Resolve the immutable semantic operation after a verified launch.
+
+    This does not read group/instance topology or grant the user a tool. The
+    existing IIA gate still evaluates the exact component tool and actor.
+    """
+    runtime = _runtime(ctx, application)
+    try:
+        binding = runtime.logical_binding_observer(**_binding_address(application, address))
+    except (CurrentCBSBindingUnavailable, OSError, ValueError) as exc:
+        raise InvocationAdmissionError("binding_unavailable", "logical_operation_unavailable") from exc
+    _require_operation(binding)
+    return binding
+
+
+def observe_local_logical_target(
+    ctx: Any, application: ApplicationExecutionIdentity, address: LogicalOperationAddress,
+    binding: ComponentBinding, *, expected_binding_digest: str,
+) -> LogicalInvocationTarget:
+    """Resolve placement only after current local IIA policy admission.
+
+    A remote-only result does not enter the legacy instance executor or
+    acquire a different caller. It remains unavailable until remote IIA is
+    qualified. No route record or bearer token is created.
+    """
+    runtime = _runtime(ctx, application)
+    try:
+        observation = _observe_logical_service_owner(
+            runtime, group_id=address.group_id, **_binding_address(application, address),
+        )
+    except LogicalServiceRouteUnavailable as exc:
+        raise InvocationAdmissionError("binding_unavailable", "logical_service_unavailable") from exc
+    current = observation.active_binding
+    _require_operation(current)
+    if (
+        observation.binding_digest != expected_binding_digest
+        or current.package.key != binding.component_ref
+        or current.package.digest != binding.package_digest
+        or current.package.version != binding.package_version
+        or current.package.manifest_digest != binding.package_manifest_digest
+        or current.operation_entry_point != binding.entry_point
+        or binding.provider.runtime_root_ref != "workspace"
+    ):
+        raise InvocationAdmissionError("binding_mismatch", "logical_operation_binding_changed")
+    candidate = observation.selected
+    if candidate is None:
+        raise InvocationAdmissionError("binding_unavailable", "logical_service_unavailable")
+    if candidate.transport != "local" or candidate.node_id != runtime.local_node_id:
+        raise InvocationAdmissionError("binding_unavailable", "logical_remote_invocation_not_qualified")
+    exact_address = LogicalOperationAddress(
+        address.group_id, address.capability_ref, address.operation_id, observation.requirement_ref,
+    )
+    route_digest = canonical_payload_digest({
+        "schema": "adaos.invocation.local_logical_route.v1",
+        "address": {
+            "group_id": exact_address.group_id, "capability_ref": exact_address.capability_ref,
+            "operation_id": exact_address.operation_id, "requirement_ref": exact_address.requirement_ref,
+        },
+        "binding_digest": observation.binding_digest,
+        "group_revision": observation.group_revision,
+        "topology_generation": observation.topology_generation,
+        "candidate": candidate.to_dict(),
+    })
+    return LogicalInvocationTarget(
+        exact_address, observation.binding_digest, route_digest, "node:" + node_identity_token(candidate.node_id),
+        candidate.instance_id, candidate.activation_id, observation.group_revision,
+        observation.topology_generation, candidate.runtime_generation,
+    )
+
+
+def verify_current_logical_invocation(ctx: Any, envelope: InvocationEnvelope) -> None:
+    """Recheck at the current executor/replay access fence, never re-dispatch."""
+    target = envelope.logical_target
+    if target is None:
+        return
+    current = observe_local_logical_target(
+        ctx, envelope.application, target.address, envelope.binding,
+        expected_binding_digest=target.binding_digest,
+    )
+    if current != target:
+        raise InvocationAdmissionError("binding_mismatch", "logical_route_changed_before_acceptance")

@@ -11,16 +11,19 @@ from datetime import datetime, timezone
 from functools import lru_cache
 import json
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, TYPE_CHECKING
 
 from adaos.domain.application_access import ApplicationAccessGrant
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.invocation import (
     ComponentBinding, InvocationAdmissionError, InvocationEnvelope, InvocationLaunch, InvocationPrincipal,
-    InvocationRequest,
+    InvocationRequest, LogicalOperationAddress,
 )
 from adaos.services.skill.tool_contract import tool_contract_from_manifest
 from .invocation_authority import ComponentRequirement, SelectedAuthority
+
+if TYPE_CHECKING:
+    from .cbs_activation import ActiveApplicationBindingObservation
 
 
 _MAX_RESOLVED_MANIFEST_BYTES = 8 * 1024 * 1024
@@ -149,6 +152,8 @@ class PreparedInvocation:
     contract: Mapping[str, Any]
     deadline_at: float | None
     request: InvocationRequest
+    logical_address: LogicalOperationAddress | None = None
+    logical_binding: ActiveApplicationBindingObservation | None = None
 
 
 def _active_manifest(manager: Any, skill_name: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -211,7 +216,8 @@ def _verify_runtime_identity(
 
 
 def prepare_component_binding(
-    manager: Any, requirement: ComponentRequirement, public_tool: str,
+    manager: Any, requirement: ComponentRequirement, public_tool: str, *,
+    logical_binding: ActiveApplicationBindingObservation | None = None,
 ) -> tuple[ComponentBinding, dict[str, Any]]:
     skill_name = requirement.component_ref.removeprefix("skill:")
     package = requirement.package
@@ -228,6 +234,26 @@ def prepare_component_binding(
     contract = tool_contract_from_manifest(manifest, public_tool)
     if not contract["side_effects"]:
         raise InvocationAdmissionError("authority_invalid", "tool_effect_undeclared")
+    if logical_binding is not None:
+        from jsonschema import Draft202012Validator
+        from jsonschema.exceptions import SchemaError
+
+        operation = logical_binding.operation_contract
+        schema = tools[public_tool].get("schema")
+        if (
+            logical_binding.package != package
+            or logical_binding.operation_tool != public_tool
+            or not isinstance(schema, Mapping)
+            or schema.get("input") != operation["input_schema"]
+            or schema.get("output") != operation["output_schema"]
+        ):
+            raise InvocationAdmissionError("binding_mismatch", "logical_operation_contract_changed")
+        try:
+            # The authored mapping is immutable, but its executable schema
+            # must also be valid before any durable acceptance.
+            Draft202012Validator.check_schema(operation["output_schema"])
+        except SchemaError as exc:
+            raise InvocationAdmissionError("binding_unavailable", "logical_output_schema_invalid") from exc
     binding = ComponentBinding(
         component_ref=requirement.component_ref, package_digest=package.digest,
         package_version=package.version, entry_point=f"{skill_name}.{public_tool}",
@@ -237,6 +263,24 @@ def prepare_component_binding(
         resolved_manifest_digest=canonical_payload_digest(manifest),
     )
     return binding, contract
+
+
+def validate_logical_output(binding: ActiveApplicationBindingObservation, value: Any) -> None:
+    """Validate the exact selected operation's output without external schema reads."""
+    from jsonschema.exceptions import SchemaError
+    from referencing.exceptions import Unresolvable
+
+    schema = binding.operation_contract["output_schema"]
+    try:
+        encoded = json.dumps(schema, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        validator, _ = (_cached_input_contract(encoded) if len(encoded) <= 64 * 1024
+                        else _compile_input_contract(schema))
+        error = next(validator.iter_errors(value), None)
+    except (SchemaError, Unresolvable, TypeError, ValueError, RecursionError) as exc:
+        raise InvocationAdmissionError("execution_failed", "logical_output_schema_unavailable") from exc
+    if error is not None:
+        # Do not disclose returned data or dynamic schema error instance.
+        raise InvocationAdmissionError("execution_failed", "logical_output_contract_invalid")
 
 
 def verify_component_binding(
@@ -265,6 +309,20 @@ def verify_component_binding(
 
 
 def verify_current_invocation_access(ctx: Any, envelope: InvocationEnvelope) -> ApplicationAccessGrant:
+    """The existing actor fence also brackets any current logical route read."""
+    grant = _verify_current_application_access(ctx, envelope)
+    if envelope.logical_target is not None:
+        from .logical_invocation import verify_current_logical_invocation
+
+        verify_current_logical_invocation(ctx, envelope)
+        # Logical placement can require several independent native owner
+        # observations. Do not lengthen the existing actor/subject/grant
+        # validity window by treating its first read as sufficient.
+        grant = _verify_current_application_access(ctx, envelope)
+    return grant
+
+
+def _verify_current_application_access(ctx: Any, envelope: InvocationEnvelope) -> ApplicationAccessGrant:
     """Fence the actual acceptance point against changed current policy inputs.
 
     The original evaluator observed the entire addressed subject grant set,

@@ -1,13 +1,13 @@
 """Current logical stateless service observation over the existing owners.
 
 No invocation, bearer route, member assertion, or data/authority handoff is
-issued here. A future IIA attempt adapter must re-admit the exact caller,
-binding and chosen receiver. An eligible placement is not access authority.
+issued here. The local IIA adapter uses the same private owner observation
+after its own admission; an eligible placement is not access authority.
 """
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, TYPE_CHECKING
 
@@ -88,6 +88,9 @@ class LogicalServiceRouteObservation:
     locality: str
     candidates: tuple[LogicalRouteCandidate, ...]
     blocked: tuple[tuple[str, str], ...]
+    # Core-private exact semantic witness; not part of operator projections
+    # or comparison on an unrelated WorkspaceLock member's revision.
+    active_binding: ActiveApplicationBindingObservation = field(repr=False, compare=False)
 
     @property
     def selected(self) -> LogicalRouteCandidate | None:
@@ -268,6 +271,18 @@ def observe_logical_service(
 ) -> LogicalServiceRouteObservation:
     """Operator/current owner observation; no Application or caller grant is minted."""
     principal.require("distributed.topology.inspect")
+    return _observe_logical_service_owner(
+        runtime, group_id=group_id, application_ref=application_ref,
+        project_release_digest=project_release_digest, capability_ref=capability_ref,
+        operation_id=operation_id, requirement_ref=requirement_ref,
+    )
+
+
+def _observe_logical_service_owner(
+    runtime: DistributedRuntime, *, group_id: str, application_ref: str, project_release_digest: str,
+    capability_ref: str, operation_id: str, requirement_ref: str | None = None,
+) -> LogicalServiceRouteObservation:
+    """Private owner port. Caller must establish its own access before disclosure/effect."""
     if (not isinstance(group_id, str) or not 1 <= len(group_id) <= 500
             or not isinstance(application_ref, str) or not 1 <= len(application_ref) <= 300
             or not isinstance(capability_ref, str) or not 1 <= len(capability_ref) <= 300
@@ -307,7 +322,7 @@ def observe_logical_service(
             raise LogicalServiceRouteUnavailable("logical_route_owner_changed")
         return LogicalServiceRouteObservation(
             link, binding.binding_digest, binding.requirement.requirement_ref, operation_id, group.group_id,
-            group.desired_revision, group.desired_generation, locality, candidates, blocked,
+            group.desired_revision, group.desired_generation, locality, candidates, blocked, current_binding,
         )
     except LogicalServiceRouteUnavailable:
         raise

@@ -63,6 +63,10 @@ def operation_roles(profile):
 
 @pytest.fixture
 def world(tmp_path):
+    return build_invocation_world(tmp_path)
+
+
+def build_invocation_world(tmp_path, *, logical_operations=False, invalid_logical_output=False):
     state = tmp_path / "state"
     store = ApplicationStore(state)
     host, host_release = add_selected(store, "desktop-host", presentation="web_desktop", room="desktop")
@@ -99,6 +103,42 @@ def world(tmp_path):
                 "additionalProperties": False,
             }} if tool == "write" else {}),
         })
+    if logical_operations:
+        # Logical operation ids deliberately differ from physical tool names.
+        # Both schemas are authored on the exact skill package and compiled
+        # into its portable capability by the real package verifier.
+        tools[0]["input_schema"] = {
+            "type": "object", "properties": {"value": {}, "require_other": {"type": "boolean"}},
+            "additionalProperties": False,
+        }
+        tools[0]["output_schema"] = {
+            "type": "object", "required": ["value", "application", "invocation_id"],
+        }
+        tools[1]["output_schema"] = {
+            "type": "object", "required": ["count", "value", "invocation_id"],
+            "properties": {"count": {"type": "string" if invalid_logical_output else "integer"}},
+        }
+        contracts = root / "contracts"
+        contracts.mkdir()
+        (contracts / "provider.cbs.yaml").write_text(json.dumps({
+            "schema": "adaos.cbs.provider_authoring.v1",
+            "authorship": {"origin": "human_authored"},
+            "capability": {
+                "ref": "capability:fixture.worker.operations", "version": "1.0.0",
+                "title": "Fixture worker operations",
+                "operations": [
+                    {"operation_id": "value.read", "tool": "read", "errors": ["permission_denied"]},
+                    {"operation_id": "value.write", "tool": "write", "errors": ["permission_denied"]},
+                ],
+                "authority_requirements": ["workspace.read", "workspace.write"],
+                "conformance_refs": ["test:logical_invocation"],
+            },
+            "binding": {
+                "ref": "binding-definition:fixture.worker.tools", "version": "1.0.0",
+                "entry_protocol": "adaos.skill.tools.v1", "logical_entrypoint": "fixture.worker",
+                "physical_member": "handlers/main.py", "modes": ["production"],
+            },
+        }), encoding="utf-8")
     # JSON is also a valid YAML document. Build and materialize the actual
     # immutable package rather than testing a fabricated tool-manager result.
     (root / "skill.yaml").write_bytes(json.dumps({
@@ -122,7 +162,8 @@ def read(value=None, require_other=False):
     invocation = access.invocation()
     return {"value": value, "application": app["application_id"],
             "provider": app["provider_application_id"], "invocation_id": invocation["invocation_id"],
-            "modal_ref": invocation["modal_ref"], "caller": access.caller()}
+            "modal_ref": invocation["modal_ref"], "caller": access.caller(),
+            **({"logical_target": invocation["logical_target"]} if "logical_target" in invocation else {})}
 
 def write(value=None, delay=0, period=None):
     access.require("workspace.write")

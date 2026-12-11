@@ -96,6 +96,8 @@ def executor(world, desktop_authority, monkeypatch):
     app.dependency_overrides[get_ctx] = lambda: ctx
     app.add_api_route("/api/tools/call", tool_bridge.call_tool, methods=["POST"],
                       dependencies=[Depends(require_tool_caller)])
+    app.add_api_route("/api/tools/invoke-capability", tool_bridge._http_invoke_capability, methods=["POST"],
+                      dependencies=[Depends(require_tool_caller)])
     app.add_api_route("/api/tools/{skill_name}/{upload_tool}/attachments",
                       tool_bridge.upload_tool_attachment, methods=["PUT"], dependencies=[Depends(require_tool_caller)])
     app.add_api_route("/api/tools/{skill_name}/{read_tool}/attachments/{logical_name}/{digest}/{filename}",

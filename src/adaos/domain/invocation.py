@@ -19,6 +19,7 @@ from adaos.domain.personalization_access import ScopeRef, SubjectRef
 
 
 ENVELOPE_SCHEMA = "adaos.invocation.envelope.v1"
+LOGICAL_TARGET_SCHEMA = "adaos.invocation.logical_target.v1"
 REQUEST_SCHEMA = "adaos.invocation.request.v1"
 PROJECTION_SCHEMA = "adaos.invocation.context_projection.v1"
 ATTEMPT_SCHEMA = "adaos.invocation.attempt.v1"
@@ -416,6 +417,81 @@ class InvocationControl:
 
 
 @dataclass(frozen=True, slots=True)
+class LogicalOperationAddress:
+    """Placement-independent operation in a declared logical service group."""
+
+    group_id: str
+    capability_ref: str
+    operation_id: str
+    requirement_ref: str | None = None
+
+    def __post_init__(self) -> None:
+        _text(self.group_id, "logical service group", 500)
+        if not re.fullmatch(r"capability:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}",
+                            _text(self.capability_ref, "logical capability", 300)):
+            raise InvocationContractError("invalid logical capability")
+        if not re.fullmatch(r"[a-z][a-z0-9_.-]*", _text(self.operation_id, "logical operation", 200)):
+            raise InvocationContractError("invalid logical operation")
+        if self.requirement_ref is not None and not re.fullmatch(
+            r"requirement:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}",
+            _text(self.requirement_ref, "logical requirement", 300),
+        ):
+            raise InvocationContractError("invalid logical requirement")
+
+
+@dataclass(frozen=True, slots=True)
+class LogicalInvocationTarget:
+    """Exact private logical/physical selection retained in a local envelope.
+
+    It is an observation at admission, never a transferable route grant. The
+    actual executor re-observes it under the normal Application access fence.
+    """
+
+    address: LogicalOperationAddress
+    binding_digest: str
+    route_digest: str
+    node_ref: str
+    instance_id: str
+    activation_id: str
+    group_revision: int
+    topology_generation: int
+    runtime_generation: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.address, LogicalOperationAddress) or self.address.requirement_ref is None:
+            raise InvocationContractError("exact logical requirement required")
+        _digest(self.binding_digest, "logical binding")
+        _digest(self.route_digest, "logical route")
+        if (not _text(self.node_ref, "logical node", 500).startswith("node:")
+                or len(self.node_ref) == len("node:")):
+            raise InvocationContractError("invalid logical node")
+        _text(self.instance_id, "logical instance", 500)
+        _text(self.activation_id, "logical activation", 500)
+        for name in ("group_revision", "topology_generation", "runtime_generation"):
+            value = getattr(self, name)
+            if value is None:
+                raise InvocationContractError(f"missing logical {name}")
+            _revision(value, name)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"schema": LOGICAL_TARGET_SCHEMA, **asdict(self)}
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "LogicalInvocationTarget":
+        document = _wire_fields(value, {"schema", *[item.name for item in fields(cls)]}, "logical target")
+        if document.pop("schema") != LOGICAL_TARGET_SCHEMA:
+            raise InvocationContractError("invalid logical target schema")
+        document["address"] = LogicalOperationAddress(**_dataclass_fields(
+            document["address"], LogicalOperationAddress, "logical operation address",
+        ))
+        return cls(**document)
+
+    def projection(self) -> dict[str, Any]:
+        # No physical node, lease, activation, grants or routing witness.
+        return {**asdict(self.address), "binding_digest": self.binding_digest}
+
+
+@dataclass(frozen=True, slots=True)
 class InvocationEnvelope:
     """Canonical admitted identity, with no arguments or mutable dicts.
 
@@ -443,6 +519,7 @@ class InvocationEnvelope:
     admitted_by: str
     grant_revision: int | None = None
     grant_set_digest: str | None = None
+    logical_target: LogicalInvocationTarget | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -488,6 +565,14 @@ class InvocationEnvelope:
         # placement is likewise not the invoking Application's scope.
         if self.control.deadline_at is not None and self.control.deadline_at <= self.created_at:
             raise InvocationContractError("deadline precedes admission")
+        if self.logical_target is not None and (
+            not isinstance(self.logical_target, LogicalInvocationTarget)
+            or self.application.runtime_source != "stable_installation"
+            or self.application.runtime_root_ref != "workspace"
+            or provider.runtime_root_ref != "workspace"
+            or self.logical_target.node_ref != self.admitted_by
+        ):
+            raise InvocationContractError("logical local target/authority mismatch")
 
     def to_dict(self) -> dict[str, Any]:
         """Private evidence profile. Public consumers use projection()."""
@@ -515,15 +600,19 @@ class InvocationEnvelope:
             "binding": asdict(self.binding),
             "control": asdict(self.control),
             "admission": {"admitted_by": self.admitted_by},
+            **({"logical_target": self.logical_target.to_dict()} if self.logical_target is not None else {}),
         }
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "InvocationEnvelope":
         """Strict private evidence decoding; never establishes admission."""
-        document = _wire_fields(value, {
+        expected = {
             "schema", "invocation_id", "root_invocation_id", "parent_invocation_id", "created_at",
             "principal", "authority", "origin", "target", "binding", "control", "admission",
-        }, "envelope")
+        }
+        if isinstance(value, Mapping) and "logical_target" in value:
+            expected.add("logical_target")
+        document = _wire_fields(value, expected, "envelope")
         if document["schema"] != ENVELOPE_SCHEMA:
             raise InvocationContractError("invalid envelope schema")
         try:
@@ -572,6 +661,8 @@ class InvocationEnvelope:
                     document["control"], InvocationControl, "control",
                 )), admitted_by=admission["admitted_by"], grant_revision=authority["grant_revision"],
                 grant_set_digest=authority["grant_set_digest"],
+                logical_target=(LogicalInvocationTarget.from_mapping(document["logical_target"])
+                                if "logical_target" in document else None),
             )
         except InvocationContractError:
             raise
@@ -597,6 +688,7 @@ class InvocationEnvelope:
             "scenario_id": self.origin.scenario_id,
             "modal_ref": self.origin.modal_ref,
             "materialization_generation": self.origin.materialization_generation,
+            **({"logical_target": self.logical_target.projection()} if self.logical_target is not None else {}),
         }
 
 

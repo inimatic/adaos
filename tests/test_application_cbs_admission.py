@@ -82,7 +82,10 @@ def _scenario(root: Path):
     return _scenario_named(root, "mail_client")
 
 
-def _provider(root: Path, *, presentation_ref: str | None = None):
+def _provider(
+    root: Path, *, presentation_ref: str | None = None,
+    operation_id: str = "list_messages",
+):
     source = root / "mail_provider"
     (source / "contracts").mkdir(parents=True)
     (source / "handlers").mkdir()
@@ -132,7 +135,7 @@ binding:
   profile_classes: [local]
   provider_features: [oauth_pkce]
   conformance_obligations: [capability_conformance]
-""",
+""".replace("operation_id: list_messages", f"operation_id: {operation_id}"),
         encoding="utf-8",
     )
     if presentation_ref:
@@ -230,13 +233,14 @@ def _release(
     *,
     include_provider: bool = True,
     include_supporting_scenario: bool = False,
+    provider_operation_id: str = "list_messages",
 ):
     scenario = _scenario(tmp_path / "source")
     packages = [scenario]
     if include_supporting_scenario:
         packages.append(_scenario_named(tmp_path / "source", "mail_settings"))
     if include_provider:
-        packages.append(_provider(tmp_path / "source"))
+        packages.append(_provider(tmp_path / "source", operation_id=provider_operation_id))
     store = ContentAddressedPackageStore(tmp_path / "packages")
     for package in packages:
         store.put(package.archive_bytes, expected_digest=package.ref.digest)
@@ -558,6 +562,7 @@ def test_current_capability_binding_reads_committed_member_not_latest_admission(
     initial = service.observe_current_binding(**address)
     provider = next(item for item in plan.packages if item.kind == "skill")
     assert initial.package == provider
+    assert initial.operation_entry_point == "mail_provider.list_messages"
     assert initial.capability.capability_ref == address["capability_ref"]
     assert initial.instance.to_dict()["workspace_ref"] == "workspace:home"
     assert initial.admission_digest == admitted["admission_digest"]
@@ -656,7 +661,9 @@ def test_legacy_active_binding_has_no_remote_policy_without_exact_requirement(tm
         release_plan=plan, package_store=packages, workspace_ref="workspace:home")
     # Actual previously supported immutable admission format, with only
     # the selected requirement/policy digest, not its retained payload.
-    legacy = {key: value for key, value in admitted.items() if key not in {"requirements", "admission_digest"}}
+    legacy = {key: value for key, value in admitted.items() if key not in {
+        "requirements", "skill_operation_deliveries", "admission_digest",
+    }}
     legacy["admission_digest"] = canonical_payload_digest(legacy)
     admissions._put(legacy)
     owner = NativeApplicationCBSActivationService(state, workspace, packages, now=lambda: FIXED_NOW)
@@ -666,11 +673,13 @@ def test_legacy_active_binding_has_no_remote_policy_without_exact_requirement(tm
         capability_ref="capability:mail.messages.manage", operation_id="list_messages")
     before = owner.observe_current_binding(**address)
     assert before.requirement is None
+    assert before.operation_entry_point is None
     # Exact source already belonging to the committed admission, not a
     # new current compilation or an inferred remote locality.
     ApplicationCBSService(state).register(compilation, make_current=False)
     current = owner.observe_current_binding(**address)
     assert current.requirement.to_dict()["policy_constraints"]["locality"] == "remote_allowed"
+    assert current.operation_entry_point is None
     assert current.binding_digest == before.binding_digest
 
 
@@ -690,6 +699,58 @@ def test_admitted_requirement_policy_cannot_change_its_realized_resolution(tmp_p
     tampered["admission_digest"] = canonical_payload_digest(tampered)
     with pytest.raises(NativeApplicationCBSAdmissionError, match="requirement policy mismatch"):
         NativeApplicationCBSAdmissionService._validate_record(tampered, application_ref="scenario:mail_client")
+
+
+def test_current_operation_delivery_uses_exact_verified_authored_alias(tmp_path, monkeypatch):
+    from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionError
+
+    plan, packages = _release(tmp_path, provider_operation_id="messages.list")
+    state, workspace = tmp_path / "state", tmp_path / "workspace"
+    compilation = _compilation()
+    compilation["application_ref"] = "application:mail_client"
+    compilation["compilation_digest"] = canonical_payload_digest(
+        {key: value for key, value in compilation.items() if key != "compilation_digest"})
+    admissions = NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW)
+    common = dict(application_ref="application:mail_client", compilation=compilation,
+        release_plan=plan, package_store=packages, workspace_ref="workspace:home")
+    admitted = admissions.admit(**common)
+    maps = admitted["skill_operation_deliveries"]
+    assert len(maps) == 1
+    assert maps[0]["operations"] == [{"operation_id": "messages.list", "tool": "list_messages"}]
+    assert maps[0]["component_ref"] == "skill:mail_provider"
+    assert any(
+        resolution["resolution_digest"] == maps[0]["resolution_digest"]
+        and resolution["delivery"]["delivery_digest"] == maps[0]["delivery_digest"]
+        for resolution in admitted["resolutions"]
+    )
+    # The same immutable admission is idempotent; current observation need
+    # not reopen a package archive or recompile its authoring descriptor.
+    owner = NativeApplicationCBSActivationService(state, workspace, packages, now=lambda: FIXED_NOW)
+    owner.activate(admission=admitted, release_plan=plan, application_id="mail_client",
+        idempotency_key="alias-operation-delivery", actor_ref="user:owner")
+    monkeypatch.setattr(ContentAddressedPackageStore, "read_verified",
+        lambda *_, **__: pytest.fail("prepared operation consulted a package archive"))
+    monkeypatch.setattr(ContentAddressedPackageStore, "read",
+        lambda *_, **__: pytest.fail("prepared operation read package bytes"))
+    assert admissions.admit(**common) == admitted
+    address = dict(application_ref="application:mail_client", project_release_digest=plan.release.release_digest,
+        capability_ref="capability:mail.messages.manage", operation_id="messages.list")
+    assert owner.observe_current_binding(**address).operation_entry_point == "mail_provider.list_messages"
+    with pytest.raises(CurrentCBSBindingUnavailable, match="capability_operation_absent"):
+        owner.observe_current_binding(**(address | {"operation_id": "list_messages"}))
+
+    for change in (
+        {"resolution_digest": "sha256:" + "a" * 64},
+        {"delivery_digest": "sha256:" + "a" * 64},
+        {"component_ref": "skill:another"},
+        {"operations": [{"operation_id": "messages.list", "tool": "list_messages"}] * 2},
+    ):
+        altered = copy.deepcopy(admitted)
+        altered["skill_operation_deliveries"][0].update(change)
+        altered.pop("admission_digest")
+        altered["admission_digest"] = canonical_payload_digest(altered)
+        with pytest.raises(NativeApplicationCBSAdmissionError):
+            admissions._validate_record(altered, application_ref=common["application_ref"])
 
 
 def test_auto_reconciliation_restores_an_admitted_missing_provider_from_the_release_transport(tmp_path):

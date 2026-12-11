@@ -193,6 +193,9 @@ def test_compact_provider_compiles_canonical_contracts_and_exact_delivery(
     )
 
     assert built.binding_deliveries == verified.binding_deliveries
+    assert verified.cbs_operation_bindings == (
+        ("list_messages", "list_messages"), ("send_message", "send_message"),
+    )
     assert len(built.binding_deliveries) == 1
     delivery = built.binding_deliveries[0]
     assert delivery.package_digest == built.ref.digest
@@ -220,6 +223,32 @@ def test_compact_provider_compiles_canonical_contracts_and_exact_delivery(
             },
         }
     ]
+
+
+def test_verified_operation_alias_comes_from_package_not_portable_tool_name(tmp_path):
+    skill = _skill(tmp_path, name="mail_alias_provider", physical_member="handlers/main.py")
+    descriptor = skill / CBS_PROVIDER_AUTHORING_PATH
+    descriptor.write_text(
+        descriptor.read_text(encoding="utf-8").replace(
+            "operation_id: list_messages", "operation_id: messages.list",
+        ),
+        encoding="utf-8",
+    )
+    built = build_artifact_package(skill, kind="skill", source_ref=_source())
+    verified = verify_artifact_package(built.archive_bytes, expected_digest=built.ref.digest)
+    assert verified.cbs_operation_bindings == (
+        ("messages.list", "list_messages"), ("send_message", "send_message"),
+    )
+    assert verified.ref == built.ref
+    assert verified.binding_deliveries == built.binding_deliveries
+    # The archive format, generated portable records and delivery templates
+    # remain the original format: the verifier derives the operation map.
+    assert "operation_bindings" not in json.dumps(verified.package_manifest)
+    with zipfile.ZipFile(io.BytesIO(built.archive_bytes)) as archive:
+        capability = CapabilityContract.from_mapping(json.loads(archive.read(CAPABILITY_OUTPUT_PATH)))
+    assert {item["operation_id"] for item in capability.to_dict()["operations"]} == {
+        "messages.list", "send_message",
+    }
 
 
 def test_compilation_is_deterministic_and_package_relocation_preserves_definition(
