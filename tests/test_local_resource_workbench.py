@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
 
 from adaos.services.resources import local as local_resource_module
 
@@ -333,6 +335,204 @@ def test_sdk_resource_command_binds_current_caller_and_never_replays_after_revoc
     assert workbench.traces(limit=1)[0]["status"] == "permission_denied"
 
 
+def test_sdk_passive_outcome_reads_one_native_cut_without_effect_or_historical_payload(tmp_path, monkeypatch, caller_access):
+    from adaos.domain.personalization_access import ScopeRef
+    from adaos.services.resources import ResourceAccessDenied
+    from adaos.services.policy.caller import verified_caller
+    from test_sdk_caller_access import OWNER, READER
+    from adaos.sdk.core.exporter import _public_facade_symbols
+    from jsonschema import Draft202012Validator
+
+    sdk, kind, native, workbench, policy, grant_writer, _ = _sdk_owned_command_fixture(tmp_path, monkeypatch, caller_access)
+    scope = ScopeRef("skill", "sample")
+    request = {"record_id": "one", "expected_revision": 1, "payload": {"title": "Original effect"},
+               "idempotency_key": "passive-observation"}
+    grant_writer()
+    with verified_caller(READER, scope):
+        unknown = sdk.observe_operation(kind, "update", **request)
+        assert unknown == {"ok": False, "status": "unknown"}
+        with pytest.raises(ValueError, match="resource_operation_identity_required"):
+            sdk.observe_operation(kind, "update", **{**request, "idempotency_key": "  "})
+        first = sdk.operate(kind, "update", **request)
+    before = native.registry_path.read_bytes()
+    traces, events = workbench.traces(), workbench.events()
+    allows = len(policy.list_audit(event_type="policy.allow", limit=200))
+    reads = []
+    original = LocalCrudResourceService._read_registry
+
+    def read(provider):
+        reads.append(provider.registry_path)
+        return original(provider)
+
+    with monkeypatch.context() as guard:
+        # Reopen the actual retained owner after losing the original reply.
+        guard.setattr(sdk, "ResourceWorkbenchService", lambda: ResourceWorkbenchService(state_dir=tmp_path))
+        guard.setattr(LocalCrudResourceService, "_read_registry", read)
+        guard.setattr(LocalCrudResourceService, "operate", lambda *_a, **_kw: pytest.fail("passive observation executed a command"))
+        guard.setattr(LocalCrudResourceService, "_write_registry", lambda *_a, **_kw: pytest.fail("passive observation wrote owner"))
+        guard.setattr(local_resource_module, "mutation_lock", lambda *_a, **_kw: pytest.fail("passive observation locked writer"))
+        with verified_caller(READER, scope):
+            result = sdk.observe_operation(kind, "update", **request)
+            assert result == {"ok": True, "status": "completed", "resource_type": kind, "operation_id": "update",
+                              "effect_generation": first["result"]["generation"]}
+            assert len(reads) == 1
+            assert sdk.observe_operation(kind, "update", **{**request, "idempotency_key": "missing"}) == unknown
+            with pytest.raises(ResourceConflict, match="different intent"):
+                sdk.observe_operation(kind, "update", **{**request, "payload": {"title": "Different"}})
+        with verified_caller(OWNER, scope):
+            assert sdk.observe_operation(kind, "update", **request) == unknown
+    assert native.registry_path.read_bytes() == before
+    assert workbench.traces() == traces and workbench.events() == events
+    assert len(policy.list_audit(event_type="policy.allow", limit=200)) == allows
+    contract = next(s for s in _public_facade_symbols("compact") if s["name"] == "adaos.sdk.resources.observe_operation")
+    output = Draft202012Validator(contract["output_schema"])
+    assert output.is_valid(result) and output.is_valid(unknown)
+    assert not output.is_valid({**result, "result": first["result"]})
+    assert not output.is_valid({**unknown, "effect_generation": 2})
+    assert contract["meta"]["effects"] == []
+    assert contract["meta"]["runtime_support"]["unknown"] == "no_proof_never_retry_authority"
+    policy.revoke_grant("writer-data", actor=OWNER)
+    with verified_caller(READER, scope), pytest.raises(ResourceAccessDenied, match="resource_capability_denied"):
+        sdk.observe_operation(kind, "update", **request)
+    assert native.registry_path.read_bytes() == before
+
+
+def test_sdk_passive_outcome_after_native_retention_eviction_remains_unknown(tmp_path, monkeypatch, caller_access):
+    from adaos.domain.personalization_access import ScopeRef
+    from adaos.services.policy.caller import verified_caller
+    from adaos.services.resources.operation_receipts import operation_intent
+    from test_sdk_caller_access import READER
+
+    sdk, kind, native, _, _, grant_writer, _ = _sdk_owned_command_fixture(tmp_path, monkeypatch, caller_access)
+    grant_writer()
+    scope = ScopeRef("skill", "sample")
+    request = {"record_id": "one", "expected_revision": 1, "payload": {"title": "Original effect"},
+               "idempotency_key": "old-exact-intent"}
+    with verified_caller(READER, scope):
+        assert sdk.operate(kind, "update", **request)["result"]["generation"] == 2
+        assert sdk.observe_operation(kind, "update", **request)["status"] == "completed"
+    # Fill the existing native retention through real fixture-owned effects,
+    # not a second receipt store or a fake outcome response.
+    for revision in range(2, 130):
+        payload = {"title": f"Later effect {revision}"}
+        intent = operation_intent({"resource_type": kind, "operation_id": "update", "record_id": "one",
+            "actor": {"id": READER.ref(), "role": "member"}, "subject": {"id": READER.ref(), "kind": "user"},
+            "delegation": {}, "context": {}, "payload": payload, "expected_revision": revision,
+            "idempotency_key": f"later-effect-{revision}"})
+        native.operate(kind, "update", record_id="one", payload=payload, expected_revision=revision, intent=intent)
+    snapshot = native.snapshot(kind)
+    assert len(snapshot["operation_receipts"]) == 128 and snapshot["generation"] == 130
+    before = native.registry_path.read_bytes()
+    monkeypatch.setattr(LocalCrudResourceService, "operate", lambda *_a, **_kw: pytest.fail("expired receipt was retried"))
+    with verified_caller(READER, scope):
+        assert sdk.observe_operation(kind, "update", **request) == {"ok": False, "status": "unknown"}
+    assert native.registry_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("changed", ["grant", "declaration", "grant_on_conflict"])
+def test_sdk_passive_outcome_rechecks_policy_and_owner_before_any_disclosure(tmp_path, monkeypatch, caller_access, changed):
+    from adaos.domain.personalization_access import ScopeRef
+    from adaos.services.resources import ResourceAccessDenied
+    from adaos.services.policy.caller import verified_caller
+    from test_sdk_caller_access import OWNER, READER
+
+    sdk, kind, native, workbench, policy, grant_writer, bundle = _sdk_owned_command_fixture(tmp_path, monkeypatch, caller_access)
+    grant_writer()
+    request = {"record_id": "one", "expected_revision": 1, "payload": {"title": "Original effect"},
+               "idempotency_key": "outcome-current-cut"}
+    scope = ScopeRef("skill", "sample")
+    with verified_caller(READER, scope):
+        sdk.operate(kind, "update", **request)
+    before, traces, events = native.snapshot(kind), workbench.traces(), workbench.events()
+    original = LocalCrudResourceService.observe_operation
+
+    def change_after_read(provider, *args, **kwargs):
+        try:
+            return original(provider, *args, **kwargs)
+        finally:
+            if changed.startswith("grant"):
+                policy.revoke_grant("writer-data", actor=OWNER)
+            else:
+                revised = copy.deepcopy(bundle)
+                revised["resource_definition"]["title"] = "Changed owner declaration"
+                native.materialize(revised)
+
+    monkeypatch.setattr(LocalCrudResourceService, "observe_operation", change_after_read)
+    if changed == "grant_on_conflict":
+        request["payload"] = {"title": "Different intent"}
+    error = ResourceAccessDenied if changed.startswith("grant") else ResourceConflict
+    reason = "resource_capability_denied" if error is ResourceAccessDenied else "resource_owner_changed_during_observation"
+    with verified_caller(READER, scope), pytest.raises(error, match=reason):
+        sdk.observe_operation(kind, "update", **request)
+    after = native.snapshot(kind)
+    assert after["records"] == before["records"] and after["generation"] == before["generation"]
+    assert after["operation_receipts"] == before["operation_receipts"]
+    assert workbench.traces() == traces and workbench.events() == events
+
+
+def test_sdk_passive_outcome_requires_current_collection_read_even_with_command_grant(tmp_path, monkeypatch, caller_access):
+    from adaos.domain.personalization_access import ScopeRef
+    from adaos.services.resources import ResourceAccessDenied
+    from adaos.services.policy.caller import verified_caller
+    from test_sdk_caller_access import READER
+
+    def configure(definition):
+        definition["access"]["role_fixtures"]["member"]["query"] = "denied"
+
+    sdk, kind, native, _, _, grant_writer, _ = _sdk_owned_command_fixture(tmp_path, monkeypatch, caller_access, configure=configure)
+    grant_writer()
+    request = {"record_id": "one", "expected_revision": 1, "payload": {"title": "Allowed command"},
+               "idempotency_key": "read-denied-outcome"}
+    with verified_caller(READER, ScopeRef("skill", "sample")):
+        sdk.operate(kind, "update", **request)
+        before = native.registry_path.read_bytes()
+        monkeypatch.setattr(LocalCrudResourceService, "observe_operation", lambda *_a, **_kw: pytest.fail("receipt read before current collection admission"))
+        with pytest.raises(ResourceAccessDenied, match="role_member_denied"):
+            sdk.observe_operation(kind, "update", **request)
+        assert native.registry_path.read_bytes() == before
+
+
+def test_local_owner_http_outcome_keeps_existing_exact_result_and_single_cut(tmp_path, monkeypatch):
+    from adaos.apps.api import resources as resources_api
+    from adaos.domain.personalization_access import SubjectRef
+
+    native = LocalCrudResourceService(state_dir=tmp_path)
+    native.materialize(_bundle())
+    service = ResourceWorkbenchService(state_dir=tmp_path, local_service=native)
+    app = FastAPI()
+    app.include_router(resources_api.router, prefix="/api/resources")
+    app.dependency_overrides[resources_api._get_service] = lambda: service
+
+    def owner(request: Request):
+        request.state.adaos_verified_caller = SubjectRef("user", "http-owner")
+        request.state.adaos_owner_node_credential = True
+
+    app.dependency_overrides[resources_api.require_token] = owner
+    client = TestClient(app)
+    request = {"resource_type": "skill.flowboard_skill.work_items", "operation_id": "update", "record_id": "one",
+               "expected_revision": 1, "payload": {"title": "Native HTTP effect"}, "idempotency_key": "http-outcome",
+               "actor": {"id": "forged", "role": "owner"}, "subject": {"id": "forged"}}
+    observed = client.post("/api/resources/operation-outcome", json=request)
+    assert observed.status_code == 200 and observed.json() == {"ok": False, "status": "unknown"}
+    written = client.post("/api/resources/operate", json=request)
+    assert written.status_code == 200, written.text
+    before = native.registry_path.read_bytes()
+    reads = []
+    original = LocalCrudResourceService._read_registry
+
+    def read(provider):
+        reads.append(provider.registry_path)
+        return original(provider)
+
+    monkeypatch.setattr(LocalCrudResourceService, "_read_registry", read)
+    monkeypatch.setattr(LocalCrudResourceService, "operate", lambda *_a, **_kw: pytest.fail("HTTP outcome executed an effect"))
+    observed = client.post("/api/resources/operation-outcome", json=request)
+    assert observed.status_code == 200
+    assert observed.json() == {"ok": True, "status": "completed", "resource_type": request["resource_type"],
+                               "operation_id": "update", "result": written.json()["result"]}
+    assert len(reads) == 1 and native.registry_path.read_bytes() == before
+
+
 @pytest.mark.parametrize("changed", ["grant", "declaration"])
 def test_sdk_resource_command_current_owner_boundary_refuses_intervening_change(tmp_path, monkeypatch, caller_access, changed):
     from adaos.domain.personalization_access import ScopeRef
@@ -381,8 +581,12 @@ def test_sdk_resource_legacy_internal_receipt_is_fenced_not_replayed_as_qualifie
     with verified_caller(None):
         replay = sdk.operate(kind, "update", **sdk_params)
         assert replay["replayed"] and replay["result"] == first["result"]
+        observed = sdk.observe_operation(kind, "update", **sdk_params)
+        assert observed["status"] == "completed" and observed["effect_generation"] == first["result"]["generation"]
     with verified_caller(OWNER, ScopeRef("skill", "sample")), pytest.raises(ResourceConflict, match="resource_legacy_receipt_requires_resolution"):
         sdk.operate(kind, "update", **sdk_params)
+    with verified_caller(OWNER, ScopeRef("skill", "sample")), pytest.raises(ResourceConflict, match="resource_legacy_receipt_requires_resolution"):
+        sdk.observe_operation(kind, "update", **sdk_params)
     assert native.snapshot(kind) == after
 
 
@@ -474,6 +678,16 @@ def test_sdk_owned_read_keeps_the_exact_accepted_invocation_ceiling(tmp_path, mo
         assert result["result"]["record"]["revision"] == 2
         assert result["trace"]["subject"]["id"] == "user:effective-writer"
         assert result["trace"]["access_decision"]["admission_bases"] == ["application_invocation_authorized"]
+        observed = resources.observe_operation("skill.worker.work_items", "update", record_id="one", expected_revision=1,
+            payload={"title": "Exact accepted writer"}, idempotency_key="accepted-writer")
+        assert observed["status"] == "completed" and observed["effect_generation"] == result["result"]["generation"]
+    different_subject = replace(write, principal=replace(write.principal, subject=SubjectRef("user", "another-subject")))
+    with verified_caller(different_subject.principal.actor), verified_invocation(
+        request_id=different_subject.control.request_id, idempotency_key=different_subject.control.idempotency_key, webspace_id="desktop",
+    ), admitted_invocation(different_subject, attempt=LocalInvocationAttempt(different_subject)), invocation_execution_scope():
+        mark_invocation_accepted()
+        assert resources.observe_operation("skill.worker.work_items", "update", record_id="one", expected_revision=1,
+            payload={"title": "Exact accepted writer"}, idempotency_key="accepted-writer") == {"ok": False, "status": "unknown"}
 
 
 def test_sdk_definition_rechecks_actual_owner_after_read_admission(tmp_path, monkeypatch, caller_access):

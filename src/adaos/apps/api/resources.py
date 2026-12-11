@@ -117,15 +117,6 @@ def _verified_resource_caller(request: Request) -> SubjectRef:
     return caller
 
 
-def _verified_resource_identity(request: Request) -> dict[str, dict[str, str]]:
-    caller = _verified_resource_caller(request)
-    caller_ref = caller.ref()
-    return {
-        "actor": {"id": caller_ref, "role": "owner"},
-        "subject": {"id": caller_ref, "kind": caller.kind},
-    }
-
-
 def _require_definition(service: ResourceWorkbenchService, resource_type: str) -> dict[str, Any]:
     try:
         definition = service.definition(resource_type)
@@ -209,8 +200,8 @@ def observe_resource_operation(
 ) -> dict[str, Any]:
     try:
         payload = body.model_dump(by_alias=True, exclude={"resume_ref"})
-        payload.update(_verified_resource_identity(request))
-        return service.observe_operation(payload)
+        authority = ResourceReadAuthority.node_owner(_verified_resource_caller(request))
+        return service.observe_operation(payload, operation_authority=authority)
     except ResourceAccessDenied as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except ResourceConflict as exc:

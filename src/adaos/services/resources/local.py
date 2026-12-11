@@ -441,15 +441,9 @@ class LocalCrudResourceService:
                 current_check(definition, operation)
             operation_kind = _text(operation.get("kind") or operation_id)
             if operation_kind in {"create", "update", "delete"}:
-                retained = operation_receipt(state, intent)
+                retained = self._qualified_operation_receipt(state, intent, legacy_intent)
                 if retained is not None:
                     return {**retained, "_replayed": True}
-                if (intent is not None and legacy_intent is not None and legacy_intent.identity != intent.identity
-                        and legacy_intent.identity in (state.get("operation_receipts") or {})):
-                    # Historical SDK receipts did not distinguish caller or
-                    # subject. They cannot certify this qualified intent or
-                    # its result, but must fence a second effect.
-                    raise LocalResourceConflict("resource_legacy_receipt_requires_resolution")
             values = normalize_mutation_payload(operation_kind, payload)
             records = [dict(item) for item in state.get("records") or [] if isinstance(item, Mapping)]
             identifier = _text(record_id or payload.get("id"))
@@ -536,8 +530,30 @@ class LocalCrudResourceService:
                 self._write_registry(registry)
         return result
 
-    def observe_operation(self, resource_type: str, intent: OperationIntent) -> dict[str, Any] | None:
-        return operation_receipt(self._require_state(resource_type), intent)
+    @staticmethod
+    def _qualified_operation_receipt(state: Mapping[str, Any], intent: OperationIntent | None,
+                                     legacy_intent: OperationIntent | None) -> dict[str, Any] | None:
+        retained = operation_receipt(state, intent)
+        if (retained is None and intent is not None and legacy_intent is not None
+                and legacy_intent.identity != intent.identity
+                and legacy_intent.identity in (state.get("operation_receipts") or {})):
+            # Historical SDK receipts did not distinguish caller or subject.
+            # They cannot certify this qualified intent or disclose its result,
+            # but must fence a second effect and an uncertain outcome claim.
+            raise LocalResourceConflict("resource_legacy_receipt_requires_resolution")
+        return retained
+
+    def observe_operation(self, resource_type: str, intent: OperationIntent, *,
+                          observation: LocalResourceReadObservation | None = None,
+                          legacy_intent: OperationIntent | None = None) -> dict[str, Any] | None:
+        if observation is None:
+            state = self._require_state(resource_type)
+        else:
+            if (observation.resource_type != _text(resource_type)
+                    or observation.registry_path != self.registry_path.absolute()):
+                raise LocalResourceConflict("resource_owner_changed_during_observation")
+            state = observation.state
+        return self._qualified_operation_receipt(state, intent, legacy_intent)
 
     def recover_operation(self, resource_type: str, recovery_key: str, operation_id: str) -> dict[str, Any] | None:
         return recover_operation_authority(self._require_state(resource_type), recovery_key, operation_id)

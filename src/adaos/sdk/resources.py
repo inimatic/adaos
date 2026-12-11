@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 
 from adaos.domain.personalization_access import SubjectRef
 from adaos.sdk.core import SdkRuntimeNotInitialized
@@ -120,6 +120,25 @@ class ResourceOperationReplayed(_ResourceOperationOutcome):
     replayed: Literal[True]
 
 
+def _owned_operation_request(resource_type: str, operation_id: str, *, record_id: str, payload: Mapping[str, Any] | None,
+                             expected_revision: int | str | None, idempotency_key: str | None
+                             ) -> tuple[dict[str, Any], ResourceReadAuthority]:
+    token, actor = _owned_type(resource_type)
+    request: dict[str, Any] = {
+        "schema": "adaos.resource.operation.v1",
+        "resource_type": token,
+        "operation_id": str(operation_id or "").strip(),
+        "record_id": str(record_id or "").strip(),
+        "payload": dict(payload or {}),
+        "actor": actor,
+    }
+    if expected_revision is not None:
+        request["expected_revision"] = expected_revision
+    if idempotency_key:
+        request["idempotency_key"] = str(idempotency_key)
+    return request, _read_authority(actor)
+
+
 @public_contract(
     effects=("resource_owned_operation",),
     errors=("resource_capability_denied", "resource_caller_required", "resource_owner_scope_mismatch",
@@ -152,20 +171,60 @@ def operate(
     exact receipts are observed without a second effect.
     """
 
-    token, actor = _owned_type(resource_type)
-    request: dict[str, Any] = {
-        "schema": "adaos.resource.operation.v1",
-        "resource_type": token,
-        "operation_id": str(operation_id or "").strip(),
-        "record_id": str(record_id or "").strip(),
-        "payload": dict(payload or {}),
-        "actor": actor,
-    }
-    if expected_revision is not None:
-        request["expected_revision"] = expected_revision
-    if idempotency_key:
-        request["idempotency_key"] = str(idempotency_key)
-    return ResourceWorkbenchService().operate(request, operation_authority=_read_authority(actor))
+    request, authority = _owned_operation_request(resource_type, operation_id, record_id=record_id, payload=payload,
+        expected_revision=expected_revision, idempotency_key=idempotency_key)
+    return ResourceWorkbenchService().operate(request, operation_authority=authority)
 
 
-__all__ = ["definition", "operate", "query"]
+class ResourceOperationObserved(TypedDict):
+    ok: Literal[True]
+    status: Literal["completed"]
+    resource_type: str
+    operation_id: str
+    effect_generation: Annotated[int, {"minimum": 1}]
+
+
+class ResourceOperationUnobserved(TypedDict):
+    ok: Literal[False]
+    status: Literal["unknown"]
+
+
+@public_contract(
+    effects=(),
+    errors=("resource_operation_identity_required", "resource_capability_denied", "resource_caller_required",
+            "resource_owner_scope_mismatch", "resource_scoped_policy_unavailable", "resource_read_policy_unavailable",
+            "resource_read_policy_invalid", "resource_collection_read_not_declared", "resource_delegation_profile_unavailable",
+            "resource_operation_policy_unavailable", "resource_operation_policy_invalid",
+            "resource_owner_changed_during_observation", "resource_legacy_receipt_requires_resolution",
+            "resource_receipt_observation_invalid", "resource operation identity names a different intent"),
+    boundedness={"kind": "one_exact_retained_owner_receipt", "maximum_items": 1, "owner_retention": 128},
+    stability="experimental",
+    runtime_support={"provider": "current_skill_local_crud", "read": "current_collection_and_command_admission",
+                     "mode": "passive_status_only", "historical_business_payload": "not_disclosed",
+                     "effect": "never_execute_or_replay", "unknown": "no_proof_never_retry_authority",
+                     "scoped_field_row_policy": "unsupported", "delegation_mapping": "unsupported"},
+)
+def observe_operation(
+    resource_type: str,
+    operation_id: str,
+    *,
+    idempotency_key: Annotated[str, {"minLength": 1}],
+    record_id: str = "",
+    payload: Mapping[str, Any] | None = None,
+    expected_revision: int | str | None = None,
+) -> ResourceOperationObserved | ResourceOperationUnobserved:
+    """Observe completion of one original exact mutation intent without executing it.
+
+    Supply the same operation, key, record, payload and expected revision as
+    the original call. Current collection and command policy are required.
+    An unknown outcome does not mean the effect did not happen; never use it
+    as retry authority. Historical results are not returned on this profile.
+    """
+    if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+        raise ValueError("resource_operation_identity_required")
+    request, authority = _owned_operation_request(resource_type, operation_id, record_id=record_id, payload=payload,
+        expected_revision=expected_revision, idempotency_key=idempotency_key)
+    return ResourceWorkbenchService().observe_operation(request, operation_authority=authority)
+
+
+__all__ = ["definition", "operate", "observe_operation", "query"]

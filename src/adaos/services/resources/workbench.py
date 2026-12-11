@@ -91,6 +91,34 @@ def _validate(schema_name: str, payload: Mapping[str, Any]) -> None:
         raise ValueError(f"invalid {schema_name}: {errors[0].message}")
 
 
+def _operation_request(operation: Mapping[str, Any], authority: ResourceReadAuthority | None) -> dict[str, Any]:
+    """Bind one canonical intent before either execution or passive observation."""
+    request = {
+        "schema": RESOURCE_OPERATION_SCHEMA,
+        "payload": {},
+        "actor": {"id": "system", "role": "owner"},
+        "subject": {},
+        "evidence_refs": [],
+        "context": {},
+        **dict(operation),
+    }
+    if not isinstance(request.get("payload"), Mapping):
+        request["payload"] = {}
+    if not isinstance(request.get("actor"), Mapping):
+        request["actor"] = {"id": "system", "role": "owner"}
+    for name in ("subject", "delegation", "context"):
+        if not isinstance(request.get(name), Mapping):
+            request[name] = {}
+    if not isinstance(request.get("evidence_refs"), list):
+        request["evidence_refs"] = []
+    if authority is not None:
+        request.update(authority.operation_identity())
+        if authority.profile != "verified_node_owner" and request["delegation"]:
+            raise ResourceAccessDenied("resource_delegation_profile_unavailable")
+    _validate("resource.operation.v1", request)
+    return request
+
+
 def _digest(value: Mapping[str, Any]) -> str:
     body = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
     return "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
@@ -964,32 +992,7 @@ class ResourceWorkbenchService:
 
     def operate(self, operation: Mapping[str, Any], *, recovery_key: str | None = None,
                 operation_authority: ResourceReadAuthority | None = None) -> dict[str, Any]:
-        request = {
-            "schema": RESOURCE_OPERATION_SCHEMA,
-            "payload": {},
-            "actor": {"id": "system", "role": "owner"},
-            "subject": {},
-            "evidence_refs": [],
-            "context": {},
-            **dict(operation),
-        }
-        if not isinstance(request.get("payload"), Mapping):
-            request["payload"] = {}
-        if not isinstance(request.get("actor"), Mapping):
-            request["actor"] = {"id": "system", "role": "owner"}
-        if not isinstance(request.get("subject"), Mapping):
-            request["subject"] = {}
-        if not isinstance(request.get("delegation"), Mapping):
-            request["delegation"] = {}
-        if not isinstance(request.get("context"), Mapping):
-            request["context"] = {}
-        if not isinstance(request.get("evidence_refs"), list):
-            request["evidence_refs"] = []
-        if operation_authority is not None:
-            request.update(operation_authority.operation_identity())
-            if operation_authority.profile != "verified_node_owner" and request["delegation"]:
-                raise ResourceAccessDenied("resource_delegation_profile_unavailable")
-        _validate("resource.operation.v1", request)
+        request = _operation_request(operation, operation_authority)
         resource_type = _text(request.get("resource_type"))
         operation_id = _text(request.get("operation_id"))
         owner_definition_digest = None
@@ -1149,12 +1152,24 @@ class ResourceWorkbenchService:
     def _locals(self) -> LocalCrudResourceService:
         return self.local_service or LocalCrudResourceService(state_dir=self.state_dir)
 
-    def observe_operation(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        _validate("resource.operation.v1", request)
+    def observe_operation(self, request: Mapping[str, Any], *,
+                          operation_authority: ResourceReadAuthority | None = None) -> dict[str, Any]:
+        """Observe a retained exact intent without entering the command path."""
+        if operation_authority is None:
+            _validate("resource.operation.v1", request)
+        else:
+            request = _operation_request(request, operation_authority)
         resource_type = _text(request.get("resource_type"))
         operation_id = _text(request.get("operation_id"))
+        if operation_authority is not None and operation_authority.profile != "verified_node_owner" and (
+                not operation_authority.skill_name or not resource_type.startswith(f"skill.{operation_authority.skill_name}.")):
+            raise ResourceAccessDenied("resource_owner_scope_mismatch")
         intent = operation_intent(request)
-        if intent is None or not self._admit_operation_observation(resource_type, operation_id, request):
+        if intent is None:
+            return {"ok": False, "status": "unknown"}
+        if operation_authority is not None and resource_type.startswith("skill."):
+            return self._observe_local_operation(request, intent, operation_authority)
+        if not self._admit_operation_observation(resource_type, operation_id, request):
             return {"ok": False, "status": "unknown"}
         try:
             if resource_type.startswith("skill."):
@@ -1169,6 +1184,73 @@ class ResourceWorkbenchService:
             return {"ok": False, "status": "unknown"}
         return {"ok": True, "resource_type": resource_type, "operation_id": operation_id,
                 "result": result, "status": "completed"}
+
+    def _observe_local_operation(self, request: Mapping[str, Any], intent: OperationIntent,
+                                 authority: ResourceReadAuthority) -> dict[str, Any]:
+        """Bind declaration and receipt to one actual local owner cut."""
+        resource_type, operation_id = _text(request.get("resource_type")), _text(request.get("operation_id"))
+        provider = self._locals()
+        unknown = {"ok": False, "status": "unknown"}
+        try:
+            observed = provider.observe_query(resource_type)
+            if observed is None:
+                return unknown
+            definition = observed.definition
+            if (observed.state.get("resource_type") != resource_type or definition.get("resource_type") != resource_type
+                    or observed.state.get("owner_ref") != _mapping(definition.get("metadata")).get("owner_ref")):
+                raise LocalResourceConflict("resource_owner_scope_mismatch")
+            operations = _operation_map(definition)
+            operation = operations.get(operation_id)
+            if operation is None or operation.get("kind") not in {"create", "update", "delete"}:
+                return unknown
+            owner_profile = authority.profile == "verified_node_owner"
+            # Preserve the established owner HTTP result-disclosure law. A
+            # scoped SDK status observation uses the declared collection read
+            # as well as the actual command capability, never the command alone.
+            read_spec = operations.get("show") or operations.get("list")
+            if owner_profile and read_spec is None:
+                return unknown
+
+            def require_current():
+                command = self.resource_operation_decision(definition, operation, request,
+                    operation_authority=authority, recheck=True)
+                if not command["allowed"]:
+                    raise ResourceAccessDenied(command.get("reason") or "resource operation observation denied")
+                read = (self.resource_operation_decision(definition, read_spec, request,
+                    operation_authority=authority, recheck=True) if owner_profile else
+                    self.resource_read_decision(definition, request, read_authority=authority, recheck=True))
+                if not read["allowed"]:
+                    raise ResourceAccessDenied(read.get("reason") or "resource operation observation denied")
+
+            require_current()
+            legacy = (operation_intent({**request, **authority.legacy_skill_operation_identity()})
+                      if authority.profile == "verified_skill_scope" else None)
+            try:
+                result = provider.observe_operation(resource_type, intent, observation=observed, legacy_intent=legacy)
+            except (LocalResourceConflict, OperationIntentConflict):
+                # Even a retained-key conflict is an observation. Do not
+                # disclose it under a changed caller/owner cut.
+                require_current()
+                provider.require_query_current(observed)
+                raise
+            # No write, trace/event append or command dispatch. Recheck the
+            # current policy again before disclosing even the receipt status.
+            require_current()
+            provider.require_query_current(observed)
+        except (LocalResourceConflict, OperationIntentConflict) as exc:
+            raise ResourceConflict(str(exc)) from exc
+        if result is None:
+            return unknown
+        completed = {"ok": True, "status": "completed", "resource_type": resource_type, "operation_id": operation_id}
+        if owner_profile:
+            return {**completed, "result": result}
+        # A retained payload may predate the current record/schema/privacy
+        # declaration. Resolve the exact effect without returning historical
+        # business records to the scoped caller; use its current query port.
+        generation = result.get("generation")
+        if type(generation) is not int or generation < 1:
+            raise ResourceConflict("resource_receipt_observation_invalid")
+        return {**completed, "effect_generation": generation}
 
     def recover_operation(self, resource_type: str, operation_id: str, recovery_key: str) -> dict[str, Any]:
         if self._locals().definition(resource_type) is not None:
