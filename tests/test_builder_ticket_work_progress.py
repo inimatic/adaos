@@ -3,7 +3,11 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 import os
+import subprocess
+import sys
+import time
 
+import psutil
 import pytest
 from jsonschema import Draft202012Validator
 
@@ -178,3 +182,108 @@ def test_ticket_cache_observes_same_timestamp_size_atomic_replacement(tmp_path):
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert path.stat().st_size == before.st_size
     assert service.get_ticket(ticket_id)["revision"] == cached["revision"] + 1
+
+
+def test_worker_observation_distinguishes_actual_task_and_detached_launcher(tmp_path, monkeypatch):
+    """A real task-owned child; never start a model/repair or a user Project."""
+    from adaos.apps.api import development_tickets as api
+    from adaos.sdk import development_tickets as sdk
+    from adaos.services.root_mcp import service as root
+    from adaos.services.builder.worker_observation import observe_builder_workers
+    from adaos.services.skill_factory_worker import LOCAL_SESSION_SCHEMA
+
+    service, ticket_id, owner = _linked_ticket(tmp_path)
+    launch_path = tmp_path / "builder/automation_workers/automation.scenario.example/launch.json"
+    local_path = tmp_path / "skill_factory/local_runs/task.exact/runtime/state.json"
+    marker = tmp_path / "actual-child.json"
+    command = [sys.executable, "-c",
+               "import json,os,psutil,sys;from pathlib import Path;"
+               "Path(sys.argv[1]).write_text(json.dumps({'pid':os.getpid(),"
+               "'create_time':psutil.Process().create_time()}));sys.stdin.read()",
+               str(marker)]
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
+    try:
+        deadline = time.monotonic() + 30
+        task_owner = None
+        while time.monotonic() < deadline and process.poll() is None:
+            try:
+                task_owner = json.loads(marker.read_text())
+                break
+            except (OSError, ValueError):
+                time.sleep(.05)
+        assert task_owner is not None
+        # On Windows the venv launcher and actual Python child can be different.
+        launch = {"schema": "adaos.builder.automation_worker_launch.v1",
+                  "session_id": "automation.scenario.example", "status": "ready",
+                  "pid": process.pid, "create_time": psutil.Process(process.pid).create_time(),
+                  "private_path": "not part of the work profile"}
+        task = {"schema": LOCAL_SESSION_SCHEMA, "status": "in_progress", "owner": task_owner}
+        atomic_write_json(launch_path, launch)
+        atomic_write_json(local_path, task)
+        before = (launch_path.read_bytes(), local_path.read_bytes(), service.get_ticket(ticket_id))
+        monkeypatch.setattr(sdk, "_service", lambda: service)
+        monkeypatch.setattr(api, "_get_automation_service", lambda: pytest.fail("observation hydrated DEV"))
+        monkeypatch.setattr(automation.BuilderAutomationService, "get_session",
+                            lambda *args: pytest.fail("observation entered Builder command owner"))
+        http = api.get_ticket(ticket_id, service=service, projection="work_progress")
+        assert http == sdk.get_ticket_work_progress(ticket_id)
+        assert http["observation_state"] == "current" and http["automation"]["busy"] is True
+        assert http["workers"] == {"session_launch": {"state": "live", "launch_state": "ready"},
+                                    "task_owner": {"state": "live", "task_state": "in_progress"}}
+        mcp = root.invoke_tool("dev_ticket.show", arguments={"ticket_id": ticket_id, "projection": "work_progress"},
+                               actor="qualification:test", auth_method="mcp_session",
+                               auth_context={"capabilities": ["development.read.tickets"]})
+        assert mcp.ok and mcp.result == http
+        Draft202012Validator(work_progress_schema()).validate(http)
+        assert (launch_path.read_bytes(), local_path.read_bytes(), service.get_ticket(ticket_id)) == before
+        assert "private_path" not in repr(http["workers"]) and "pid" not in repr(http["workers"])
+
+        # The nested task can finish before the orchestration owner.
+        atomic_write_json(local_path, {**task, "status": "completed"})
+        current = observe_ticket_work_progress(service, ticket_id)
+        assert current["automation"]["status"] == "queued"
+        assert current["workers"] == {"session_launch": {"state": "live", "launch_state": "ready"},
+                                      "task_owner": {"state": "settled", "task_state": "completed"}}
+        atomic_write_json(launch_path, {**launch, "create_time": launch["create_time"] - 60})
+        assert observe_builder_workers(tmp_path, "automation.scenario.example", "task.exact")["session_launch"]["state"] == "replaced"
+        atomic_write_json(launch_path, launch)
+        atomic_write_json(local_path, task)
+    finally:
+        if process.stdin:
+            process.stdin.close()
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            process.wait(timeout=10)
+    current = observe_ticket_work_progress(service, ticket_id)
+    assert current["observation_state"] == "current" and current["automation"]["busy"] is True
+    assert current["workers"] == {"session_launch": {"state": "exited", "launch_state": "ready"},
+                                  "task_owner": {"state": "exited", "task_state": "in_progress"}}
+    # Absence is not a terminal outcome, an automatic retry or a new repair.
+    assert "recovery" not in current["automation"]
+    launch_path.unlink()
+    local_path.write_bytes(b"x" * (64 * 1024 + 1))
+    observed = observe_ticket_work_progress(service, ticket_id)
+    assert observed["workers"] == {"session_launch": {"state": "not_observed"}, "task_owner": {"state": "unavailable"}}
+    assert service.get_ticket(ticket_id) == before[2]
+
+
+def test_worker_read_does_not_reassert_superseded_primary(tmp_path, monkeypatch):
+    from adaos.services.builder import worker_observation
+
+    service, ticket_id, owner = _linked_ticket(tmp_path)
+    read = worker_observation.observe_builder_workers
+    def replacing(*args):
+        result = read(*args)
+        atomic_write_json(owner._session_path("scenario", "example"),
+                          _session("tests_running", ticket_id=ticket_id, task_id="task.after"))
+        return result
+    monkeypatch.setattr(worker_observation, "observe_builder_workers", replacing)
+    result = observe_ticket_work_progress(service, ticket_id)
+    assert result["observation_state"] == "changing"
+    assert result["reason"] == "automation_session_changed"
+    assert "workers" not in result and "busy" not in result["automation"]
+    Draft202012Validator(work_progress_schema()).validate(result)
+    assert observe_ticket_work_progress(service, ticket_id)["observation_state"] == "superseded"

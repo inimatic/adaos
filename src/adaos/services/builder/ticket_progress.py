@@ -67,7 +67,7 @@ def _base(ticket: Mapping[str, Any], state: str, reason: str | None = None) -> d
 
 
 def project_ticket_work_progress(state_dir: Path, ticket: Mapping[str, Any]) -> dict[str, Any]:
-    """The observation is of persisted attempt state, not OS process liveness.
+    """Observe persisted attempt state, optionally joined to native liveness.
 
     A retained/superseded attempt is historical evidence, never an actionable
     current recovery offer. Current actions still enter the owning command.
@@ -93,11 +93,21 @@ def project_ticket_work_progress(state_dir: Path, ticket: Mapping[str, Any]) -> 
                        and (links.get("development_ticket_id") == ticket["ticket_id"]
                             or isinstance(others, (list, tuple)) and ticket["ticket_id"] in others))
             if matches:
-                result.update(observation_state="current",
-                              automation=_project_attempt(automation, session_id, task_id, current=True))
-                result.pop("reason", None)
-                return result
-            result.update(observation_state="superseded", reason="linked_attempt_not_current")
+                projected = _project_attempt(automation, session_id, task_id, current=True)
+                workers = None
+                if projected is not None and projected.get("busy") is True:
+                    from adaos.services.builder.worker_observation import observe_builder_workers
+
+                    workers = observe_builder_workers(state_dir, session_id, task_id)
+                if workers is None or observed.source_is_current():
+                    result.update(observation_state="current", automation=projected)
+                    if workers is not None:
+                        result["workers"] = workers
+                    result.pop("reason", None)
+                    return result
+                result.update(observation_state="changing", reason="automation_session_changed")
+            else:
+                result.update(observation_state="superseded", reason="linked_attempt_not_current")
         elif observed.state == "changing":
             result.update(observation_state="changing", reason=observed.reason)
         else:
@@ -129,6 +139,8 @@ def observe_ticket_work_progress(service: DevelopmentTicketService, ticket_id: s
 
 def work_progress_schema() -> dict[str, Any]:
     """One result shape for machine consumers; no private recovery payload."""
+    from adaos.services.builder.worker_observation import WORKER_OBSERVATION_STATES, LAUNCH_STATES, LOCAL_TASK_STATES
+
     def object_schema(properties, required=()):
         return {"type": "object", "properties": properties, "required": list(required), "additionalProperties": False}
 
@@ -143,10 +155,16 @@ def work_progress_schema() -> dict[str, Any]:
             "preserved_task_id": {"type": "string"}, "recovery_command": {"enum": list(_RECOVERY_COMMANDS)},
             "requires_user_action": {"type": "boolean"}, "model_rerun_required": {"type": "boolean"}}),
     }, ("session_id", "task_id"))
+    worker_state = {"enum": list(WORKER_OBSERVATION_STATES)}
+    workers = object_schema({
+        "session_launch": object_schema({"state": worker_state, "launch_state": {"enum": list(LAUNCH_STATES)}}, ("state",)),
+        "task_owner": object_schema({"state": worker_state, "task_state": {"enum": list(LOCAL_TASK_STATES)}}, ("state",)),
+    }, ("session_launch", "task_owner"))
     return object_schema({
         "ok": {"const": True}, "schema": {"const": WORK_PROGRESS_SCHEMA},
         "ticket_id": {"type": "string"}, "revision": {"type": ["integer", "null"], "minimum": 1},
         "status": {"type": ["string", "null"]}, "observation_state": {"enum": list(_OBSERVATION_STATES)},
         "reason": {"type": "string"}, "automation": {"anyOf": [automation, {"type": "null"}]},
+        "workers": workers,
         "attempt": object_schema(identities, ("session_id", "task_id")),
     }, ("ok", "schema", "ticket_id", "revision", "status", "observation_state", "automation"))

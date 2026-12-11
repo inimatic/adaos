@@ -50,7 +50,7 @@ from adaos.domain.development_budget import (
 )
 from adaos.services.node_config import load_config
 from adaos.services.node_runtime_state import load_node_runtime_state
-from adaos.services.artifact_pipeline.storage import replace_with_retry
+from adaos.services.artifact_pipeline.storage import atomic_write_json, replace_with_retry
 from adaos.services.prompt_rules import (
     context_capsule_request,
     select_prompt_rules,
@@ -7599,21 +7599,9 @@ class LocalSkillFactoryWorker:
 
     @staticmethod
     def _process_owner_is_active(value: Any) -> bool:
-        owner = dict(value) if isinstance(value, Mapping) else {}
-        try:
-            pid = int(owner.get("pid") or 0)
-            expected_create_time = float(owner.get("create_time"))
-        except (TypeError, ValueError):
-            return False
-        if pid <= 0:
-            return False
-        try:
-            process = psutil.Process(pid)
-            if abs(float(process.create_time()) - expected_create_time) > 0.001:
-                return False
-            return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
-        except (psutil.Error, OSError):
-            return False
+        from adaos.services.process_owner import observe_process_owner
+
+        return observe_process_owner(value).state == "live"
 
     def run_once(self, *, task_id: str | None = None) -> dict[str, Any]:
         self.ensure_registered()
@@ -7978,7 +7966,7 @@ class LocalSkillFactoryWorker:
                 },
             }
         )
-        _write_json(
+        atomic_write_json(
             runtime_dir / "state.json",
             {
                 "schema": LOCAL_SESSION_SCHEMA,
@@ -8044,7 +8032,7 @@ class LocalSkillFactoryWorker:
 
         runtime_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(final_message_path, runtime_dir / "codex-final.md")
-        _write_json(
+        atomic_write_json(
             local_state_path,
             {
                 "schema": LOCAL_SESSION_SCHEMA,
@@ -8227,7 +8215,7 @@ class LocalSkillFactoryWorker:
             },
         }
         runtime_dir.mkdir(parents=True, exist_ok=True)
-        _write_json(local_state_path, failure)
+        atomic_write_json(local_state_path, failure)
         failed = self.factory.fail_task(
             {
                 "task_id": str(task_id),
@@ -8347,7 +8335,7 @@ class LocalSkillFactoryWorker:
             path.mkdir(parents=True, exist_ok=True)
         process_owner = self._current_process_owner()
         failure_stage = "initializing"
-        _write_json(
+        atomic_write_json(
             runtime_dir / "state.json",
             {
                 "schema": LOCAL_SESSION_SCHEMA,
@@ -9080,7 +9068,7 @@ class LocalSkillFactoryWorker:
             _write_json(output_dir / "result.json", result)
             failure_stage = "task_completion"
             completed = self.factory.complete_task(result)
-            _write_json(
+            atomic_write_json(
                 runtime_dir / "state.json",
                 {
                     "schema": LOCAL_SESSION_SCHEMA,
@@ -9101,7 +9089,7 @@ class LocalSkillFactoryWorker:
                 "error": str(exc),
                 "cancelled_at": _now_iso(),
             }
-            _write_json(
+            atomic_write_json(
                 runtime_dir / "state.json",
                 {"schema": LOCAL_SESSION_SCHEMA, "owner": process_owner, **cancelled},
             )
@@ -9188,7 +9176,7 @@ class LocalSkillFactoryWorker:
                 task_id,
                 failure_stage,
             )
-            _write_json(
+            atomic_write_json(
                 runtime_dir / "state.json",
                 {"schema": LOCAL_SESSION_SCHEMA, "owner": process_owner, **failure},
             )

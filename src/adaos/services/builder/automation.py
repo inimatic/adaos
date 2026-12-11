@@ -1930,6 +1930,16 @@ class SavedAutomationObservation:
     state: str
     payload: dict[str, Any] | None = None
     reason: str | None = None
+    _primary: Path | None = field(default=None, repr=False)
+    _source_identity: tuple[int, ...] | None = field(default=None, repr=False)
+
+    def source_is_current(self) -> bool:
+        if self._primary is None or self._source_identity is None:
+            return False
+        try:
+            return tuple(_automation_source_witness(self._primary)) == self._source_identity
+        except OSError:
+            return False
 
 
 def observe_saved_automation_status(
@@ -1979,7 +1989,7 @@ def observe_saved_automation_status(
             if review_permission:
                 compact = _with_saved_trial_permission_review(state_dir, compact)
             if before == _automation_source_witness(primary):
-                return SavedAutomationObservation("current", compact)
+                return SavedAutomationObservation("current", compact, _primary=primary, _source_identity=tuple(before))
         except (OSError, ValueError, TypeError, KeyError, RuntimeError):
             try:
                 if before == _automation_source_witness(primary):

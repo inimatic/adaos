@@ -94,14 +94,9 @@ def _read_observation(state_dir: Path) -> dict[str, Any] | None:
 
 
 def _observed_process(value: dict[str, Any]) -> psutil.Process | None:
-    try:
-        owner = psutil.Process(int(value["pid"]))
-        if (not owner.is_running() or owner.status() == psutil.STATUS_ZOMBIE
-                or not abs(owner.create_time() - float(value["create_time"])) <= 0.001):
-            return None
-        return owner
-    except (ValueError, KeyError, TypeError, OverflowError, psutil.Error):
-        return None
+    from adaos.services.process_owner import observe_process_owner
+
+    return observe_process_owner(value).process
 
 
 def _read_ready_observation(state_dir: Path, *, require_supervisor: bool = False,
