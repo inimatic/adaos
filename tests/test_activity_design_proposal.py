@@ -6,8 +6,8 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from adaos.services.builder.activity_design_proposal import (
-    PROFILE, PROFILE_V1, PROPOSAL_SCHEMA, compile_design, planned_surface_findings,
-    proposal_contract,
+    PROFILE, PROFILE_V1, PROFILE_V3, PROFILE_AUTO, PROPOSAL_SCHEMA, compile_design, planned_surface_findings,
+    proposal_contract, validate_selection_receipt,
 )
 from adaos.services.builder.task_interpretation import (
     TaskInterpretationRejected, admit_interpretation, interpretation_contract,
@@ -108,6 +108,83 @@ def test_strict_contract_adds_only_the_opt_in_design_grammar():
     assert body["activity_design_guidance"]["profile"] == PROFILE
     assert "activity_design_guidance" not in json.loads(interpretation_messages(
         compile_task_spec(prepared()[0],seed))[1]["content"])["interpretation_request"]
+
+
+def test_automatic_observation_uses_the_same_admitted_design_and_retains_exact_selection():
+    from adaos.services.builder_context import digest
+    intent, seed, task, base, design = prepared()
+    auto = seal({**task,"activity_design_profile":PROFILE_AUTO})
+    explicit = seal({**task,"activity_design_profile":PROFILE_V3})
+    proposal = {"kind":"observation","proposal":design}
+    _, prior = admit_interpretation(explicit,{**base,"activity_design":design},intent)
+    admitted, brief = admit_interpretation(auto,{**base,"activity_design":proposal},intent)
+    assert brief["interface_context"] == prior["interface_context"]
+    selection = {"profile":PROFILE_AUTO,"kind":"observation","selected_profile":PROFILE_V3,
+        "selection_digest":digest(proposal),"design_proposal_digest":digest(design)}
+    assert brief["task_contract"]["activity_design_selection"] == selection
+    assert admitted["activity_design_selection"] == selection == validate_selection_receipt(brief)
+    assert compile_task_spec(intent,brief)["activity_design_selection"] == selection
+    for key in ("requirements","facts","transitions","constraints"):
+        assert brief["task_contract"][key] == prior["task_contract"][key]
+    assert semantic_prototype_provider_contract(version="v2",brief=brief) == semantic_prototype_provider_contract(version="v2",brief=prior)
+    for provider in (False,True):
+        schema=interpretation_contract(task=auto,provider=provider)
+        Draft202012Validator.check_schema(schema)
+        for field in ("facts","transitions"):
+            assert schema["properties"][field].get("maxItems") != 0
+        wire = copy.deepcopy({**base,"activity_design":proposal})
+        if provider:
+            for row in wire["requirements"]:row["reaffirms"] = []
+        validator=Draft202012Validator(schema)
+        validator.validate(wire)
+        assert not validator.is_valid({**wire,"activity_design":{"kind":"resource","proposal":design}})
+        assert not validator.is_valid({**wire,"activity_design":{"kind":"ordinary","proposal":design}})
+    guidance=json.loads(interpretation_messages(auto)[1]["content"])["interpretation_request"]["activity_design_guidance"]
+    assert guidance["profile"] == PROFILE_AUTO and "ordinary" in guidance
+    assert guidance["observation"]["profile"] == PROFILE_V3
+
+
+def test_automatic_ordinary_preserves_task_without_an_imposed_activity_plan():
+    from adaos.services.builder.activity_design_proposal import bind_candidate_layout
+    from adaos.services.builder.semantic_prototype import SemanticPrototypeValidationError
+    intent, seed, task, base, design = prepared()
+    auto = seal({**task,"activity_design_profile":PROFILE_AUTO})
+    _, normal=admit_interpretation(compile_task_spec(intent,seed),base,intent)
+    admitted, brief=admit_interpretation(auto,{**base,"activity_design":{"kind":"ordinary","proposal":None}},intent)
+    assert "interface_context" not in brief and "reviewed_interface_context" not in admitted
+    receipt=brief["task_contract"]["activity_design_selection"]
+    assert receipt["kind"]=="ordinary" and receipt["selected_profile"] is None and receipt["design_proposal_digest"] is None
+    for key in ("requirements","facts","transitions","constraints"):
+        assert brief["task_contract"][key] == normal["task_contract"][key]
+    assert semantic_prototype_provider_contract(version="v2",brief=brief)==semantic_prototype_provider_contract(version="v2",brief=normal)
+    candidate={"schema":"adaos.builder.semantic_prototype_candidate.v2","layout":{"pattern":"dashboard"}}
+    assert bind_candidate_layout(candidate,brief)==(candidate,[])
+    with pytest.raises(SemanticPrototypeValidationError,match="ordinary branch"):
+        bind_candidate_layout({**candidate,"layout":{"activity":design["activity"]}},brief)
+    wrong=copy.deepcopy(brief);wrong["interface_context"]=compile_design(task,design)[0]
+    with pytest.raises(ValueError,match="Ordinary composition"):
+        validate_selection_receipt(wrong)
+
+
+def test_automatic_resource_design_does_not_create_storage_for_display_only_work():
+    intent,_,task,base,design=prepared()
+    auto=seal({**task,"activity_design_profile":PROFILE_AUTO})
+    resource=copy.deepcopy(design)
+    resource["surface_plan"]=[];resource["view_plan"]=[{"id":"samples","role":"collection","surface":"inline",
+        "source_clause_refs":["clause:001"],"purpose":"Review samples"}]
+    resource["activity"].update(goal=tr("Review","Проверьте"),companion_ref=None)
+    resource["activity"]["moments"][0]["focal_refs"]=["view:samples"]
+    proposal={**base,"activity_design":{"kind":"resource","proposal":resource}}
+    Draft202012Validator(interpretation_contract(task=auto)).validate(proposal)
+    with pytest.raises(TaskInterpretationRejected,match="needs grounded records"):
+        admit_interpretation(auto,proposal,intent)
+
+
+def test_automatic_selection_is_fresh_primary_only_and_does_not_repurpose_repair():
+    with pytest.raises(TaskInterpretationRejected,match="no admitted candidate repair"):
+        prepare_generation_request({"output_mode":"semantic_v2"},metadata={"builder_task_pipeline":True,
+            "builder_activity_design_profile":PROFILE_AUTO,"builder_candidate_repair_limit":1},
+            model="unused",reasoning=None,provider=None,journal_dir=None)
 
 
 @pytest.mark.parametrize("fault",["unknown-clause","unknown-text-field","duplicate-surface","unassigned-surface",

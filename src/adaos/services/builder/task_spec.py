@@ -123,6 +123,9 @@ def compile_task_spec(intent: Mapping[str, Any], brief: Mapping[str, Any], *,
     if contract:
         if contract["source"]["digest"] != intent["digest"]:
             raise ValueError("Admitted task contract belongs to a different source")
+        if "activity_design_selection" in contract:
+            from .activity_design_proposal import validate_selection_receipt
+            result["activity_design_selection"] = copy.deepcopy(validate_selection_receipt(brief))
         result.update(requirements=copy.deepcopy(contract["requirements"]),
                       acceptance={key: copy.deepcopy(contract[key]) for key in ("facts", "transitions", "constraints")},
                       design_freedom=copy.deepcopy(contract["design_freedom"]), interpretation_status="admitted")

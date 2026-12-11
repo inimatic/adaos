@@ -648,17 +648,17 @@ def admit_interpretation(task, proposal, intent, *, previous_brief=None):
         contract['reaffirmations'] = reaffirmations
     design_context = task.get("reviewed_interface_context")
     design_knowledge = {}
+    design_selection = None
     if task.get("activity_design_profile"):
-        from .activity_design_proposal import RESOURCE_PROFILES, compile_design
+        from .activity_design_proposal import resolve_design_selection
         from jsonschema import ValidationError
         try:
             mutation = any(row["operation"] in {"create", "update", "assign", "transition", "delete", "archive", "other"}
                            for row in requirements)
-            if mutation and task["activity_design_profile"] not in RESOURCE_PROFILES:
-                raise ValueError("Observation authoring cannot replace a requested mutation or unspecified operation")
-            design_context, design_knowledge = compile_design(task, proposal["activity_design"])
-            if mutation and not any(row["role"] == "editor" for row in design_context["design_candidate"].get("view_plan", [])):
-                raise ValueError("A source-required resource operation needs its exact planned editor context")
+            design_context, design_knowledge, design_selection = resolve_design_selection(
+                task, proposal["activity_design"], contract, mutation=mutation)
+            if design_selection is not None:
+                contract["activity_design_selection"] = design_selection
         except (ValueError, TypeError, KeyError, ValidationError) as error:
             raise TaskInterpretationRejected([{"code":"task.activity_design_rejected", "gate":"G3", "owner":"task_interpretation",
                 "detail":str(error.message if isinstance(error, ValidationError) else error)}]) from error
@@ -699,5 +699,6 @@ def admit_interpretation(task, proposal, intent, *, previous_brief=None):
                           "design_freedom": proposal["design_freedom"],
                           **({"reviewed_interface_context": copy.deepcopy(design_context),
                               "knowledge": {**task["knowledge"], **{key:{"state":"known","value":copy.deepcopy(value["value"])} for key,value in design_knowledge.items()}}}
-                             if task.get("activity_design_profile") else {})})
+                             if task.get("activity_design_profile") and design_context is not None else {}),
+                          **({"activity_design_selection":copy.deepcopy(design_selection)} if design_selection is not None else {})})
     return admitted_task, brief

@@ -385,8 +385,8 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
             or (request.get("dynamic_request") or {}).get("reviewed_prototype_plan")):
         raise TaskInterpretationRejected([{"code":"task.activity_design_scope_invalid","gate":"G0","owner":"source_admission",
             "detail":"A new activity proposal needs an explicitly enabled fresh semantic TaskSpec, not retained source or revision replacement"}])
-    from .activity_design_proposal import CORE_LAYOUT_PROFILES, OBSERVATION_ONLY_PROFILES
-    if metadata.get("builder_activity_design_profile") in CORE_LAYOUT_PROFILES:
+    from .activity_design_proposal import PRIMARY_ONLY_PROFILES, OBSERVATION_ONLY_PROFILES
+    if metadata.get("builder_activity_design_profile") in PRIMARY_ONLY_PROFILES:
         # The first Core-layout wire is a fresh primary-only profile. A
         # repair route must not reintroduce model-authored layout authority.
         if metadata.get("builder_candidate_repair_limit") not in {None,0}:

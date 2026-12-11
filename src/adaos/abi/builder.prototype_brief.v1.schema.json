@@ -114,6 +114,23 @@
         "constraints": {"type": "array", "items": {"type": "object"}},
         "clause_roles": {"type": "array", "items": {"type": "object"}},
         "design_freedom": {"type": "array", "items": {"type": "string"}},
+        "activity_design_selection": {
+          "type": "object", "additionalProperties": false,
+          "description": "The exact source interpretation's presentation branch. It conveys no additional functional authority.",
+          "required": ["profile", "kind", "selected_profile", "selection_digest", "design_proposal_digest"],
+          "properties": {
+            "profile": {"const": "activity-auto-v1"},
+            "kind": {"enum": ["observation", "resource", "ordinary"]},
+            "selected_profile": {"enum": ["activity-observation-v3", "activity-resource-focus-v2", null]},
+            "selection_digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+            "design_proposal_digest": {"anyOf": [{"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"}, {"type": "null"}]}
+          },
+          "oneOf": [
+            {"properties": {"kind": {"const": "observation"}, "selected_profile": {"const": "activity-observation-v3"}, "design_proposal_digest": {"type": "string"}}},
+            {"properties": {"kind": {"const": "resource"}, "selected_profile": {"const": "activity-resource-focus-v2"}, "design_proposal_digest": {"type": "string"}}},
+            {"properties": {"kind": {"const": "ordinary"}, "selected_profile": {"type": "null"}, "design_proposal_digest": {"type": "null"}}}
+          ]
+        },
         "reaffirmations": {
           "type": "array", "maxItems": 128,
           "items": {

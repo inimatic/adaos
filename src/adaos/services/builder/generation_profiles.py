@@ -7,10 +7,12 @@ def profile_metadata(name):
         return {}
     activity_profiles = {"s2-inline-activity-observation-v3":"activity-observation-v3",
         "s2-inline-activity-resource-focus-v1":"activity-resource-focus-v1",
-        "s2-inline-activity-resource-focus-v2":"activity-resource-focus-v2"}
+        "s2-inline-activity-resource-focus-v2":"activity-resource-focus-v2",
+        "s2-inline-activity-auto-v1":"activity-auto-v1"}
     if isinstance(name, str) and name in activity_profiles:
         # An explicit per-Project DEV choice for the first activity
-        # Prototype, not an automatic classification or a new account/model.
+        # Prototype, not a changed global/default account or model. The auto
+        # lane selects its presentation within the ordinary interpretation.
         # Both normal model stages and the ordinary owner-bound Run remain.
         return {"builder_generation_profile":name,"builder_generation_run_protocol":"v1",
                 "builder_task_pipeline":"1","builder_context_strategy":"full","builder_context_retrieval":"inline",

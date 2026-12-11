@@ -23,13 +23,16 @@ PROFILE = "activity-observation-v2"
 PROFILE_V3 = "activity-observation-v3"
 PROFILE_RESOURCE = "activity-resource-focus-v1"
 PROFILE_RESOURCE_V2 = "activity-resource-focus-v2"
+PROFILE_AUTO = "activity-auto-v1"
 RESOURCE_PROFILES = frozenset({PROFILE_RESOURCE, PROFILE_RESOURCE_V2})
 OBSERVATION_ONLY_PROFILES = frozenset({PROFILE, PROFILE_V3})
 CORE_LAYOUT_PROFILES = OBSERVATION_ONLY_PROFILES | RESOURCE_PROFILES
-PROFILES = frozenset({PROFILE_V1, *CORE_LAYOUT_PROFILES})
+PRIMARY_ONLY_PROFILES = CORE_LAYOUT_PROFILES | {PROFILE_AUTO}
+PROFILES = frozenset({PROFILE_V1, *PRIMARY_ONLY_PROFILES})
 PROPOSAL_SCHEMA = "adaos.builder.activity_design_proposal.v1"
 CANDIDATE_SCHEMA = "adaos.builder.activity_design_candidate.v1"
 CORE_LAYOUT_MODE = "core_owned_v1"
+AUTO_PROFILES = {"observation": PROFILE_V3, "resource": PROFILE_RESOURCE_V2, "ordinary": None}
 
 
 def _definitions():
@@ -38,6 +41,8 @@ def _definitions():
 
 def proposal_contract(task: Mapping[str, Any], *, provider: bool = False) -> dict[str, Any]:
     """Reuse the actual Activity grammar, not another prose/layout checklist."""
+    if task.get("activity_design_profile") == PROFILE_AUTO:
+        return _automatic_proposal_contract(task, provider=provider)
     from .semantic_activity import activity_definition_shapes
     definitions = _definitions()
     profile = task.get("activity_design_profile")
@@ -157,6 +162,60 @@ def proposal_contract(task: Mapping[str, Any], *, provider: bool = False) -> dic
     return contract
 
 
+def _automatic_proposal_contract(task, *, provider=False):
+    """Discriminate the exact existing grammars on the same first-stage wire."""
+    definitions, variants = {}, []
+    branches = {kind:proposal_contract({**task,"activity_design_profile":profile},provider=provider)
+                for kind,profile in AUTO_PROFILES.items() if profile is not None}
+    observation = branches["observation"]["$defs"]
+    resource = branches["resource"]["$defs"]
+    common = {name for name in observation.keys() & resource.keys() if observation[name] == resource[name]}
+    def dependencies(value):
+        if isinstance(value, Mapping):
+            reference = value.get("$ref")
+            if isinstance(reference,str) and reference.startswith("#/$defs/"):
+                yield reference.removeprefix("#/$defs/")
+            for child in value.values():yield from dependencies(child)
+        elif isinstance(value,list):
+            for child in value:yield from dependencies(child)
+    # Share genuinely identical closed definitions, not a larger duplicated
+    # grammar. A shared definition must depend only on other shared ones.
+    while True:
+        closed = {name for name in common if set(dependencies(observation[name])) <= common}
+        if closed == common:break
+        common = closed
+    for kind, profile in AUTO_PROFILES.items():
+        if profile is None:
+            proposal = {"type": "null"}
+        else:
+            # Keep historic profile definitions unchanged. Namespace the
+            # variant-dependent definitions so their branch rules cannot
+            # cross over; omit unused definitions from the automatic wire.
+            proposal = branches[kind]
+            available = proposal.pop("$defs")
+            def project(value):
+                if isinstance(value, dict):
+                    reference = value.get("$ref")
+                    if isinstance(reference, str) and reference.startswith("#/$defs/"):
+                        name = reference.removeprefix("#/$defs/")
+                        identity = f"auto_shared_{name}" if name in common else f"{kind}_{name}"
+                        value["$ref"] = "#/$defs/" + identity
+                        if identity not in definitions:
+                            definitions[identity] = available[name]
+                            project(definitions[identity])
+                    for child in value.values():
+                        project(child)
+                elif isinstance(value, list):
+                    for child in value:
+                        project(child)
+            project(proposal)
+        variants.append({"type": "object", "additionalProperties": False,
+            "required": ["kind", "proposal"], "properties": {
+                "kind": {"type": "string", "const": kind}, "proposal": proposal}})
+    return {"description": "Choose exactly one presentation profile in the same grounded interpretation. No additional requirements or effects.",
+            "anyOf": variants, "$defs": definitions}
+
+
 def project_interpretation_contract(contract: dict[str, Any], task: Mapping[str, Any], *, provider=False) -> None:
     if task.get("activity_design_profile") not in PROFILES:
         return
@@ -178,6 +237,13 @@ def project_interpretation_contract(contract: dict[str, Any], task: Mapping[str,
 
 
 def design_guidance(profile=PROFILE) -> dict[str, Any]:
+    if profile == PROFILE_AUTO:
+        return {"profile": PROFILE_AUTO,
+            "role": "Select the experience in the same ordinary source interpretation, before choosing widgets. The person need not configure a profile per task.",
+            "selection": "Return activity_design={kind,proposal}. Choose observation for a meaningful read-only human goal/decision or inspectable ordered journey using illustrative observations, with no business record facts or source-required writes. Choose resource for a meaningful single focal task over existing source-grounded records or effects; use ordinary resource views with no invented data. Choose ordinary with proposal=null for a conventional UI, independent work without a shared focal task, or a topology outside these bounded activity profiles. Do not force an artificial activity around every task. Never reinterpret a source record/effect as a fixture to obtain the observation branch.",
+            "ordinary": "Keep all ordinary requirements, facts, transitions, constraints and questions. Core will use the normal semantic candidate contract and no activity layout override. This is not a way to drop an unsupported requirement or recover from a rejected activity proposal.",
+            "observation": design_guidance(PROFILE_V3),
+            "resource": design_guidance(PROFILE_RESOURCE_V2)}
     guidance = {
         "profile": profile,
         "role": "Design for the person's outcome, not a catalogue of tools. This approved authoring mode requests a reversible, fixture-only activity proposal alongside the separately grounded source interpretation.",
@@ -333,10 +399,77 @@ def validate_admitted_context(context):
     _surface_plan_refs(context)
 
 
+def resolve_design_selection(task, proposal, contract, *, mutation):
+    """Select a presentation branch only after ordinary source admission.
+
+    A failed branch is a refusal, not permission to retry a weaker grammar.
+    The typed receipt is presentation provenance; it does not add facts.
+    """
+    profile = task["activity_design_profile"]
+    selection = None
+    if profile == PROFILE_AUTO:
+        from .source_literals import literal_inventory
+        authority = task["authority"]
+        if (contract.get("previous_digest") or task.get("reviewed_interface_context")
+                or authority.get("runtime_scope") != "prototype"
+                or authority.get("external_effects") == "allowed" or authority.get("destructive_effects") == "allowed"):
+            raise ValueError("Automatic activity selection requires fresh Prototype source without retained design or external/destructive authority")
+        kind = proposal["kind"]
+        selected_profile = AUTO_PROFILES[kind]
+        inner = proposal["proposal"]
+        grounded_records = bool(contract["facts"] or literal_inventory(task)["atoms"])
+        grounded_effects = bool(mutation or contract["transitions"])
+        if kind == "observation" and (grounded_records or grounded_effects):
+            raise ValueError("Observation design cannot replace source record facts, record literals or required effects")
+        if kind == "resource" and not (grounded_records or grounded_effects):
+            raise ValueError("A resource-backed focus needs grounded records or a requested operation, not display-only information")
+        selection = {"profile":PROFILE_AUTO, "kind":kind, "selected_profile":selected_profile,
+                     "selection_digest":digest(proposal), "design_proposal_digest":digest(inner) if inner is not None else None}
+        if kind == "ordinary":
+            return None, {}, selection
+        task = {**task, "activity_design_profile":selected_profile}
+        proposal, profile = inner, selected_profile
+    if mutation and profile not in RESOURCE_PROFILES:
+        raise ValueError("Observation authoring cannot replace a requested mutation or unspecified operation")
+    context, knowledge = compile_design(task, proposal)
+    if mutation and not any(row["role"] == "editor" for row in context["design_candidate"].get("view_plan", [])):
+        raise ValueError("A source-required resource operation needs its exact planned editor context")
+    return context, knowledge, selection
+
+
+def validate_selection_receipt(brief):
+    """Check retained branch/context coherence, not model-provided authority."""
+    contract = (brief or {}).get("task_contract") or {}
+    selection = contract.get("activity_design_selection")
+    if selection is None:
+        return None
+    if not isinstance(selection, Mapping):
+        raise ValueError("Automatic activity selection receipt has invalid shape")
+    kind = selection.get("kind")
+    if (selection.get("profile") != PROFILE_AUTO or kind not in AUTO_PROFILES
+            or selection.get("selected_profile") != AUTO_PROFILES[kind]):
+        raise ValueError("Automatic activity selection receipt has incompatible branch identity")
+    context = (brief or {}).get("interface_context")
+    if kind == "ordinary":
+        if context is not None or selection.get("design_proposal_digest") is not None:
+            raise ValueError("Ordinary composition cannot acquire a separate admitted activity design")
+    else:
+        design = (context or {}).get("design_candidate") or {}
+        resource = kind == "resource"
+        if ((context or {}).get("authority") != "admitted_prototype_design"
+                or design.get("source_digest") != contract["source"]["digest"]
+                or design.get("proposal_digest") != selection.get("design_proposal_digest")
+                or design.get("candidate_layout_mode") != CORE_LAYOUT_MODE
+                or ("view_plan" in design) != resource
+                or (design.get("record_copy_mode") == "selected_record_v1") != resource):
+            raise ValueError("Automatic activity selection receipt and admitted design disagree")
+    return selection
+
+
 def compile_design(task: Mapping[str, Any], proposal: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Admit structure and evidence, then deterministically select the layout."""
     Draft202012Validator(proposal_contract(task)).validate(proposal)
-    if task.get("activity_design_profile") not in PROFILES or task.get("reviewed_interface_context"):
+    if task.get("activity_design_profile") not in PROFILES - {PROFILE_AUTO} or task.get("reviewed_interface_context"):
         raise ValueError("Fresh activity design requires its explicit authoring profile")
     authority = task.get("authority", {})
     if (authority.get("runtime_scope") != "prototype" or authority.get("external_effects") == "allowed"
@@ -503,9 +636,18 @@ def planned_view_findings(document, context, *, wire=False):
 
 def bind_candidate_layout(candidate, brief):
     """Attach the exact admitted compiler-owned field, never a model value."""
+    from .semantic_prototype import SemanticPrototypeValidationError
+    try:
+        selection = validate_selection_receipt(brief)
+    except (ValueError, KeyError, TypeError) as error:
+        raise SemanticPrototypeValidationError([{"code":"semantic.activity_selection_conflict","path":"$.layout",
+            "detail":"Candidate requires the exact retained automatic activity branch"}]) from error
+    layout = candidate.get("layout")
+    if selection and selection["kind"] == "ordinary" and isinstance(layout, Mapping) and layout.get("activity") is not None:
+        raise SemanticPrototypeValidationError([{"code":"semantic.activity_selection_conflict","path":"$.layout.activity",
+            "detail":"The ordinary branch has no admitted activity design to introduce on the second wire"}])
     if not core_owns_candidate_layout(brief):
         return candidate, []
-    from .semantic_prototype import SemanticPrototypeValidationError
     from .task_spec import verify_identity
     try:
         verify_identity(brief,id_key="brief_id",prefix="brief:")

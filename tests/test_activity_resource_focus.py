@@ -5,7 +5,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from adaos.services.builder.activity_design_proposal import (
-    PROFILE_RESOURCE, PROFILE_RESOURCE_V2, PROFILE_V3, PROPOSAL_SCHEMA, compile_design,
+    PROFILE_RESOURCE, PROFILE_RESOURCE_V2, PROFILE_V3, PROFILE_AUTO, PROPOSAL_SCHEMA, compile_design,
     planned_view_findings, proposal_contract,
 )
 from adaos.services.builder.task_interpretation import (
@@ -199,6 +199,66 @@ def test_strict_resource_proposal_preserves_business_ports_and_only_one_focus():
     old_schema = interpretation_contract(task=old)
     assert old_schema["properties"]["facts"]["maxItems"] == 0
     assert "view_plan" not in proposal_contract(old)["properties"]
+
+
+def test_automatic_resource_branch_preserves_exact_grounded_resource_contract_and_candidate():
+    from adaos.services.builder_context import digest
+    from adaos.services.builder.activity_design_proposal import validate_selection_receipt
+    intent,seed,task,base,design=prepared(chat=True,record_copy=True)
+    auto=seal({**task,"activity_design_profile":PROFILE_AUTO})
+    _, explicit=admit_interpretation(task,{**base,"activity_design":design},intent)
+    payload={"kind":"resource","proposal":design}
+    admitted, brief=admit_interpretation(auto,{**base,"activity_design":payload},intent)
+    assert brief["interface_context"]==explicit["interface_context"]
+    receipt=validate_selection_receipt(brief)
+    assert receipt == admitted["activity_design_selection"] == {"profile":PROFILE_AUTO,"kind":"resource",
+        "selected_profile":PROFILE_RESOURCE_V2,"selection_digest":digest(payload),"design_proposal_digest":digest(design)}
+    for key in ("requirements","facts","transitions","constraints"):
+        assert brief["task_contract"][key] == explicit["task_contract"][key]
+    candidate=candidate_for(brief)
+    schema=semantic_prototype_provider_contract(version="v2",brief=brief)
+    Draft202012Validator(schema).validate(candidate)
+    assert schema==semantic_prototype_provider_contract(version="v2",brief=explicit)
+    result=compile_semantic_prototype_candidate(candidate,brief=brief)
+    expected=compile_semantic_prototype_candidate(candidate,brief=explicit)
+    assert result["prototype_resources"] == expected["prototype_resources"]
+    actual_ui, prior_ui = copy.deepcopy(result["webui"]), copy.deepcopy(expected["webui"])
+    for ui, compiled, source_brief in ((actual_ui,result,brief),(prior_ui,expected,explicit)):
+        provenance=ui["ui"]["application"]["desktop"]["pageSchema"]["meta"]["builder"]
+        assert provenance.pop("brief_ref")==source_brief["brief_id"]
+        assert provenance.pop("semantic_digest")==compiled["semantic_digest"]
+    assert actual_ui == prior_ui
+    # A distinct retained presentation choice has its own Brief provenance,
+    # not an identical semantic digest. All actual meaning/owners are equal.
+    assert {k:v for k,v in result["semantic_document"].items() if k not in {"brief_ref","brief_digest"}} == {
+        k:v for k,v in expected["semantic_document"].items() if k not in {"brief_ref","brief_digest"}}
+    assert result["semantic_document"]["brief_digest"] == brief["digest"]
+    assert result["semantic_digest"] != expected["semantic_digest"]
+    wrong = copy.deepcopy(brief)
+    wrong["task_contract"]["activity_design_selection"]["design_proposal_digest"] = "sha256:"+"a"*64
+    with pytest.raises(SemanticPrototypeValidationError,match="exact retained automatic"):
+        compile_semantic_prototype_candidate(candidate,brief=wrong)
+
+
+def test_automatic_observation_cannot_drop_grounded_record_or_mutation_and_ordinary_keeps_them():
+    intent,seed,task,base,design=prepared(chat=True)
+    auto=seal({**task,"activity_design_profile":PROFILE_AUTO})
+    observation=copy.deepcopy(design);observation.pop("view_plan");observation["groups"]=[]
+    observation["surface_plan"].append({"id":"example","capability_ref":"static.markdown","region_role":"result",
+        "source_clause_refs":["clause:001"],"purpose":"Sample observation"})
+    observation["activity"]["moments"][0].update(focal_refs=["surface:example"],supporting_refs=[])
+    proposed={**base,"activity_design":{"kind":"observation","proposal":observation}}
+    Draft202012Validator(interpretation_contract(task=auto)).validate(proposed)
+    with pytest.raises(TaskInterpretationRejected,match="cannot replace source record facts"):
+        admit_interpretation(auto,proposed,intent)
+    # Choosing ordinary does not waive a genuine operation or a record fact.
+    _, plain=admit_interpretation(compile_task_spec(intent,seed),base,intent)
+    _, ordinary=admit_interpretation(auto,{**base,"activity_design":{"kind":"ordinary","proposal":None}},intent)
+    for field in ("facts","requirements","transitions","constraints"):
+        assert ordinary["task_contract"][field]==plain["task_contract"][field]
+    assert len(ordinary["task_contract"]["facts"])==9 and len(ordinary["task_contract"]["transitions"])==1
+    assert "interface_context" not in ordinary
+    assert "layout" in semantic_prototype_provider_contract(version="v2",brief=ordinary)["required"]
 
 
 @pytest.mark.parametrize("fault", ["unknown-source", "duplicate-id", "unassigned", "modal-member", "no-collection", "no-editor"])
