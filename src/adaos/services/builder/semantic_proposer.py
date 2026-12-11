@@ -212,7 +212,7 @@ class SemanticProposer:
         if output_mode not in ('bounded_ops', 'full_document', 'option_set'):
             raise BuilderWorkflowError('unsupported semantic proposal output mode')
         reasoning = reasoning_for_model(model, reasoning_effort)
-        root, path = self.admission._location(project_ref, admission_id)
+        _root, path = self.admission._location(project_ref, admission_id)
         record = _read(path)
         model_path = path.with_suffix('.model.json')
         observed_request = _read(model_path) if model_path.is_file() else {}
@@ -240,7 +240,22 @@ class SemanticProposer:
         contract = provider_contract(packet)
         instructions = RULES
         if output_mode == 'full_document':
-            source = _read(self.admission.graph._file(root, 'semantic.webui.json'))
+            frozen = observed_request.get('request')
+            if frozen:
+                # Resume from the already sealed input, never a later source
+                # file. The full-document lane is an explicit opt-in.
+                if digest(frozen) != observed_request['request_digest']:
+                    raise BuilderWorkflowError('Retained full-document request integrity mismatch')
+                try:
+                    [content] = [message['content'] for message in frozen['messages'] if message['role'] == 'user']
+                    source = json.loads(content)['semantic_document']
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise BuilderWorkflowError('Retained request is not an exact full-document proposal') from exc
+                if digest(source) != record['base_hash']:
+                    raise BuilderWorkflowError('Retained full-document input differs from its admitted basis')
+            else:
+                _root, full_gate, source, full_runtime, full_locales = self.admission._base(project_ref)
+                self.admission._require_admitted_base(record, full_gate, source, full_runtime, full_locales)
             user_input['semantic_document'] = source
             contract = {'type': 'object', 'additionalProperties': False, 'required': ['status', 'message', 'semantic_document'],
                 'properties': {'status': {'type': 'string', 'enum': ['proposed', 'clarification', 'unsupported']},
@@ -310,12 +325,10 @@ class SemanticProposer:
             # Recheck the immutable base before any paid submission, not after it.
             if not retained.get('job_id'):
                 _root, gate, document, runtime, locales = self.admission._base(project_ref)
-                if (gate['generation'] != record['expected_generation']
-                        or self.admission.graph.workflow.current_prototype_revision('scenario', gate['object_id']) != record['source_revision']
-                        or digest(document) != record['base_hash']
-                        or digest(runtime) != record['runtime_hash']
-                        or {locale: digest(value) for locale, value in locales.items()} != record['locale_hashes']):
-                    raise BuilderWorkflowError('The proposal base changed before model submission')
+                try:
+                    self.admission._require_admitted_base(record, gate, document, runtime, locales)
+                except BuilderWorkflowError as exc:
+                    raise BuilderWorkflowError('The proposal base changed before model submission') from exc
             if not retained:
                 retained = {'schema': 'adaos.builder.semantic_model_request.v1', 'admission_id': admission_id,
                     'request_id': f'builder-semantic-proposal:{admission_id}', 'request_digest': request_digest,

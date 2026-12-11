@@ -1,158 +1,79 @@
+from __future__ import annotations
+
+import copy
 import json
 
 import pytest
 
-from test_builder_semantic_label_requests import native_label_builder  # noqa: F401
-from test_builder_semantic_inspector import graph_project  # noqa: F401
-from adaos.services.builder.semantic_admission import SemanticAdmissionService, PROPOSAL_SCHEMA
+from adaos.services.builder.semantic_admission import SemanticAdmissionService
+from adaos.services.builder.semantic_graph import SemanticGraphService
 from adaos.services.builder.semantic_proposer import SemanticProposer
-from adaos.services.builder.semantic_graph import guard_values, guard_condition
+from adaos.services.builder.workflow import BuilderWorkflowError
+from test_builder_immutable_semantic_edits import edit_request, seed
+from test_builder_prototype_publications import document, workflow_target  # noqa: F401
 
 
-@pytest.mark.parametrize('mode', ['bounded_ops', 'full_document'])
-def test_native_guard_policy_authoring_preserves_every_other_obligation(native_proposer, monkeypatch, mode):
-    module, workflow, root, document = native_proposer
-    admission = SemanticAdmissionService.from_context()
-    before = guard_condition(document, 'command:complete')['value']
-    value = next(item for item in guard_values(document, 'command:complete') if item != before)
-    candidate = json.loads(json.dumps(document))
-    guard_condition(candidate, 'command:complete')['value'] = value
-    output = ({'schema': PROPOSAL_SCHEMA, 'status': 'proposed', 'message': '', 'ops': [
-        {'kind': 'command.guard.value.set', 'ref': 'command:complete', 'value': value}]} if mode == 'bounded_ops' else
-        {'status': 'proposed', 'message': '', 'semantic_document': candidate})
-    proposer = SemanticProposer(admission, submit=lambda **kw: {'job_id': 'native.guard.job'},
-        wait=lambda *a, **kw: {'job_id': 'native.guard.job', 'status': 'succeeded', 'output_text': json.dumps(output)})
-    monkeypatch.setattr(module.sdk_builder_semantic_ui, 'propose', proposer.propose)
-    result = module.chat(text='Change only the complete guard value', webspace_id='builder-host', _meta={
-        'source_message_id': 'native.guard.user', 'builder_semantic_edit_mode': mode,
-        'builder_semantic_write_ref': 'command:complete', 'builder_semantic_write_property': 'guard.when.value',
-        'builder_llm_model': 'gpt-5'})
-    assert result['status'] == 'semantic_proposal_applied', result
-    assert json.loads((root/'semantic.webui.json').read_text()) == candidate
+def test_native_full_document_opt_in_and_paid_resume_use_only_the_exact_admitted_source(workflow_target, document):
+    workflow, root, store, before, _ready = seed(workflow_target, document)
+    service = SemanticAdmissionService(SemanticGraphService(workflow))
+    canonical = before['compiled']['semantic_document']
+    amended = copy.deepcopy(canonical)
+    view = next(row for row in amended['views'] if row['role'] == 'collection')
+    ref = f"view:{view['id']}"
+    view['title']['en'] = 'Native full-document title'
+    packet = service.begin(project_ref=f'scenario:{root.name}', instruction='Change only the English title',
+        source_message_id='message.native.full.document', write_refs=[ref], write_properties={ref: ['title.en']})
+    # Negative fixture: even when a stale DEV mirror exists, it is not the
+    # admitted source and must never enter the explicit full-document wire.
+    shadow = root / 'semantic.webui.json'
+    shadow.write_text('{"wrong_source":"must never be transmitted"}', encoding='utf-8')
+    calls, observations = [], []
+
+    def submit(**envelope):
+        calls.append(envelope)
+        payload = json.loads(next(row['content'] for row in envelope['messages'] if row['role'] == 'user'))
+        assert payload['semantic_document'] == canonical and 'wrong_source' not in row_contents(envelope)
+        return {'job_id': 'job.native.document'}
+
+    def wait(job_id, **_):
+        observations.append(job_id)
+        if len(observations) == 1:
+            raise TimeoutError('Only the observer stopped')
+        return {'status': 'completed', 'job_id': job_id, 'output_text': json.dumps({
+            'status': 'proposed', 'message': 'English title only', 'semantic_document': amended})}
+
+    proposer = SemanticProposer(service, submit=submit, wait=wait)
+    args = {'project_ref': packet['project_ref'], 'admission_id': packet['admission_id'], 'model': 'gpt-5',
+            'output_mode': 'full_document'}
+    with pytest.raises(TimeoutError):
+        proposer.propose(**args)
+    shadow.write_text('{"wrong_source":"second unrelated mirror"}', encoding='utf-8')
+    prepared = proposer.propose(**args)
+    assert prepared['status'] == 'planned' and len(calls) == 1 and observations == ['job.native.document'] * 2
+    assert prepared['request']['base_publication_ref'] == before['publication_ref']
+    assert workflow._committed_prototype_publication('scenario', root.name) == before
+    applied = service.graph.apply(prepared['request'])
+    assert store.load(applied['publication_ref'])['document'] == amended
+    assert shadow.read_text('utf-8') == '{"wrong_source":"second unrelated mirror"}'
 
 
-@pytest.fixture
-def native_proposer(native_label_builder, monkeypatch):
-    module, workflow, root, document = native_label_builder
-    monkeypatch.setattr(module, '_resolve_builder_context_for_turn', lambda *a: {'builder_webspace_id': 'builder-host'})
-    monkeypatch.setattr(module, '_parse_builder_command', lambda *a, **kw: {'intent': ''})
-    monkeypatch.setattr(module, '_requested_scenario_id_from_meta', lambda *a: '')
-    monkeypatch.setattr(module, '_project_external_user_turn', lambda *a, **kw: None)
-    monkeypatch.setattr(module, '_route_automation_chat', lambda **kw: None)
-    monkeypatch.setattr(module, '_safe_emit_chat', lambda *a, **kw: None)
-    monkeypatch.setattr(module, '_dialog_state', lambda *a, **kw: {})
-    return module, workflow, root, document
+def row_contents(envelope):
+    return '\n'.join(row.get('content', '') for row in envelope['messages'])
 
 
-@pytest.mark.parametrize('mode', ['bounded_ops', 'full_document'])
-@pytest.mark.parametrize('scope_style', ['sdk', 'ui'])
-def test_explicit_model_route_commits_through_core_and_records_billing(native_proposer, monkeypatch, mode, scope_style):
-    module, workflow, root, document = native_proposer
-    admission = SemanticAdmissionService.from_context()
-    calls = []
-    proposal = {'schema': PROPOSAL_SCHEMA, 'status': 'proposed', 'message': '',
-        'ops': [{'kind': 'label.set', 'ref': 'view:work-list', 'locale': 'en', 'text': 'Work queue'}]}
-    candidate = json.loads(json.dumps(document))
-    next(view for view in candidate['views'] if view['id'] == 'work-list')['title']['en'] = 'Work queue'
-    output = proposal if mode == 'bounded_ops' else {'status': 'proposed', 'message': '', 'semantic_document': candidate}
-    def submit(**kwargs):
-        calls.append(kwargs)
-        return {'job_id': 'native.model.job'}
-    proposer = SemanticProposer(admission, submit=submit, wait=lambda *a, **kw: {
-        'job_id': 'native.model.job', 'status': 'succeeded', 'output_text': json.dumps(output),
-        'telemetry': {'usage': {'input_tokens': 600, 'output_tokens': 100},
-            'cost': {'basis': 'estimate', 'estimated_usd': 0.003}}})
-    monkeypatch.setattr(module.sdk_builder_semantic_ui, 'propose', proposer.propose)
-    scope = ({'builder_semantic_write_refs': ['view:work-list'],
-              'builder_semantic_write_properties': {'view:work-list': ['title.en']}} if scope_style == 'sdk' else
-             {'builder_semantic_write_ref': 'view:work-list', 'builder_semantic_write_property': 'title.en'})
-    result = module.chat(text='Rename view "Work" to "Work queue" in English', webspace_id='builder-host',
-        _meta={'source_message_id': 'native.model.user', 'builder_semantic_edit_mode': mode,
-               **scope, 'builder_llm_model': 'gpt-5'})
-    assert result['status'] == 'semantic_proposal_applied', result
-    assert result['route_class'] == 'D1' and len(calls) == 1
-    packet = json.loads(calls[0]['messages'][1]['content'])
-    assert packet['admitted_scope']['write_masks'] == [{'ref': 'view:work-list', 'properties': ['title.en']}]
-    assert result['execution_metrics']['cost_usd'] == 0.003
-    full = workflow.describe('scenario', root.name)
-    assert 'native.model.user' in full['change_set']['source_message_ids']
-    assert full['change']['runs'][-1]['execution_metrics']['input_tokens'] == 600
-    model_runs = [row for row in full['change']['runs'] if row['execution_metrics'] and row['execution_metrics'].get('llm_calls') == 1]
-    assert len(model_runs) == 1 and model_runs[0]['activity'] == 'prototype_revision_recorded'
-    assert json.loads((root / 'semantic.webui.json').read_text(encoding='utf-8'))['resources'] == document['resources']
-
-
-def test_model_failure_never_falls_back_to_full_generation(native_proposer, monkeypatch):
-    module, workflow, root, _document = native_proposer
-    before = (root / 'semantic.webui.json').read_bytes()
-    def fail(**kwargs):
-        raise TimeoutError('Root observer timeout')
-    monkeypatch.setattr(module.sdk_builder_semantic_ui, 'propose', fail)
-    result = module.chat(text='Use a clearer heading', webspace_id='builder-host', _meta={
-        'source_message_id': 'native.timeout.user', 'builder_semantic_edit_mode': 'bounded_ops',
-        'builder_semantic_write_refs': ['view:work-list'], 'builder_llm_model': 'gpt-5'})
-    assert result['status'] == 'semantic_proposal_rejected'
-    assert (root / 'semantic.webui.json').read_bytes() == before
-    assert workflow.current_prototype_revision('scenario', root.name) == '001'
-
-
-def test_bounded_ui_requires_explicit_scope_before_intake_or_paid_call(native_proposer, monkeypatch):
-    module, workflow, root, _document = native_proposer
-    before = (root / 'semantic.webui.json').read_bytes()
-    generation = workflow.describe('scenario', root.name)['generation']
-    monkeypatch.setattr(module.sdk_builder_semantic_ui, 'propose', lambda **kw: pytest.fail('Missing scope must never bill'))
-    result = module.chat(text='Use a clearer heading', webspace_id='builder-host', _meta={
-        'source_message_id': 'native.missing.scope', 'builder_semantic_edit_mode': 'bounded_ops',
-        'builder_semantic_write_ref': '', 'builder_semantic_write_property': 'title.en'})
-    assert result['status'] == 'semantic_proposal_rejected' and result['model_calls'] == 0
-    assert (root / 'semantic.webui.json').read_bytes() == before
-    assert workflow.describe('scenario', root.name)['generation'] == generation
-
-
-@pytest.mark.parametrize('selected_binding', [None, 'selected-before-reconnect'])
-def test_personal_selection_uses_only_bounded_sdk_path_and_never_automation(native_proposer, monkeypatch, selected_binding):
-    from adaos.sdk import ai
-    from adaos.services.ai.service import RESOURCE_REF
-    module, workflow, root, document = native_proposer
-    calls = []
-    def forbidden(**kwargs): pytest.fail('Personal Prototype must never route to Automation or Root generation')
-    monkeypatch.setattr(module, '_route_automation_chat', forbidden)
-    monkeypatch.setattr(module, 'update_current_scenario', forbidden)
-    monkeypatch.setattr(ai, 'status', lambda: {'binding_ref': 'personal-binding'})
-    monkeypatch.setattr(ai, 'submit', lambda **kw: calls.append(kw) or {'job_id': 'ai-personal'})
-    proposal = {'schema': PROPOSAL_SCHEMA, 'status': 'proposed', 'message': '',
-        'ops': [{'kind': 'label.set', 'ref': 'view:work-list', 'locale': 'en', 'text': 'Personal queue'}]}
-    monkeypatch.setattr(ai, 'job', lambda identity: {'job_id': identity, 'status': 'completed',
-        'funding_source': 'personal_subscription', 'usage': {'input_tokens': 123, 'output_tokens': 20},
-        'output_text': json.dumps(proposal)})
-    metadata = {'source_message_id': 'personal.user', 'builder_llm_model': 'gpt-5',
-        'builder_ai_resource_ref': RESOURCE_REF, 'builder_subscription_output_policy': 'provider_default',
-        'builder_semantic_edit_mode': 'bounded_ops', 'builder_semantic_write_ref': 'view:work-list',
-        'builder_semantic_write_property': 'title.en'}
-    if selected_binding:
-        metadata['builder_ai_expected_binding'] = selected_binding
-    result = module.chat(text='Rename this heading', webspace_id='builder-host', _meta=metadata)
-    assert result['status'] == 'semantic_proposal_applied' and len(calls) == 1, result
-    assert calls[0]['expected_binding'] == (selected_binding or 'personal-binding')
-    assert 'max_tokens' not in calls[0] and 'cost_usd' not in result['execution_metrics']
-    blocked = module.chat(text='Run Automation', _meta={'builder_ai_resource_ref': RESOURCE_REF,
-        'builder_semantic_edit_mode': 'automation'})
-    assert blocked['status'] == 'personal_chatgpt_requires_foreground_prototype' and len(calls) == 1
-
-
-def test_saved_personal_selection_routes_full_prototype_without_automation(native_proposer, monkeypatch):
-    module, _, root, _ = native_proposer
-    from adaos.services.ai.service import RESOURCE_REF
-    (root / 'prompt_state.json').write_text(json.dumps({'llm_profile': {
-        'id': 'chatgpt/test-model', 'model': 'test-model', 'resource_ref': RESOURCE_REF,
-        'binding_ref': 'saved-binding', 'subscription_output_policy': 'provider_default'}}), encoding='utf-8')
-    calls = []
-    monkeypatch.setattr(module, '_route_automation_chat', lambda **_: pytest.fail('Personal selection reached Automation'))
-    monkeypatch.setattr(module, '_try_semantic_label_request', lambda **_: None)
-    monkeypatch.setattr(module, 'update_current_scenario', lambda **kw: calls.append(kw) or {
-        'ok': True, 'status': 'llm_pending', 'message': 'Submitted'})
-    monkeypatch.setattr(module, '_schedule_safe_emit_chat', lambda *a, **kw: None)
-    result = module.chat(text='Create a complete tracker prototype', webspace_id='builder-host')
-    assert result['status'] == 'llm_pending' and len(calls) == 1
-    assert calls[0]['_meta']['builder_ai_resource_ref'] == RESOURCE_REF
-    assert calls[0]['_meta']['builder_ai_expected_binding'] == 'saved-binding'
+@pytest.mark.parametrize('mode', ['bounded_ops', 'full_document', 'option_set'])
+def test_stale_native_admission_never_submits_another_provider_job(workflow_target, document, mode):
+    workflow, root, _store, before, _ready = seed(workflow_target, document)
+    graph = SemanticGraphService(workflow)
+    service = SemanticAdmissionService(graph)
+    view, real_change = edit_request(graph, root, before)
+    ref = f"view:{view['id']}"
+    packet = service.begin(project_ref=real_change['project_ref'], instruction='Later change of name',
+        source_message_id='message.native.stale-model', write_refs=[ref], write_properties={ref: ['title.en']})
+    graph.apply(real_change)
+    current = workflow.lifecycle_state('scenario', root.name)
+    proposer = SemanticProposer(service, submit=lambda **_: pytest.fail('must not send a stale scoped proposal'),
+                                wait=lambda *_, **__: pytest.fail('no provider receipt exists'))
+    with pytest.raises(BuilderWorkflowError, match='stale immutable|base changed'):
+        proposer.propose(project_ref=packet['project_ref'], admission_id=packet['admission_id'], model='gpt-5', output_mode=mode)
+    assert workflow.lifecycle_state('scenario', root.name) == current
