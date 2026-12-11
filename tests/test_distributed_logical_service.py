@@ -17,7 +17,10 @@ from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmiss
 from adaos.services.applications.cbs_activation import NativeApplicationCBSActivationService
 from adaos.services.distributed_runtime.authorization import DistributedAuthorizationError, DistributedPrincipal
 from adaos.services.distributed_runtime.logical_service import LogicalServiceRouteUnavailable, logical_service_binding
-from adaos.services.distributed_runtime.relation_observation import ServiceInstanceObservationIndex
+from adaos.services.distributed_runtime.relation_observation import (
+    DistributedObservationUnavailable, GroupBindingObservationIndex, ServiceInstanceObservationIndex,
+    logical_group_binding_key,
+)
 from adaos.services.distributed_runtime.runtime import DistributedRuntime, DistributedRuntimeError
 from adaos.services.distributed_runtime.store import DistributedRuntimeStore
 from adaos.services.project_deployment.activation_observation import ActivationObservationIndex
@@ -122,6 +125,7 @@ def fixture(tmp_path, *, locality="remote_allowed", prepare=True, group_locality
     if prepare:
         ServiceInstanceObservationIndex(runtime.store).rebuild()
         ActivationObservationIndex(deployments).rebuild()
+        GroupBindingObservationIndex(runtime.store).rebuild()
     return SimpleNamespace(runtime=runtime, owner=owner, active=active, link=link, address=address,
                            plan=plan, group=group, clock=clock, remote=remote, local=local,
                            packages=packages, admission=admission)
@@ -137,6 +141,7 @@ def test_current_logical_route_survives_replica_placement_without_invocation(tmp
     runtime = f.runtime
     monkeypatch.setattr(runtime.inventory, "snapshot_provider", no_scan)
     monkeypatch.setattr(runtime.store, "iter_authoritative_instances", no_scan)
+    monkeypatch.setattr(runtime.store, "iter_authoritative_groups", no_scan)
     monkeypatch.setattr(runtime.deployment_store, "iter_authoritative_activations", no_scan)
     monkeypatch.setattr(NativeApplicationCBSAdmissionService, "find_by_project_release", no_scan)
     runtime.service_invoker = SimpleNamespace(invoke=no_scan)
@@ -147,6 +152,7 @@ def test_current_logical_route_survives_replica_placement_without_invocation(tmp
     assert first.selected.node_id == "node-a"
     assert {x.package_digest for x in first.candidates} == {f.active.package.digest}
     assert first.to_dict()["execution_authority"] is False
+    assert observe(f, group_id=None).to_dict() == first.to_dict()
     assert runtime.store.list_routes()[0] == ()
     assert (runtime.store.root / "audit.jsonl").read_bytes() == audit
 
@@ -156,6 +162,7 @@ def test_current_logical_route_survives_replica_placement_without_invocation(tmp
     runtime.drain_instance(current.instance_id, expected_revision=current.revision, principal=_principal())
     next_route = observe(f)
     assert next_route.binding_digest == first.binding_digest
+    assert observe(f, group_id=None).to_dict() == next_route.to_dict()
     assert next_route.selected.node_id == "node-b" and next_route.selected.transport == "member"
     assert next_route.blocked == (("mail-instance-node-a", "instance_not_ready"),)
     assert runtime.store.list_routes()[0] == ()
@@ -210,10 +217,88 @@ def test_logical_route_requires_current_prepared_relations_and_inspection(tmp_pa
         with pytest.raises(LogicalServiceRouteUnavailable, match="logical_service_authority_unavailable"):
             observe(f)
     ActivationObservationIndex(f.runtime.deployment_store).rebuild()
+    with monkeypatch.context() as guard:
+        guard.setattr(f.runtime.store, "iter_authoritative_groups", no_scan)
+        assert observe(f).selected is not None
+        with pytest.raises(LogicalServiceRouteUnavailable, match="logical_group_selection_unavailable"):
+            observe(f, group_id=None)
+    assert GroupBindingObservationIndex(f.runtime.store).rebuild()["group_refs"] == 1
+    assert observe(f, group_id=None).selected is not None
     monkeypatch.setattr(f.runtime, "logical_binding_observer", no_scan)
     denied = DistributedPrincipal.create(actor_ref="skill:unrelated", permissions=())
     with pytest.raises(DistributedAuthorizationError, match="distributed.topology.inspect"):
         observe(f, principal=denied)
+
+
+def test_native_group_binding_scope_move_fences_both_sides_and_preserves_other_cut(tmp_path, monkeypatch):
+    from adaos.services.distributed_runtime import store as store_module
+    f = fixture(tmp_path)
+    store = f.runtime.store
+    index = GroupBindingObservationIndex(store)
+    before = logical_group_binding_key(f.link)
+    changed = replace(f.link, binding_instance_revision_digest="sha256:" + "1" * 64)
+    after = logical_group_binding_key(changed)
+    unrelated = "sha256:" + "2" * 64
+    initial = store.observe_logical_groups((before,))
+    absent = store.observe_logical_groups((after,))
+    other_cut = store.observe_logical_groups((unrelated,)).cut
+    assert initial.records[before] == (f.group,) and absent.records[after] == ()
+    assert initial.cut and absent.cut and other_cut
+    assert index.cut_current(initial.cut) and index.cut_current(absent.cut)
+    monkeypatch.setattr(store, "iter_authoritative_groups", no_scan)
+    original_write = store_module.atomic_write_json
+    entered = []
+
+    def observe_during_native_write(path, payload):
+        if path == store._path("groups", GROUP):
+            entered.append(True)
+            for scope in (before, after):
+                with pytest.raises(DistributedObservationUnavailable, match="pending"):
+                    store.observe_logical_groups((scope,))
+            assert not index.cut_current(initial.cut) and not index.cut_current(absent.cut)
+            assert index.cut_current(other_cut)
+            original_write(path, payload)
+            assert not index.cut_current(other_cut)  # the actual source update is still pending
+            for scope in (before, after):
+                with pytest.raises(DistributedObservationUnavailable, match="pending"):
+                    store.observe_logical_groups((scope,))
+        else:
+            original_write(path, payload)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_module, "atomic_write_json", observe_during_native_write)
+        current = f.runtime.define_group(replace(f.group, desired_revision=2, desired_generation=2,
+            route_policy={"logical_binding": changed.to_dict()}), expected_revision=1, principal=_principal())
+    assert entered == [True]
+    observed = store.observe_logical_groups((before, after))
+    assert observed.records == {before: (), after: (current,)} and observed.cut
+    assert index.cut_current(other_cut)
+    assert not index.cut_current(initial.cut) and not index.cut_current(absent.cut)
+    # Removing a desired logical group makes its former exact relation empty;
+    # it is not selected just because the retained record still has a binding.
+    f.runtime.define_group(replace(current, desired_revision=3, status="removed"),
+                           expected_revision=2, principal=_principal())
+    assert store.observe_logical_groups((after,)).records[after] == ()
+
+
+def test_native_group_binding_move_retains_interrupted_repair_obligation(tmp_path, monkeypatch):
+    f = fixture(tmp_path)
+    store = f.runtime.store
+    index = GroupBindingObservationIndex(store)
+    before = logical_group_binding_key(f.link)
+    changed = replace(f.link, binding_instance_revision_digest="sha256:" + "3" * 64)
+    after = logical_group_binding_key(changed)
+    with monkeypatch.context() as patch:
+        patch.setattr(GroupBindingObservationIndex, "finish", lambda *_a, **_kw: None)
+        updated = f.runtime.define_group(replace(f.group, desired_revision=2, desired_generation=2,
+            route_policy={"logical_binding": changed.to_dict()}), expected_revision=1, principal=_principal())
+    assert store.get_group(GROUP) == updated
+    assert index.diagnostics()["pending"] is True
+    for scope in (before, after):
+        with pytest.raises(DistributedObservationUnavailable, match="pending"):
+            store.observe_logical_groups((scope,))
+    assert index.rebuild()["group_refs"] == 1
+    assert store.observe_logical_groups((before, after)).records == {before: (), after: (updated,)}
 
 
 def test_logical_route_refuses_same_package_different_binding_and_generation(tmp_path):
@@ -224,6 +309,7 @@ def test_logical_route_refuses_same_package_different_binding_and_generation(tmp
     other = replace(f.link, binding_instance_revision_digest="sha256:" + "a"*64)
     alternate = replace(f.group, group_id="independent-copy", route_policy={"logical_binding": other.to_dict()})
     runtime.define_group(alternate, expected_revision=0, principal=_principal())
+    assert observe(f, group_id=None).group_id == GROUP
     with pytest.raises(LogicalServiceRouteUnavailable, match="logical_group_binding_mismatch"):
         observe(f, group_id=alternate.group_id)
     with pytest.raises(DistributedRuntimeError, match="logical_service_binding_change_requires_new_generation"):
@@ -299,6 +385,8 @@ def test_two_actual_application_bindings_share_code_not_logical_group(tmp_path):
         observed_at=FIXED_NOW.isoformat()), expected_revision=0, principal=_principal())
     first = observe(f)
     second = runtime.observe_logical_service(group_id=group.group_id, principal=_principal(), **address)
+    assert observe(f, group_id=None).to_dict() == first.to_dict()
+    assert runtime.observe_logical_service(principal=_principal(), **address).to_dict() == second.to_dict()
     assert first.binding_digest == f.active.binding_digest
     assert second.binding_digest != first.binding_digest
     assert second.selected.instance_id == "reader-instance"
@@ -326,6 +414,25 @@ def test_logical_route_observes_current_owner_change_without_replaying_effect(tm
         observe(f)
     current = observe(f)
     assert current.selected.node_id == "node-b"
+    assert runtime.store.list_routes()[0] == ()
+
+
+def test_unique_group_selection_rechecks_its_owner_cut_after_candidate_resolution(tmp_path, monkeypatch):
+    f = fixture(tmp_path)
+    runtime = f.runtime
+    original = runtime.inventory.member_provider
+    duplicate = []
+    def member(node_id):
+        if not duplicate:
+            duplicate.append(runtime.define_group(replace(f.group, group_id="second-desired-group",
+                status="unavailable"), expected_revision=0, principal=_principal()))
+        return original(node_id)
+    monkeypatch.setattr(runtime.inventory, "member_provider", member)
+    with pytest.raises(LogicalServiceRouteUnavailable, match="logical_group_selection_changed"):
+        observe(f, group_id=None)
+    with pytest.raises(LogicalServiceRouteUnavailable, match="logical_group_ambiguous"):
+        observe(f, group_id=None)
+    assert observe(f).selected is not None  # explicit identity is unchanged
     assert runtime.store.list_routes()[0] == ()
 
 
@@ -362,9 +469,12 @@ def test_sdk_discovery_exposes_same_current_operator_observation_without_delegat
     monkeypatch.setattr(sdk, "get_distributed_runtime", lambda: f.runtime)
     result = sdk.observe_logical_service(GROUP, **f.address)
     assert result == observe(f).to_dict()
+    assert sdk.observe_logical_service(**f.address) == result
     with verified_caller(SubjectRef("user", "delegate"), ScopeRef("skill", "operator")):
         with pytest.raises(PermissionError, match="logical_service_observation_operator_only"):
             sdk.observe_logical_service(GROUP, **f.address)
+        with pytest.raises(PermissionError, match="logical_service_observation_operator_only"):
+            sdk.observe_logical_service(**f.address)
     (skill / "skill.yaml").write_text("name: operator\ncapabilities: []\n", "utf8")
     with pytest.raises(PermissionError, match="distributed.topology.inspect"):
         sdk.observe_logical_service(GROUP, **f.address)
@@ -372,7 +482,9 @@ def test_sdk_discovery_exposes_same_current_operator_observation_without_delegat
                   if item["name"] == "adaos.sdk.distributed.observe_logical_service")
     assert symbol["meta"]["runtime_support"]["remote_invocation"] is False
     assert symbol["meta"]["runtime_support"]["application_delegation"] == "unsupported"
+    assert symbol["meta"]["runtime_support"]["group_selection"] == "explicit_group_or_unique_current_binding"
     validator = Draft202012Validator(symbol["output_schema"])
     assert validator.is_valid(result)
     assert not validator.is_valid(result | {"execution_authority": True})
     assert Draft202012Validator(symbol["input_schema"]).is_valid({"group_id": GROUP, **f.address})
+    assert Draft202012Validator(symbol["input_schema"]).is_valid(f.address)

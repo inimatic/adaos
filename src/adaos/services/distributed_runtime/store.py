@@ -194,7 +194,7 @@ class DistributedRuntimeStore:
 
     def relation_inventory_revision(self, kind: str) -> tuple[int, int] | None:
         """Observe the existing atomic-record directory generation."""
-        if kind not in {"instances", "replicas"}:
+        if kind not in {"instances", "replicas", "groups"}:
             raise ValueError("unknown distributed relation inventory")
         try:
             info = (self.state_dir / "distributed_runtime" / kind).stat()
@@ -223,6 +223,9 @@ class DistributedRuntimeStore:
 
     def iter_authoritative_replicas(self) -> Iterator[Replica]:
         return self._iter_relation_records("replicas", Replica.from_mapping, lambda item: item.replica_id)
+
+    def iter_authoritative_groups(self) -> Iterator[ServiceGroup]:
+        return self._iter_relation_records("groups", ServiceGroup.from_mapping, lambda item: item.group_id)
 
     @staticmethod
     def _observe_relation(index: OwnerRelationObservationIndex[_T], scopes: Sequence[str], *, limit: int,
@@ -264,6 +267,13 @@ class DistributedRuntimeStore:
 
         return self._observe_relation(ReplicaObservationIndex(self), partition_ids,
             limit=limit_per_partition, require_addressed=require_addressed)
+
+    def observe_logical_groups(self, binding_keys: Sequence[str], *, limit_per_binding: int = 2
+                               ) -> OwnerRelationObservations[ServiceGroup]:
+        """Current exact reverse relation; no unprepared inventory fallback."""
+        from .relation_observation import GroupBindingObservationIndex
+        return self._observe_relation(GroupBindingObservationIndex(self), binding_keys,
+            limit=limit_per_binding, require_addressed=True)
 
     def put_definition(self, definition: ServiceDefinition) -> ServiceDefinition:
         path = self._path(
@@ -327,6 +337,8 @@ class DistributedRuntimeStore:
     def save_group(
         self, group: ServiceGroup, *, expected_revision: int, actor_ref: str
     ) -> ServiceGroup:
+        from .relation_observation import GroupBindingObservationIndex, logical_group_scope
+
         path = self._path("groups", group.group_id)
         with mutation_lock(self.lock_path, timeout_s=30.0):
             previous = (
@@ -345,6 +357,9 @@ class DistributedRuntimeStore:
                 raise DistributedStoreError(
                     "group desired_revision must advance by one"
                 )
+            relation = GroupBindingObservationIndex(self)
+            previous_scope = logical_group_scope(previous) if previous is not None else None
+            token = relation.begin(logical_group_scope(group), previous_scope=previous_scope)
             atomic_write_json(path, group.to_dict())
             revision_path = (
                 self.root
@@ -359,6 +374,7 @@ class DistributedRuntimeStore:
                     )
             else:
                 atomic_write_json(revision_path, group.to_dict())
+            relation.finish(token, group, previous_scope=previous_scope)
             self._audit(
                 "service.group.desired.saved",
                 group_id=group.group_id,
@@ -368,7 +384,10 @@ class DistributedRuntimeStore:
         return group
 
     def get_group(self, group_id: str) -> ServiceGroup:
-        return self._get("groups", group_id, ServiceGroup.from_mapping)
+        group = self._get("groups", group_id, ServiceGroup.from_mapping)
+        if group.group_id != group_id:
+            raise DistributedStoreError("service group address mismatch")
+        return group
 
     def list_groups(
         self, *, cursor: str | None = None, limit: int = 50

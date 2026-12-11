@@ -21,7 +21,10 @@ from adaos.services.project_deployment.planner import ProjectDeploymentPlanner
 from adaos.services.project_deployment.store import ProjectDeploymentStoreError
 
 from .authorization import DistributedPrincipal
-from .relation_observation import DistributedObservationUnavailable, ServiceInstanceObservationIndex
+from .relation_observation import (
+    DistributedObservationUnavailable, GroupBindingObservationIndex, ServiceInstanceObservationIndex,
+    logical_group_binding_key,
+)
 from .runtime import DistributedRuntimeError
 from .store import DistributedStoreError
 
@@ -136,8 +139,9 @@ def _locality(binding: ActiveApplicationBindingObservation, group: ServiceGroup)
 
 
 def _current_group(runtime: DistributedRuntime, group_id: str,
-                   link: LogicalServiceBinding) -> tuple[ServiceGroup, ServiceDefinition]:
-    group = runtime.store.get_group(group_id)
+                   link: LogicalServiceBinding, *, observed: ServiceGroup | None = None
+                   ) -> tuple[ServiceGroup, ServiceDefinition]:
+    group = observed if observed is not None else runtime.store.get_group(group_id)
     if (group.group_id != group_id or group.logical_binding != link
             or group.linked_datasets or group.authority_policy != "none"):
         raise LogicalServiceRouteUnavailable("logical_group_binding_mismatch")
@@ -148,6 +152,25 @@ def _current_group(runtime: DistributedRuntime, group_id: str,
             or not link.matches_definition(definition)):
         raise LogicalServiceRouteUnavailable("logical_service_definition_mismatch")
     return group, definition
+
+
+def _unique_desired_group(runtime: DistributedRuntime, link: LogicalServiceBinding):
+    """Resolve semantic identity before inspecting eligibility or placement."""
+    key = logical_group_binding_key(link)
+    try:
+        observation = runtime.store.observe_logical_groups((key,), limit_per_binding=2)
+    except DistributedObservationUnavailable as exc:
+        raise LogicalServiceRouteUnavailable("logical_group_selection_unavailable") from exc
+    groups = observation.records.get(key, ())
+    if observation.partial or observation.unavailable or observation.cut is None:
+        raise LogicalServiceRouteUnavailable("logical_group_selection_unavailable")
+    if len(groups) > 1:
+        # A second desired group is ambiguity even if currently unavailable
+        # or on a different node. Never choose by physical eligibility.
+        raise LogicalServiceRouteUnavailable("logical_group_ambiguous")
+    if len(groups) != 1:
+        raise LogicalServiceRouteUnavailable("logical_group_unavailable")
+    return groups[0], observation.cut
 
 
 def _collect(
@@ -266,7 +289,7 @@ def _collect(
 
 
 def observe_logical_service(
-    runtime: DistributedRuntime, *, group_id: str, application_ref: str, project_release_digest: str,
+    runtime: DistributedRuntime, *, group_id: str | None = None, application_ref: str, project_release_digest: str,
     capability_ref: str, operation_id: str, principal: DistributedPrincipal, requirement_ref: str | None = None,
 ) -> LogicalServiceRouteObservation:
     """Operator/current owner observation; no Application or caller grant is minted."""
@@ -279,11 +302,11 @@ def observe_logical_service(
 
 
 def _observe_logical_service_owner(
-    runtime: DistributedRuntime, *, group_id: str, application_ref: str, project_release_digest: str,
+    runtime: DistributedRuntime, *, group_id: str | None = None, application_ref: str, project_release_digest: str,
     capability_ref: str, operation_id: str, requirement_ref: str | None = None,
 ) -> LogicalServiceRouteObservation:
     """Private owner port. Caller must establish its own access before disclosure/effect."""
-    if (not isinstance(group_id, str) or not 1 <= len(group_id) <= 500
+    if (group_id is not None and (not isinstance(group_id, str) or not 1 <= len(group_id) <= 500)
             or not isinstance(application_ref, str) or not 1 <= len(application_ref) <= 300
             or not isinstance(capability_ref, str) or not 1 <= len(capability_ref) <= 300
             or not isinstance(operation_id, str) or not 1 <= len(operation_id) <= 200
@@ -296,7 +319,12 @@ def _observe_logical_service_owner(
     try:
         binding = runtime.logical_binding_observer(**address)
         link = logical_service_binding(binding)
-        group, definition = _current_group(runtime, group_id, link)
+        group_cut = None
+        selected_group = None
+        if group_id is None:
+            selected_group, group_cut = _unique_desired_group(runtime, link)
+            group_id = selected_group.group_id
+        group, definition = _current_group(runtime, group_id, link, observed=selected_group)
         locality = _locality(binding, group)
         members = runtime.store.observe_instances((group_id,), limit_per_group=1000, require_addressed=True)
         if members.partial or members.unavailable or members.cut is None:
@@ -320,6 +348,8 @@ def _observe_logical_service_owner(
         if ((final_candidates, final_blocked) != (candidates, blocked)
                 or not ServiceInstanceObservationIndex(runtime.store).cut_current(members.cut)):
             raise LogicalServiceRouteUnavailable("logical_route_owner_changed")
+        if group_cut is not None and not GroupBindingObservationIndex(runtime.store).cut_current(group_cut):
+            raise LogicalServiceRouteUnavailable("logical_group_selection_changed")
         return LogicalServiceRouteObservation(
             link, binding.binding_digest, binding.requirement.requirement_ref, operation_id, group.group_id,
             group.desired_revision, group.desired_generation, locality, candidates, blocked, current_binding,

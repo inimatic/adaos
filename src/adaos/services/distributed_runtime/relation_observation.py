@@ -4,7 +4,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from adaos.domain.distributed_runtime import Replica, ServiceInstance
+from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.domain.distributed_runtime import LogicalServiceBinding, Replica, ServiceGroup, ServiceInstance
 from adaos.services.registry.owner_relation_observation import (
     OwnerRelationLayout, OwnerRelationObservationIndex, OwnerRelationObservationUnavailable,
 )
@@ -58,6 +59,37 @@ class ReplicaObservationIndex(OwnerRelationObservationIndex[Replica]):
         )
 
 
+def logical_group_binding_key(binding: LogicalServiceBinding) -> str:
+    """Exact desired semantic relation, independent of node/availability."""
+    return canonical_payload_digest(binding.to_dict())
+
+
+def logical_group_scope(group: ServiceGroup) -> str:
+    binding = group.logical_binding
+    return (logical_group_binding_key(binding)
+            if binding is not None and group.status != "removed" else "unbound")
+
+
+class GroupBindingObservationIndex(OwnerRelationObservationIndex[ServiceGroup]):
+    """Derived exact binding → native desired group references."""
+
+    def __init__(self, store: DistributedRuntimeStore):
+        from .store import DistributedStoreError
+        super().__init__(
+            path=store.state_dir / "distributed_runtime" / "group-binding-observation.sqlite3",
+            layout=OwnerRelationLayout("binding", "group", 1),
+            lock_path=lambda: store.lock_path,
+            inventory_revision=lambda: store.relation_inventory_revision("groups"),
+            iter_authoritative=lambda: store.iter_authoritative_groups(),
+            get_record=lambda ref: store.get_group(ref),
+            scope_of=logical_group_scope,
+            identity_of=lambda record: record.group_id,
+            error_type=DistributedObservationUnavailable,
+            source_errors=(DistributedStoreError,),
+            logger=_LOG,
+        )
+
+
 def reconcile_distributed_observations(owner, *, cancelled=lambda: False) -> dict:
     """Prepare/repair on the existing owner-authorized reconciliation rail."""
     from adaos.services.runtime_identity import runtime_shared_state_write_authorized
@@ -68,7 +100,8 @@ def reconcile_distributed_observations(owner, *, cancelled=lambda: False) -> dic
     store = DistributedRuntimeStore(state_dir=owner.paths.state_dir())
     results = {}
     for name, index in (("instances", ServiceInstanceObservationIndex(store)),
-                        ("replicas", ReplicaObservationIndex(store))):
+                        ("replicas", ReplicaObservationIndex(store)),
+                        ("group_bindings", GroupBindingObservationIndex(store))):
         if cancelled():
             return {"status": "deferred", **results}
         try:

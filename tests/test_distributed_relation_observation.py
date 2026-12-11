@@ -8,7 +8,7 @@ from adaos.domain.distributed_runtime import Replica
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.distributed_runtime import store as store_module
 from adaos.services.distributed_runtime.relation_observation import (
-    DistributedObservationUnavailable, ReplicaObservationIndex, ServiceInstanceObservationIndex,
+    DistributedObservationUnavailable, GroupBindingObservationIndex, ReplicaObservationIndex, ServiceInstanceObservationIndex,
     reconcile_distributed_observations,
 )
 from adaos.services.distributed_runtime.runtime import DistributedRuntimeError
@@ -195,10 +195,14 @@ def test_existing_reconciliation_prepares_both_owner_relations_once(topology, mo
     assert reconcile_distributed_observations(owner) == {"status": "deferred"}
     assert not ServiceInstanceObservationIndex(store).path.exists()
     assert not ReplicaObservationIndex(store).path.exists()
+    assert not GroupBindingObservationIndex(store).path.exists()
     monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
     result = reconcile_distributed_observations(owner)
     assert result["instances"]["instance_refs"] == 2 and result["replicas"]["replica_refs"] == 2
+    assert result["group_bindings"]["group_refs"] == 1
     monkeypatch.setattr(type(store), "iter_authoritative_instances", fail_scan)
     monkeypatch.setattr(type(store), "iter_authoritative_replicas", fail_scan)
+    monkeypatch.setattr(type(store), "iter_authoritative_groups", fail_scan)
     assert reconcile_distributed_observations(owner) == {
-        "status": "ready", "instances": {"status": "ready"}, "replicas": {"status": "ready"}}
+        "status": "ready", "instances": {"status": "ready"}, "replicas": {"status": "ready"},
+        "group_bindings": {"status": "ready"}}

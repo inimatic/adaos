@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+import json
 import logging
 from pathlib import Path
 import re
@@ -199,7 +200,11 @@ class OwnerRelationObservationIndex(Generic[RecordT]):
         except (OwnerRelationObservationUnavailable, OSError):
             return {"status": "unavailable", "reason_code": str(self._error("read_failed"))}
 
-    def begin(self, scope_id: str) -> str | None:
+    @staticmethod
+    def _move_marker(previous_scope: str, next_scope: str) -> str:
+        return json.dumps([previous_scope, next_scope], ensure_ascii=False, separators=(",", ":"))
+
+    def begin(self, scope_id: str, *, previous_scope: str | None = None) -> str | None:
         """Caller owns the existing native store mutation lock."""
         if not self.path.is_file():
             return None
@@ -214,30 +219,46 @@ class OwnerRelationObservationIndex(Generic[RecordT]):
                     # cannot be certified by applying only this mutation.
                     con.execute("UPDATE observation_state SET ready=-1,generation=generation+1 WHERE singleton=1")
                     return None
-                token = uuid.uuid4().hex
+                moving = previous_scope is not None and previous_scope != scope_id
+                token = uuid.uuid4().hex + (":scope_move" if moving else "")
+                marker = self._move_marker(previous_scope, scope_id) if moving else scope_id
                 con.execute(f"""UPDATE observation_state SET pending_token=?,{names.pending_scope}=?,
-                    generation=generation+1 WHERE singleton=1""", (token, scope_id))
-                con.execute(f"""INSERT INTO {names.cut_table}({names.scope_id},generation) VALUES(?,1)
-                    ON CONFLICT({names.scope_id}) DO UPDATE SET generation=generation+1""", (scope_id,))
+                    generation=generation+1 WHERE singleton=1""", (token, marker))
+                affected = (previous_scope, scope_id) if moving else (scope_id,)
+                con.executemany(f"""INSERT INTO {names.cut_table}({names.scope_id},generation) VALUES(?,1)
+                    ON CONFLICT({names.scope_id}) DO UPDATE SET generation=generation+1""",
+                    ((scope,) for scope in affected))
                 return token
         except sqlite3.DatabaseError as exc:
             raise self._error("obligation_unavailable") from exc
 
-    def finish(self, token: str | None, record: RecordT) -> None:
+    def finish(self, token: str | None, record: RecordT, *, previous_scope: str | None = None) -> None:
         if token is None:
             return
         names = self.layout
         try:
             with self._write() as con:
                 state = self._state(con)
+                scope, identity = self.scope_of(record), self.identity_of(record)
+                moving = previous_scope is not None and previous_scope != scope
+                marker = self._move_marker(previous_scope, scope) if moving else scope
                 if (state["pending_token"] != token or state["ready"] != 1
-                        or state[names.pending_scope] != self.scope_of(record)):
+                        or moving != token.endswith(":scope_move")
+                        or state[names.pending_scope] != marker):
                     return
                 stamp = self.inventory_revision()
                 if stamp is None:
                     raise self._inventory_error("unavailable")
+                if moving:
+                    # Both native scopes were fenced before the single source
+                    # effect. A missing old relation is unexplained damage,
+                    # not authority to certify one half of the move.
+                    removed = con.execute(f"DELETE FROM {names.ref_table} WHERE {names.scope_id}=? AND {names.record_id}=?",
+                                          (previous_scope, identity))
+                    if removed.rowcount != 1:
+                        raise self._error("previous_scope_reference_missing")
                 con.execute(f"INSERT OR IGNORE INTO {names.ref_table} VALUES(?,?)",
-                            (self.scope_of(record), self.identity_of(record)))
+                            (scope, identity))
                 con.execute(f"""UPDATE observation_state SET mtime_ns=?,ctime_ns=?,pending_token=NULL,{names.pending_scope}=NULL,
                     generation=generation+1 WHERE singleton=1""", stamp)
         except Exception:
@@ -293,7 +314,23 @@ class OwnerRelationObservationIndex(Generic[RecordT]):
         if state["version"] != names.version or state["ready"] != 1 or not state["epoch_id"]:
             return "unavailable"
         if state["pending_token"]:
-            if not state[names.pending_scope] or state[names.pending_scope] in requested:
+            marker = state[names.pending_scope]
+            if not marker:
+                return "unavailable"
+            if not isinstance(state["pending_token"], str):
+                return "unavailable"
+            if state["pending_token"].endswith(":scope_move"):
+                try:
+                    affected = json.loads(marker)
+                    if (not isinstance(affected, list) or len(affected) != 2
+                            or any(not isinstance(scope, str) or not scope for scope in affected)
+                            or affected[0] == affected[1]):
+                        return "unavailable"
+                except (ValueError, TypeError):
+                    return "unavailable"
+            else:
+                affected = [marker]
+            if any(scope in requested for scope in affected):
                 return "unavailable"
             # A known unrelated obligation can explain a moving watermark.
             # Exact source records remain useful observations, not a complete

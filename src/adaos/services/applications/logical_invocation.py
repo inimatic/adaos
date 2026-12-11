@@ -7,6 +7,7 @@ admission/execution fence remains responsible for both.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -98,7 +99,11 @@ def observe_local_logical_target(
             runtime, group_id=address.group_id, **_binding_address(application, address),
         )
     except LogicalServiceRouteUnavailable as exc:
-        raise InvocationAdmissionError("binding_unavailable", "logical_service_unavailable") from exc
+        reason = str(exc)
+        if reason not in {"logical_group_ambiguous", "logical_group_selection_unavailable",
+                          "logical_group_selection_changed", "logical_group_unavailable"}:
+            reason = "logical_service_unavailable"
+        raise InvocationAdmissionError("binding_unavailable", reason) from exc
     current = observation.active_binding
     _require_operation(current)
     if (
@@ -117,7 +122,7 @@ def observe_local_logical_target(
     if candidate.transport != "local" or candidate.node_id != runtime.local_node_id:
         raise InvocationAdmissionError("binding_unavailable", "logical_remote_invocation_not_qualified")
     exact_address = LogicalOperationAddress(
-        address.group_id, address.capability_ref, address.operation_id, observation.requirement_ref,
+        observation.group_id, address.capability_ref, address.operation_id, observation.requirement_ref,
     )
     route_digest = canonical_payload_digest({
         "schema": "adaos.invocation.local_logical_route.v1",
@@ -134,6 +139,7 @@ def observe_local_logical_target(
         exact_address, observation.binding_digest, route_digest, "node:" + node_identity_token(candidate.node_id),
         candidate.instance_id, candidate.activation_id, observation.group_revision,
         observation.topology_generation, candidate.runtime_generation,
+        group_resolution="unique_binding" if address.group_id is None else None,
     )
 
 
@@ -143,7 +149,9 @@ def verify_current_logical_invocation(ctx: Any, envelope: InvocationEnvelope) ->
     if target is None:
         return
     current = observe_local_logical_target(
-        ctx, envelope.application, target.address, envelope.binding,
+        ctx, envelope.application,
+        replace(target.address, group_id=None) if target.group_resolution == "unique_binding" else target.address,
+        envelope.binding,
         expected_binding_digest=target.binding_digest,
     )
     if current != target:

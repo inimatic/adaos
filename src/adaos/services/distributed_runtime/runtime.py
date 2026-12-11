@@ -212,7 +212,7 @@ class DistributedRuntime:
         return result
 
     def observe_logical_service(
-        self, *, group_id: str, application_ref: str, project_release_digest: str,
+        self, *, group_id: str | None = None, application_ref: str, project_release_digest: str,
         capability_ref: str, operation_id: str, principal: DistributedPrincipal,
         requirement_ref: str | None = None,
     ) -> LogicalServiceRouteObservation:

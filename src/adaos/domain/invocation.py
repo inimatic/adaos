@@ -418,15 +418,16 @@ class InvocationControl:
 
 @dataclass(frozen=True, slots=True)
 class LogicalOperationAddress:
-    """Placement-independent operation in a declared logical service group."""
+    """Placement-independent operation; requested group may be unresolved."""
 
-    group_id: str
+    group_id: str | None
     capability_ref: str
     operation_id: str
     requirement_ref: str | None = None
 
     def __post_init__(self) -> None:
-        _text(self.group_id, "logical service group", 500)
+        if self.group_id is not None:
+            _text(self.group_id, "logical service group", 500)
         if not re.fullmatch(r"capability:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}",
                             _text(self.capability_ref, "logical capability", 300)):
             raise InvocationContractError("invalid logical capability")
@@ -456,10 +457,14 @@ class LogicalInvocationTarget:
     group_revision: int
     topology_generation: int
     runtime_generation: int
+    group_resolution: str | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.address, LogicalOperationAddress) or self.address.requirement_ref is None:
-            raise InvocationContractError("exact logical requirement required")
+        if (not isinstance(self.address, LogicalOperationAddress) or self.address.group_id is None
+                or self.address.requirement_ref is None):
+            raise InvocationContractError("exact logical group and requirement required")
+        if self.group_resolution is not None and self.group_resolution != "unique_binding":
+            raise InvocationContractError("invalid logical group resolution")
         _digest(self.binding_digest, "logical binding")
         _digest(self.route_digest, "logical route")
         if (not _text(self.node_ref, "logical node", 500).startswith("node:")
@@ -474,11 +479,19 @@ class LogicalInvocationTarget:
             _revision(value, name)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"schema": LOGICAL_TARGET_SCHEMA, **asdict(self)}
+        result = {"schema": LOGICAL_TARGET_SCHEMA, **asdict(self)}
+        if self.group_resolution is None:
+            result.pop("group_resolution")
+        return result
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "LogicalInvocationTarget":
-        document = _wire_fields(value, {"schema", *[item.name for item in fields(cls)]}, "logical target")
+        expected = {"schema", *[item.name for item in fields(cls) if item.name != "group_resolution"]}
+        if isinstance(value, Mapping) and "group_resolution" in value:
+            if value["group_resolution"] != "unique_binding":
+                raise InvocationContractError("invalid logical group resolution")
+            expected.add("group_resolution")
+        document = _wire_fields(value, expected, "logical target")
         if document.pop("schema") != LOGICAL_TARGET_SCHEMA:
             raise InvocationContractError("invalid logical target schema")
         document["address"] = LogicalOperationAddress(**_dataclass_fields(
@@ -488,7 +501,8 @@ class LogicalInvocationTarget:
 
     def projection(self) -> dict[str, Any]:
         # No physical node, lease, activation, grants or routing witness.
-        return {**asdict(self.address), "binding_digest": self.binding_digest}
+        return {**asdict(self.address), "binding_digest": self.binding_digest,
+                **({"group_resolution": self.group_resolution} if self.group_resolution is not None else {})}
 
 
 @dataclass(frozen=True, slots=True)

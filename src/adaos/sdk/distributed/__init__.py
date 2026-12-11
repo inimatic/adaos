@@ -385,23 +385,25 @@ class LogicalServiceObservation(TypedDict):
     effects=(),
     errors=("invalid_logical_service_address", "logical_service_observation_operator_only", "logical_service_observer_not_configured",
             "logical_service_authority_unavailable", "logical_group_binding_mismatch",
-            "logical_group_unavailable", "logical_service_definition_mismatch",
+            "logical_group_unavailable", "logical_group_ambiguous", "logical_group_selection_unavailable",
+            "logical_group_selection_changed", "logical_service_definition_mismatch",
             "logical_requirement_policy_unavailable", "logical_privacy_policy_unsupported",
             "logical_membership_observation_incomplete", "logical_membership_observation_changed",
             "logical_binding_or_group_changed", "logical_activation_observation_incomplete",
             "logical_activation_observation_changed", "logical_route_owner_changed",
             "logical_group_capacity_inconsistent", "addressed_node_inventory_unavailable"),
-    boundedness={"kind": "addressed_current_stateless_group", "maximum_items": 1000},
+    boundedness={"kind": "addressed_current_stateless_group", "maximum_items": 1000, "group_resolution_maximum": 2},
     stability="experimental",
     runtime_support={"authority": "existing_internal_skill_topology_inspection",
                      "required_capability": "distributed.topology.inspect",
                      "application_delegation": "unsupported",
                      "read_modes": ["current"], "state_space": "unsupported",
+                     "group_selection": "explicit_group_or_unique_current_binding",
                      "route_grant": False, "execution_or_mutation_authority": False,
                      "remote_placement_observation": True, "remote_invocation": False},
 )
 def observe_logical_service(
-    group_id: Annotated[str, {"minLength": 1, "maxLength": 500}], *,
+    group_id: Annotated[str, {"minLength": 1, "maxLength": 500}] | None = None, *,
     application_ref: Annotated[str, {"pattern": "^application:", "maxLength": 300}],
     project_release_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}],
     capability_ref: Annotated[str, {"pattern": "^capability:", "maxLength": 300}],
@@ -410,7 +412,9 @@ def observe_logical_service(
 ) -> LogicalServiceObservation:
     """Observe one exact logical stateless service with current topology inspection.
 
-    The group is a logical address, not an instance or node selector. The
+    The group is a logical address, not an instance or node selector.
+    If omitted, only one complete exact desired binding relation may resolve;
+    ambiguous or unprepared groups are refused, never chosen by locality. The
     existing internal skill capability admits inspection only. No delegated
     Application caller may borrow that operator profile, and the result is
     never a route token or permission to invoke the selected member.

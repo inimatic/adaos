@@ -2206,7 +2206,7 @@ class LogicalCapabilityCall(BaseModel):
 
     model_config = {"extra": "forbid", "strict": True}
     schema_id: Literal["adaos.invocation.capability_call.v1"] = Field(alias="schema")
-    group_id: str = Field(min_length=1, max_length=500)
+    group_id: str | None = Field(default=None, min_length=1, max_length=500)
     capability_ref: str = Field(pattern=r"^capability:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$")
     operation_id: str = Field(min_length=1, max_length=200, pattern=r"^[a-z][a-z0-9_.-]*$")
     requirement_ref: str | None = Field(default=None, pattern=r"^requirement:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$")

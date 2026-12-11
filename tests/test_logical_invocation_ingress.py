@@ -27,7 +27,7 @@ from adaos.services.artifact_pipeline.releases import ReleasePlan
 from adaos.services.desktop_access import DesktopPrincipal
 from adaos.services.distributed_runtime import runtime as runtime_module
 from adaos.services.distributed_runtime.logical_service import logical_service_binding
-from adaos.services.distributed_runtime.relation_observation import ServiceInstanceObservationIndex
+from adaos.services.distributed_runtime.relation_observation import GroupBindingObservationIndex, ServiceInstanceObservationIndex
 from adaos.services.distributed_runtime.runtime import DistributedRuntime
 from adaos.services.distributed_runtime.store import DistributedRuntimeStore
 from adaos.services.invocation_journal import InvocationJournal
@@ -143,12 +143,14 @@ def logical_executor(executor, monkeypatch):
         ), expected_revision=0, principal=_principal())
     ServiceInstanceObservationIndex(runtime.store).rebuild()
     ActivationObservationIndex(deployments).rebuild()
+    GroupBindingObservationIndex(runtime.store).rebuild()
     monkeypatch.setattr(runtime_module, "_runtime", runtime)
 
     def forbid(*args, **kwargs):
         pytest.fail("logical call must not scan owner inventory or use the legacy instance executor")
     monkeypatch.setattr(DistributedRuntime, "invoke_instance", forbid)
     monkeypatch.setattr(runtime.store, "iter_authoritative_instances", forbid)
+    monkeypatch.setattr(runtime.store, "iter_authoritative_groups", forbid)
     monkeypatch.setattr(deployments, "iter_authoritative_activations", forbid)
     monkeypatch.setattr(inventory, "snapshot_provider", forbid)
     executor.runtime = runtime
@@ -235,6 +237,123 @@ def test_actual_logical_alias_executes_same_local_iia_and_durable_outcome(logica
     assert count_path(f).read_text() == "1"
 
 
+def _duplicate_desired_group(fixture):
+    active = fixture.runtime.store.get_group(GROUP)
+    return fixture.runtime.define_group(replace(active, group_id="fixture-worker-independent-group",
+        desired_revision=1, observed_revision=0, status="unavailable"), expected_revision=0, principal=_principal())
+
+
+def _remove_desired_group(fixture, group):
+    return fixture.runtime.define_group(replace(group, desired_revision=group.desired_revision + 1,
+        status="removed"), expected_revision=group.desired_revision, principal=_principal())
+
+
+def test_unique_current_binding_resolves_actual_group_and_retains_selection(logical_executor, monkeypatch):
+    f = logical_executor
+    observed = []
+    original = f.manager.run_tool
+    def capture(*args, **kwargs):
+        observed.append(current_envelope())
+        return original(*args, **kwargs)
+    monkeypatch.setattr(f.manager, "run_tool", capture)
+    ref = issue_modal(f.world).ref
+    body = logical_body(ref, args={"value": 17})
+    body.pop("group_id")
+    validator = Draft202012Validator(json.loads((ABI / "invocation.capability_call.v1.schema.json").read_text()))
+    validator.validate(body)
+    assert tool_bridge.LogicalCapabilityCall.model_validate(body).group_id is None
+    response = f.client.post("/api/tools/invoke-capability", headers=owner_headers(), json=body)
+    assert response.status_code == 200, response.text
+    value = response.json()
+    target = value["invocation"]["logical_target"]
+    assert target == value["result"]["logical_target"]
+    assert target["group_id"] == GROUP and target["group_resolution"] == "unique_binding"
+    assert value["result"]["value"] == 17
+    envelope = observed[0]
+    assert envelope.logical_target.address.group_id == GROUP
+    assert envelope.logical_target.group_resolution == "unique_binding"
+    assert InvocationEnvelope.from_mapping(envelope.to_dict()) == envelope
+    for name, record in (("envelope", envelope.to_dict()), ("context_projection", envelope.projection())):
+        Draft202012Validator(json.loads((ABI / f"invocation.{name}.v1.schema.json").read_text())).validate(record)
+    # No new group selection can turn the same semantic key into another
+    # effect. The optional resolution profile is part of the exact intent.
+    first = logical_call(f, ref, operation="value.write", group=None, key="resolved-group-write", args={"value": 17})
+    assert first.status_code == 200, first.text
+    replay = logical_call(f, issue_modal(f.world).ref, operation="value.write", group=None,
+                          key="resolved-group-write", args={"value": 17})
+    assert replay.status_code == 200 and replay.headers["X-AdaOS-Idempotency-Replay"] == "1"
+    explicit = logical_call(f, ref, operation="value.write", key="resolved-group-write", args={"value": 17})
+    assert explicit.status_code == 409 and explicit.json()["detail"]["code"] == "idempotency_conflict"
+    assert count_path(f).read_text() == "1"
+
+
+def test_group_resolution_never_chooses_by_physical_eligibility(logical_executor):
+    f = logical_executor
+    ref = issue_modal(f.world).ref
+    duplicate = _duplicate_desired_group(f)
+    # The second desired group has no eligible candidate. That cannot make
+    # the ready local placement the unique logical identity.
+    ambiguous = logical_call(f, ref, operation="value.write", group=None, key="ambiguous-group")
+    assert ambiguous.status_code == 503, ambiguous.text
+    assert ambiguous.json()["detail"]["reason"] == "logical_group_ambiguous"
+    assert not count_path(f).exists()
+    explicit = logical_call(f, ref, args={"value": 3})
+    assert explicit.status_code == 200
+    assert "group_resolution" not in explicit.json()["invocation"]["logical_target"]
+    _remove_desired_group(f, duplicate)
+    resolved = logical_call(f, ref, group=None, args={"value": 4})
+    assert resolved.status_code == 200 and resolved.json()["invocation"]["logical_target"]["group_id"] == GROUP
+
+
+def test_unprepared_group_selection_never_uses_legacy_inventory(logical_executor, monkeypatch):
+    f = logical_executor
+    ref = issue_modal(f.world).ref
+    monkeypatch.setattr(GroupBindingObservationIndex, "read", lambda *_a, **_kw: None)
+    unavailable = logical_call(f, ref, group=None, operation="value.write", key="unprepared-group")
+    assert unavailable.status_code == 503
+    assert unavailable.json()["detail"]["reason"] == "logical_group_selection_unavailable"
+    assert not count_path(f).exists()
+    # An explicitly addressed current group does not require the new reverse
+    # profile; old clients and prepared explicit group intents remain valid.
+    assert logical_call(f, ref).status_code == 200
+
+
+def test_unique_group_change_before_actual_acceptance_refuses_effect(logical_executor, monkeypatch):
+    f = logical_executor
+    ref = issue_modal(f.world).ref
+    actual = f.manager.run_tool
+    def change_before_worker(*args, **kwargs):
+        _duplicate_desired_group(f)
+        return actual(*args, **kwargs)
+    monkeypatch.setattr(f.manager, "run_tool", change_before_worker)
+    response = logical_call(f, ref, group=None, operation="value.write", key="group-before-acceptance")
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"]["reason"] == "logical_group_ambiguous"
+    assert response.json()["detail"]["attempt"]["accepted"] is False
+    assert not count_path(f).exists()
+
+
+def test_unique_group_change_after_acceptance_is_unknown_without_replay(logical_executor, monkeypatch):
+    f = logical_executor
+    ref = issue_modal(f.world).ref
+    actual = InvocationJournal.accept
+    duplicate = []
+    def accept_then_change(journal, *args, **kwargs):
+        actual(journal, *args, **kwargs)
+        duplicate.append(_duplicate_desired_group(f))
+    monkeypatch.setattr(InvocationJournal, "accept", accept_then_change)
+    response = logical_call(f, ref, operation="value.write", group=None, key="group-after-acceptance")
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "outcome_unknown" and detail["attempt"]["accepted"] is True
+    assert not count_path(f).exists()
+    _remove_desired_group(f, duplicate[0])
+    repeated = logical_call(f, ref, operation="value.write", group=None, key="group-after-acceptance")
+    assert repeated.status_code == 409 and repeated.json()["detail"]["code"] == "outcome_unknown"
+    assert repeated.headers["X-AdaOS-Idempotency-Replay"] == "1"
+    assert len(duplicate) == 1 and not count_path(f).exists()
+
+
 def test_strict_logical_request_and_current_grant_precede_group_observation(logical_executor, monkeypatch):
     f = logical_executor
     ref = issue_modal(f.world).ref
@@ -250,8 +369,10 @@ def test_strict_logical_request_and_current_grant_precede_group_observation(logi
     assert logical_call(f, ref, group="unrelated-group").status_code == 503
     f.access.revoke_access(f.grant.grant_id, expected_revision=f.grant.revision, issuer_ref="user:owner")
     monkeypatch.setattr(f.runtime.store, "get_group", lambda *_: pytest.fail("denied actor consulted topology"))
+    monkeypatch.setattr(f.runtime.store, "observe_logical_groups", lambda *_a, **_kw: pytest.fail("denied actor consulted group relation"))
     denied = logical_call(f, ref, operation="value.write", key="denied-logical")
     assert denied.status_code == 403, denied.text
+    assert logical_call(f, ref, operation="value.write", group=None, key="denied-auto-group").status_code == 403
     assert not count_path(f).exists()
 
 
@@ -327,6 +448,9 @@ def test_remote_only_and_route_change_before_actual_acceptance_never_execute(log
     remote_only = logical_call(f, ref, operation="value.write", key="remote-only")
     assert remote_only.status_code == 503
     assert remote_only.json()["detail"]["reason"] == "logical_remote_invocation_not_qualified"
+    resolved_remote = logical_call(f, ref, operation="value.write", group=None, key="resolved-remote-only")
+    assert resolved_remote.status_code == 503
+    assert resolved_remote.json()["detail"]["reason"] == "logical_remote_invocation_not_qualified"
     assert not count_path(f).exists()
 
 
