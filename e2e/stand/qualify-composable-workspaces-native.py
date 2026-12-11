@@ -443,14 +443,14 @@ def generate(name, directory, project_ref, native, metadata, provider, model, ef
     from adaos.services.builder_context import canonical as message_json, digest
     from adaos.services.builder.model_controls import reasoning_for_model
     if activity_proposal_profile:
-        from adaos.e2e.activity_design_conformance import raw_activity_task, PROFILE, PROFILE_V1, PROFILE_V3, PROFILE_RESOURCE, PROFILE_RESOURCE_V2
+        from adaos.e2e.activity_design_conformance import raw_activity_task, PROFILE, PROFILE_V1, PROFILE_V3, PROFILE_RESOURCE, PROFILE_RESOURCE_V2, PROFILE_AUTO
         intent, brief = raw_activity_task(name, project_ref)
         metadata = {**metadata, "builder_activity_design_profile": {"v1":PROFILE_V1,"v2":PROFILE,"v3":PROFILE_V3,
-                    "resource-v1":PROFILE_RESOURCE,"resource-v2":PROFILE_RESOURCE_V2}[activity_proposal_version]}
+                    "resource-v1":PROFILE_RESOURCE,"resource-v2":PROFILE_RESOURCE_V2,"auto-v1":PROFILE_AUTO}[activity_proposal_version]}
         if authority is not None:
             from adaos.services.builder.generation_profiles import profile_metadata
             profiles={"v3":"s2-inline-activity-observation-v3", "resource-v1":"s2-inline-activity-resource-focus-v1",
-                      "resource-v2":"s2-inline-activity-resource-focus-v2"}
+                      "resource-v2":"s2-inline-activity-resource-focus-v2","auto-v1":"s2-inline-activity-auto-v1"}
             require(activity_proposal_version in profiles,"Owner-bound activity qualification must use an explicit DEV project profile")
             metadata={**metadata,**profile_metadata(profiles[activity_proposal_version])}
     elif activity_profile:
@@ -494,10 +494,20 @@ def generate(name, directory, project_ref, native, metadata, provider, model, ef
     prepared = prepare_generation_request(request, metadata=metadata, model=model, reasoning=reasoning,
         provider=provider, journal_dir=journal, previous_brief=previous_brief, timeout=600, **run_options)
     if activity_proposal_profile:
-        design = prepared["prototype_brief"]["interface_context"]
-        require("interface_context" not in brief and design["authority"] == "admitted_prototype_design"
-                and design["design_candidate"]["source_digest"] == intent["digest"]
-                and design["design_candidate"]["review_state"] == "proposal", "Native task did not create a fresh source-bound proposal")
+        design = prepared["prototype_brief"].get("interface_context")
+        if activity_proposal_version == "auto-v1":
+            from adaos.e2e.activity_design_conformance import expected_automatic_branch
+            from adaos.services.builder.activity_design_proposal import validate_selection_receipt
+            selection=validate_selection_receipt(prepared["prototype_brief"])
+            require(selection and selection["kind"]==expected_automatic_branch(name),
+                    "Automatic interpretation did not select the independently expected branch")
+            if selection["kind"] == "ordinary":
+                require(design is None and "layout" in prepared["provider_output_schema"]["required"],
+                        "Ordinary composition acquired an activity override")
+        if activity_proposal_version != "auto-v1" or design is not None:
+            require("interface_context" not in brief and design["authority"] == "admitted_prototype_design"
+                    and design["design_candidate"]["source_digest"] == intent["digest"]
+                    and design["design_candidate"]["review_state"] == "proposal", "Native task did not create a fresh source-bound proposal")
     else:
         require(prepared["prototype_brief"]["interface_context"] == brief["interface_context"], "Native task lost reviewed interface")
     write(directory / "prepared.json", prepared)
@@ -729,7 +739,7 @@ def main():
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--reasoning", default="low", choices=("low", "medium", "high"))
-    parser.add_argument("--case", action="append", choices=(*TASKS,"workshop","builder_content","builder_fields","loan_returns","loan_returns_context"), required=True)
+    parser.add_argument("--case", action="append", choices=(*TASKS,"workshop","builder_content","builder_fields","loan_returns","loan_returns_context","independent_directories"), required=True)
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--primary-only", action="store_true")
     parser.add_argument("--followup-from", help="Run a new bounded follow-up using a prior exact retained primary, not new generation")
@@ -742,8 +752,8 @@ def main():
                         help="Use the opt-in typed localized message/data parameter design")
     parser.add_argument("--activity-proposal-profile", action="store_true",
                         help="Generate the activity design from ordinary raw source in the existing interpretation turn")
-    parser.add_argument("--activity-proposal-version",choices=("v1","v2","v3","resource-v1","resource-v2"),default="v2",
-                        help="v2 binds exact layout in Core; v3 adds stable field values; resource-v1 plans ordinary record views/contexts")
+    parser.add_argument("--activity-proposal-version",choices=("v1","v2","v3","resource-v1","resource-v2","auto-v1"),default="v2",
+                        help="v2 binds exact layout in Core; v3 adds stable field values; resource profiles plan record views/contexts; auto-v1 selects within interpretation")
     parser.add_argument("--recheck-primary-from",
                         help="Recompile and independently recheck an exact retained raw activity primary, without new inference")
     parser.add_argument("--authorized-subscription", action="store_true")
@@ -758,15 +768,20 @@ def main():
     require(not args.activity_copy_profile or args.activity_profile, "Typed copy is an opt-in activity profile")
     require(not args.activity_proposal_profile or ((args.primary_only and not args.followup_from or
             args.case==["pm"] and args.followup_from and not args.primary_only) and not args.activity_profile
-            and not args.structural_from and (not args.authority_run or args.primary_only and args.activity_proposal_version in {"v3","resource-v1","resource-v2"})
-            and set(args.case) <= {"builder","pm","workshop","builder_content","builder_fields","loan_returns","loan_returns_context"}), "Raw-source activity requires its separate primary-only qualification")
-    require(not {"workshop","builder_content","builder_fields","loan_returns","loan_returns_context"}.intersection(args.case) or args.activity_proposal_profile, "These are raw-source activity cases")
-    require("builder_content" not in args.case or args.activity_proposal_version in {"v2","v3"}, "Structured authoring requires the Core-layout activity profile")
-    require("builder_fields" not in args.case or args.activity_proposal_version=="v3", "Field-valued native copy requires the v3 activity profile")
-    require((args.activity_proposal_version=="resource-v1") == (args.case==["loan_returns"]),
-            "The bounded resource profile requires its distinct held-out loan-return case")
-    require((args.activity_proposal_version=="resource-v2") == (args.case==["loan_returns_context"]),
-            "Selected-record copy requires its distinct contextual loan-return case")
+            and not args.structural_from and (not args.authority_run or args.primary_only and args.activity_proposal_version in {"v3","resource-v1","resource-v2","auto-v1"})
+            and set(args.case) <= {"builder","pm","workshop","builder_content","builder_fields","loan_returns","loan_returns_context","independent_directories"}), "Raw-source activity requires its separate primary-only qualification")
+    require(not {"workshop","builder_content","builder_fields","loan_returns","loan_returns_context","independent_directories"}.intersection(args.case) or args.activity_proposal_profile, "These are raw-source activity cases")
+    require("builder_content" not in args.case or args.activity_proposal_version in {"v2","v3","auto-v1"}, "Structured authoring requires the Core-layout activity profile")
+    require("builder_fields" not in args.case or args.activity_proposal_version in {"v3","auto-v1"}, "Field-valued native copy requires the v3 activity profile")
+    if args.activity_proposal_version == "auto-v1":
+        require(args.activity_proposal_profile and args.primary_only and not args.followup_from,
+                "Automatic selection is a separate fresh primary-only qualification")
+    else:
+        require("independent_directories" not in args.case, "Independent directories qualify the ordinary automatic branch")
+        require((args.activity_proposal_version=="resource-v1") == (args.case==["loan_returns"]),
+                "The bounded resource profile requires its distinct held-out loan-return case")
+        require((args.activity_proposal_version=="resource-v2") == (args.case==["loan_returns_context"]),
+                "Selected-record copy requires its distinct contextual loan-return case")
     require(not args.recheck_primary_from or (args.activity_proposal_profile and not args.plan_only),
             "Exact primary recheck is only for the separate raw-source activity profile")
     series = args.series_dir.resolve()
@@ -844,10 +859,10 @@ def main():
         for name in args.case:
             design_options = {}
             if args.activity_proposal_profile:
-                from adaos.e2e.activity_design_conformance import raw_activity_task, PROFILE, PROFILE_V1, PROFILE_V3, PROFILE_RESOURCE, PROFILE_RESOURCE_V2
+                from adaos.e2e.activity_design_conformance import raw_activity_task, PROFILE, PROFILE_V1, PROFILE_V3, PROFILE_RESOURCE, PROFILE_RESOURCE_V2, PROFILE_AUTO
                 intent, brief = raw_activity_task(name, "scenario:cw_native_"+name)
                 design_options = {"builder_activity_design_profile": {"v1":PROFILE_V1,"v2":PROFILE,"v3":PROFILE_V3,
-                    "resource-v1":PROFILE_RESOURCE,"resource-v2":PROFILE_RESOURCE_V2}[args.activity_proposal_version]}
+                    "resource-v1":PROFILE_RESOURCE,"resource-v2":PROFILE_RESOURCE_V2,"auto-v1":PROFILE_AUTO}[args.activity_proposal_version]}
             elif args.activity_profile:
                 from adaos.e2e.activity_experience_conformance import reviewed_activity_native_task
                 intent, brief = reviewed_activity_native_task(ROOT, name, "scenario:cw_native_" + name, parameterized=args.activity_copy_profile)

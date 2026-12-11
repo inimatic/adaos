@@ -11,7 +11,7 @@ from typing import Any
 
 from adaos.services.builder_intent import capture_intent, compile_prototype_brief
 
-from adaos.services.builder.activity_design_proposal import PROFILE, PROFILE_V1, PROFILE_V3, PROFILE_RESOURCE, PROFILE_RESOURCE_V2, core_owns_candidate_layout
+from adaos.services.builder.activity_design_proposal import PROFILE, PROFILE_V1, PROFILE_V3, PROFILE_RESOURCE, PROFILE_RESOURCE_V2, PROFILE_AUTO, core_owns_candidate_layout
 from adaos.services.builder.semantic_activity import activity_text_slots, moment_members
 
 
@@ -71,6 +71,22 @@ TASK_STATEMENTS["loan_returns_context"] = TASK_STATEMENTS["loan_returns"] + "\n"
     "Use a localized review heading in the selected loan's Details. Compose a reusable message template with the selected record's existing title as a named display parameter. Keep the generic view label separate. Do not repeat any sample equipment name in the template or add a record field or second data source for this caption. When selection changes, the heading follows the exact selected title.",
     "Keep the return command inline next to the selected details. Display a Russian translation of the English source command name Mark returned. Preserve the exact original English label and the same field transition and existing precondition.",
 ))
+TASK_STATEMENTS["independent_directories"] = "\n".join((
+    "Create a compact English and Russian local reference directory for a community music centre. It has two independently browsable catalogs, Instruments and Rooms, in separate named sections. A user can open either catalog independently; there is no shared decision, guided sequence or conversation.",
+    "Show Instruments with name and family.",
+    "Instrument I1: name Piano, family Keyboard.",
+    "Instrument I2: name Cello, family Strings.",
+    "Show Rooms with label and seats.",
+    "Room R1: label Cedar, seats 12.",
+    "Room R2: label Willow, seats 8.",
+    "Both are independent read-only collections. All example records are supplied above. No edit, record mutation, external call, destructive effect or Automation is requested.",
+))
+
+
+def expected_automatic_branch(name):
+    if name == "independent_directories":
+        return "ordinary"
+    return "resource" if name in {"loan_returns", "loan_returns_context"} else "observation"
 
 
 def raw_activity_task(name: str, project_ref: str):
@@ -208,7 +224,53 @@ def resource_activity_oracle(result, brief, *, contextual=False):
             **({"record_copy_witness":copy_witness} if copy_witness else {})}
 
 
+def _ordinary_directories_oracle(result, brief):
+    """Two independent conventional record catalogs, no artificial activity."""
+    doc = result["semantic_document"]
+    require("interface_context" not in brief and not (doc.get("layout") or {}).get("activity"),
+            "The independent catalogs acquired an artificial activity layout")
+    require(len(doc["resources"]) == 2 and len(doc["views"]) == 2 and not any(doc.get(key) for key in
+        ("commands", "relationships", "automation_requirements", "capability_gaps", "capability_surfaces")),
+        "The ordinary catalogs changed owners or gained unrequested authority")
+    expected = {"I1":{"Piano","Keyboard"},"I2":{"Cello","Strings"},
+                "R1":{"Cedar",12},"R2":{"Willow",8}}
+    collections = {}
+    actual = {}
+    for resource in doc["resources"]:
+        views = [view for view in doc["views"] if view["resource_ref"] == resource["id"]]
+        require(len(views)==1 and views[0]["role"]=="collection" and views[0].get("selection_filter") is None,
+                "An independent catalog gained a shared selection or non-collection owner")
+        view=views[0]
+        records = {row["id"]: row["values"] for row in resource["records"]}
+        ids = frozenset(records)
+        require(ids in {frozenset({"I1","I2"}),frozenset({"R1","R2"})}, "Exact independent record identities changed")
+        for identity, values in records.items():
+            require(isinstance(values,dict) and set(values.values()) == expected[identity], "Record facts changed: " + identity)
+            require(set(values) <= set(view["field_refs"]), "Collection omits an admitted record field")
+            actual[identity] = values
+        collections[resource["id"]] = {"view_id":view["id"],"records":sorted(ids),"title":view["title"]}
+    require(set(actual)==set(expected) and len(brief["task_contract"]["facts"]) == 8
+            and not brief["task_contract"]["transitions"], "Ordinary TaskSpec did not preserve its exact facts")
+    return {"status":"passed","authoring_profile":"ordinary","collections":collections,"records":actual,
+            "no_effects":True,"human_acceptance":False}
+
+
 def proposed_activity_oracle(name: str, result: dict[str, Any], brief: dict[str, Any]):
+    from adaos.services.builder.activity_design_proposal import validate_selection_receipt
+    selection = validate_selection_receipt(brief)
+    if selection is not None:
+        require(selection["profile"] == PROFILE_AUTO and selection["kind"] == expected_automatic_branch(name),
+                "First interpretation chose the wrong activity branch for this independent task")
+    if name == "independent_directories":
+        require(selection is not None, "Ordinary branch is a separate automatic-selection witness")
+        verdict = _ordinary_directories_oracle(result, brief)
+    else:
+        verdict = _activity_oracle(name, result, brief)
+    return ({**verdict, "authoring_profile":selection["selected_profile"] or "ordinary", "automatic_selection":selection}
+            if selection is not None else verdict)
+
+
+def _activity_oracle(name: str, result: dict[str, Any], brief: dict[str, Any]):
     if name in {"loan_returns", "loan_returns_context"}:
         return resource_activity_oracle(result, brief, contextual=name=="loan_returns_context")
     expected = EXPECTATIONS[name]
