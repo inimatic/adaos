@@ -27,6 +27,31 @@ from adaos.apps.cli.commands import dev as dev_cmd
 from adaos.services.root_mcp import codex_bridge as bridge_mod
 
 
+def test_existing_bridge_aliases_have_exact_contract_or_direct_admission_mapping(monkeypatch):
+    from adaos.services.root_mcp.service import list_tool_contracts
+
+    profile = bridge_mod.CodexBridgeProfile(root_url="http://root.example.test")
+    names = {definition["name"] for definition in bridge_mod.CodexRootMcpBridge(profile).tool_definitions()}
+    # Companion's existing feature gate changes the current owner catalog.
+    # Static compatibility aliases do not publish a disabled plane.
+    monkeypatch.setenv("ADAOS_COMPANION_SAGE_ENABLED", "false")
+    disabled = {contract.id for contract in list_tool_contracts()}
+    assert not set(bridge_mod._COMPANION_ALIASES.values()) & disabled
+    monkeypatch.setenv("ADAOS_COMPANION_SAGE_ENABLED", "true")
+    canonical = {contract.id for contract in list_tool_contracts()}
+    assert set(bridge_mod._ROOT_CONTRACT_ALIASES.values()) <= canonical
+    assert set(bridge_mod._ROOT_CONTRACT_ALIASES).isdisjoint(bridge_mod._DIRECT_ROUTE_CAPABILITIES)
+    assert names == set(bridge_mod._ROOT_CONTRACT_ALIASES) | set(bridge_mod._DIRECT_ROUTE_CAPABILITIES)
+    observed = []
+    def allowed(capability):
+        observed.append(capability)
+        return capability == "operations.read.targets"
+    assert bridge_mod.current_bridge_tool_names({"hub.get_status"}, allowed) == {
+        "get_status", "get_subnet_info", "get_subnet_diagnostics",
+    }
+    assert sorted(observed) == ["audit.read", "operations.read.targets"]
+
+
 class _FakeRootMcpClient:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, dict]] = []

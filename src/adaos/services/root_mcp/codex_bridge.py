@@ -7,7 +7,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Mapping, Sequence
+from typing import Any, BinaryIO, Callable, Mapping, Sequence
 
 from .client import RootMcpClient, RootMcpClientConfig
 from .tokens import DEFAULT_ACCESS_TOKEN_CAPABILITIES
@@ -86,6 +86,101 @@ _COMPACT_MODEL_TEXT_TOOLS = {
     "get_core_dev_ticket_backlog",
     "list_dev_ticket_events",
 }
+
+
+# These are compatibility names, not another capability vocabulary. Each
+# resolves to the existing canonical Root contract; the small direct-route
+# group below has no RootMcpToolContract and uses the actual HTTP admission
+# capability(s). Keep the alias schemas/argument adapters for old clients.
+_COMPANION_ALIASES = {
+    "companion_context_get": "companion.context.get",
+    "companion_action_preview": "companion.action.preview",
+    "companion_action_execute": "companion.action.execute",
+    "companion_activity_list": "companion.activity.list",
+    "companion_capability_request_capture": "companion.capability_request.capture",
+}
+_ROOT_CONTRACT_ALIASES = {
+    **_COMPANION_ALIASES,
+    "foundation": "development.describe_foundation",
+    "get_builder_context": "builder.get_context",
+    "list_dev_tickets": "dev_ticket.list",
+    "get_dev_ticket": "dev_ticket.show",
+    "get_core_dev_ticket_backlog": "dev_ticket.core_backlog",
+    "list_dev_ticket_events": "dev_ticket.events",
+    "create_dev_ticket": "dev_ticket.create",
+    "operate_dev_ticket": "dev_ticket.operate",
+    "list_dev_ticket_artifacts": "dev_ticket.artifacts",
+    "get_dev_ticket_artifact": "dev_ticket.get_artifact",
+    "context_resolve": "context.resolve",
+    "context_plan": "context.plan",
+    "context_compile": "context.compile",
+    "context_inspect": "context.inspect",
+    "context_record_receipt": "context.record_receipt",
+    "context_propose_memory": "context.propose_memory",
+    "get_architecture_catalog": "adaos_dev.get_architecture_catalog",
+    "get_sdk_metadata": "adaos_dev.get_sdk_metadata",
+    "search_descriptors": "development.search_descriptors",
+    "get_descriptor_item": "development.get_descriptor_item",
+    "search_context": "context.search",
+    "get_context_capsule": "context.get_capsule",
+    "get_template_catalog": "adaos_dev.get_template_catalog",
+    "get_public_skill_registry": "adaos_dev.get_public_skill_registry",
+    "get_public_scenario_registry": "adaos_dev.get_public_scenario_registry",
+    "get_named_entity_registry": "adaos_dev.get_named_entity_registry",
+    "get_nlu_authoring_context": "nlu_authoring.get_context",
+    "check_nlu_phrase": "nlu_authoring.check_phrase",
+    "get_nlu_trace": "nlu_authoring.get_trace",
+    "get_nlu_dialog_context": "nlu_authoring.get_dialog_context",
+    "get_nlu_recent_failures": "nlu_authoring.get_recent_failures",
+    "lookup_desktop_registry": "desktop.registry.lookup",
+    "describe_skill_nlu": "skill.describe_nlu",
+    "describe_scenario_nlu": "scenario.describe_nlu",
+    "describe_sdk_surface": "sdk.describe_surface",
+    "list_nlu_templates": "nlu_authoring.list_templates",
+    "list_nlu_training_targets": "nlu_authoring.list_training_targets",
+    "preview_nlu_template_patch": "nlu_authoring.preview_template_patch",
+    "preview_desktop_action": "desktop.preview_action",
+    "add_device_alias": "nlu_authoring.add_device_alias",
+    "remove_device_alias": "nlu_authoring.remove_device_alias",
+    "deprecate_device_alias": "nlu_authoring.deprecate_device_alias",
+    "get_profileops_status": "hub.memory.get_status",
+    "list_profileops_sessions": "hub.memory.list_sessions",
+    "get_profileops_session": "hub.memory.get_session",
+    "list_profileops_incidents": "hub.memory.list_incidents",
+    "list_profileops_artifacts": "hub.memory.list_artifacts",
+    "get_profileops_artifact": "hub.memory.get_artifact",
+    "start_profileops_session": "hub.memory.start_profile",
+    "stop_profileops_session": "hub.memory.stop_profile",
+    "retry_profileops_session": "hub.memory.retry_profile",
+    "publish_profileops_session": "hub.memory.publish_profile",
+    "list_managed_targets": "operations.list_managed_targets",
+    "get_managed_target": "operations.get_managed_target",
+    "get_operational_surface": "hub.get_operational_surface",
+    "get_status": "hub.get_status",
+    "get_runtime_summary": "hub.get_runtime_summary",
+    "get_activity_log": "hub.get_activity_log",
+    "get_capability_usage_summary": "hub.get_capability_usage_summary",
+    "get_logs": "hub.get_logs",
+    "run_healthchecks": "hub.run_healthchecks",
+}
+_DIRECT_ROUTE_CAPABILITIES = {
+    **dict.fromkeys(("recent_audit", "get_yjs_load_mark_history", "get_yjs_logs", "get_skill_logs",
+                     "get_adaos_logs", "get_events_logs"), ("audit.read",)),
+    "get_subnet_info": ("operations.read.targets",),
+    "get_subnet_analysis_health": ("operations.read.targets", "audit.read"),
+    "get_subnet_timeline": ("operations.read.targets", "audit.read"),
+    "get_subnet_diagnostics": ("operations.read.targets",),
+}
+
+
+def current_bridge_tool_names(visible_contract_ids: set[str], allows_direct: Callable[[str], bool]) -> set[str]:
+    """Project existing JSON-RPC aliases from the admitted descriptive view."""
+    required = {cap for requirements in _DIRECT_ROUTE_CAPABILITIES.values() for cap in requirements}
+    allowed = {cap for cap in required if allows_direct(cap)}
+    return (
+        {alias for alias, contract in _ROOT_CONTRACT_ALIASES.items() if contract in visible_contract_ids}
+        | {alias for alias, caps in _DIRECT_ROUTE_CAPABILITIES.items() if set(caps) <= allowed}
+    )
 
 
 def _min_json_text(payload: Any) -> str:
@@ -415,8 +510,12 @@ def _task_foundation_model_payload(
 
 
 class CodexRootMcpBridge:
-    def __init__(self, profile: CodexBridgeProfile):
+    def __init__(self, profile: CodexBridgeProfile, *,
+                 current_tool_visibility: Callable[[], set[str]] | None = None):
         self.profile = profile
+        # Only verified serving ingress supplies this live observer. An
+        # offline stdio profile remains the existing compatibility catalog.
+        self._current_tool_visibility = current_tool_visibility
 
     def _client(self) -> RootMcpClient:
         return RootMcpClient(self.profile.client_config())
@@ -435,22 +534,25 @@ class CodexRootMcpBridge:
         return target_id
 
     def instructions(self) -> str:
-        target = self.profile.target_id or "the configured managed target"
         bootstrap = "MCP Session Lease" if self.profile.bootstrap_mode == "mcp_session_lease" else "bounded access token"
+        target = self.profile.target_id
+        target_guidance = (f"The configured target is {target}. " if target else
+                           "No target is preselected; supply its exact target_id for target-addressed tools. ")
         if self.profile.task_id:
             allowed = ", ".join(self.profile.enabled_tools or []) or "no tools"
             return (
                 "This MCP server is a task-scoped AdaOS Root route. "
-                f"It is bound to {target} using a short-lived Builder lease. "
-                f"Use only the advertised tools ({allowed}); for target validation prefer "
+                "It uses a short-lived Builder lease. "
+                + target_guidance
+                + f"Use the current advertised subset of the task profile ({allowed}); for target validation prefer "
                 "get_managed_target when it is available. Do not attempt tools outside "
                 "the task scope and do not inspect bearer credentials. Use search_descriptors "
                 "for compact task-relevant discovery, then get_descriptor_item for one exact "
                 "contract. Do not request a full descriptor set when an item drill-down is available."
             )
         return (
-            "This MCP server is a local stdio bridge from Codex to AdaOS Root MCP. "
-            f"It is currently bound to {target} using {bootstrap}. "
+            "This MCP server is a compatibility bridge to AdaOS Root MCP. "
+            + f"It uses a {bootstrap}. " + target_guidance +
             "For descriptive AdaOS programming context, prefer get_builder_context first, then drill into "
             "search_descriptors and get_descriptor_item; use the specialized architecture, SDK, template, NLU, named "
             "entity registry, and public registry summaries from AdaOSDevPlane/NLUAuthoringPlane. "
@@ -496,7 +598,9 @@ class CodexRootMcpBridge:
 
     def tool_definitions(self) -> list[dict[str, Any]]:
         target_optional = self.profile.target_id is not None
-        target_properties = {"target_id": {"type": "string", "description": "Managed target id. Defaults to the configured test hub."}}
+        target_properties = {"target_id": {"type": "string", "description": (
+            "Managed target id. Defaults to the exact configured target." if target_optional else
+            "Exact managed target id; no target is preselected.")}}
         target_required = [] if target_optional else ["target_id"]
         definitions = [
             {
@@ -1654,10 +1758,11 @@ class CodexRootMcpBridge:
                     tool_format_property["enum"] = ["min_json"]
                     tool_format_property["default"] = "min_json"
                 definition["inputSchema"].setdefault("properties", {})["model_text_format"] = tool_format_property
-        if self.profile.enabled_tools is None:
-            return definitions
-        enabled = set(self.profile.enabled_tools)
-        return [item for item in definitions if item["name"] in enabled]
+        enabled = set(self.profile.enabled_tools) if self.profile.enabled_tools is not None else None
+        if self._current_tool_visibility is not None:
+            current = self._current_tool_visibility()
+            enabled = current if enabled is None else enabled & current
+        return definitions if enabled is None else [item for item in definitions if item["name"] in enabled]
 
     def call_tool(self, name: str, arguments: Mapping[str, Any] | None = None) -> dict[str, Any]:
         args = dict(arguments or {})
@@ -1669,17 +1774,10 @@ class CodexRootMcpBridge:
         ):
             raise PermissionError(f"MCP tool is outside this bridge profile: {tool}")
         model_text_format = str(args.get("model_text_format") or "json").strip().lower()
-        companion_tools = {
-            "companion_context_get": "companion.context.get",
-            "companion_action_preview": "companion.action.preview",
-            "companion_action_execute": "companion.action.execute",
-            "companion_activity_list": "companion.activity.list",
-            "companion_capability_request_capture": "companion.capability_request.capture",
-        }
-        if tool in companion_tools:
+        if tool in _COMPANION_ALIASES:
             return _tool_text(
                 client.call(
-                    companion_tools[tool],
+                    _COMPANION_ALIASES[tool],
                     arguments={
                         key: value
                         for key, value in args.items()

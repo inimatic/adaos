@@ -1465,7 +1465,7 @@ def test_root_mcp_http_jsonrpc_endpoint_for_remote_mcp(monkeypatch, tmp_path) ->
     captured = {}
 
     class _FakeBridge:
-        def __init__(self, profile):
+        def __init__(self, profile, **kwargs):
             captured["profile"] = profile
 
         def handle_request(self, request):

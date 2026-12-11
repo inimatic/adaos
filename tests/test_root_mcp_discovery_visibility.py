@@ -110,7 +110,10 @@ def test_current_target_contract_discovery_reuses_scope_policy_and_one_owner_cut
 
 def test_actual_root_target_discovery_has_one_visible_plane_and_descriptor_scope(tmp_path, monkeypatch):
     from adaos.services.root_mcp import policy, registry, targets, tokens
+    from adaos.services.root_mcp import codex_bridge as bridge
     from adaos.services.root_mcp.service import get_tool_contract
+    from adaos.services.root_mcp.client import RootMcpClient
+    from adaos.apps.api import root_endpoints
     from jsonschema import Draft202012Validator
     from test_root_mcp_foundation import _make_client
 
@@ -156,6 +159,13 @@ def test_actual_root_target_discovery_has_one_visible_plane_and_descriptor_scope
     monkeypatch.setattr(registry, "_load_descriptor_snapshot", no_plane_load)
     descriptors = []
     contracts_by_target = []
+    alias_lists = []
+    def list_aliases(auth):
+        result = client.post("/v1/root/mcp", headers=auth, json={
+            "jsonrpc": "2.0", "id": "fixture-tools", "method": "tools/list", "params": {},
+        })
+        assert result.status_code == 200 and "result" in result.json(), result.text
+        return result.json()["result"]["tools"]
     for identity, auth in zip(ids, headers):
         params = {"target_id": identity}
         contracts = client.get("/v1/root/mcp/contracts", headers=auth, params=params)
@@ -197,11 +207,69 @@ def test_actual_root_target_discovery_has_one_visible_plane_and_descriptor_scope
         assert scoped["payload"] == catalog
         assert scoped["delivery"]["cache"] == "current-scope" and not scoped["cache"]["enabled"]
         descriptors.append(scoped)
+        # The actual LLM-facing JSON-RPC bridge is a projection of the same
+        # contract set, not another grant or a portable list of every alias.
+        reads = []
+        observe = policy.get_managed_target
+        with monkeypatch.context() as patch:
+            def counted(target):
+                reads.append(target)
+                return observe(target)
+            patch.setattr(policy, "get_managed_target", counted)
+            aliases = list_aliases(auth)
+        assert reads == [identity, identity]
+        names = {item["name"] for item in aliases}
+        assert names == {name for name, contract in bridge._ROOT_CONTRACT_ALIASES.items()
+                         if contract in contracts_by_target[-1]}
+        assert "foundation" in names and "get_status" in names
+        assert not {"recent_audit", "run_healthchecks", "get_logs", "get_subnet_info"} & names
+        status = next(item for item in aliases if item["name"] == "get_status")
+        assert "target_id" not in status["inputSchema"]["required"]
+        alias_lists.append(names)
     assert "hub.memory.get_status" in contracts_by_target[0] and "hub.memory.get_status" not in contracts_by_target[1]
     assert "hub.get_status" in contracts_by_target[0] & contracts_by_target[1]
     assert "profile_ops" in {item["plane_id"] for item in descriptors[0]["payload"]["planes"]}
     assert "profile_ops" not in {item["plane_id"] for item in descriptors[1]["payload"]["planes"]}
     assert descriptors[0]["etag"] != descriptors[1]["etag"]
+    assert "get_profileops_status" in alias_lists[0] and "get_profileops_status" not in alias_lists[1]
+    # Multi-target bearer has a scope restriction, no first-target default.
+    multiple = client.post("/v1/root/mcp/access-tokens", headers=owner, json={
+        "audience": "fixture-discovery", "target_ids": list(ids), "capabilities": capabilities,
+    })
+    assert multiple.status_code == 200
+    multi_headers = {"Authorization": f"Bearer {multiple.json()['token']['access_token']}"}
+    multi_status = next(item for item in list_aliases(multi_headers) if item["name"] == "get_status")
+    assert "target_id" in multi_status["inputSchema"]["required"]
+    # A known admitted read uses its existing Root client/dispatcher once,
+    # with no mandatory discovery. Use in-process HTTP transport to reach the
+    # same authenticated endpoints instead of network traffic to a real hub.
+    calls = []
+    class FixtureRootHttp:
+        def __init__(self, config):
+            self.config = config
+        def request(self, method, path, **kwargs):
+            calls.append((method, path, kwargs.get("json")))
+            response = client.request(method, path, headers=self.config.headers(), **kwargs)
+            assert response.status_code == 200, response.text
+            return response.json()
+    def actual_client(instance):
+        config = instance.profile.client_config()
+        return RootMcpClient(config=config, http=FixtureRootHttp(config))
+    with monkeypatch.context() as patch:
+        patch.setattr(bridge.CodexRootMcpBridge, "_client", actual_client)
+        patch.setattr(root_endpoints, "visible_tool_contracts",
+                      lambda **_: pytest.fail("known admitted operation required discovery"))
+        result = client.post("/v1/root/mcp", headers=headers[1], json={
+            "jsonrpc": "2.0", "id": "fixture-status", "method": "tools/call",
+            "params": {"name": "get_status", "arguments": {}},
+        })
+        assert result.status_code == 200
+        structured = result.json()["result"]["structuredContent"]
+        assert structured["response"]["ok"]
+        assert structured["response"]["result"]["target"]["target_id"] == ids[1]
+    assert len(calls) == 1 and calls[0][1] == "/v1/root/mcp/call"
+    assert calls[0][2]["tool_id"] == "hub.get_status"
+    assert calls[0][2]["arguments"] == {"target_id": ids[1]}
     # Exact target cross-scope request is refused before native lookup.
     with monkeypatch.context() as patch:
         patch.setattr(policy, "get_managed_target", lambda *_: pytest.fail("forbidden target was hydrated"))
@@ -221,6 +289,7 @@ def test_actual_root_target_discovery_has_one_visible_plane_and_descriptor_scope
     assert changed.json()["descriptor"]["delivery"]["mode"] == "full"
     assert changed.json()["descriptor"]["etag"] != descriptors[0]["etag"]
     assert "profile_ops" not in {item["plane_id"] for item in changed.json()["descriptor"]["payload"]["planes"]}
+    assert "get_profileops_status" not in {item["name"] for item in list_aliases(headers[0])}
     revoked = client.post(f"/v1/root/mcp/access-tokens/{token_ids[0]}/revoke", headers=owner, json={"reason": "fixture"})
     assert revoked.status_code == 200
     denied = client.get("/v1/root/mcp/contracts", headers=headers[0], params={"target_id": ids[0]})

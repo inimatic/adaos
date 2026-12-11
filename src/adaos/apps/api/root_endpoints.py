@@ -45,6 +45,7 @@ from adaos.services.root_mcp.audit import append_audit_event
 from adaos.services.root_mcp.codex_bridge import (
     CodexBridgeProfile,
     CodexRootMcpBridge,
+    current_bridge_tool_names,
 )
 from adaos.services.skill_factory_mcp import task_scope_enabled_tools
 from adaos.services.root_mcp.model import RootMcpAuditEvent, RootMcpSurface
@@ -445,10 +446,9 @@ def _root_mcp_http_bridge(
 ) -> CodexRootMcpBridge:
     bearer = _authorization_bearer(authorization)
     target_ids = _allowed_target_ids(auth)
-    target_id = target_ids[0] if target_ids else None
-    subnet_id = str(scope.get("subnet_id") or auth.get("subnet_id") or "").strip() or None
-    if target_id is None and subnet_id:
-        target_id = f"hub:{subnet_id}"
+    # A verified allowed-target restriction is not an ordering relation.
+    # Only one allowed target can provide an implicit argument binding.
+    target_id = target_ids[0] if len(target_ids) == 1 else None
     profile = CodexBridgeProfile(
         root_url=_request_root_base_url(request),
         target_id=target_id,
@@ -473,7 +473,19 @@ def _root_mcp_http_bridge(
             else None
         ),
     )
-    return CodexRootMcpBridge(profile)
+    def current_visibility() -> set[str]:
+        context = _mcp_discovery_context(auth, scope)
+        ids = {contract.id for contract in visible_tool_contracts(**context)}
+        def allows_direct(capability: str) -> bool:
+            return evaluate_direct_access(
+                capability, actor=context["actor"], auth_method=context["auth_method"],
+                auth_context=auth,
+            ).allowed
+        return current_bridge_tool_names(ids, allows_direct)
+    # Discovery performs no self-HTTP call and does not create a new
+    # execution grant. Known alias invocation still passes independently
+    # through its existing Root HTTP/dispatcher authority.
+    return CodexRootMcpBridge(profile, current_tool_visibility=current_visibility)
 
 
 def _allowed_target_ids(auth: dict[str, Any]) -> list[str]:
