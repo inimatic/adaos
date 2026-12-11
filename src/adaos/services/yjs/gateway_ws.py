@@ -6985,25 +6985,18 @@ def _gateway_transport_ownership_snapshot() -> dict[str, dict[str, Any]]:
     }
 
 
+def _gateway_transport_activity_snapshot(now: float) -> dict[str, dict[str, Any]]:
+    with _TRANSPORT_LOCK:
+        state = {name: dict(entry) for name, entry in _TRANSPORT_STATE.items()}
+    for entry in state.values():
+        entry["last_open_ago_s"] = _seconds_ago(entry.get("last_open_at"), now)
+        entry["last_close_ago_s"] = _seconds_ago(entry.get("last_close_at"), now)
+    return state
+
+
 def _build_gateway_transport_snapshot(*, now_ts: float | None = None) -> dict[str, Any]:
     now = time.time() if now_ts is None else float(now_ts)
-    with _TRANSPORT_LOCK:
-        state = json.loads(json.dumps(_TRANSPORT_STATE))
-    for entry in state.values():
-        if not isinstance(entry, dict):
-            continue
-        last_open_at = entry.get("last_open_at")
-        last_close_at = entry.get("last_close_at")
-        entry["last_open_ago_s"] = (
-            round(max(0.0, now - float(last_open_at)), 3)
-            if isinstance(last_open_at, (int, float)) and float(last_open_at) > 0.0
-            else None
-        )
-        entry["last_close_ago_s"] = (
-            round(max(0.0, now - float(last_close_at)), 3)
-            if isinstance(last_close_at, (int, float)) and float(last_close_at) > 0.0
-            else None
-        )
+    state = _gateway_transport_activity_snapshot(now)
     yws_state = state.get("yws") if isinstance(state.get("yws"), dict) else None
     if yws_state is not None:
         yws_state.update(_yws_storm_snapshot(now))
@@ -7133,8 +7126,15 @@ def gateway_transport_snapshot(
 
     if owner_loop is not None and owner_loop.is_running() and not owner_loop.is_closed():
         if prefer_cached_off_owner:
-            _schedule_gateway_transport_snapshot_refresh(owner_loop, now_ts=now_ts)
-            return _cached_gateway_transport_snapshot(now_ts=now_ts)
+            now = time.time() if now_ts is None else float(now_ts)
+            _schedule_gateway_transport_snapshot_refresh(owner_loop, now_ts=now)
+            snapshot = _cached_gateway_transport_snapshot(now_ts=now)
+            # The compact reader can observe current connection edges under the
+            # transport lock while room diagnostics remain on the owner thread.
+            transports = snapshot.setdefault("transports", {})
+            for name, activity in _gateway_transport_activity_snapshot(now).items():
+                transports.setdefault(name, {}).update(activity)
+            return snapshot
         future = asyncio.run_coroutine_threadsafe(
             _build_gateway_transport_snapshot_on_owner(now_ts),
             owner_loop,

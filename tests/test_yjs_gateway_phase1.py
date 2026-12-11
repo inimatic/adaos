@@ -3211,6 +3211,35 @@ def test_gateway_transport_snapshot_prefers_cached_data_off_owner(monkeypatch) -
     assert snapshot["rooms"]["desktop"]["ready"] is True
 
 
+def test_cached_gateway_snapshot_observes_current_transport_edges(monkeypatch) -> None:
+    owner_loop = SimpleNamespace(is_running=lambda: True, is_closed=lambda: False)
+    cached = {
+        "transports": {"yws": {"active_connections": 0, "last_open_at": 0.0, "room_open_total": 1}},
+        "rooms": {"desktop": {"ready": True}},
+        "updated_at": 100.0,
+    }
+    monkeypatch.setattr(gateway_module, "_GATEWAY_SNAPSHOT_OWNER_THREAD_ID", threading.get_ident() + 1)
+    monkeypatch.setattr(gateway_module, "_GATEWAY_SNAPSHOT_OWNER_LOOP", owner_loop)
+    monkeypatch.setattr(gateway_module, "_GATEWAY_SNAPSHOT_CACHE", cached)
+    monkeypatch.setattr(gateway_module, "_schedule_gateway_transport_snapshot_refresh", lambda *_a, **_kw: None)
+    monkeypatch.setattr(gateway_module, "_TRANSPORT_STATE", {})
+    monkeypatch.setattr(gateway_module, "time", SimpleNamespace(time=lambda: 104.0))
+    gateway_module._transport_mark_open("yws")
+
+    connected = gateway_module.gateway_transport_snapshot(now_ts=104.5, prefer_cached_off_owner=True)
+    assert connected["transports"]["yws"]["active_connections"] == 1
+    assert connected["transports"]["yws"]["last_open_ago_s"] == 0.5
+    assert connected["transports"]["yws"]["room_open_total"] == 1
+    assert connected["rooms"] == cached["rooms"] and connected["snapshot_age_s"] == 4.5
+    assert cached["transports"]["yws"]["active_connections"] == 0
+
+    gateway_module._transport_mark_close("yws")
+    disconnected = gateway_module.gateway_transport_snapshot(now_ts=105.0, prefer_cached_off_owner=True)
+    assert disconnected["transports"]["yws"]["active_connections"] == 0
+    assert disconnected["transports"]["yws"]["last_close_ago_s"] == 1.0
+    assert connected["transports"]["yws"]["active_connections"] == 1
+
+
 def test_apply_materialized_payload_reports_gateway_phase_timings(monkeypatch) -> None:
     key = "gateway-phase-timings"
     update = b"phase-update"
