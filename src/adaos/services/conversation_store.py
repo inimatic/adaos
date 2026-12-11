@@ -5157,6 +5157,51 @@ def read_topic_action_outcomes(message_id: str, *, conversation_id: str, thread_
             for row in rows if isinstance(row["operation"], str)]
 
 
+def read_latest_topic_copy_decision(message_id: str, *, conversation_id: str, thread_id: str, webspace_id: str,
+                                    channel_id: str, message_owner: str, decision_owner: str, actor_id: str,
+                                    exact_text: str) -> dict[str, Any] | None:
+    """Observe one last causal choice in an exact, verified participant topic.
+
+    Do not look past a newer choice with a different meaning. A named origin
+    counts only if it is an earlier active user turn in the same topic.
+    Router stamps verified_user_ref from the invocation, after removing an
+    untrusted marker. The message's actor_id is display routing, not that proof.
+    """
+    if not ensure_schema():
+        return None
+    with _sql().connect() as con:  # type: ignore[union-attr]
+        con.row_factory = sqlite3.Row
+        row = con.execute(
+            """SELECT i.payload_json AS interaction, r.payload_json AS response, d.payload_json AS dispatch,
+                      origin.message_id AS origin_message_id, m.created_at AS reply_epoch
+                 FROM conversation_messages m
+                 JOIN conversation_interactions i ON i.conversation_id=m.conversation_id
+                       AND COALESCE(i.thread_id, json_extract(i.payload_json, '$.metadata.thread_id'))=m.thread_id
+                 JOIN conversation_interaction_responses r ON r.interaction_id=i.interaction_id
+                       AND r.actor_id=json_extract(m.meta_json, '$.verified_user_ref')
+                 LEFT JOIN conversation_interaction_dispatches d ON d.response_id=r.response_id
+                 LEFT JOIN conversation_messages origin ON origin.message_id=json_extract(i.payload_json, '$.metadata.copy_origin_message_id')
+                       AND origin.conversation_id=m.conversation_id AND origin.thread_id=m.thread_id
+                       AND origin.webspace_id=m.webspace_id AND origin.channel_id=m.channel_id
+                       AND origin.owner=m.owner AND origin.route_id='voice_chat' AND origin.role='user'
+                       AND json_extract(origin.meta_json, '$.verified_user_ref')=r.actor_id
+                       AND origin.redaction_state='active' AND origin.seq<m.seq
+                WHERE m.message_id=? AND m.conversation_id=? AND m.thread_id=? AND m.webspace_id=?
+                  AND m.channel_id=? AND m.owner=? AND json_extract(m.meta_json, '$.verified_user_ref')=?
+                  AND m.text=? AND m.route_id='voice_chat' AND m.role='user' AND m.redaction_state='active'
+                  AND i.owner=? AND json_extract(i.payload_json, '$.metadata.reply_webspace_id')=m.webspace_id
+                  AND json_extract(i.payload_json, '$.metadata.latest_response_id')=r.response_id
+                  AND json_extract(r.payload_json, '$.assurance_receipt.admitted')=1
+                  AND julianday(r.created_at)<=julianday(m.created_at, 'unixepoch')
+                ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1""",
+            (message_id, conversation_id, thread_id, webspace_id, channel_id, message_owner, actor_id, exact_text, decision_owner),
+        ).fetchone()
+    if row is None:
+        return None
+    return {**{key: _json_load(row[key], {}) for key in ('interaction', 'response', 'dispatch')},
+            'origin_message_id': row['origin_message_id'], 'reply_epoch': row['reply_epoch']}
+
+
 def last_confirmed_topic(*, conversation_id: str, webspace_id: str, owner: str,
                          actor_id: str, user_ref: str, focus_ref: str) -> dict[str, str] | None:
     """Restore the latest admitted selection for this exact participant, even after restart."""

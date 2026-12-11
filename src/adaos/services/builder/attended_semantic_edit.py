@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from . import semantic_edit_requests, semantic_options
+from .attended_copy_refinement import parse_copy_refinement
 from .attended_model_scope import discover_copy_scope, parse_copy_suggestion
 from .dialogue_ingress import router_topic_context
 from .semantic_admission import SemanticAdmissionService
@@ -19,13 +20,16 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
     actor = turn.get("actor_ref")
     if (turn.get("status") != "ready" or turn.get("scope") != "application"
             or not project.startswith("scenario:") or not identity or focus.get("project_ref") != project
-            or turn.get("thread_id") != "prompt-project:" + project or turn.get("addressed_projects")
+            or turn.get("thread_id") != "prompt-project:" + project
             or turn.get("ingress_route_id") != "voice_chat"
             or not actor or actor != turn.get("user_ref") or not actor.startswith("user:")):
         return None
-    literal = semantic_edit_requests.parse_request(turn["text"])
-    suggestion = parse_copy_suggestion(turn["text"]) if literal is None else None
-    if literal is None and suggestion is None:
+    refinement = parse_copy_refinement(turn["text"])
+    if turn.get("addressed_projects") and refinement is None:
+        return None
+    literal = semantic_edit_requests.parse_request(turn["text"]) if refinement is None else None
+    suggestion = parse_copy_suggestion(turn["text"]) if literal is None and refinement is None else None
+    if literal is None and suggestion is None and refinement is None:
         return None
 
     from adaos.sdk import access, chat
@@ -47,10 +51,17 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
         return {**reply, "disposition": "input_required", "reason": reason,
                 "message": builder_turn_decision(reason, locale)}
 
+    if refinement is not None:
+        if turn.get("addressed_projects"):
+            return hint("copy_refinement_unavailable")
+        if refinement["status"] != "exact_text":
+            return hint("copy_refinement_expected")
     service = SemanticAdmissionService.from_context()
     try:
         head = service.graph.workflow._committed_prototype_publication("scenario", identity, include_snapshot=False)
         if head is None:
+            if refinement is not None:
+                return hint("copy_refinement_unavailable")
             return hint("copy_suggestion_needs_prototype") if suggestion is not None else None
         if cancelled is not None and cancelled.is_set():
             return cancelled_reply()
@@ -71,18 +82,23 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
         with router_topic_context(source_id=source_id):
             address = {"conversation_id": turn["conversation_id"], "thread_id": turn["thread_id"],
                        "webspace_id": turn["webspace_id"], "principal_scope": [actor], "locale": locale}
-            if proposal is not None:
+            if refinement is not None:
+                result = semantic_options.present_copy_refinement(service, turn, focus["prototype_revision"])
+            elif proposal is not None:
                 decision = semantic_options.present_model_decision(service, project_ref=project,
-                    admission_id=proposal["admission_id"], **address)
+                    admission_id=proposal["admission_id"], allow_chat_refinement=True, **address)
                 result = {**decision, "status": "review_ready"}
             else:
                 result = semantic_options.present_verbatim_review(service, project_ref=project, instruction=turn["text"],
-                    source_message_id=source_id, expected_revision=focus["prototype_revision"], **address)
+                    source_message_id=source_id, expected_revision=focus["prototype_revision"],
+                    allow_chat_refinement=True, **address)
             if result["status"] == "no_change":
                 return {**reply, "disposition": "no_change", "message": (
                     "В текущем прототипе уже так. Новая редакция не нужна." if russian else
                     "The current Prototype already matches. No new revision is needed.")}
             if result["status"] != "review_ready":
+                if refinement is not None:
+                    return hint("copy_" + result["status"])
                 if literal["kind"] == "undo":
                     return stop("explicit_inverse_required",
                         "У последнего изменения нет подходящего точного отменяющего действия. Опишите, что вернуть.",

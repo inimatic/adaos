@@ -166,6 +166,16 @@ _TURN_DECISIONS = {
                                   "ru": "Для выбранной надписи нет подходящего изменения. Уточните, что должен передавать новый текст."},
     "copy_suggestion_not_ready": {"en": "The suggestion is not ready to review. The Prototype has not changed.",
                                   "ru": "Предложение не готово к проверке. Прототип не изменён."},
+    "copy_refinement_hint": {"en": "Want to use your own wording? Choose Refine, then send “Refinement: your exact text” in this chat.",
+                             "ru": "Хотите предложить свой текст? Нажмите «Уточнить» и напишите в этом чате: «Уточнение: ваш точный текст»."},
+    "copy_refinement_expected": {"en": "After choosing Refine, write “Refinement:” followed by the exact replacement on one line.",
+                                 "ru": "После «Уточнить» напишите «Уточнение:» и точный новый текст в одну строку."},
+    "copy_refinement_unavailable": {"en": "There is no current copy proposal to refine here. Select Refine on a current proposal, or start a new request.",
+                                    "ru": "Здесь нет актуального предложения для уточнения. Выберите «Уточнить» у текущего предложения или начните новый запрос."},
+    "copy_refinement_already_replied": {"en": "You already supplied a replacement. Review it in Pending Actions, or choose Refine again there.",
+                                        "ru": "Вы уже предложили новый текст. Проверьте его в ожидающих действиях или снова выберите «Уточнить»."},
+    "copy_refinement_answer_too_early": {"en": "This reply arrived before Refine was ready. Send the same replacement again now.",
+                                           "ru": "Ответ пришёл до завершения действия «Уточнить». Отправьте тот же текст ещё раз."},
 }
 
 

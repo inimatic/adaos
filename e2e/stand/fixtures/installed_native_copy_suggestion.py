@@ -15,6 +15,7 @@ class CopySuggestionProvider:
 
     def __init__(self):
         self.admitted_payloads = []
+        self.attempts = 0
 
     def status(self):
         return {"status": "connected", "binding_ref": self.binding, "plan_enabled": True,
@@ -30,6 +31,7 @@ class CopySuggestionProvider:
         from jsonschema import Draft202012Validator
         from adaos.services.builder.semantic_admission import PROPOSAL_SCHEMA
 
+        self.attempts += 1
         assert model == self.model and options.get("expected_binding") == self.binding and not cancelled.is_set()
         assert "bounded edit" in instructions and not options.get("web_search")
         [request] = [json.loads(row["content"]) for row in inputs if row["role"] == "user"]
@@ -76,5 +78,6 @@ class InstalledNativeCopySuggestion(InstalledNativeEvolution):
         state = self.workflow.prototype_edit_context("scenario", self.scenario)
         return {**super().receipt(), "same_change_requirements": self._change() == self.before_change,
                 "change_status": state["change"]["status"],
+                "synthetic_provider_attempts": self.provider.attempts,
                 "synthetic_provider_requests": len(self.provider.admitted_payloads),
                 "admitted_properties": self.provider.admitted_payloads, "real_inference_calls": 0}

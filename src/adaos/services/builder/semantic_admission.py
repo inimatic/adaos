@@ -114,7 +114,8 @@ class SemanticAdmissionService:
               write_refs: Sequence[str] | None = None, write_properties: Mapping[str, Sequence[str]] | None = None,
               operation_kinds: Sequence[str] = DEFAULT_SUPPORTED,
               max_ops: int = 1, expected_publication_ref: str | None = None,
-              expected_revision: str | None = None, require_human_decision: bool = False) -> dict[str, Any]:
+              expected_revision: str | None = None, require_human_decision: bool = False,
+              _refines: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if (not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 1000
                 or not isinstance(source_message_id, str) or not source_message_id.strip() or len(source_message_id) > 240):
             raise BuilderWorkflowError('admission requires bounded verbatim user evidence')
@@ -135,7 +136,9 @@ class SemanticAdmissionService:
             revision = (publication.revision if publication is not None else
                         self.graph.workflow.current_prototype_revision('scenario', gate['object_id']))
             if ((expected_publication_ref is not None and gate.get('base_publication_ref') != expected_publication_ref)
-                    or (expected_revision is not None and revision != expected_revision)):
+                    or (expected_revision is not None and revision != expected_revision)
+                    or (_refines and (gate['change']['change_id'] != _refines['change_id']
+                                      or gate['generation'] != _refines['expected_generation']))):
                 raise BuilderWorkflowError('Prototype changed before semantic admission; select its exact current source')
             requested_refs = sorted(set(write_refs)) if write_refs is not None else None
             requested_properties = ({ref: sorted(set(props)) for ref, props in write_properties.items()}
@@ -147,6 +150,7 @@ class SemanticAdmissionService:
                 if (retained['source_request'] != origin or retained['requested_write_refs'] != requested_refs
                         or retained.get('requested_write_properties') != requested_properties
                         or retained['operation_kinds'] != kinds or retained['max_ops'] != max_ops
+                        or retained.get('refines') != _refines
                         or retained.get('require_human_decision', False) != require_human_decision):
                     raise BuilderWorkflowError('source message identity conflicts with retained semantic admission')
                 if retained['change_id'] != gate['change']['change_id']:
@@ -220,6 +224,8 @@ class SemanticAdmissionService:
                 record['base_publication_ref'] = gate['base_publication_ref']
             if require_human_decision:
                 record['require_human_decision'] = True
+            if _refines is not None:
+                record['refines'] = copy.deepcopy(dict(_refines))
             record['admission_digest'] = digest(record)
             from adaos.services.ui_component_contracts import component_family_snapshot, project_component_contract
             surface_edit = any(mask['ref'].startswith('surface:') for mask in masks)
@@ -386,6 +392,82 @@ class SemanticAdmissionService:
         review = self._frozen_options(project_ref, packet['admission_id'], [proposal], verbatim=exact)
         return {'status': 'review_ready', 'option_set': review}
 
+    def copy_refinement_target(self, *, project_ref: str, admission_id: str, option_set_id: str) -> dict[str, Any] | None:
+        """Check eligibility from exact frozen operations, not a proposal's text or broad admission."""
+        _, path = self._location(project_ref, admission_id)
+        return self._copy_refinement_target(_read(path), option_set_id)
+
+    def _copy_refinement_target(self, retained, option_set_id):
+        self._verify_admission_digest(retained)
+        frozen = retained.get('option_set') or {}
+        descriptor = frozen.get('descriptor') or {}
+        if (descriptor.get('option_set_id') != option_set_id or not retained.get('base_publication_ref')
+                or not descriptor.get('options') or retained.get('option_selection')):
+            return None
+        targets = set()
+        for row in descriptor['options']:
+            request = self._option_request(frozen, row['option_id'])
+            if (request.get('base_publication_ref') != retained['base_publication_ref']
+                    or request['source_revision'] != retained['source_revision']
+                    or request['base_hash'] != retained['base_hash']
+                    or len(request['ops']) != 1 or request['ops'][0]['kind'] != 'label.set'):
+                return None
+            op = request['ops'][0]
+            targets.add((op['ref'], op['locale'], operation_property(op), op['expected']))
+        if len(targets) != 1:
+            return None
+        ref, locale, prop, before = targets.pop()
+        return {'ref': ref, 'locale': locale, 'property': prop, 'before': before,
+                'source_message_id': retained['source_request']['source_message_id']}
+
+    def prepare_copy_refinement(self, *, project_ref: str, admission_id: str, option_set_id: str,
+                                response_id: str, origin_message_id: str, source_message_id: str,
+                                instruction: str, expected_revision: str) -> dict[str, Any]:
+        """Reserve one reply to a verified Refine gesture; prepare a new exact review, never a write."""
+        from .attended_copy_refinement import parse_copy_refinement
+
+        parsed = parse_copy_refinement(instruction)
+        if (not parsed or parsed['status'] != 'exact_text' or not response_id or len(response_id) > 240
+                or not source_message_id or len(source_message_id) > 240 or source_message_id == origin_message_id):
+            raise BuilderWorkflowError('copy refinement requires one exact, independently admitted author reply')
+        _, path = self._location(project_ref, admission_id)
+        with _LOCK, mutation_lock(path.parent / '.mutation.lock'):
+            retained = _read(path)
+            target = self._copy_refinement_target(retained, option_set_id)
+            if (target is None or target['source_message_id'] != origin_message_id
+                    or expected_revision != retained['source_revision']
+                    or time.time() >= retained['option_set']['descriptor']['expires_epoch']):
+                return {'status': 'refinement_unavailable'}
+            _, gate, document, runtime, locales = self._base(project_ref)
+            self._require_admitted_base(retained, gate, document, runtime, locales)
+            if parsed['text'] == target['before']:
+                return {'status': 'no_change'}
+            proof = {'admission_id': admission_id, 'option_set_id': option_set_id, 'response_id': response_id,
+                     'source_message_id': origin_message_id, 'change_id': retained['change_id'],
+                     'expected_generation': retained['expected_generation']}
+            reservation = {'response_id': response_id, 'source_message_id': source_message_id,
+                           'instruction_digest': digest(instruction.strip())}
+            existing = retained.get('copy_refinement_reply')
+            if existing is not None and existing != reservation:
+                return {'status': 'refinement_already_replied'}
+            if existing is None:
+                atomic_write_json(path, {**retained, 'copy_refinement_reply': reservation})
+        ref = target['ref']
+        exact = {'base_publication_ref': retained['base_publication_ref'], 'source_revision': expected_revision,
+                 'base_hash': retained['base_hash'], 'change_id': proof['change_id'],
+                 'expected_generation': proof['expected_generation'],
+                 'source_request': {'instruction': instruction.strip(), 'source_message_id': source_message_id},
+                 'write_refs': [ref], 'ops': [{'seq': 1, 'kind': 'label.set', 'ref': ref, 'locale': target['locale'],
+                                              'expected': target['before'], 'text': parsed['text']}]}
+        packet = self.begin(project_ref=project_ref, instruction=instruction, source_message_id=source_message_id,
+            write_refs=[ref], write_properties={ref: [target['property']]}, operation_kinds=['label.set'],
+            expected_publication_ref=retained['base_publication_ref'], expected_revision=expected_revision,
+            require_human_decision=True, _refines=proof)
+        proposal = {'schema': PROPOSAL_SCHEMA, 'status': 'proposed', 'message': '',
+                    'ops': [{key: value for key, value in exact['ops'][0].items() if key not in ('seq', 'expected')}]}
+        review = self._frozen_options(project_ref, packet['admission_id'], [proposal], verbatim=exact)
+        return {'status': 'review_ready', 'option_set': review}
+
     def _frozen_options(self, project_ref, admission_id, proposals, *, verbatim=None, model_review=False):
         from .semantic_prototype import compile_semantic_prototype
 
@@ -476,6 +558,8 @@ class SemanticAdmissionService:
             }
             if review_mode is not None:
                 descriptor['review_mode'] = review_mode
+            if 'refines' in retained:
+                descriptor['evidence_refs'].append('interaction-response:' + retained['refines']['response_id'])
             Draft202012Validator(option_set_contract()).validate(descriptor)
             atomic_write_json(path, {**retained, 'option_set': {
                 'descriptor': descriptor, 'descriptor_digest': digest(descriptor),
@@ -501,6 +585,8 @@ class SemanticAdmissionService:
                 raise BuilderWorkflowError('author response does not bind the retained operation')
             selection = {'option_id': option_id, 'response_id': response_id}
             existing = retained.get('option_selection')
+            if retained.get('copy_refinement_reply'):
+                raise BuilderWorkflowError('this semantic option set was closed for refinement')
             if existing is not None and existing != selection:
                 raise BuilderWorkflowError('the semantic option set already has a decision')
             if existing is None:
@@ -567,7 +653,8 @@ class SemanticAdmissionService:
 
     @staticmethod
     def _verify_admission_digest(retained: Mapping[str, Any]) -> None:
-        mutable = ('admission_digest', 'prepared_request', 'proposal', 'prepared_digest', 'option_set', 'option_selection')
+        mutable = ('admission_digest', 'prepared_request', 'proposal', 'prepared_digest', 'option_set',
+                   'option_selection', 'copy_refinement_reply')
         if digest({key: value for key, value in retained.items() if key not in mutable}) != retained['admission_digest']:
             raise BuilderWorkflowError('semantic admission integrity mismatch')
 
