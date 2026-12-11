@@ -3263,14 +3263,17 @@ def test_restored_projection_observation_requires_successful_owner_refresh(monke
 
     monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
     monkeypatch.setattr(projection_convergence, "restore_projection_origin", restore)
-    monkeypatch.setattr(projection_convergence, "retained_projection_contract", lambda *_: {"complete": True})
+    monkeypatch.setattr(projection_convergence, "retained_projection_contract",
+                        lambda *_: {"complete": True, "generation": "restored"})
     monkeypatch.setattr(webspace_runtime, "rebuild_webspace_from_sources", rebuild)
     monkeypatch.setattr(gateway_module, "_publish_runtime_event", lambda topic, payload: events.append((topic, payload)))
     asyncio.run(gateway_module.DiagnosticYRoom._recover_restored_launch_origin(room, "application"))
 
     assert room._restored_scenario_for_origin is None
     assert events == ([
-        ("desktop.materialization.restored", {"webspace_id": "desktop", "request_id": "refresh:exact"}),
+        ("desktop.materialization.restored", {
+            "webspace_id": "desktop", "request_id": "refresh:exact", "generation": "restored",
+        }),
     ] if committed else [])
 
 

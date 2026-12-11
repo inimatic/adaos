@@ -2132,15 +2132,17 @@ class DiagnosticYRoom(YRoom):
                         committed_request = result.get("request_id")
         except Exception:
             _ylog.warning("restored room origin refresh failed webspace=%s", webspace_id, exc_info=True)
-        if retained_projection_contract(webspace_id, scenario_id) is not None:
+        restored = retained_projection_contract(webspace_id, scenario_id)
+        if restored is not None:
             self._restored_scenario_for_origin = None
-            if committed_request:
+            if committed_request and restored.get("generation"):
                 # This invalidates an advisory observation after the owner
                 # has committed the restored projection. Event delivery still
                 # checks the recipient's current Desktop access.
                 _publish_runtime_event("desktop.materialization.restored", {
                     "webspace_id": webspace_id,
                     "request_id": committed_request,
+                    "generation": restored["generation"],
                 })
 
     async def serve(self, websocket: YWebsocket):
