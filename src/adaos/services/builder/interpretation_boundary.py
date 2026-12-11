@@ -306,6 +306,27 @@ def _preserves_prior_label(row, clauses, retained_constraints):
     return False
 
 
+DISPLAY_AUTHORITY_KINDS = frozenset({"view_title", "field_label", "field_order"})
+
+
+def source_owned_display_kinds(statement, *, retained_constraints=()):
+    """Project possible wire categories from the same bounded authority as G3.
+
+    An allowed category is not a valid assertion. Literal values, source
+    clause references, preservation and owner identity are checked separately.
+    """
+    available = {row['kind'] for row in display_directive_evidence(statement)} & DISPLAY_AUTHORITY_KINDS
+    if field_order_evidence(statement):
+        available.add('field_order')
+    if retained_constraints:
+        clauses = {row['id']: row for row in source_clauses(statement)}
+        for prior in retained_constraints:
+            if prior.get('kind') in {'view_title', 'field_label'} and _preserves_prior_label(
+                    {**prior, 'clause_ids': list(clauses)}, clauses, retained_constraints):
+                available.add(prior['kind'])
+    return available
+
+
 def findings(statement, proposal, *, retained_constraints=()):
     source = {row['id']: row for row in source_clauses(statement)}
     evidence = {row['clause_id'] for row in field_order_evidence(statement)}

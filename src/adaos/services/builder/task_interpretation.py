@@ -117,11 +117,13 @@ def _provider_schema_capacity(schema, *, stage='interpretation'):
 
 
 def interpretation_contract(*, provider=False, task=None, previous_brief=None, source_references=False,
-                            source_quotes=False):
+                            source_quotes=False, source_display_authority=False):
     if source_quotes and not source_references:
         raise ValueError('Source quotes require clause-reference delivery')
     if source_references and (not provider or not task):
         raise ValueError('Source-reference delivery requires a frozen provider task')
+    if source_display_authority and not source_quotes:
+        raise ValueError('Source-owned display projection requires the exact clause-quote wire')
     value = json.loads((Path(__file__).resolve().parents[2] / "abi" /
                         "builder.task_interpretation.v1.schema.json").read_text(encoding="utf-8"))
     if task:
@@ -211,6 +213,13 @@ def interpretation_contract(*, provider=False, task=None, previous_brief=None, s
     value['$defs']['fact']['properties']['field_evidence']['description'] = (
         'Exact contained field/value phrase. An explicit SAME-subject head such as w1 has team_id T-A is also '
         'a grounded constructor; another subject, arbitrary prose prefix or an invented value is not.')
+    if source_display_authority:
+        from .interpretation_boundary import DISPLAY_AUTHORITY_KINDS, source_owned_display_kinds
+        retained = ((previous_brief or {}).get('task_contract') or {}).get('constraints', ())
+        allowed = source_owned_display_kinds(task['source']['statement'], retained_constraints=retained)
+        for branch in value['$defs']['constraint'].get('anyOf', [value['$defs']['constraint']]):
+            kinds = branch['properties']['kind']
+            kinds['enum'] = [kind for kind in kinds['enum'] if kind not in DISPLAY_AUTHORITY_KINDS or kind in allowed]
     for constraint in value['$defs']['constraint'].get('anyOf', [value['$defs']['constraint']]):
         constraint['properties']['subject']['description'] = ('For field_label use the exact source field identifier, never its requested new caption. '
             'For view_title use the exact source-owned collection/details/editor view identity; existing targets resolve to view:<id>. '
@@ -257,7 +266,8 @@ def interpretation_contract(*, provider=False, task=None, previous_brief=None, s
     return value
 
 
-def interpretation_messages(task, *, previous_brief=None, source_references=False, source_quotes=False):
+def interpretation_messages(task, *, previous_brief=None, source_references=False, source_quotes=False,
+                            source_display_authority=False):
     verify_identity(task, id_key="task_spec_id", prefix="task:")
     from .source_literals import literal_inventory
     from .source_operators import clause_head_operators
@@ -281,6 +291,17 @@ def interpretation_messages(task, *, previous_brief=None, source_references=Fals
         for row in prior_rows if row['status'] == 'active' and row['kind'] == 'assertion']
     from .activity_design_proposal import PROFILES as ACTIVITY_DESIGN_PROFILES, design_guidance
     activity_design_requested = task.get("activity_design_profile") in ACTIVITY_DESIGN_PROFILES
+    display_authority = {}
+    if source_display_authority:
+        from .interpretation_boundary import source_owned_display_kinds
+        display_authority = {
+            "source_owned_display_constraint_kinds": sorted(source_owned_display_kinds(
+                task['source']['statement'], retained_constraints=previous.get('constraints', ()))),
+            "source_owned_display_policy": "The strict wire offers binding view_title, field_label and field_order "
+                "categories only when source evidence permits them. An allowed category still needs an exact "
+                "directive/owner and literals. A reversible interface caption belongs to the design, not a binding "
+                "constraint, a new fixture field, a material question or an Automation obligation."
+        }
     return [
         {"role": "system", "content": (
             "Interpret the exact user evidence for an AdaOS local Prototype. Return only the typed proposal. "
@@ -379,6 +400,7 @@ def interpretation_messages(task, *, previous_brief=None, source_references=Fals
             "existing_target_context": task.get('reference_context'),
             "source_field_order_evidence": field_order_evidence(task['source']['statement']),
             "source_display_directives": display_directive_evidence(task['source']['statement']),
+            **display_authority,
             "product_operation_contract": operation_contract(),
             "source_clause_operators": clause_head_operators(task['source']['statement']),
             "source_relation_inventory": transition_inventory(task['source']['statement'],task['source']['digest']),

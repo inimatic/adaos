@@ -8,6 +8,7 @@ def profile_metadata(name):
     activity_profiles = {"s2-inline-activity-observation-v3":"activity-observation-v3",
         "s2-inline-activity-observation-v4":"activity-observation-v4",
         "s2-inline-activity-observation-v5":"activity-observation-v5",
+        "s2-inline-activity-observation-v5-display-authority":"activity-observation-v5",
         "s2-inline-activity-resource-focus-v1":"activity-resource-focus-v1",
         "s2-inline-activity-resource-focus-v2":"activity-resource-focus-v2",
         "s2-inline-activity-auto-v1":"activity-auto-v1"}
@@ -18,7 +19,9 @@ def profile_metadata(name):
         # Both normal model stages and the ordinary owner-bound Run remain.
         return {"builder_generation_profile":name,"builder_generation_run_protocol":"v1",
                 "builder_task_pipeline":"1","builder_context_strategy":"full","builder_context_retrieval":"inline",
-                "builder_interpretation_output_mode":"typed","builder_activity_design_profile":activity_profiles[name],
+                "builder_interpretation_output_mode": ("typed_display_authority"
+                    if name == "s2-inline-activity-observation-v5-display-authority" else "typed"),
+                "builder_activity_design_profile":activity_profiles[name],
                 "builder_provider_call_limit":2,"builder_candidate_repair_limit":0}
     modes = {"s2-inline-typed-v1": "typed",
              "s2-inline-json-envelope-v1": "json_text_envelope",
