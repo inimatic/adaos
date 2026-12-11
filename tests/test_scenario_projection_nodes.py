@@ -254,6 +254,118 @@ def test_reentry_switches_pointer_and_leaves_application_nodes_in_place(monkeypa
     assert effective_map_snapshot(replica, "data")["project_state"] == {"selection": "kept"}
 
 
+def test_scenario_workspace_defaults_share_native_pointer_transaction_and_preserve_live_values(monkeypatch):
+    import json
+
+    doc = Y.YDoc()
+    room = "scenario-workspace-default-native"
+    runtime = WebspaceScenarioRuntime(SimpleNamespace())
+    data = doc.get_map("data")
+    with doc.begin_transaction() as txn:
+        data.set(txn, "attached", Y.YMap({"edited": "keep", "null": None, "scalar": 3}))
+        data.set(txn, "atomic", {"edited": "keep", "null": None, "scalar": 4, "list": [1, 2]})
+        data.set(txn, "existing_null", None)
+        data.set(txn, "existing_scalar", 5)
+        data.set(txn, "existing_array", [2, 3])
+
+    def prepared(scenario, defaults):
+        desktop = {"pageSchema": {"id": scenario, "widgets": []}}
+        identity = canonical_materialization_identity(webspace_id=room, scenario_id=scenario,
+            source_fingerprint=scenario, dependencies_fingerprint="same-room-cut")
+        payload = _resolved_outputs_to_materialized_payload(WebspaceResolverOutputs(
+            webspace_id=room, scenario_id=scenario, source_mode="workspace",
+            application={"desktop": desktop}, desktop=desktop,
+            scenario_ydoc_defaults=defaults,
+        ))
+        return payload, identity
+
+    first, first_identity = prepared("first", {
+        "data/first_metric": {"value": 7},
+        "data/attached/edited": "not applied",
+        "data/attached/null/child": "not applied",
+        "data/attached/scalar/child": "not applied",
+        "data/attached/new": 1,
+        "data/atomic/edited": "not applied",
+        "data/atomic/null/child": "not applied",
+        "data/atomic/scalar/child": "not applied",
+        "data/atomic/list/extra": "not applied",
+        "data/atomic/new": 2,
+        "data/existing_null": 9,
+        "data/existing_scalar/child": 9,
+        "data/existing_array/child": 9,
+        "data/declared_null": None,
+        "data/nodes/foreign/seed": "blocked",
+        "data/catalog/seed": "blocked",
+        "ui/application/seed": "blocked",
+    })
+    second, second_identity = prepared("second", {"data/second_metric": {"value": 13}})
+
+    # The first view and its missing values appear in the same YDoc update.
+    before = Y.encode_state_vector(doc)
+    replica = Y.YDoc()
+    Y.apply_update(replica, Y.encode_state_as_update(doc))
+    runtime.apply_materialized_payload_to_doc(doc, room, first, materialization_identity=first_identity)
+    Y.apply_update(replica, Y.encode_state_as_update(doc, before))
+    assert replica.get_map("ui").get("current_scenario") == "first"
+    assert json.loads(replica.get_map("data").to_json())["first_metric"] == {"value": 7}
+    assert runtime._last_apply_summary["transaction_total"] == 1
+    assert isinstance(data.get("attached"), Y.YMap)
+    state = json.loads(data.to_json())
+    assert state["attached"] == {"edited": "keep", "null": None, "scalar": 3, "new": 1}
+    assert state["atomic"] == {"edited": "keep", "null": None, "scalar": 4, "list": [1, 2], "new": 2}
+    assert isinstance(data.get("atomic"), dict)
+    assert state["existing_null"] is None and state["declared_null"] is None
+    assert state["existing_scalar"] == 5 and state["existing_array"] == [2, 3]
+    assert "nodes" not in state and "catalog" not in state
+
+    runtime.apply_materialized_payload_to_doc(doc, room, second, materialization_identity=second_identity)
+    with doc.begin_transaction() as txn:
+        data.get("first_metric").set(txn, "value", 17)
+    data_before = json.loads(data.to_json())
+    # UI reuse must neither re-encode the prepared branches nor reset data.
+    monkeypatch.setattr(resolution, "write_projection_branch", lambda *_: pytest.fail("retained branch encoded"))
+    runtime.apply_materialized_payload_to_doc(doc, room, first, materialization_identity=first_identity)
+    assert runtime._last_apply_summary["branch_apply_modes"]["ui.application"] == "retained:verified_projection"
+    assert json.loads(data.to_json()) == data_before
+    assert data_before["first_metric"]["value"] == 17
+    assert data_before["second_metric"]["value"] == 13
+
+
+def test_superseded_or_release_mismatched_scenario_default_payload_has_no_owner_effect():
+    from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation
+    from adaos.services.yjs.projection_convergence import NavigationTarget, claim_navigation
+
+    doc = Y.YDoc()
+    room = "scenario-default-fenced-" + uuid.uuid4().hex
+    scenario, app = "fixture", "fixture_app"
+    runtime = WebspaceScenarioRuntime(SimpleNamespace())
+    release = "sha256:" + "a" * 64
+    other_release = "sha256:" + "b" * 64
+    identity = canonical_materialization_identity(webspace_id=room, scenario_id=scenario,
+        source_fingerprint="source", application_id=app, application_release_digest=release)
+    payload = _resolved_outputs_to_materialized_payload(WebspaceResolverOutputs(
+        webspace_id=room, scenario_id=scenario, source_mode="workspace",
+        application={"desktop": {"pageSchema": {"id": scenario}}},
+        scenario_ydoc_defaults={"data/fixture_state": {"value": 7}},
+    ), inputs=WebspaceResolverInputs(webspace_id=room, scenario_id=scenario, source_mode="workspace",
+        metadata={"materialization": {"identity": identity}, "application": {"id": app, "release_digest": release}}))
+    old, new = "nav:scenario-default-old", "nav:scenario-default-new"
+    assert claim_navigation(room, old, target=NavigationTarget(scenario,
+        release_expectation=ApplicationReleaseExpectation(app, release)))
+    assert claim_navigation(room, new, target=NavigationTarget(scenario,
+        release_expectation=ApplicationReleaseExpectation(app, other_release)))
+    before = Y.encode_state_vector(doc)
+    with pytest.raises(RuntimeError):
+        runtime.apply_materialized_payload_to_doc(doc, room, payload,
+            materialization_identity=identity, expected_request_id=old)
+    with pytest.raises(ApplicationReleaseChanged):
+        runtime.apply_materialized_payload_to_doc(doc, room, payload,
+            materialization_identity=identity, expected_request_id=new)
+    assert Y.encode_state_vector(doc) == before
+    assert doc.get_map("data").get("fixture_state") is None
+    assert doc.get_map("ui").get("current_scenario") is None
+
+
 def test_exact_revision_prunes_old_scope_and_supports_effective_path_writes():
     doc = Y.YDoc()
     _publish(doc, "home")

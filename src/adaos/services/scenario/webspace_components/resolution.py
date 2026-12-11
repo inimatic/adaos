@@ -664,13 +664,13 @@ class WebspaceResolutionService:
 
         stage_started = time.perf_counter()
         if isinstance(scenario_content_override, Mapping) and scenario_content_override:
-            scenario_app_ui, base_catalog, registry_entry = operations.extract_scenario_sections_from_content(
+            scenario_app_ui, base_catalog, registry_entry, scenario_defaults = operations.extract_scenario_sections_from_content(
                 scenario_content_override
             )
             scenario_source = "application_trial" if trial_active else "builder_preview_override"
             legacy_fallback = False
         else:
-            scenario_app_ui, base_catalog, registry_entry, scenario_source, legacy_fallback = operations.resolve_scenario_sections_in_doc(
+            scenario_app_ui, base_catalog, registry_entry, scenario_defaults, scenario_source, legacy_fallback = operations.resolve_scenario_sections_in_doc(
                 ydoc,
                 webspace_id=webspace_id,
                 scenario_id=scenario_id,
@@ -826,6 +826,7 @@ class WebspaceResolutionService:
             scenario_source=scenario_source,
             legacy_scenario_fallback=legacy_fallback,
             verified_scenario_root=verified_scenario_root,
+            scenario_ydoc_defaults=operations.coerce_dict(operations.clone_json_like(scenario_defaults)),
         )
 
 
@@ -1449,6 +1450,7 @@ class WebspaceResolutionService:
             routing=routing_dict,
             skill_decls=skill_decls,
             launch_surfaces=resolved_launch_surfaces(launchers, merged_apps, modal_sources),
+            scenario_ydoc_defaults=operations.clone_json_like(inputs.scenario_ydoc_defaults),
         )
         return resolved
 
@@ -1584,6 +1586,8 @@ class WebspaceResolutionService:
             "branches": {key: value for key, value in resolved_branch_fingerprints.items()
                          if key not in {"runtime.environment", "runtime.materialization"}},
             **({"invocation_context_profile": invocation_profile} if invocation_profile is not None else {}),
+            **({"scenario_ydoc_defaults": operations.fingerprint_json_like(resolved.scenario_ydoc_defaults)}
+               if resolved.scenario_ydoc_defaults else {}),
         })
         previous_contract = operations.coerce_dict(runtime_map.get("materialization") or {})
         generation = (previous_contract.get("generation")
@@ -1713,6 +1717,8 @@ class WebspaceResolutionService:
                 phase_started = time.perf_counter()
                 try:
                     runtime._apply_ydoc_defaults_in_txn(ydoc, txn, resolved.skill_decls)
+                    if resolved.scenario_ydoc_defaults:
+                        runtime._apply_scenario_ydoc_defaults_in_txn(ydoc, txn, resolved.scenario_ydoc_defaults)
                 except Exception:
                     defaults_failed = True
                     operations.logger.warning("failed to apply ydoc_defaults for webspace=%s", webspace_id, exc_info=True)

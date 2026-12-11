@@ -98,6 +98,48 @@ def test_resolve_ui_manifest_materializes_application_and_data_defaults(
 
     assert resolved["ui"] == webui["ui"]
     assert resolved["data"]["recipes"]["items"] == [{"id": "one"}]
+    assert resolved["ydoc_defaults"] == webui["ydoc_defaults"]
+
+
+def test_scenario_workspace_defaults_use_only_explicit_static_workspace_bindings() -> None:
+    def widget(path, scope="workspace", **other):
+        return {"dataSource": {"kind": "y", "path": path, "scope": scope, **other}}
+
+    content = {
+        "ui": {"application": {"desktop": {"pageSchema": {"widgets": [
+            widget("data/recipes/items"),
+            widget("data/room_metric/value", "shared"),
+            widget("data/state_defaults/ready", "local"),
+            widget("data/provider_result", "auto"),
+            widget("data/other_provider", nodeId="provider"),
+            widget("data/nodes/node-a/skill"),
+            widget("data/catalog"),
+            widget("ui/application"),
+            widget("data/$state.dynamic"),
+        ]}}}},
+        "data": {"legacy": "not a declaration"},
+        "ydoc_defaults": {
+            "data/recipes/items": [{"id": "one"}],
+            "data/room_metric": {"value": 7, "unbound_sibling": "not imported"},
+            "data/state_defaults/ready": None,
+            "data/provider_result": {"value": 9},
+            "data/other_provider": 11,
+            "data/nodes/node-a/skill": {"x": 1},
+            "data/catalog": {"apps": []},
+            "ui/application": {"x": 1},
+            "data/$state.dynamic": 1,
+            "data/recipes/../items": [],
+            "data/unbound": 2,
+        },
+    }
+    before = json.dumps(content, sort_keys=True)
+
+    assert scenarios_loader.scenario_workspace_ydoc_defaults(content) == {
+        "data/recipes/items": [{"id": "one"}],
+        "data/room_metric/value": 7,
+        "data/state_defaults/ready": None,
+    }
+    assert json.dumps(content, sort_keys=True) == before
 
 
 def test_resolve_ui_manifest_rejects_parent_path(tmp_path) -> None:

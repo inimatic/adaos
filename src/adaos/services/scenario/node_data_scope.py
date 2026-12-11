@@ -17,6 +17,31 @@ _RESERVED_DATA_ROOTS = {
 }
 
 
+def workspace_default_data_path(path: object) -> tuple[str, ...] | None:
+    """Static custom workspace data, not a Core branch or a node address.
+
+    Scenario default initialization follows the existing data-root ownership
+    boundary. A dynamic binding or a provider/node address must be prepared by
+    its own data owner, not guessed from the scenario's default declaration.
+    """
+    if not isinstance(path, str):
+        return None
+    parts = tuple(part for part in path.strip("/").split("/") if part)
+    if (
+        not 2 <= len(parts) <= 64
+        or parts[0] != "data"
+        or parts[1] == "nodes"
+        or parts[1] in _RESERVED_DATA_ROOTS
+        or any(
+            part in {".", ".."} or part != part.strip()
+            or "$" in part or "{" in part or "}" in part
+            for part in parts
+        )
+    ):
+        return None
+    return parts
+
+
 def node_scope_data_path(path: str | None, node_id: str | None) -> str:
     """
     Return a browser/Yjs data path isolated under ``data/nodes/<node_id>``.

@@ -63,7 +63,7 @@ from adaos.services.webui_contract import (
     validate_application_ui_contract,
 )
 from adaos.sdk.core.decorators import subscribe
-from .node_data_scope import local_unscoped_data_path, node_scope_data_path
+from .node_data_scope import local_unscoped_data_path, node_scope_data_path, workspace_default_data_path
 from .webspace_components import (
     BuilderPublicationOperations,
     WebspaceMaterializationOperations,
@@ -92,6 +92,7 @@ def _is_control_flow_base_exception(exc: BaseException) -> bool:
     return isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit))
 _RESOLVED_WEBSPACE_CACHE_LIMIT = 16
 _MATERIALIZED_WEBSPACE_CACHE_LIMIT = 8
+_RESOLVER_POLICY_PROFILE = "resolver:4"
 _LOCAL_NODE_DISPLAY_CACHE_TTL_S = 2.0
 _LOCAL_NODE_DISPLAY_CONFIG_ID = 0
 
@@ -1280,6 +1281,9 @@ class WebspaceResolverInputs:
     # Fresh bound-Open delivery witness; not serialized into the semantic
     # identity, resolver metadata, or reusable materialized payload.
     shared_projection_context: Dict[str, Any] | None = None
+    # Explicit immutable scenario defaults selected from its canonical UI,
+    # never mutable room data or an inferred provider state address.
+    scenario_ydoc_defaults: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -1304,6 +1308,7 @@ class WebspaceResolverOutputs:
     # Private resolver-origin receipts, never a Yjs branch or user token.
     # None distinguishes legacy/persisted materializations without proof.
     launch_surfaces: List[Dict[str, str]] | None = None
+    scenario_ydoc_defaults: Dict[str, Any] = field(default_factory=dict)
 
     def to_registry_entry(self) -> "WebUIRegistryEntry":
         return WebUIRegistryEntry(
@@ -2565,6 +2570,27 @@ def _nested_json_path_exists(existing: Any, segments: List[str]) -> bool:
     return True
 
 
+def _new_default_subtree(segments: tuple[str, ...], value: Any) -> Any:
+    result = _clone_json_like(value)
+    for segment in reversed(segments):
+        result = {segment: result}
+    return result
+
+
+def _fill_missing_json_default(existing: Mapping[str, Any], segments: tuple[str, ...], value: Any) -> Dict[str, Any] | None:
+    """Copy only on a missing path; an existing null/scalar/array is state."""
+    key, tail = segments[0], segments[1:]
+    if key not in existing:
+        child = _new_default_subtree(tail, value)
+    elif tail and isinstance(existing[key], Mapping):
+        child = _fill_missing_json_default(existing[key], tail, value)
+        if child is None:
+            return None
+    else:
+        return None
+    return dict(existing) | {key: child}
+
+
 def _is_y_map_value(value: Any) -> bool:
     y_map_type = getattr(Y, "YMap", None)
     return bool(y_map_type) and isinstance(value, y_map_type)
@@ -2859,6 +2885,7 @@ def _resolver_cache_keys(inputs: WebspaceResolverInputs) -> Dict[str, str]:
         "scenario_application": inputs.scenario_application,
         "scenario_catalog": inputs.scenario_catalog,
         "scenario_registry": inputs.scenario_registry,
+        "scenario_ydoc_defaults": inputs.scenario_ydoc_defaults,
         "trial_apps": inputs.metadata.get("trial_apps", []),
         "trial_icon_resources": inputs.metadata.get("trial_icon_resources", {}),
         "scenario_component_updates": inputs.scenario_component_updates or {},
@@ -2977,6 +3004,7 @@ def _resolved_outputs_to_cache_payload(resolved: WebspaceResolverOutputs) -> Dic
         "webio": _clone_json_like(resolved.webio),
         "routing": _clone_json_like(resolved.routing),
         "skill_decls": _materialized_ydoc_default_decls(resolved.skill_decls),
+        "scenario_ydoc_defaults": _clone_json_like(resolved.scenario_ydoc_defaults),
         "launch_surfaces": _clone_json_like(resolved.launch_surfaces),
     }
     # This cache reconstructs resolver outputs only; its reader discards branch
@@ -3004,6 +3032,7 @@ def _resolved_outputs_to_materialized_payload(
         "webio": resolved.webio,
         "routing": resolved.routing,
         "skill_decls": _materialized_ydoc_default_decls(resolved.skill_decls),
+        "scenario_ydoc_defaults": resolved.scenario_ydoc_defaults,
         "launch_surfaces": _clone_json_like(resolved.launch_surfaces),
     }
     _materialized_payload_branch_fingerprints(payload)
@@ -3042,6 +3071,7 @@ def _resolved_outputs_from_cache_payload(payload: Mapping[str, Any]) -> Webspace
         ],
         launch_surfaces=_clone_json_like(payload.get("launch_surfaces"))
         if isinstance(payload.get("launch_surfaces"), list) else None,
+        scenario_ydoc_defaults=_coerce_dict(_clone_json_like(payload.get("scenario_ydoc_defaults") or {})),
     )
 
 
@@ -3091,6 +3121,7 @@ def _materialized_payload_inputs(
         metadata=metadata,
         compatibility_cache_presence={str(key): bool(value) for key, value in compatibility.items()},
         skill_decls=[dict(item) for item in (resolved.skill_decls or []) if isinstance(item, Mapping)],
+        scenario_ydoc_defaults=resolved.scenario_ydoc_defaults,
         skill_decls_fingerprint=str(payload.get("skill_decls_fingerprint") or ""),
         scenario_source=str(payload.get("scenario_source") or metadata.get("scenario_source") or "materialized_payload"),
         legacy_scenario_fallback=bool(payload.get("legacy_scenario_fallback")),
@@ -3106,7 +3137,7 @@ def _get_cached_resolved_outputs(fingerprint: str) -> WebspaceResolverOutputs | 
     if not token:
         return None
     cached = _RUNTIME.cache.get_resolved_webspace(token)
-    if not isinstance(cached, Mapping):
+    if not isinstance(cached, Mapping) or not isinstance(cached.get("scenario_ydoc_defaults"), Mapping):
         return None
     return _resolved_outputs_from_cache_payload(cached)
 
@@ -3223,7 +3254,7 @@ def _materialized_webspace_cache_key(
     # Workspace modals or a published-channel badge on a Prototype projection.
     # Version the resolver contract, not the source package or user's data.
     return hashlib.sha1(
-        f"shared-ui-authority-v1:builder-stage-authority-v1:{mode}:{base_key}".encode("utf-8", errors="replace")
+        f"shared-ui-authority-v1:builder-stage-authority-v1:scenario-defaults-v1:{mode}:{base_key}".encode("utf-8", errors="replace")
     ).hexdigest()[:16]
 
 
@@ -3249,7 +3280,7 @@ def _clone_materialized_worker_result(
     require_snapshot: bool = True,
 ) -> Dict[str, Any] | None:
     payload = value.get("materialized_payload") if isinstance(value.get("materialized_payload"), Mapping) else None
-    if payload is None:
+    if payload is None or not isinstance(payload.get("scenario_ydoc_defaults"), Mapping):
         return None
     payload = _clone_json_like(payload)
     if not isinstance(payload, dict):
@@ -3458,7 +3489,8 @@ def _remember_materialized_worker_result(
     snapshot_update = bytes(worker_result.get("snapshot_update") or b"")
     from .webspace_components.cache import materialized_payload_release_matches
 
-    if (not key or not payload or (require_snapshot and not snapshot_update)
+    if (not key or not payload or not isinstance(payload.get("scenario_ydoc_defaults"), Mapping)
+            or (require_snapshot and not snapshot_update)
             or not materialized_payload_release_matches(identity, payload)):
         return
     value = {
@@ -3742,6 +3774,7 @@ def _apply_webspace_overlay_to_resolved(
         routing=_coerce_dict(_clone_json_like(core.routing)),
         skill_decls=[dict(item) for item in core.skill_decls if isinstance(item, Mapping)],
         launch_surfaces=_clone_json_like(core.launch_surfaces),
+        scenario_ydoc_defaults=_clone_json_like(core.scenario_ydoc_defaults),
     )
 
 
@@ -4373,9 +4406,9 @@ def _scenario_switch_materialization_identity(
         scenario_id=target_scenario,
         source_fingerprint=source_fingerprint,
         # Resolver output changed without a package-byte change: retain old
-        # disk snapshots for recovery, but compile the new launcher resource
-        # projection under a different policy identity.
-        policy_fingerprint=f"resolver:3:skills:{skill_fingerprint or ''}",
+        # disk snapshots for recovery, but prepare the explicit workspace
+        # data defaults under a different current policy identity.
+        policy_fingerprint=f"{_RESOLVER_POLICY_PROFILE}:skills:{skill_fingerprint or ''}",
         dependencies_fingerprint=dependencies_fingerprint,
         revision=selected.candidate_id if selected is not None else None,
         application_id=application_id,
@@ -4794,12 +4827,12 @@ def _scenario_switch_mode() -> str:
     return _RUNTIME.scenario_switching.mode()
 
 
-def _extract_scenario_sections_from_content(content: Mapping[str, Any] | None) -> tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+def _extract_scenario_sections_from_content(content: Mapping[str, Any] | None) -> tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
     payload = _coerce_dict(content or {})
     ui_section = _coerce_dict(_coerce_dict(payload.get("ui") or {}).get("application") or {})
     registry_section = _coerce_dict(payload.get("registry") or {})
     catalog_section = _coerce_dict(payload.get("catalog") or {})
-    return ui_section, catalog_section, registry_section
+    return ui_section, catalog_section, registry_section, scenarios_loader.scenario_workspace_ydoc_defaults(payload)
 
 
 def _read_legacy_materialized_scenario_sections(
@@ -4827,7 +4860,7 @@ def _resolve_scenario_sections_in_doc(
     webspace_id: str,
     scenario_id: str,
     source_mode: str,
-) -> tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], str, bool]:
+) -> tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], str, bool]:
     ui_map = ydoc.get_map("ui")
     data_map = ydoc.get_map("data")
     registry_map = ydoc.get_map("registry")
@@ -4835,8 +4868,8 @@ def _resolve_scenario_sections_in_doc(
     loader_space = _scenario_loader_space(source_mode)
     content = _load_scenario_switch_content(scenario_id, space=loader_space)
     if isinstance(content, Mapping) and content:
-        ui_section, catalog_section, registry_section = _extract_scenario_sections_from_content(content)
-        return ui_section, catalog_section, registry_section, f"loader:{loader_space}", False
+        ui_section, catalog_section, registry_section, defaults = _extract_scenario_sections_from_content(content)
+        return ui_section, catalog_section, registry_section, defaults, f"loader:{loader_space}", False
 
     scenario_app_ui, base_catalog, registry_entry = _read_legacy_materialized_scenario_sections(
         ui_map,
@@ -4851,7 +4884,7 @@ def _resolve_scenario_sections_in_doc(
             scenario_id,
             source_mode,
         )
-        return scenario_app_ui, base_catalog, registry_entry, "legacy_yjs", True
+        return scenario_app_ui, base_catalog, registry_entry, {}, "legacy_yjs", True
 
     _log.warning(
         "resolver found no canonical or legacy scenario payload webspace=%s scenario=%s source_mode=%s",
@@ -4859,7 +4892,7 @@ def _resolve_scenario_sections_in_doc(
         scenario_id,
         source_mode,
     )
-    return {}, {}, {}, "missing", True
+    return {}, {}, {}, {}, "missing", True
 
 
 def _scenario_supports_catalog_controls(
@@ -6845,6 +6878,45 @@ class WebspaceScenarioRuntime:
                 _set_map_value_if_changed(root, txn, key, merged)
                 current_top_cache[cache_key] = root.get(key)
 
+    def _apply_scenario_ydoc_defaults_in_txn(self, ydoc: Y.YDoc, txn: Any, defaults: Mapping[str, Any]) -> None:
+        """Initialize explicit scenario workspace data under the same owner cut.
+
+        Do not re-seed the room, overwrite an existing value (including null),
+        or replace an attached map. Skill defaults retain their existing owner
+        order. A scenario never creates data under a remote/node address.
+        """
+        if not defaults:
+            return
+        root = ydoc.get_map("data")
+        missing = object()
+        for path, value in defaults.items():
+            parts = workspace_default_data_path(path)
+            if parts is None:
+                continue
+            cursor = root
+            for index, key in enumerate(parts[1:], start=1):
+                tail = parts[index + 1:]
+                current = cursor.get(key, missing)
+                if current is missing:
+                    next_value = _new_default_subtree(tail, value)
+                    if next_value is None:
+                        cursor.set(txn, key, None)
+                    else:
+                        _set_map_value_if_changed(cursor, txn, key, next_value)
+                    break
+                if not tail:
+                    break
+                if _is_y_map_value(current):
+                    cursor = current
+                    continue
+                if isinstance(current, Mapping):
+                    updated = _fill_missing_json_default(current, tail, value)
+                    if updated is not None:
+                        # Keep the encoding of an existing atomic JSON branch;
+                        # attached YMaps above are updated in-place instead.
+                        cursor.set(txn, key, updated)
+                break
+
     def _collect_resolver_inputs_in_doc(
         self,
         ydoc: Y.YDoc,
@@ -7003,6 +7075,21 @@ class WebspaceScenarioRuntime:
         self._last_apply_phase_timings_ms = None
         self._last_materialized_payload = None
         self._last_projection_publication = None
+
+        # Canonical identity tokens normalize punctuation (including ':').
+        policy_prefix = _normalize_materialization_token(_RESOLVER_POLICY_PROFILE) + "_"
+        payload_metadata = payload.get("metadata")
+        payload_contract = payload_metadata.get("materialization") if isinstance(payload_metadata, Mapping) else None
+        payload_identity = payload_contract.get("identity") if isinstance(payload_contract, Mapping) else None
+        current_profile = any(
+            isinstance(identity, Mapping) and str(identity.get("policy_fingerprint") or "").startswith(policy_prefix)
+            for identity in (materialization_identity, payload_identity)
+        )
+        if (current_profile
+                and not isinstance(payload.get("scenario_ydoc_defaults"), Mapping)):
+            # An old or incomplete worker payload cannot be relabelled as the
+            # current resolver contract. The recovery path must prepare again.
+            raise RuntimeError("materialized_payload_defaults_missing")
 
         if expected_request_id:
             from adaos.services.yjs.projection_convergence import navigation_target, require_navigation_release_identity

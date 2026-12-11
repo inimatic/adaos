@@ -423,6 +423,10 @@ def _resolve_ui_manifest(
 
     defaults = manifest.get("ydoc_defaults")
     if isinstance(defaults, dict):
+        # Cold bootstrap consumes the materialized data below. Preserve the
+        # explicit declaration as well: ordinary pointer materialization must
+        # not copy the entire scenario data branch or re-seed the live room.
+        resolved["ydoc_defaults"] = copy.deepcopy(defaults)
         data = resolved.setdefault("data", {})
         if isinstance(data, dict):
             for raw_path, value in defaults.items():
@@ -443,6 +447,65 @@ def _resolve_ui_manifest(
                 if len(parts) > 1 and parts[-1] not in cursor:
                     cursor[parts[-1]] = copy.deepcopy(value)
     return resolved
+
+
+def scenario_workspace_ydoc_defaults(content: Dict[str, Any]) -> Dict[str, Any]:
+    """Defaults for explicitly workspace-addressed scenario Y sources.
+
+    This is a narrow profile of the existing shipped default declaration. Only
+    literal values on the same canonical custom data path as an authored
+    workspace/shared/local binding qualify. Do not infer a provider address,
+    import live ``data``, or seed runtime-owned branches during navigation.
+    """
+    from adaos.services.scenario.node_data_scope import workspace_default_data_path
+
+    defaults = content.get("ydoc_defaults")
+    if not isinstance(defaults, dict) or not defaults:
+        return {}
+    bindings: set[tuple[str, ...]] = set()
+    pending = [content.get("ui")]
+    seen: set[int] = set()
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, dict):
+            source = node.get("dataSource")
+            if (
+                isinstance(source, dict)
+                and source.get("kind") == "y"
+                and source.get("scope") in ("workspace", "shared", "local")
+                and not (source.get("nodeId") or source.get("node_id"))
+            ):
+                path = workspace_default_data_path(source.get("path"))
+                if path is not None:
+                    bindings.add(path)
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+
+    selected: Dict[str, Any] = {}
+    for raw_path, value in defaults.items():
+        path = workspace_default_data_path(raw_path)
+        if path is None:
+            continue
+        if any(path[:len(binding)] == binding for binding in bindings):
+            selected.setdefault("/".join(path), value)
+            continue
+        # An ancestor default may contain a view's bound child. Extract only
+        # that declared literal, not its unbound siblings.
+        for binding in sorted(bindings):
+            if binding[:len(path)] != path:
+                continue
+            child = value
+            for part in binding[len(path):]:
+                if not isinstance(child, dict) or part not in child:
+                    break
+                child = child[part]
+            else:
+                selected.setdefault("/".join(binding), child)
+    return selected
 
 
 def scenario_exists(scenario_id: str, *, space: str = "workspace") -> bool:
