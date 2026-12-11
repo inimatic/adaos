@@ -228,9 +228,31 @@ class NativeApplicationCBSAdmissionService:
         ):
             raise NativeApplicationCBSAdmissionError("invalid CBS admission pointer")
         digest = str(pointer.get("admission_digest") or "")
+        record = self.get_exact(application_ref, digest)
+        if (pointer.get("compilation_digest") != record["compilation_digest"]
+                or pointer.get("project_release_digest") != record["project_release_digest"]):
+            raise NativeApplicationCBSAdmissionError("CBS admission pointer differs from its record")
+        return record
+
+    def get_exact(self, application_ref: str, admission_digest: str) -> dict[str, Any]:
+        """Read an owner-retained immutable admission, not the latest release/history.
+
+        The caller must independently establish why this exact digest is
+        current (for example the committed WorkspaceLock resolution member).
+        Content identity alone is not activation or execution authority.
+        """
+        digest = str(admission_digest or "")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise NativeApplicationCBSAdmissionError("invalid CBS admission digest address")
+        directory = self.root / _key(application_ref)
         record_path = directory / "records" / f"{digest.removeprefix('sha256:')}.json"
         record = json.loads(record_path.read_text(encoding="utf-8"))
-        return self._validate_record(record, application_ref=application_ref)
+        if not isinstance(record, Mapping):
+            raise NativeApplicationCBSAdmissionError("CBS admission record is malformed")
+        verified = self._validate_record(record, application_ref=application_ref)
+        if verified["admission_digest"] != digest:
+            raise NativeApplicationCBSAdmissionError("CBS admission record address mismatch")
+        return verified
 
     def find_by_project_release(
         self,

@@ -25,6 +25,7 @@ from adaos.services.applications.cbs_admission import (
     NativeApplicationCBSAdmissionService,
 )
 from adaos.services.applications.cbs_activation import (
+    CurrentCBSBindingUnavailable,
     NativeApplicationCBSActivationError,
     NativeApplicationCBSActivationService,
 )
@@ -533,6 +534,114 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
             str(item["ref"]), str(item["revision_digest"]), BindingInstance
         )
         assert observed.authority_epoch == item["authority_epoch"]
+
+
+def test_current_capability_binding_reads_committed_member_not_latest_admission(tmp_path, monkeypatch):
+    plan, packages = _release(tmp_path)
+    state, workspace = tmp_path / "state", tmp_path / "workspace"
+    compilation = _compilation()
+    compilation["application_ref"] = "application:mail_client"
+    compilation["compilation_digest"] = canonical_payload_digest(
+        {key: value for key, value in compilation.items() if key != "compilation_digest"}
+    )
+    admissions = NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW)
+    common = dict(application_ref="application:mail_client", compilation=compilation,
+                  release_plan=plan, package_store=packages)
+    admitted = admissions.admit(**common, workspace_ref="workspace:home")
+    service = NativeApplicationCBSActivationService(state, workspace, packages, now=lambda: FIXED_NOW)
+    address = dict(application_ref="application:mail_client", project_release_digest=plan.release.release_digest,
+                   capability_ref="capability:mail.messages.manage", operation_id="list_messages")
+    with pytest.raises(CurrentCBSBindingUnavailable, match="workspace_cbs_not_active"):
+        service.observe_current_binding(**address)
+    activation = service.activate(admission=admitted, release_plan=plan, application_id="mail_client",
+        idempotency_key="logical-observation", actor_ref="user:owner")
+    initial = service.observe_current_binding(**address)
+    provider = next(item for item in plan.packages if item.kind == "skill")
+    assert initial.package == provider
+    assert initial.capability.capability_ref == address["capability_ref"]
+    assert initial.instance.to_dict()["workspace_ref"] == "workspace:home"
+    assert initial.admission_digest == admitted["admission_digest"]
+    assert initial.resolution_set_digest == activation.resolution_set_digest
+    # A later candidate/admission is not activation, even with the same
+    # immutable release and provider package.
+    later = admissions.admit(**common, workspace_ref="trial:future")
+    assert later["admission_digest"] != admitted["admission_digest"]
+    assert admissions.inspect(address["application_ref"]) == later
+    monkeypatch.setattr(NativeApplicationCBSAdmissionService, "inspect",
+        lambda *_: pytest.fail("current binding consulted latest admission"))
+    monkeypatch.setattr(NativeApplicationCBSAdmissionService, "find_by_project_release",
+        lambda *_, **__: pytest.fail("current binding scanned admission history"))
+    monkeypatch.setattr(PortableContractCatalog, "_read_index",
+        lambda *_: pytest.fail("current binding loaded the whole portable inventory"))
+    monkeypatch.setattr(LocalIdentityStore, "by_digest",
+        lambda *_, **__: pytest.fail("current binding searched identity history"))
+    assert service.observe_current_binding(**address) == initial
+    with pytest.raises(CurrentCBSBindingUnavailable, match="capability_operation_absent"):
+        service.observe_current_binding(**(address | {"operation_id": "unknown"}))
+    with pytest.raises(CurrentCBSBindingUnavailable, match="logical_binding_absent"):
+        service.observe_current_binding(**(address | {"capability_ref": "capability:unrelated"}))
+    with pytest.raises(CurrentCBSBindingUnavailable, match="application_slot_changed"):
+        service.observe_current_binding(**(address | {"project_release_digest": "sha256:" + "a"*64}))
+    assert service.observe_current_binding(**(address | {
+        "requirement_ref": "requirement:scenario.mail_client.mail"})).binding_digest == initial.binding_digest
+    with pytest.raises(CurrentCBSBindingUnavailable, match="logical_binding_absent"):
+        service.observe_current_binding(**(address | {"requirement_ref": "requirement:unrelated"}))
+
+    # A real unrelated owner activation during the read invalidates the
+    # observation cut. A new current read retains the same logical binding.
+    other = _scenario_named(tmp_path / "separate-logical", "notes")
+    packages.put(other.archive_bytes, expected_digest=other.ref.digest)
+    notes = build_project_release(project_id="notes", version="1.0.0", source_ref=_source("projects/notes/"),
+                                  components=(other.ref,), catalog=PackageCatalog())
+    original_load = PortableContractCatalog.load_committed_reference
+    changed = False
+    def change_workspace(catalog, digest, model):
+        nonlocal changed
+        result = original_load(catalog, digest, model)
+        if not changed:
+            changed = True
+            service.activation_manager.activate(notes, idempotency_key="unrelated-logical", slot_id="notes",
+                permission_decision=True, reload_runtime=lambda _: True, health_check=lambda _: True,
+                cbs_lock=activation.activation.workspace_lock.cbs,
+                application_resolution_digest=activation.resolution_set_digest,
+                resolution_plan_digest=activation.plan_set_digest,
+                expected_lock_digest=initial.workspace_lock_digest)
+        return result
+    with monkeypatch.context() as guard:
+        guard.setattr(PortableContractCatalog, "load_committed_reference", change_workspace)
+        with pytest.raises(CurrentCBSBindingUnavailable, match="binding_owner_changed_during_observation"):
+            service.observe_current_binding(**address)
+    observed = service.observe_current_binding(**address)
+    assert observed.binding_digest == initial.binding_digest
+    assert observed.workspace_lock_digest != initial.workspace_lock_digest
+
+    # A current binding owner revision/authority change cannot be satisfied
+    # by still-retained historical content or a matching package digest.
+    values = initial.instance.to_dict()
+    values.pop("schema")
+    values.pop("revision_digest")
+    values.update(revision=2, predecessor_digest=initial.instance.digest,
+                  authority_epoch=initial.instance.authority_epoch + 1)
+    values.setdefault("tenant_ref", None)
+    service.identity_store.append(BindingInstance.create(**values))
+    with pytest.raises(CurrentCBSBindingUnavailable, match="binding_instance_changed"):
+        service.observe_current_binding(**address)
+
+
+def test_exact_cbs_admission_address_rejects_different_self_verified_record(tmp_path):
+    plan, packages = _release(tmp_path)
+    service = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW)
+    common = dict(application_ref="scenario:mail_client", compilation=_compilation(),
+                  release_plan=plan, package_store=packages)
+    first = service.admit(**common, workspace_ref="trial:first")
+    later = service.admit(**common, workspace_ref="trial:later")
+    assert service.get_exact(first["application_ref"], first["admission_digest"]) == first
+    from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionError, _key
+    path = service.root / _key(first["application_ref"]) / "records" / (
+        first["admission_digest"].removeprefix("sha256:") + ".json")
+    path.write_text(json.dumps(later), encoding="utf8")
+    with pytest.raises(NativeApplicationCBSAdmissionError, match="address mismatch"):
+        service.get_exact(first["application_ref"], first["admission_digest"])
 
 
 def test_auto_reconciliation_restores_an_admitted_missing_provider_from_the_release_transport(tmp_path):

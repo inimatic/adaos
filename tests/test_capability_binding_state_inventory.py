@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from adaos.domain.artifact_release import (
     WORKSPACE_LOCK_SCHEMA,
     canonical_json_bytes,
@@ -21,9 +23,14 @@ from adaos.services.resources.prototype import (
 ROOT = Path(__file__).resolve().parents[1]
 INVENTORY_PATH = (
     ROOT
-    / "docs"
+    / "docs-development"
+    / "platform"
     / "architecture"
     / "capability-binding-state-cbs0-inventory.json"
+)
+pytestmark = pytest.mark.skipif(
+    not INVENTORY_PATH.is_file(),
+    reason="historical CBS0 development inventory is in the private documentation checkout",
 )
 
 
@@ -61,7 +68,15 @@ def test_cbs0_inventory_is_pinned_and_all_source_paths_exist() -> None:
 
     paths = _source_paths(inventory)
     assert paths
-    missing = sorted(path for path in paths if not (ROOT / path).is_file())
+    # The pinned source addresses are historical evidence. The private
+    # documentation move changes their checkout location, not their content
+    # or source-revision identity.
+    def current_path(path: str) -> Path:
+        if path.startswith("docs/"):
+            return ROOT / "docs-development" / "platform" / path.removeprefix("docs/")
+        return ROOT / path
+
+    missing = sorted(path for path in paths if not current_path(path).is_file())
     assert missing == []
 
 

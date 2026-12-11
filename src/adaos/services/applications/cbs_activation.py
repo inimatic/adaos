@@ -19,9 +19,13 @@ from typing import Any, Callable, Iterable, Mapping
 from adaos.domain.artifact_release import ArtifactPackageRef, WorkspaceLock, canonical_payload_digest
 from adaos.domain.capability_binding_state import (
     ApplicationResolution,
+    BindingDefinition,
+    BindingDelivery,
     BindingInstance,
+    CapabilityContract,
 )
 from adaos.services.artifact_pipeline.activation import (
+    ActivationError,
     ActivationReplayBlocked,
     ActivationResult,
     WorkspaceActivationManager,
@@ -39,6 +43,52 @@ CBS_PLAN_SET_SCHEMA = "adaos.application.cbs_plan_set.v1"
 
 class NativeApplicationCBSActivationError(ValueError):
     """An admitted Application cannot be committed as one workspace authority."""
+
+
+class CurrentCBSBindingUnavailable(NativeApplicationCBSActivationError):
+    """A current logical binding cannot be observed from the active owner cut."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(reason)
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveApplicationBindingObservation:
+    """Private current CBS witness; neither a route grant nor an execution lease."""
+
+    application_ref: str
+    project_release_digest: str
+    workspace_lock_digest: str
+    workspace_lock_revision: int
+    resolution_set_digest: str
+    admission_digest: str
+    resolution: ApplicationResolution
+    capability: CapabilityContract
+    operation_id: str
+    definition: BindingDefinition
+    delivery: BindingDelivery
+    instance: BindingInstance
+    package: ArtifactPackageRef
+
+    @property
+    def binding_digest(self) -> str:
+        # Unrelated WorkspaceLock members do not change this exact logical
+        # binding. The full lock is still checked during every observation.
+        return canonical_payload_digest({
+            "schema": "adaos.application.active_binding_observation.v1",
+            "application_ref": self.application_ref,
+            "project_release_digest": self.project_release_digest,
+            "admission_digest": self.admission_digest,
+            "resolution_digest": self.resolution.digest,
+            "capability_digest": self.capability.digest,
+            "operation_id": self.operation_id,
+            "definition_digest": self.definition.digest,
+            "delivery_digest": self.delivery.digest,
+            "instance_ref": self.instance.stable_ref,
+            "instance_revision_digest": self.instance.digest,
+            "package_digest": self.package.digest,
+        })
 
 
 def _digest_token(value: str) -> str:
@@ -185,6 +235,7 @@ class NativeApplicationCBSActivationService:
                 expected != digest
                 or canonical_payload_digest(record) != digest
                 or record.get("schema") != CBS_RESOLUTION_SET_SCHEMA
+                or record.get("resolution_set_ref") != ref
             ):
                 raise NativeApplicationCBSActivationError(
                     "active CBS resolution set failed integrity validation"
@@ -377,6 +428,138 @@ class NativeApplicationCBSActivationService:
                 dict(lock.cbs or {}).get("application_resolution_digest")
             ),
         }
+
+    def observe_current_binding(
+        self, *, application_ref: str, project_release_digest: str,
+        capability_ref: str, operation_id: str, requirement_ref: str | None = None,
+    ) -> ActiveApplicationBindingObservation:
+        """Observe one active production capability without selecting history.
+
+        The first owner profile is a stateless, Workspace-activated native
+        Application. A caller must supply the already authenticated/admitted
+        Application identity. This method deliberately does not admit actors,
+        issue a route, infer a provider from installed package ownership,
+        select another edition, or execute an operation.
+        """
+        if (not isinstance(application_ref, str) or not application_ref.startswith("application:")
+                or not isinstance(capability_ref, str) or not capability_ref.startswith("capability:")
+                or not isinstance(operation_id, str) or not operation_id):
+            raise CurrentCBSBindingUnavailable("invalid_logical_binding_address")
+        from .cbs_admission import NativeApplicationCBSAdmissionService
+
+        try:
+            manager = self.activation_manager
+            lock = manager.load_lock() if manager is not None else None
+            if lock is None or not isinstance(lock.cbs, Mapping):
+                raise CurrentCBSBindingUnavailable("workspace_cbs_not_active")
+            project_id = application_ref.partition(":")[2]
+            slots = [slot for slot in lock.slots if slot.slot_id == project_id]
+            if len(slots) != 1 or slots[0].project_id != project_id or slots[0].release_digest != project_release_digest:
+                raise CurrentCBSBindingUnavailable("application_slot_changed")
+            cbs = lock.cbs
+            if not str(cbs.get("application_resolution_ref") or "").startswith("application-resolution:workspace-set/"):
+                raise CurrentCBSBindingUnavailable("native_resolution_set_required")
+            members = [item for item in self._load_current_members(lock) if item.get("application_ref") == application_ref]
+            if len(members) != 1 or members[0].get("project_release_digest") != project_release_digest:
+                raise CurrentCBSBindingUnavailable("application_resolution_changed")
+            member = members[0]
+            admission_service = NativeApplicationCBSAdmissionService(self.state_dir)
+            admission = admission_service.get_exact(application_ref, member["admission_digest"])
+            if (admission["status"] != "admitted" or admission["project_release_digest"] != project_release_digest
+                    or not str(admission["workspace_ref"]).startswith("workspace:")):
+                raise CurrentCBSBindingUnavailable("production_workspace_admission_required")
+            resolutions = tuple(ApplicationResolution.from_mapping(item) for item in admission["resolutions"])
+            identities = {(item.resolution_ref, item.digest) for item in resolutions}
+            retained = member["resolutions"]
+            if (len(resolutions) != admission["requirements_total"] or len(identities) != len(resolutions)
+                    or len(retained) != len(identities)
+                    or {(item["resolution_ref"], item["resolution_digest"]) for item in retained} != identities):
+                raise CurrentCBSBindingUnavailable("resolution_member_mismatch")
+            # The native resolver orders the realized primary capability
+            # before its supporting contracts. A supporting occurrence must
+            # not make the primary binding realize a different interface.
+            matches = []
+            for resolution in resolutions:
+                value = resolution.to_dict()
+                primary = value["selected_contracts"][0]
+                if (value["project_release_digest"] != project_release_digest or primary["kind"] != "capability"):
+                    raise CurrentCBSBindingUnavailable("resolution_identity_mismatch")
+                if (primary["ref"] == capability_ref
+                        and (requirement_ref is None or value["requirement_ref"] == requirement_ref)):
+                    matches.append((resolution, value, primary))
+            if len(matches) != 1:
+                raise CurrentCBSBindingUnavailable("logical_binding_ambiguous" if matches else "logical_binding_absent")
+            resolution, value, primary = matches[0]
+            if value["state_attachments"] or any(item["kind"] == "state" for item in value["selected_contracts"]):
+                raise CurrentCBSBindingUnavailable("state_space_routing_not_qualified")
+            if any(item["status"] != "admissible" for item in value["evidence"]):
+                raise CurrentCBSBindingUnavailable("committed_resolution_not_admissible")
+            # The verified active admission addresses the immutable bodies.
+            # General portable catalog membership/discovery stays separate.
+            catalog = admission_service.portable_catalog
+            capability = catalog.load_committed_reference(primary["digest"], CapabilityContract)
+            definition = catalog.load_committed_reference(value["binding_definition"]["digest"], BindingDefinition)
+            delivery = catalog.load_committed_reference(value["delivery"]["delivery_digest"], BindingDelivery)
+            contract = capability.to_dict()
+            definition_value = definition.to_dict()
+            delivery_value = delivery.to_dict()
+            if (capability.capability_ref != capability_ref or capability.version != primary["version"]
+                    or definition.binding_definition_ref != value["binding_definition"]["ref"]
+                    or definition.capability_ref != capability_ref
+                    or definition_value["capability_version"] != capability.version
+                    or "production" not in definition_value["modes"]
+                    or delivery.binding_definition_digest != definition.digest
+                    or delivery_value["binding_definition_ref"] != definition.binding_definition_ref
+                    or delivery_value["logical_entrypoint"] != definition_value["implementation_entrypoint"]
+                    or delivery.package_digest != value["delivery"]["package_digest"]
+                    or delivery_value["physical_member"] != value["delivery"]["physical_member"]):
+                raise CurrentCBSBindingUnavailable("contract_delivery_mismatch")
+            if contract["state_ports"] or definition_value["state_support"]:
+                raise CurrentCBSBindingUnavailable("state_space_routing_not_qualified")
+            if sum(item["operation_id"] == operation_id for item in contract["operations"]) != 1:
+                raise CurrentCBSBindingUnavailable("capability_operation_absent")
+
+            package_value = delivery_value["package"]
+            if package_value not in value["package_closure"]:
+                raise CurrentCBSBindingUnavailable("binding_package_outside_release")
+            packages = [item for item in lock.components
+                        if (item.kind, item.artifact_id, item.version, item.digest) ==
+                           (package_value["kind"], package_value["id"], package_value["version"], package_value["digest"])]
+            if len(packages) != 1:
+                raise CurrentCBSBindingUnavailable("binding_package_not_active")
+            if len(value["binding_instances"]) != 1:
+                raise CurrentCBSBindingUnavailable("logical_binding_instance_ambiguous")
+            selected = value["binding_instances"][0]
+            for records in (member["binding_instances"], cbs["binding_instances"]):
+                if [dict(item) for item in records if item["ref"] == selected["ref"]] != [selected]:
+                    raise CurrentCBSBindingUnavailable("binding_instance_not_active")
+            instance = self.identity_store.latest(selected["ref"], BindingInstance)
+            if instance is None or instance.digest != selected["revision_digest"] or instance.authority_epoch != selected["authority_epoch"]:
+                raise CurrentCBSBindingUnavailable("binding_instance_changed")
+            local = instance.to_dict()
+            if (local["mode"] != "production" or local["workspace_ref"] != admission["workspace_ref"]
+                    or local["binding_definition_ref"] != definition.binding_definition_ref
+                    or local["binding_definition_digest"] != definition.digest
+                    or local["delivery_digest"] != delivery.digest
+                    or local["environment_profile_ref"] != value["environment_profile_ref"]
+                    or local["environment_profile_digest"] != value["environment_profile_digest"]
+                    or local["local_binding_ref"] != f"package:{delivery.package_digest}/{delivery_value['logical_entrypoint']}"):
+                raise CurrentCBSBindingUnavailable("binding_instance_identity_mismatch")
+            lock_digest = lock.to_dict()["lock_digest"]
+            current_lock = manager.load_lock()
+            current_instance = self.identity_store.latest(instance.stable_ref, BindingInstance)
+            if (current_lock is None or current_lock.to_dict()["lock_digest"] != lock_digest
+                    or current_instance != instance):
+                raise CurrentCBSBindingUnavailable("binding_owner_changed_during_observation")
+            return ActiveApplicationBindingObservation(
+                application_ref, project_release_digest, lock_digest, lock.lock_revision,
+                str(cbs["application_resolution_digest"]), admission["admission_digest"],
+                resolution, capability, operation_id, definition, delivery, instance, packages[0],
+            )
+        except CurrentCBSBindingUnavailable:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, ActivationError) as exc:
+            raise CurrentCBSBindingUnavailable("current_binding_authority_unavailable") from exc
 
     @staticmethod
     def _aggregate_lock_payload(
@@ -667,8 +850,10 @@ class NativeApplicationCBSActivationService:
 
 
 __all__ = [
+    "ActiveApplicationBindingObservation",
     "CBS_PLAN_SET_SCHEMA",
     "CBS_RESOLUTION_SET_SCHEMA",
+    "CurrentCBSBindingUnavailable",
     "NativeApplicationCBSActivationError",
     "NativeApplicationCBSActivationResult",
     "NativeApplicationCBSActivationService",
