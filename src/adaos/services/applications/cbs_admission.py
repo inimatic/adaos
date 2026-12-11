@@ -30,10 +30,6 @@ from adaos.domain.capability_binding_state import (
     EvidenceAssessment,
     EvidenceClaim,
 )
-from adaos.services.artifact_pipeline.cbs_authoring import (
-    BINDING_OUTPUT_PATH,
-    CAPABILITY_OUTPUT_PATH,
-)
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.releases import ReleasePlan
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
@@ -193,13 +189,6 @@ def _read_json_member(archive_bytes: bytes, name: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise NativeApplicationCBSAdmissionError(f"{name} must contain an object")
     return value
-
-
-def _packaged_contracts(archive_bytes: bytes) -> tuple[CapabilityContract, BindingDefinition]:
-    return (
-        CapabilityContract.from_mapping(_read_json_member(archive_bytes, CAPABILITY_OUTPUT_PATH)),
-        BindingDefinition.from_mapping(_read_json_member(archive_bytes, BINDING_OUTPUT_PATH)),
-    )
 
 
 def _ui_provider(package: Any) -> tuple[CapabilityContract, BindingDefinition, BindingDelivery]:
@@ -454,11 +443,11 @@ class NativeApplicationCBSAdmissionService:
         """Check every authored provider before Trial consent or a remote write."""
         records = []
         for package in release_plan.packages:
-            archive, verified = package_store.read_verified(package.digest)
+            _, verified = package_store.read_verified(package.digest)
             if verified.ref != package:
                 raise NativeApplicationCBSAdmissionError(f"verified package identity changed: {package.key}")
-            if verified.binding_deliveries:
-                records.extend(_packaged_contracts(archive))
+            if verified.cbs_provider_contracts is not None:
+                records.extend(verified.cbs_provider_contracts)
                 records.extend(verified.binding_deliveries)
         self.portable_catalog.validate_many(records)
 
@@ -517,9 +506,9 @@ class NativeApplicationCBSAdmissionService:
                 webui = _read_json_member(archive_bytes, "webui.json")
                 if _declares_logical_presentation(webui, presentation_ref):
                     logical_ui_packages.append(package)
-            if not verified.binding_deliveries:
+            if verified.cbs_provider_contracts is None:
                 continue
-            capability, binding = _packaged_contracts(archive_bytes)
+            capability, binding = verified.cbs_provider_contracts
             contracts.append(capability)
             bindings.append(binding)
             deliveries.extend(verified.binding_deliveries)

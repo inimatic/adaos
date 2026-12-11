@@ -277,6 +277,36 @@ def test_trial_preflight_checks_immutable_provider_without_importing_it(tmp_path
     assert owner.portable_catalog.index_path.read_bytes() == index
 
 
+def test_native_cbs_reuses_verified_package_provider_contracts(tmp_path, monkeypatch):
+    from adaos.services.applications import cbs_admission
+    from adaos.services.artifact_pipeline.cbs_authoring import BINDING_OUTPUT_PATH, CAPABILITY_OUTPUT_PATH
+
+    plan, store = _release(tmp_path)
+    owner = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW)
+    read_json_member = cbs_admission._read_json_member
+    duplicate_reads = []
+
+    def observe_archive_read(archive, name):
+        if name in {BINDING_OUTPUT_PATH, CAPABILITY_OUTPUT_PATH}:
+            duplicate_reads.append(name)
+        return read_json_member(archive, name)
+
+    monkeypatch.setattr(cbs_admission, "_read_json_member", observe_archive_read)
+    owner.preflight_portable_contracts(plan, store)
+    assert not owner.portable_catalog.root.exists()
+    result = owner.admit(
+        application_ref="scenario:mail_client",
+        compilation=_compilation(),
+        release_plan=plan,
+        package_store=store,
+        workspace_ref="trial:mail-client",
+    )
+
+    assert result["status"] == "admitted"
+    assert result["requirements_resolved"] == result["requirements_total"] == 2
+    assert duplicate_reads == []
+
+
 @pytest.mark.parametrize("changed_source", [False, True])
 def test_registry_backfills_legacy_cbs_from_exact_published_project(tmp_path, changed_source):
     import hashlib

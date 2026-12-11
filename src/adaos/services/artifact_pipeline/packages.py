@@ -26,7 +26,7 @@ from adaos.domain.artifact_release import (
     canonical_payload_digest,
     sha256_digest,
 )
-from adaos.domain.capability_binding_state import BindingDelivery
+from adaos.domain.capability_binding_state import BindingDefinition, BindingDelivery, CapabilityContract
 from adaos.services.authoring_source_policy import (
     LOCAL_AUTHORING_STATE_DIRS, LOCAL_AUTHORING_STATE_FILES, WORKER_CONTEXT_ATTACHMENT_DIRS,
 )
@@ -237,6 +237,7 @@ class VerifiedArtifactPackage:
     binding_deliveries: tuple[BindingDelivery, ...] = ()
     cbs_operation_bindings: tuple[tuple[str, str], ...] = ()
     cbs_operation_policies: tuple[tuple[str, PreparedSkillToolPolicy], ...] = ()
+    cbs_provider_contracts: tuple[CapabilityContract, BindingDefinition] | None = None
 
 
 def _normalized_member_name(value: str, *, error_type: type[RuntimeError]) -> str:
@@ -1182,6 +1183,9 @@ def _verify_artifact_package(
             ),
             cbs_operation_policies=(
                 expected_cbs.operation_policies if expected_cbs is not None else ()
+            ),
+            cbs_provider_contracts=(
+                (expected_cbs.capability, expected_cbs.binding) if expected_cbs is not None else None
             ),
         )
 
