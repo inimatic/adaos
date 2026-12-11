@@ -2660,6 +2660,10 @@
           "enum": ["primary", "secondary", "warning", "danger"],
           "description": "Semantic appearance only: warning for attention or recovery, danger for destructive or irreversible commands. Owner guards and confirmation remain independent."
         },
+        "primaryWhen": {
+          "type": "string", "minLength": 1, "maxLength": 1024,
+          "description": "For a primary command only, a page-state condition retaining primary emphasis. Otherwise it is secondary. This never alters visibility, permission, confirmation or the action."
+        },
         "fill": {
           "type": "string",
           "enum": ["solid", "outline", "clear"],
@@ -2742,6 +2746,8 @@
         "whenEquals": {}
       },
       "allOf": [
+        { "if": { "required": ["primaryWhen"] },
+          "then": { "required": ["kind"], "properties": { "kind": { "const": "primary" } } } },
         {
           "if": { "required": ["rememberSelection"], "properties": { "rememberSelection": { "const": true } } },
           "then": {
@@ -2775,6 +2781,7 @@
       "additionalProperties": true,
       "properties": {
         "compactIconOnly": {"type": "boolean"},
+        "labelPolicy": {"enum": ["compact", "complete"], "description": "For autoOverflow, preserve full visible decision labels, wrapping if needed; optional controls may still move to More. Compact retains the prior toolbar behavior."},
         "singleLine": {"type": "boolean", "description": "Keep an adaptiveToolbar on one fixed-height row; truncate its first command label."},
         "buttons": { "$ref": "#/$defs/actionButtonList" },
         "fixedButtons": {
@@ -2809,7 +2816,9 @@
         "statusActivityValues": {
           "type": "array", "items": { "type": "string", "minLength": 1 }, "maxItems": 24
         }
-      }
+      },
+      "allOf": [{"if": {"required": ["labelPolicy"], "properties": {"labelPolicy": {"const": "complete"}}},
+                 "then": {"required": ["variant"], "properties": {"variant": {"const": "autoOverflow"}, "compactIconOnly": {"const": false}}}}]
     },
 
     "breadcrumbInputs": {

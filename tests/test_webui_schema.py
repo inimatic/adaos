@@ -61,6 +61,19 @@ def _layout_variant(
     return value
 
 
+def test_decision_labels_and_conditional_primary_are_presentation_only_admitted_properties():
+    schema=_load_schema()
+    validator=Draft202012Validator({"$ref":"#/$defs/actionsInputs","$defs":schema["$defs"]})
+    value={"variant":"autoOverflow","labelPolicy":"complete","buttons":[{"id":"review","kind":"primary",
+        "primaryWhen":"$state.current === 'review'","overflow":"never","label":"Review the exact edition"}]}
+    assert validator.is_valid(value)
+    assert not validator.is_valid({**value,"variant":"tabs"})
+    assert not validator.is_valid({**value,"compactIconOnly":True})
+    assert not validator.is_valid({**value,"buttons":[{**value['buttons'][0],"kind":"danger"}]})
+    assert not validator.is_valid({**value,"buttons":[{**value['buttons'][0],"primaryWhen":""}]})
+    assert validator.is_valid({"variant":"autoOverflow","buttons":[{"id":"review","kind":"primary"}]})
+
+
 @pytest.mark.parametrize("definition", ["widgetConfig", "widgetCatalogEntry"])
 @pytest.mark.parametrize(
     "media,valid",
