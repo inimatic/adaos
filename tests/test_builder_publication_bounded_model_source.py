@@ -200,3 +200,32 @@ def test_native_model_review_refuses_unfounded_or_late_effects(workflow_target, 
     assert invocations == ['mock.no_external_model']
     expected_revision = int(previous['seed']['revision']) + int(case == 'late_answer')
     assert workflow.current_prototype_revision('scenario', root.name) == f'{expected_revision:03d}'
+
+
+def test_expired_native_model_review_never_records_a_selection_or_source_effect(workflow_target, document, monkeypatch):
+    from types import SimpleNamespace
+
+    from adaos.services.builder import semantic_admission as admission_module
+
+    workflow, root, _store, previous, _ready = seed(workflow_target, document)
+    service, packet, ref, _view, _rename, _explicit = reviewed_packet(workflow, root, previous)
+    project, admission = packet['project_ref'], packet['admission_id']
+    proposer = SemanticProposer(service, submit=lambda **_: {'job_id': 'job.native.review-expiry'},
+        wait=lambda job_id, **_: {'job_id': job_id, 'status': 'completed',
+                                 'output_text': json.dumps(provider_answer(ref=ref, text='Time-bounded change'))})
+    prepared = proposer.propose(project_ref=project, admission_id=admission, model='gpt-5')
+    assert prepared['status'] == 'review_ready'
+    input_version = workflow.lifecycle_state('scenario', root.name)
+    intake = workflow.prototype_edit_context('scenario', root.name, include_intake=True)['change']
+    review = prepared['option_set']
+    [effect] = review['options']
+    _root, path = service._location(project, admission)
+    frozen = path.read_bytes()
+    monkeypatch.setattr(admission_module, 'time', SimpleNamespace(time=lambda: review['expires_epoch']))
+    with pytest.raises(BuilderWorkflowError, match='expired'):
+        service.apply_option_selection(project_ref=project, admission_id=admission, option_set_id=review['option_set_id'],
+            option_id=effect['option_id'], response_id='response-expired-before-selection', operation_digest=effect['operation_digest'])
+    assert path.read_bytes() == frozen
+    observed = workflow.lifecycle_state('scenario', root.name)
+    assert all(observed[key] == input_version[key] for key in ('generation', 'prototype', 'automation', 'delivery'))
+    assert workflow.prototype_edit_context('scenario', root.name, include_intake=True)['change'] == intake

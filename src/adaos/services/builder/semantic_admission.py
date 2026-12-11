@@ -509,11 +509,34 @@ class SemanticAdmissionService:
                 _root, gate, document, runtime, locales = self._base(project_ref)
                 self._require_admitted_base(retained, gate, document, runtime, locales)
                 atomic_write_json(path, {**retained, 'option_selection': selection})
-            result = self.graph.apply(request)
+            # A previously selected response may have committed just before
+            # its caller lost the receipt and another workflow phase began.
+            # Only this exact durable selection can re-observe that effect.
+            result = self._observe_selected_publication(request) if existing is not None else None
+            if result is None:
+                result = self.graph.apply(request)
             selected = next(row for row in descriptor['options'] if row['option_id'] == option_id)
             if result['semantic_digest'] != selected['semantic_digest']:
                 raise BuilderWorkflowError('applied effect does not match the retained option')
             return {**result, 'option_set_id': option_set_id, 'option_id': option_id, 'response_id': response_id}
+
+    def _observe_selected_publication(self, request: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Recover the receipt for an exact prior choice, without reopening its edit gate."""
+        from .publication_semantic_edits import observe_committed_replay, write_receipt_address
+
+        if 'base_publication_ref' not in request:
+            return None  # The legacy editable-source journal has no immutable lineage proof.
+        self.verify_request(request, require_current_compiler=False)
+        workflow = self.graph.workflow
+        project = request['project_ref']
+        operation_root = _operation_root(workflow, project)
+        path = operation_root / (digest([request['change_id'], request['transaction_id']])[7:] + '.json')
+        with mutation_lock(operation_root / '.mutation.lock'):
+            journal = observe_committed_replay(workflow, project.partition(':')[2], path, request)
+            if journal is None:
+                return None
+            write_receipt_address(operation_root, journal)
+            return {**journal['result'], 'replayed': True}
 
     def read_option_review(self, *, project_ref: str, admission_id: str, option_set_id: str) -> dict[str, Any]:
         """Explain an already frozen option set without reading mutable application source."""

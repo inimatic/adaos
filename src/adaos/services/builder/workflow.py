@@ -3018,7 +3018,9 @@ class BuilderWorkflowService:
         )
 
         try:
-            resources = PrototypeResourceService()
+            # Review the records of this workflow owner, not the ambient
+            # workspace's resources when this authority is addressed directly.
+            resources = PrototypeResourceService(state_dir=self.state_dir)
             component_ref = f"{_kind(object_type)}:{_project_id(object_id)}"
             owner_ref = resolve_prototype_resource_owner(
                 resources,

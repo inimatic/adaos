@@ -220,6 +220,71 @@ def test_native_selection_must_match_exact_current_source_and_cannot_rebind_iden
     assert store.load(effect['publication_ref'])['seed']['previous_publication_ref'] == previous['publication_ref']
 
 
+@pytest.mark.parametrize('committed', [False, True])
+def test_durable_review_dispatch_observes_committed_effect_after_edit_gate_closes(workflow_target, document, monkeypatch, committed):
+    import time
+
+    from adaos.services import conversation_interactions as interactions, conversation_store
+    from adaos.services.builder import semantic_admission as admission_module
+    from adaos.services.builder.semantic_options import execute_response, present_verbatim_review
+
+    workflow, root, _store, previous, _ready = seed(workflow_target, document)
+    graph = SemanticGraphService(workflow)
+    service = SemanticAdmissionService(graph)
+    _view, request = edit_request(graph, root, previous)
+    options = present_verbatim_review(service, project_ref=request['project_ref'], **request['source_request'],
+        expected_revision=request['source_revision'], conversation_id='native.review.after.gate', principal_scope=['user:author'],
+        locale='en', webspace_id='desktop', thread_id='prompt-project:' + request['project_ref'])
+    interaction = options['interaction']
+    channel = interactions.negotiate_presentation(interaction, interactions.standard_capability_profile('web'))
+    response = interactions.submit_action_token(channel['actions'][0]['token'], actor_id='user:author',
+        idempotency_key='accept-after-gate')['response']
+    original = BuilderWorkflowService.commit_prepared_prototype
+
+    def interrupted(*args, **kwargs):
+        if committed:
+            original(*args, **kwargs)
+        raise OSError('Observer was interrupted during commit')
+
+    with monkeypatch.context() as cut:
+        cut.setattr(BuilderWorkflowService, 'commit_prepared_prototype', interrupted)
+        with pytest.raises(OSError, match='interrupted during commit'):
+            execute_response(service, interaction['interaction_id'], response['response_id'])
+
+    current = workflow.lifecycle_state('scenario', root.name)
+    authority = current['prototype']['publication_ref']
+    assert (authority != previous['publication_ref']) is committed
+    # A separate, explicit Prototype approval and handoff close semantic
+    # edits. Neither may apply the interrupted choice retroactively.
+    checks = [{'id': 'render.ready', 'status': 'passed', 'evidence_refs': ['test:render-native-cut']}]
+    sizes = [('wide', 1440, 960), ('compact', 390, 844)]
+    visuals = [{'breakpoint': key, 'viewport': {'width': width, 'height': height},
+                'status': 'passed', 'evidence_ref': f'test:native-cut:{key}'} for key, width, height in sizes]
+    accepted = workflow.accept_prototype('scenario', root.name, reviewer={'kind': 'human', 'id': 'user:author'},
+        behavior_checks=checks, visual_checks=visuals, expected_generation=current['generation'])
+    workflow.transition('scenario', root.name, 'handoff_to_automation', expected_generation=accepted['workflow']['generation'],
+        metadata={'confirmed': True, 'task_id': 'task.native-review-qualification-only'})
+    assert not workflow.prototype_edit_context('scenario', root.name)['capabilities']['can_edit_prototype']
+    closed = workflow.lifecycle_state('scenario', root.name)
+    assert closed['prototype']['stable'] and closed['prototype']['publication_ref'] == authority
+    dispatch = conversation_store.get_interaction_dispatch(response_id=response['response_id'])
+    retry_after = dispatch['lease_until'] + 0.1
+    monkeypatch.setattr(time, 'time', lambda: retry_after)
+    monkeypatch.setattr(admission_module, 'compiler_digest', lambda: 'sha256:' + '0' * 64)
+    monkeypatch.setattr(PrototypePublications, 'prepare', lambda *args, **kwargs: pytest.fail('must not start or rebase a semantic edit'))
+    monkeypatch.setattr(BuilderWorkflowService, 'commit_prepared_prototype', lambda *args, **kwargs: pytest.fail('must not apply after the gate closes'))
+    if committed:
+        replay = execute_response(service, interaction['interaction_id'], response['response_id'])
+        assert replay['status'] == 'succeeded' and replay['outcome']['publication_ref'] == authority
+        assert replay['outcome']['model_calls'] == 0
+    else:
+        with pytest.raises(BuilderWorkflowError, match='active editable Change'):
+            execute_response(service, interaction['interaction_id'], response['response_id'])
+        assert conversation_store.get_interaction_dispatch(response_id=response['response_id'])['status'] == 'failed'
+    observed = workflow.lifecycle_state('scenario', root.name)
+    assert all(observed[key] == closed[key] for key in ('generation', 'prototype', 'automation', 'delivery'))
+
+
 def test_legacy_recovery_cannot_restore_an_old_renderer_over_same_number_native_head(workflow_target, document):
     workflow, root, _store, previous, _ready = seed(workflow_target, document)
     graph = SemanticGraphService(workflow)
