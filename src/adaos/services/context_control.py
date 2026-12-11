@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from adaos.services.artifact_pipeline.storage import atomic_write_bytes
+from adaos.services.artifact_pipeline.storage import atomic_write_bytes, mutation_lock
 from adaos.services.id_gen import new_id
 from adaos.services.runtime_paths import current_state_dir
 
@@ -154,7 +154,13 @@ class ContextControlService:
         self.state_dir = Path(self.state_dir or current_state_dir()).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.artifact_root.mkdir(parents=True, exist_ok=True)
-        self._initialize()
+        # Construction is also used by concurrent workbench projections.
+        # Serialize schema/backfill initialization, not ordinary owner reads.
+        # Re-entering from a transaction must not run executescript (which
+        # would implicitly commit that outer owner's transaction).
+        if str(self.database_path) not in _TRANSACTIONS.get():
+            with mutation_lock(self.root / ".initialize.lock", timeout_s=30):
+                self._initialize()
 
     @property
     def root(self) -> Path:
@@ -176,10 +182,9 @@ class ContextControlService:
             yield existing
             return
         connection = sqlite3.connect(self.database_path, timeout=30.0)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA journal_mode = WAL")
         try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
             with connection:
                 yield connection
         finally:
@@ -200,6 +205,14 @@ class ContextControlService:
 
     def _initialize(self) -> None:
         with self._connect() as connection:
+            # WAL is persistent database configuration, not a per-read
+            # operation. Concurrent journal-mode transitions can fail with
+            # SQLITE_BUSY even with a busy timeout on an otherwise valid DB.
+            mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+            if mode.lower() != "wal":
+                mode = connection.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+                if mode.lower() != "wal":
+                    raise sqlite3.OperationalError("context registry WAL initialization failed")
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS capsules (

@@ -91,6 +91,38 @@ def test_capsule_search_backfills_existing_registry(tmp_path: Path) -> None:
     assert restored.list_capsules(search="reload cleanup", limit=1) == [target]
 
 
+def test_concurrent_context_projections_initialize_one_persistent_registry(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    count=8
+    ready=Barrier(count)
+    def projection(index):
+        ready.wait(timeout=10)
+        service=ContextControlService(tmp_path)
+        subject=f"project:readiness-{index}"
+        _capsule(service,subject_ref=subject,summary=f"Readiness {index}")
+        assert len(ContextControlService(tmp_path).list_capsules(subject_ref=subject))==1
+    with ThreadPoolExecutor(max_workers=count) as executor:
+        list(executor.map(projection,range(count)))
+    service=ContextControlService(tmp_path)
+    assert len(service.list_capsules(limit=count+1))==count
+    with service._connect() as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower()=="wal"
+
+
+def test_nested_context_construction_does_not_commit_the_outer_transaction(tmp_path: Path) -> None:
+    service=ContextControlService(tmp_path)
+    subject="project:rollback"
+    with pytest.raises(RuntimeError,match="rollback witness"):
+        with service._transaction():
+            _capsule(service,subject_ref=subject)
+            nested=ContextControlService(tmp_path)
+            assert len(nested.list_capsules(subject_ref=subject))==1
+            raise RuntimeError("rollback witness")
+    assert service.list_capsules(subject_ref=subject)==[]
+
+
 def test_plan_subject_query_filters_before_limit_and_backfills_index(
     tmp_path: Path,
 ) -> None:
