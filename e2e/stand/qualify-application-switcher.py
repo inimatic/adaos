@@ -65,6 +65,8 @@ def main() -> int:
                         help="Verify a transport-only repair after the warmup, before measured switches")
     parser.add_argument("--qualify-presentation", action="store_true",
                         help="Separately wait for current target renderer and declared data-source readiness")
+    parser.add_argument("--cold-launcher-probe", action="store_true",
+                        help="Click a task-owned Home launcher once, without an API Open or warmup")
     args = parser.parse_args()
     if args.require_bound_runtime:
         args.require_runtime_authority = True
@@ -72,6 +74,9 @@ def main() -> int:
         parser.error("this qualification profile is local-only")
     if not args.webspace.startswith("desktop-codex-"):
         parser.error("an explicit task-owned desktop-codex- Webspace is required")
+    if args.cold_launcher_probe and (not args.webspace.startswith("desktop-codex-rcp-cold-")
+            or args.require_runtime_authority or args.prepare_only or args.transport_republish_probe):
+        parser.error("cold launcher needs a distinct cold task room and no pre-opening/repair")
     if not 1 <= args.pairs <= 100 or not 1 <= args.warmup_pairs <= 10:
         parser.error("invalid sample count")
     output = args.output.resolve()
@@ -84,13 +89,15 @@ def main() -> int:
     if not index.is_file():
         parser.error("build-root must contain the actual Client entry HTML")
     cases = json.loads(args.cases_json.read_text(encoding="utf-8"))
-    if not isinstance(cases, list) or len(cases) != 2:
-        parser.error("two exact Application cases are required")
+    if not isinstance(cases, list) or len(cases) != (1 if args.cold_launcher_probe else 2):
+        parser.error("one exact cold target or two exact warm Application cases are required")
     for case in cases:
-        if not isinstance(case, dict) or set(case) != {"application_id", "scenario_id", "release_digest"}:
+        required = {"application_id", "scenario_id", "release_digest"}
+        allowed = required | ({"runtime_authority_digest"} if args.cold_launcher_probe else set())
+        if not isinstance(case, dict) or not required <= set(case) <= allowed:
             parser.error("each case must contain Application, scenario and release identity")
-        ApplicationReleaseExpectation(case["application_id"], case["release_digest"])
-    if len({case["scenario_id"] for case in cases}) != 2:
+        ApplicationReleaseExpectation(case["application_id"], case["release_digest"], case.get("runtime_authority_digest"))
+    if len({case["scenario_id"] for case in cases}) != len(cases):
         parser.error("distinct target scenarios are required")
 
     base = args.hub.rstrip("/")
@@ -101,20 +108,22 @@ def main() -> int:
     ping = session.get(base + "/api/ping", timeout=10)
     ping.raise_for_status()
     identity = ping.json()["runtime"]
-    if identity["source"].get("commit") != args.core_sha:
-        raise RuntimeError("Core does not report the expected source revision")
+    if identity["source"].get("commit") != args.core_sha or identity["source"].get("source_dirty") is not False:
+        raise RuntimeError("Core does not report the expected clean source revision")
     room_path = f"/api/node/yjs/webspaces/{args.webspace}"
     materialization = session.get(base + room_path + "/materialization?include_runtime=0", timeout=15)
     materialization.raise_for_status()  # never create an absent/denied room here
     output.mkdir(parents=True)
     report = {
-        "schema": "adaos.rcp.live_switcher_preparation.v1",
+        "schema": ("adaos.rcp.live_cold_launcher_preparation.v1" if args.cold_launcher_probe
+                   else "adaos.rcp.live_switcher_preparation.v1"),
         "started_at": datetime.now(timezone.utc).isoformat(),
         "runtime": identity["source"], "runtime_instance_id": identity["runtime_instance_id"],
         "webspace_id": args.webspace, "client_commit": args.client_sha,
         "client_entry_html_digest": hashlib.sha256(index.read_bytes()).hexdigest(),
         "cases": cases, "actions": [], "switch_reads": [], "ok": False,
         "qualify_presentation": args.qualify_presentation,
+        "cold_launcher_probe": args.cold_launcher_probe,
     }
     receipt = output / "preparation.json"
 
@@ -154,7 +163,37 @@ def main() -> int:
     sampler = threading.Thread(target=sample_load, daemon=True)
     sampler.start()
     server = None
+
+    def launch_browser() -> int:
+        nonlocal server
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), partial(LocalBuildHandler, directory=str(build)))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        env = {**os.environ, "ADAOS_E2E_API": base, "ADAOS_E2E_CLIENT": f"http://127.0.0.1:{args.port}",
+               "ADAOS_E2E_HUB_TOKEN": token, "ADAOS_E2E_WEBSPACE": args.webspace,
+               "ADAOS_E2E_SUBNET_ID": args.subnet_id, "ADAOS_E2E_CORE_SHA": args.core_sha,
+               "ADAOS_E2E_CLIENT_SHA": args.client_sha, "ADAOS_E2E_CLIENT_BUILD_DIGEST": report["client_entry_html_digest"],
+               "ADAOS_E2E_ARTIFACT_DIR": str(output), "ADAOS_E2E_PROJECTION_CASES": json.dumps(cases),
+               "ADAOS_E2E_MEASURED_PAIRS": str(args.pairs), "ADAOS_E2E_WARMUP_PAIRS": str(args.warmup_pairs),
+               "ADAOS_E2E_COMPACT": "1" if args.compact else "0",
+               "ADAOS_E2E_REQUIRE_BOUND_RUNTIME": "1" if args.require_bound_runtime else "0",
+               "ADAOS_E2E_QUALIFY_PRESENTATION": "1" if args.qualify_presentation else "0",
+               "ADAOS_E2E_TRANSPORT_REPUBLISH_PROBE": "1" if args.transport_republish_probe else "0",
+               "ADAOS_E2E_COLD_LAUNCHER_PROBE": "1" if args.cold_launcher_probe else "0"}
+        with (output / "browser.log").open("wb") as log:
+            result = subprocess.run(["node", str(ROOT / "e2e/stand/browser/application-switcher-qualification.mjs")],
+                                    cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+        report["browser_exit_code"] = result.returncode
+        report["ok"] = result.returncode == 0
+        return result.returncode
+
     try:
+        if args.cold_launcher_probe:
+            before = materialization.json().get("materialization") or {}
+            if before.get("ready") is not True or before.get("current_scenario") != "web_desktop":
+                raise RuntimeError("cold launch must start at the already prepared task Home")
+            # The task runner owns the normal pin operation and native
+            # before/after attachment witnesses. This path sends no Open.
+            return launch_browser()
         initial = observation()
         if initial.get("state") != "ready":
             raise RuntimeError("current registry/switch observation is not ready")
@@ -240,24 +279,7 @@ def main() -> int:
             report["ok"] = True
             return 0
 
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), partial(LocalBuildHandler, directory=str(build)))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        env = {**os.environ, "ADAOS_E2E_API": base, "ADAOS_E2E_CLIENT": f"http://127.0.0.1:{args.port}",
-               "ADAOS_E2E_HUB_TOKEN": token, "ADAOS_E2E_WEBSPACE": args.webspace,
-               "ADAOS_E2E_SUBNET_ID": args.subnet_id, "ADAOS_E2E_CORE_SHA": args.core_sha,
-               "ADAOS_E2E_CLIENT_SHA": args.client_sha, "ADAOS_E2E_CLIENT_BUILD_DIGEST": report["client_entry_html_digest"],
-               "ADAOS_E2E_ARTIFACT_DIR": str(output), "ADAOS_E2E_PROJECTION_CASES": json.dumps(cases),
-               "ADAOS_E2E_MEASURED_PAIRS": str(args.pairs), "ADAOS_E2E_WARMUP_PAIRS": str(args.warmup_pairs),
-               "ADAOS_E2E_COMPACT": "1" if args.compact else "0",
-               "ADAOS_E2E_REQUIRE_BOUND_RUNTIME": "1" if args.require_bound_runtime else "0",
-               "ADAOS_E2E_QUALIFY_PRESENTATION": "1" if args.qualify_presentation else "0",
-               "ADAOS_E2E_TRANSPORT_REPUBLISH_PROBE": "1" if args.transport_republish_probe else "0"}
-        with (output / "browser.log").open("wb") as log:
-            result = subprocess.run(["node", str(ROOT / "e2e/stand/browser/application-switcher-qualification.mjs")],
-                                    cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
-        report["browser_exit_code"] = result.returncode
-        report["ok"] = result.returncode == 0
-        return result.returncode
+        return launch_browser()
     except Exception as exc:
         report["error_type"] = type(exc).__name__
         print(f"qualification stopped: {type(exc).__name__}", file=sys.stderr)

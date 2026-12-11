@@ -22,11 +22,13 @@ const compact = process.env.ADAOS_E2E_COMPACT === '1'
 const requireBoundRuntime = process.env.ADAOS_E2E_REQUIRE_BOUND_RUNTIME === '1'
 const qualifyPresentation = process.env.ADAOS_E2E_QUALIFY_PRESENTATION === '1'
 const transportRepublishProbe = process.env.ADAOS_E2E_TRANSPORT_REPUBLISH_PROBE === '1'
+const coldLauncherProbe = process.env.ADAOS_E2E_COLD_LAUNCHER_PROBE === '1'
 const viewport = compact ? {width:390,height:844} : {width:1440,height:900}
 const localHost = value => ['localhost','127.0.0.1','[::1]'].includes(new URL(value).hostname)
 assert.ok(localHost(api) && localHost(client), 'this profile is local-only')
 assert.ok(token && subnet && room?.startsWith('desktop-codex-'), 'explicit authorized test room required')
-assert.equal(cases.length, 2, 'two exact release cases are required')
+assert.equal(cases.length, coldLauncherProbe ? 1 : 2, 'exact release cases are required')
+if (coldLauncherProbe) assert.ok(room.startsWith('desktop-codex-rcp-cold-'), 'explicit cold test room required')
 for (const entry of cases) {
   assert.match(entry.application_id, /^[a-z0-9][a-z0-9_.-]{0,127}$/)
   assert.match(entry.release_digest, /^sha256:[0-9a-f]{64}$/)
@@ -34,7 +36,7 @@ for (const entry of cases) {
     assert.match(entry.runtime_authority_digest, /^sha256:[0-9a-f]{64}$/)
   assert.ok(entry.scenario_id)
 }
-assert.notEqual(cases[0].scenario_id, cases[1].scenario_id)
+if (!coldLauncherProbe) assert.notEqual(cases[0].scenario_id, cases[1].scenario_id)
 assert.ok(Number.isInteger(pairs) && pairs > 0 && pairs <= 100)
 assert.ok(Number.isInteger(warmupPairs) && warmupPairs >= 1 && warmupPairs <= 10)
 // The workstation moves artifacts onto its scratch volume using a junction.
@@ -53,11 +55,13 @@ try {
 }
 
 const report = {
-  schema:'adaos.rcp.live_application_switcher.v1', startedAt:new Date().toISOString(),
-  room, cases, viewport, pairs, warmupPairs, samples:[], errors:[],
+  schema:coldLauncherProbe?'adaos.rcp.live_cold_application_launcher.v1':'adaos.rcp.live_application_switcher.v1',
+  startedAt:new Date().toISOString(),
+  room, cases, viewport, pairs:coldLauncherProbe?0:pairs, warmupPairs:coldLauncherProbe?0:warmupPairs,
+  expectedMeasuredSamples:coldLauncherProbe?1:pairs*2, samples:[], errors:[],
   clientCommit:process.env.ADAOS_E2E_CLIENT_SHA || null,
   buildDigest:process.env.ADAOS_E2E_CLIENT_BUILD_DIGEST || null,
-  requireBoundRuntime, qualifyPresentation,
+  requireBoundRuntime, qualifyPresentation, coldLauncherProbe,
 }
 const checkpoint = () => fs.writeFile(path.join(output,'results.json'), JSON.stringify(report,null,2)+'\n')
 const core = async suffix => {
@@ -72,7 +76,9 @@ report.runtimeInstanceId = startup.runtime?.runtime_instance_id
 if (process.env.ADAOS_E2E_CORE_SHA) assert.equal(report.runtime?.commit,process.env.ADAOS_E2E_CORE_SHA)
 const initial = await materialization()
 const initialScenario = initial.materialization?.current_scenario
-assert.ok(cases.some(entry => entry.scenario_id === initialScenario), 'prepare the two cases before browser measurement')
+assert.ok(coldLauncherProbe ? initialScenario==='web_desktop' :
+  cases.some(entry => entry.scenario_id === initialScenario),
+  coldLauncherProbe ? 'cold launcher must start at Home' : 'prepare the two cases before browser measurement')
 assert.equal(initial.materialization?.ready,true)
 
 const browser = await chromium.launch({
@@ -106,7 +112,7 @@ const rebuildReads = new Map()
 report.rebuildReads = []
 const openIntents = new Map()
 const recordOpenIntent = (payload, transport) => {
-  if (!requireBoundRuntime || !payload || typeof payload !== 'object' ||
+  if ((!requireBoundRuntime && !coldLauncherProbe) || !payload || typeof payload !== 'object' ||
       typeof payload.navigation_id !== 'string') return
   const rows = openIntents.get(payload.navigation_id) || []
   rows.push({transport, scenario_id:payload.scenario_id, expected_application_id:payload.expected_application_id,
@@ -124,7 +130,7 @@ report.switchReads = []
 const isSwitchRead = request => new URL(request.url()).pathname.endsWith('/application-switches')
 const isRebuildRead = request => new URL(request.url()).pathname==='/api/node/yjs/webspaces/'+encodeURIComponent(room)+'/rebuild'
 page.on('request', request => {
-  if (requireBoundRuntime && request.method()==='POST' &&
+  if ((requireBoundRuntime || coldLauncherProbe) && request.method()==='POST' &&
       new URL(request.url()).pathname==='/api/node/yjs/webspaces/'+encodeURIComponent(room)+'/scenario') {
     try { recordOpenIntent(request.postDataJSON(),'http') } catch {}
   }
@@ -469,21 +475,94 @@ async function probeCommittedTransportRepublish(target) {
   await visibleTarget(target.scenario_id,ids.get(target.scenario_id)||[])
 }
 
+async function probeColdLauncher(target) {
+  const row={index:0,warmup:false,target:target.scenario_id,startedAt:new Date().toISOString(),
+    viewState:'cold_launcher',executionState:'unobserved'}
+  report.samples.push(row)
+  try {
+    const oldIds=await visibleWidgetIds()
+    const tile=page.locator('ada-desktop [data-collection-item-id='+cssId('scenario:'+target.scenario_id)+']')
+    const launcherStarted=performance.now()
+    await tile.waitFor({state:'visible',timeout:30000})
+    assert.equal(await tile.count(),1,'the exact local Home launcher is ambiguous')
+    await tile.scrollIntoViewIfNeeded()
+    row.launcherReadyMs=performance.now()-launcherStarted
+    const bounds=await tile.boundingBox()
+    assert.ok(bounds && bounds.x>=-1 && bounds.y>=-1 &&
+      bounds.x+bounds.width<=viewport.width+1 && bounds.y+bounds.height<=viewport.height+1,
+      'Home launcher is outside the actual viewport')
+    row.launcherBounds=bounds
+    const started=performance.now()
+    await tile.click()
+    await page.waitForFunction(({scenario,oldIds})=>{
+      const el=document.querySelector('ada-application-switcher .scenario-badge')
+      if(el?.getAttribute('data-scenario-id')!==scenario ||
+          new URL(location.href).searchParams.get('scenario_id')!==scenario) return false
+      return [...document.querySelectorAll('ada-desktop [data-webui-widget-id]')].some(widget=>{
+        const box=widget.getBoundingClientRect(),style=getComputedStyle(widget)
+        return box.width>0 && box.height>0 && style.visibility!=='hidden' && style.display!=='none' &&
+          !oldIds.includes(widget.getAttribute('data-webui-widget-id'))
+      })
+    },{scenario:target.scenario_id,oldIds},{timeout:60000})
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+    row.visibleTargetMs=performance.now()-started
+    const wanted=(await visibleWidgetIds()).filter(id=>!oldIds.includes(id))
+    assert.ok(wanted.length,'cold launch needs observable target-specific widgets')
+    row.widgetIds=wanted
+    row.presentation=await observePresentation(target.scenario_id,wanted,started)
+    const observed=await materialization()
+    const convergence=observed.convergence||{},identity=convergence.identity||{}
+    assert.equal(observed.materialization?.ready,true)
+    assert.equal(observed.materialization?.current_scenario,target.scenario_id)
+    assert.equal(observed.rebuild?.status,'ready')
+    assert.equal(convergence.navigation_id,observed.rebuild?.request_id)
+    assert.equal(identity.application_id,target.application_id)
+    assert.equal(identity.application_release_digest,target.release_digest)
+    assert.ok(convergence.navigation_id && convergence.generation,'exact owner publication is absent')
+    row.navigationId=convergence.navigation_id
+    row.generation=convergence.generation
+    row.releaseDigest=identity.application_release_digest
+    row.runtimeAuthorityDigest=identity.runtime_authority_digest||null
+    row.openIntents=openIntents.get(row.navigationId)||[]
+    row.observedReleaseBoundWire=row.openIntents.length>0 && row.openIntents.every(intent=>
+      intent.expected_application_id===target.application_id &&
+      intent.expected_release_digest===target.release_digest)
+    row.observedLogicalBoundWire=row.observedReleaseBoundWire && typeof target.runtime_authority_digest==='string' &&
+      row.openIntents.every(intent=>intent.expected_runtime_authority_digest===target.runtime_authority_digest)
+    // The normal Home launcher may still use the legacy unbound Open.
+    // Retain this distinction rather than label an observed exact result
+    // as a qualified caller precondition that was never on the wire.
+    row.ready=true
+  } catch(error) {
+    row.ready=false
+    row.errorType=error?.name||'Error'
+    row.error=String(error?.message||'').slice(0,300)
+    throw error
+  } finally {
+    await checkpoint()
+  }
+}
+
 try {
   const initialStarted=performance.now()
   await page.goto(client+'/?webspace_id='+encodeURIComponent(room)+'&scenario_id='+encodeURIComponent(initialScenario),
     {waitUntil:'domcontentloaded',timeout:60000})
   await visibleTarget(initialScenario,[])
-  report.initialAttach={profile:'fresh_client_prepared_core',visibleTargetMs:performance.now()-initialStarted,
+  report.initialAttach={profile:coldLauncherProbe?'fresh_client_home':'fresh_client_prepared_core',
+    visibleTargetMs:performance.now()-initialStarted,
     presentation:await observePresentation(initialScenario,[],initialStarted)}
   ids.set(initialScenario,await visibleWidgetIds())
-  const first=cases.find(entry=>entry.scenario_id!==initialScenario)
-  const second=cases.find(entry=>entry.scenario_id===initialScenario)
-  let index=0
-  for(let i=0;i<warmupPairs+pairs;i++) {
-    await switchTo(first,i<warmupPairs,index++)
-    await switchTo(second,i<warmupPairs,index++)
-    if(transportRepublishProbe && i===warmupPairs-1) await probeCommittedTransportRepublish(second)
+  if (coldLauncherProbe) {
+    await probeColdLauncher(cases[0])
+  } else {
+    const first=cases.find(entry=>entry.scenario_id!==initialScenario)
+    const second=cases.find(entry=>entry.scenario_id===initialScenario)
+    let index=0
+    for(let i=0;i<warmupPairs+pairs;i++) {
+      await switchTo(first,i<warmupPairs,index++)
+      await switchTo(second,i<warmupPairs,index++)
+      if(transportRepublishProbe && i===warmupPairs-1) await probeCommittedTransportRepublish(second)
+    }
   }
   // Verify that a real background notice stays reachable on a phone
   // without acknowledging/dismissing any user's update or review.
@@ -536,7 +615,7 @@ try {
     rendererReady:measured.filter(row=>row.presentation?.final?.rendererReady===true).length,
     currentDataReady:measured.filter(row=>row.presentation?.final?.state==='current_data_ready').length,
     rendererOnly:measured.filter(row=>row.presentation?.final?.state==='renderer_only').length,
-    complete:qualifyPresentation && measured.length===pairs*2 &&
+    complete:qualifyPresentation && measured.length===(coldLauncherProbe?1:pairs*2) &&
       measured.every(row=>row.ready && row.presentation?.final?.state==='current_data_ready')}
   report.finishedAt=new Date().toISOString()
   await checkpoint()
