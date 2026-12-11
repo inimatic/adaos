@@ -47,6 +47,139 @@ async def test_async_ws_http_retries_share_cold_admission_without_cancelling_it(
     assert service._admissions == {}
 
 
+def _committed_open_fixture(webspace, request_id):
+    from adaos.domain.application import ApplicationReleaseExpectation, SelectedRuntimeEdition
+    from adaos.services.applications.runtime_channel import RuntimeChannelObservation, RuntimeChannelSnapshot
+    from adaos.services.applications.runtime_selection import RuntimeAuthorityObservation
+    from adaos.services.applications.store import ReleaseComponentObservation
+    from adaos.services.yjs import projection_convergence as convergence
+
+    release = "sha256:" + "a" * 64
+    edition = SelectedRuntimeEdition("chat", "stable_installation", release, "workspace", 1)
+    placement = edition.place(webspace)
+    fact = ReleaseComponentObservation("chat", release, "scenario:chat", "sha256:" + "b" * 64,
+                                       "stable", "candidate:chat", True, True)
+    logical = RuntimeAuthorityObservation(edition, RuntimeChannelObservation(
+        RuntimeChannelSnapshot("chat", 1, edition, (), 0)), fact, None, webspace)
+    actual = RuntimeAuthorityObservation(placement, RuntimeChannelObservation(
+        RuntimeChannelSnapshot("chat", 1, edition, (placement,), 1)), fact, None, webspace)
+    expectation = ApplicationReleaseExpectation("chat", release, logical.digest)
+    assert convergence.claim_navigation(webspace, request_id,
+        target=convergence.NavigationTarget("chat", release_expectation=expectation))
+    convergence.bind_navigation_runtime_authority(webspace, request_id, "chat", actual.digest)
+    identity = {"schema": "adaos.materialization.identity.v1", "webspace_id": webspace,
+        "scenario_id": "chat", "application_id": "chat", "application_release_digest": release,
+        "runtime_authority_digest": actual.digest}
+    contract = {"generation": "actual-generation", "scenario_id": "chat",
+        "payload_hash": "actual-payload", "complete": True, "navigation_id": request_id, "identity": identity}
+    row = SimpleNamespace(effective_kind="workspace", effective_source_mode="workspace",
+        effective_home_scenario="home", current_scenario_overlay="chat")
+    state = SimpleNamespace(current_scenario="chat", effective_home_scenario="home")
+
+    async def snapshot(_):
+        return state, row
+
+    operations = SimpleNamespace(
+        task_state=WebspaceTaskState(), log=Mock(), home_navigation=False,
+        workspace_index=SimpleNamespace(apply_navigation_selector_receipt=Mock()),
+        read_switch_snapshot=snapshot, describe_rebuild_state=Mock(return_value={
+            "status": "ready", "pending": False, "request_id": request_id, "scenario_id": "chat"}),
+        record_timing=lambda *args: None, scenario_switch_mode=lambda: "pointer_only",
+        verify_scenario_release=Mock(return_value=actual), prepare_scenario_runtime=Mock(return_value=False),
+        materialization_scenario_from_rebuild_state=lambda _: "chat", scenario_exists_for_switch=lambda *a, **k: True,
+        finalize_timing_map=lambda timings, **kwargs: dict(timings),
+        copy_timing_map=lambda value: dict(value or {}), derive_phase_timings=lambda **kwargs: {},
+        set_rebuild_status=Mock(), set_rebuild_status_if_current=Mock(), schedule_scenario_switch_rebuild=Mock(),
+        complete_scenario_switch_rebuild=Mock(),
+    )
+    options = dict(wait_for_rebuild=False, request_id=request_id, expected_application_id="chat",
+                   expected_release_digest=release, expected_runtime_authority_digest=logical.digest)
+
+    def publish_once():
+        receipt = convergence.confirm_navigation_selection(webspace, request_id, "chat")
+        convergence.mark_navigation_selector_persistence(receipt, "ready")
+        convergence.publish(webspace, contract)
+
+    return operations, options, actual, contract, publish_once
+
+
+@pytest.mark.asyncio
+async def test_completed_exact_open_retries_observe_current_owner_without_reexecution():
+    from dataclasses import replace
+    from adaos.services.yjs import projection_convergence as convergence
+
+    webspace, request_id = "isolated-committed-exact-open", "nav:committed"
+    operations, options, actual, contract, publish_once = _committed_open_fixture(webspace, request_id)
+    publish_once()
+    before = convergence.snapshot(webspace)
+    assert convergence.navigation_request_projected(webspace, request_id)
+    service = WebspaceScenarioSwitchingService()
+    for wait in (False, True):
+        result = await service.switch(operations, webspace, "chat", **(options | {"wait_for_rebuild": wait}))
+        assert result["accepted"] is True and result["committed_request_observed"] is True
+        assert result["projection_generation"] == contract["generation"]
+        assert result["runtime_authority_digest"] == actual.digest
+        assert result["overlay_persistence"]["state"] == "ready"
+        assert result["selector_commit_mode"] == "unchanged"
+    assert operations.verify_scenario_release.call_count == 2  # no cached allow
+    operations.prepare_scenario_runtime.assert_not_called()
+    operations.schedule_scenario_switch_rebuild.assert_not_called()
+    operations.complete_scenario_switch_rebuild.assert_not_called()
+    operations.workspace_index.apply_navigation_selector_receipt.assert_not_called()
+    operations.set_rebuild_status.assert_not_called()
+    operations.set_rebuild_status_if_current.assert_not_called()
+    assert convergence.snapshot(webspace) == before
+
+    # A same-release owner change after the original effect refuses the
+    # observation without rewriting the committed navigation or trying again.
+    changed_cut = replace(actual.channel.snapshot, placements_revision=2)
+    operations.verify_scenario_release.return_value = replace(actual, channel=replace(actual.channel, snapshot=changed_cut))
+    stale = await service.switch(operations, webspace, "chat", **options)
+    assert stale["accepted"] is False and stale["error"] == "application_release_changed"
+    assert convergence.snapshot(webspace) == before
+    assert convergence.current_navigation_projection(webspace)["ready"] is True
+    operations.set_rebuild_status.assert_not_called()
+
+    # An absent current publication is uncertainty, not an instruction to
+    # execute the already projected request again.
+    operations.verify_scenario_release.return_value = actual
+    with convergence._lock:
+        convergence._projections.pop(webspace)
+    missing = await service.switch(operations, webspace, "chat", **options)
+    assert missing["accepted"] is False and missing["error"] == "navigation_observation_unavailable"
+    operations.prepare_scenario_runtime.assert_not_called()
+    operations.schedule_scenario_switch_rebuild.assert_not_called()
+
+    # A genuinely new intent retains the ordinary exact owner path.
+    new_options = options | {"request_id": "nav:new-exact-open", "expected_runtime_authority_digest": actual.digest}
+    result = await service.switch(operations, webspace, "chat", **new_options)
+    assert result["accepted"] is True and result["background_rebuild"] is True
+    operations.prepare_scenario_runtime.assert_called_once()
+    operations.schedule_scenario_switch_rebuild.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_retry_observes_original_publication_completed_during_preflight():
+    from adaos.services.yjs import projection_convergence as convergence
+
+    webspace, request_id = "isolated-racing-exact-open", "nav:racing-receipt"
+    operations, options, actual, contract, publish_once = _committed_open_fixture(webspace, request_id)
+    assert not convergence.navigation_request_projected(webspace, request_id)
+
+    def original_owner_finishes(*args, **kwargs):
+        publish_once()
+        return False  # no new placement effect
+
+    operations.prepare_scenario_runtime.side_effect = original_owner_finishes
+    result = await WebspaceScenarioSwitchingService().switch(operations, webspace, "chat", **options)
+    assert result["accepted"] is True and result["committed_request_observed"] is True
+    assert result["projection_generation"] == contract["generation"]
+    assert result["runtime_authority_digest"] == actual.digest
+    operations.schedule_scenario_switch_rebuild.assert_not_called()
+    operations.workspace_index.apply_navigation_selector_receipt.assert_not_called()
+    operations.set_rebuild_status.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_late_browser_intent_never_preflights_an_older_destination():
     from adaos.services.yjs.projection_convergence import claim_navigation, navigation_is_current

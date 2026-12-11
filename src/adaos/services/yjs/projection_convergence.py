@@ -243,6 +243,17 @@ def navigation_request_known(webspace: str, request_id: str) -> bool:
         return (webspace, request_id) in _navigation_requests
 
 
+def navigation_request_projected(webspace: str, request_id: str | None) -> bool:
+    """The accepted request already reached an actual owner publication.
+
+    This is not a current ready/authority decision. A later observation must
+    still qualify the exact current contract, or report that it cannot.
+    """
+    with _lock:
+        record = _navigation_requests.get((webspace, request_id)) if request_id else None
+        return bool(record is not None and record.projected)
+
+
 def navigation_target(webspace: str, request_id: str | None) -> NavigationTarget | None:
     with _lock:
         record = _navigation_requests.get((webspace, request_id)) if request_id else None

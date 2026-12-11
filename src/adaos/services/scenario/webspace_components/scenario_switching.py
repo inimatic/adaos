@@ -270,6 +270,7 @@ class WebspaceScenarioSwitchingService:
         async def admitted() -> dict[str, Any]:
             from adaos.services.yjs.projection_convergence import (
                 NavigationIntentConflict, NavigationSuperseded, fail_navigation_commit, navigation_fenced_call,
+                navigation_request_projected,
             )
             try:
                 return await self._switch_impl(operations, webspace_id, scenario_id, **options)
@@ -279,8 +280,15 @@ class WebspaceScenarioSwitchingService:
                 raise
             except (asyncio.CancelledError, Exception):
                 if request.request_id:
+                    def fail_unpublished_admission() -> None:
+                        # A lost-ACK observation cannot retroactively fail
+                        # an earlier owner publication. Actual commit failures
+                        # are settled by the materialization owner.
+                        if not navigation_request_projected(request.webspace_id, request.request_id):
+                            fail_navigation_commit(request.webspace_id, request.request_id)
+
                     await navigation_fenced_call(
-                        request.webspace_id, fail_navigation_commit, request.webspace_id, request.request_id,
+                        request.webspace_id, fail_unpublished_admission,
                     )
                 raise
 
@@ -346,7 +354,8 @@ class WebspaceScenarioSwitchingService:
             bind_navigation_runtime_authority, navigation_runtime_authority_digest,
             confirm_navigation_selection, mark_navigation_selector_persistence,
             navigation_can_commit, navigation_commit_async, navigation_fenced_call, navigation_selector_persistence,
-            reject_navigation_before_materialization,
+            committed_navigation_contract, navigation_request_projected,
+            reject_navigation_before_materialization, require_navigation_release_identity,
         )
 
         home_navigation = bool(getattr(operations, "home_navigation", False))
@@ -402,17 +411,18 @@ class WebspaceScenarioSwitchingService:
                 previous_scenario = None
             phases = operations.derive_phase_timings(switch_timings_ms=finalized, switch_mode=switch_mode)
             async with navigation_commit_async(webspace_id, request_id):
-                if request_id:
-                    reject_navigation_before_materialization(webspace_id, request_id, previous_scenario=previous_scenario)
-                operations.set_rebuild_status(
-                    webspace_id, request_id=request_id, request_source=request_source, request_client=request_client,
-                    status="failed", pending=False, background=not wait_for_rebuild,
-                    action="scenario_switch_rebuild", source_of_truth="scenario_switch", scenario_id=scenario_id,
-                    scenario_resolution="explicit", switch_mode=switch_mode,
-                    requested_at=time.time(), finished_at=time.time(), error=error, error_detail=detail,
-                    projection_refresh=None, registry_summary=None, resolver=None, apply_summary=None,
-                    timings_ms=finalized, phase_timings_ms=phases,
-                )
+                if not navigation_request_projected(webspace_id, request_id):
+                    if request_id:
+                        reject_navigation_before_materialization(webspace_id, request_id, previous_scenario=previous_scenario)
+                    operations.set_rebuild_status(
+                        webspace_id, request_id=request_id, request_source=request_source, request_client=request_client,
+                        status="failed", pending=False, background=not wait_for_rebuild,
+                        action="scenario_switch_rebuild", source_of_truth="scenario_switch", scenario_id=scenario_id,
+                        scenario_resolution="explicit", switch_mode=switch_mode,
+                        requested_at=time.time(), finished_at=time.time(), error=error, error_detail=detail,
+                        projection_refresh=None, registry_summary=None, resolver=None, apply_summary=None,
+                        timings_ms=finalized, phase_timings_ms=phases,
+                    )
             return {"ok": False, "accepted": False, "error": error,
                     **({"error_detail": detail} if detail else {}), "request_id": request_id,
                     "webspace_id": webspace_id, "scenario_id": scenario_id, "scenario_switch_mode": switch_mode,
@@ -446,6 +456,55 @@ class WebspaceScenarioSwitchingService:
             operations.record_timing(timings_ms, "verify_application_release", stage_started)
             if not matches:
                 return await reject_preflight(ApplicationReleaseChanged.code)
+
+        def observe_committed_request() -> dict[str, Any] | None:
+            # The same immutable request can arrive through HTTP after its
+            # WS receipt was lost. Qualify the existing owner result against
+            # this request's freshly observed authority; never manufacture
+            # a second placement, selector write, or projection generation.
+            if not request_id or not navigation_request_projected(webspace_id, request_id):
+                return None
+            committed = committed_navigation_contract(webspace_id, request_id, scenario_id)
+            observed_overlay = navigation_selector_persistence(webspace_id, request_id)
+            rebuild = operations.describe_rebuild_state(webspace_id)
+            error = None
+            if committed is None or observed_overlay is None:
+                error = "navigation_observation_unavailable"
+            elif observed_overlay.get("state") == "failed":
+                error = "navigation_selector_persistence_failed"
+            elif rebuild.get("request_id") == request_id and rebuild.get("status") in {"failed", "cancelled", "invalidated"}:
+                error = "navigation_observation_unavailable"
+            else:
+                try:
+                    require_navigation_release_identity(webspace_id, request_id, scenario_id, committed["identity"])
+                except ApplicationReleaseChanged:
+                    error = ApplicationReleaseChanged.code
+            finalized = operations.finalize_timing_map(timings_ms, started_at=switch_started)
+            if error is not None:
+                return {"ok": False, "accepted": False, "error": error, "request_id": request_id,
+                        "webspace_id": webspace_id, "scenario_id": scenario_id,
+                        "committed_request_observed": True, "timings_ms": finalized}
+            return {
+                "ok": True, "accepted": True, "webspace_id": webspace_id, "scenario_id": scenario_id,
+                "request_id": request_id, "request_source": request_source, "request_client": request_client,
+                **({"runtime_authority_digest": bound_runtime_authority} if bound_runtime_authority else {}),
+                "kind": row.effective_kind, "source_mode": row.effective_source_mode,
+                "current_scenario_before": state_before.current_scenario,
+                "home_scenario_before": state_before.effective_home_scenario,
+                "home_scenario": row.effective_home_scenario, "set_home": resolved_set_home,
+                "background_rebuild": bool(rebuild.get("pending") and rebuild.get("request_id") == request_id),
+                "scenario_switch_mode": switch_mode, "selector_commit_mode": "unchanged",
+                "overlay_persistence": observed_overlay, "switch_skipped": True,
+                "skip_reason": "committed_navigation_observed", "committed_request_observed": True,
+                "projection_generation": committed["generation"], "timings_ms": finalized,
+                "phase_timings_ms": operations.derive_phase_timings(switch_timings_ms=finalized, switch_mode="noop"),
+            }
+
+        if request_id:
+            async with navigation_commit_async(webspace_id, request_id):
+                observed = observe_committed_request()
+                if observed is not None:
+                    return observed
 
         prepare_runtime = getattr(operations, "prepare_scenario_runtime", None)
         if prepare_runtime is not None and self.loader_space(row) != "dev":
@@ -569,6 +628,12 @@ class WebspaceScenarioSwitchingService:
                 else None,
                 "phase_timings_ms": phase_timings,
             }
+
+        if request_id:
+            async with navigation_commit_async(webspace_id, request_id):
+                observed = observe_committed_request()
+                if observed is not None:
+                    return observed
 
         switch_decision = self.decide(
             current_scenario=state_before.current_scenario,
@@ -705,6 +770,9 @@ class WebspaceScenarioSwitchingService:
             scheduled_switch_timings = operations.finalize_timing_map(dict(timings_ms), started_at=switch_started)
             stage_started = time.perf_counter()
             async with navigation_commit_async(webspace_id, request_id):
+                observed = observe_committed_request()
+                if observed is not None:
+                    return observed
                 operations.schedule_scenario_switch_rebuild(
                     webspace_id,
                     scenario_id=scenario_id,
