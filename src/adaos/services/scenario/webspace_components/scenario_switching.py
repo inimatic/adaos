@@ -393,7 +393,7 @@ class WebspaceScenarioSwitchingService:
             confirm_navigation_selection, mark_navigation_selector_persistence,
             navigation_can_commit, navigation_commit_async, navigation_fenced_call, navigation_selector_persistence,
             committed_navigation_contract, navigation_request_projected,
-            reject_navigation_before_materialization, require_navigation_release_identity,
+            reject_navigation_before_materialization, require_navigation_release_identity, retained_projection_contract,
             snapshot as projection_snapshot,
         )
 
@@ -629,11 +629,19 @@ class WebspaceScenarioSwitchingService:
         operations.record_timing(timings_ms, "describe_rebuild_before", stage_started)
         materialized_scenario_before: str | None = None
         materialization_matches_target: bool | None = None
+        retained_projection = None
         if str(state_before.current_scenario or "").strip() == scenario_id:
             stage_started = time.perf_counter()
-            materialized_scenario_before = operations.materialization_scenario_from_rebuild_state(rebuild_state_before)
-            if materialized_scenario_before is None:
-                materialized_scenario_before = await operations.read_effective_materialization_scenario(webspace_id)
+            if desktop_access is not None:
+                retained_projection = retained_projection_contract(webspace_id, scenario_id)
+            if desktop_access is not None and retained_projection is None:
+                # The durable selector and YDoc can recover structure. The
+                # Desktop's data also needs a fresh private resolver receipt.
+                materialization_matches_target = False
+            else:
+                materialized_scenario_before = operations.materialization_scenario_from_rebuild_state(rebuild_state_before)
+                if materialized_scenario_before is None:
+                    materialized_scenario_before = await operations.read_effective_materialization_scenario(webspace_id)
             operations.record_timing(timings_ms, "read_materialization_scenario_before", stage_started)
             if materialized_scenario_before is not None:
                 materialization_matches_target = (
@@ -724,12 +732,18 @@ class WebspaceScenarioSwitchingService:
             # payload reuse) rather than marking an old release ready.
             switch_decision = ScenarioSwitchDecision(action="switch")
         if switch_decision.action == "skip":
-            current_projection = projection_snapshot(webspace_id)
+            current_projection = retained_projection if retained_projection is not None else projection_snapshot(webspace_id)
             await recheck_navigation_access(current_projection.get("identity") if current_projection.get("scenario_id") == scenario_id else None)
-            if request_id and not await navigation_fenced_call(
-                webspace_id, complete_retained_navigation, webspace_id, request_id, scenario_id,
-            ):
-                raise NavigationSuperseded()
+            if request_id:
+                retained = await navigation_fenced_call(
+                    webspace_id, complete_retained_navigation, webspace_id, request_id, scenario_id,
+                    expected_projection=retained_projection,
+                )
+                if retained is False:
+                    raise NavigationSuperseded()
+                if retained is None:
+                    switch_decision = ScenarioSwitchDecision(action="switch")
+        if switch_decision.action == "skip":
             if request_id:
                 receipt = await navigation_fenced_call(
                     webspace_id, confirm_navigation_selection, webspace_id, request_id, scenario_id,

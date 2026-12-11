@@ -60,9 +60,10 @@ from adaos.services.workspaces import ensure_workspace, get_workspace, workspace
 from adaos.services.yjs.bootstrap import ensure_webspace_seeded_from_scenario, write_runtime_bootstrap_state
 from adaos.services.yjs.doc import invalidate_live_map_value_cache
 from adaos.services.yjs.observers import attach_room_observers, forget_room_observers
-from adaos.services.yjs.projection_convergence import NavigationSuperseded, navigation_commit_async
+from adaos.services.yjs.projection_convergence import NavigationSuperseded, navigation_can_commit, navigation_commit_async
 from adaos.services.yjs.scenario_projection import active_projection, effective_branch, has_effective_branch
 from adaos.services.yjs.store import (
+    YStoreSnapshotValidationDeferred,
     current_ystore_write_metadata,
     evict_ystore_for_webspace,
     get_ystore_for_webspace,
@@ -7304,11 +7305,27 @@ class WorkspaceWebsocketServer(WebsocketServer):
                             # projecting the scenario and emitting scenarios.synced
                             # here would start a second semantic rebuild.
                             seed_kwargs["seed_if_missing"] = False
-                        seed_result = await _await_bootstrap_step(
-                            "seed_from_scenario",
-                            ensure_webspace_seeded_from_scenario(ystore, **seed_kwargs),
-                            cancel_on_timeout=False,
-                        )
+                        try:
+                            seed_result = await _await_bootstrap_step(
+                                "seed_from_scenario",
+                                ensure_webspace_seeded_from_scenario(ystore, **seed_kwargs),
+                                cancel_on_timeout=False,
+                            )
+                        except YStoreSnapshotValidationDeferred:
+                            # The checkpoint preflight deferred before replay,
+                            # materialization and observers. Retry this read
+                            # once within the same room and owner request.
+                            navigation_id = str(
+                                bootstrap_materialization["payload"].get("navigation_id") or ""
+                            ).strip() if bootstrap_materialization is not None else ""
+                            if navigation_id and not navigation_can_commit(webspace_id, navigation_id):
+                                raise NavigationSuperseded() from None
+                            _ylog.info("retrying deferred YStore room bootstrap webspace=%s", webspace_id)
+                            seed_result = await _await_bootstrap_step(
+                                "seed_after_snapshot_validation_deferred",
+                                ensure_webspace_seeded_from_scenario(ystore, **seed_kwargs),
+                                cancel_on_timeout=False,
+                            )
                         if bool((seed_result or {}).get("fresh_ydoc_required")):
                             # The first room doc was partially mutated by a
                             # corrupt replay. Recreate the native owner before

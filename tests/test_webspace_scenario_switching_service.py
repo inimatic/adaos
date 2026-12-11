@@ -364,6 +364,81 @@ def test_scenario_switching_service_deduplicates_ready_target() -> None:
     assert decision.reason == "already_current_ready"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["persisted", "qualified", "changed_during_recheck"])
+async def test_desktop_reopen_retains_only_the_current_resolver_projection(monkeypatch, origin):
+    from adaos.services import desktop_applications
+    from adaos.services.yjs import projection_convergence as convergence
+
+    webspace = f"desktop-origin-{origin}"
+    scenario = "editor"
+    request_id = f"nav:reopen-{origin}"
+    application_id = "test-editor"
+    release_digest = "sha256:" + "a" * 64
+    projection = {
+        "generation": "previous", "scenario_id": scenario, "complete": True,
+        "payload_hash": "previous", "navigation_id": "nav:previous",
+        "identity": {"schema": "adaos.materialization.identity.v1", "webspace_id": webspace,
+                     "scenario_id": scenario, "application_id": application_id,
+                     "application_release_digest": release_digest},
+    }
+    if origin == "persisted":
+        convergence.publish(webspace, projection)
+    else:
+        convergence.publish(webspace, projection, launch_surfaces=[])
+    principal = object()
+    access = SimpleNamespace(principal=principal)
+    rechecks = []
+
+    def require_access(_webspace, _principal, *, bound=None, **options):
+        assert _webspace == webspace and _principal is principal
+        if bound is not None:
+            rechecks.append((options["application_id"], options["release_digest"]))
+            if origin == "changed_during_recheck":
+                convergence.publish(webspace, {**projection, "generation": "replacement"})
+        return access
+
+    monkeypatch.setattr(desktop_applications, "require_desktop_navigation_access", require_access)
+    row = SimpleNamespace(effective_kind="workspace", effective_source_mode="workspace",
+                          effective_home_scenario="web_desktop", current_scenario_overlay=scenario)
+    read_marker, schedule, persist = Mock(), Mock(), Mock()
+    read_marker.side_effect = lambda _: asyncio.sleep(0, result=scenario)
+    operations = ScenarioSwitchOperations(
+        task_state=WebspaceTaskState(), log=Mock(),
+        workspace_index=SimpleNamespace(get_workspace=lambda _: row, apply_navigation_selector_receipt=persist),
+        describe_operational_state=lambda _: asyncio.sleep(0, result=SimpleNamespace(
+            current_scenario=scenario, effective_home_scenario="web_desktop")),
+        describe_rebuild_state=lambda _: {"pending": False, "status": "idle"},
+        record_timing=Mock(), materialization_scenario_from_rebuild_state=lambda _: None,
+        read_effective_materialization_scenario=read_marker, scenario_switch_mode=lambda: "pointer_only",
+        copy_timing_map=lambda _: {}, derive_phase_timings=lambda **_: {},
+        finalize_timing_map=lambda value, **_: value, scenario_exists_for_switch=lambda *_, **_options: True,
+        set_rebuild_status=Mock(), set_rebuild_status_if_current=Mock(), sync_webspace_listing_target=Mock(),
+        schedule_scenario_switch_rebuild=schedule, complete_scenario_switch_rebuild=Mock(),
+    )
+
+    result = await WebspaceScenarioSwitchingService().switch(
+        operations, webspace, scenario, request_id=request_id, wait_for_rebuild=False, desktop_principal=principal,
+    )
+
+    assert result["accepted"] is True
+    if origin == "qualified":
+        assert result["skip_reason"] == "already_current_ready"
+        schedule.assert_not_called()
+        assert convergence.current_navigation_projection(webspace)["reason"] == "retained_projection"
+    else:
+        assert not result.get("switch_skipped")
+        schedule.assert_called_once()
+        assert schedule.call_args.kwargs["request_id"] == request_id
+        assert convergence.current_navigation_projection(webspace)["reason"] == "navigation_in_progress"
+    if origin == "persisted":
+        read_marker.assert_not_called()
+        assert not rechecks
+    else:
+        assert rechecks == [(application_id, release_digest)]
+    persist.assert_not_called()
+
+
 def test_scenario_switching_service_trusts_persisted_materialization_after_restart() -> None:
     decision = WebspaceScenarioSwitchingService().decide(
         current_scenario="demo",

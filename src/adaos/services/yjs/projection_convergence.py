@@ -483,11 +483,25 @@ def navigation_selector_override(webspace: str):
             _selector_commits.pop(webspace, None)
 
 
-def complete_retained_navigation(webspace: str, request_id: str, scenario_id: str) -> bool:
+def retained_projection_contract(webspace: str, scenario_id: str) -> dict[str, Any] | None:
+    """Observe the private resolver's current projection for a Desktop reopen."""
+    with _lock:
+        receipt = _projections.get(webspace)
+        if (receipt is None or receipt.get("scenario_id") != scenario_id
+                or receipt.get("complete") is not True or receipt.get("_launch_surfaces") is None):
+            return None
+        return detach_projection_contract(receipt)
+
+
+def complete_retained_navigation(
+    webspace: str, request_id: str, scenario_id: str, *,
+    expected_projection: Mapping[str, Any] | None = None,
+) -> bool | None:
     """Complete a Core-validated no-op reopen without inventing a new payload.
 
-    The switching service has verified the existing materialization. Retain the
-    newer navigation fence, while allowing background release refresh to proceed.
+    A Desktop reopen supplies the qualified projection used for access
+    revalidation. A changed projection returns None so the current intent
+    can materialize through the ordinary owner path.
     """
     with _navigation_gate(webspace), _lock:
         key = (webspace, request_id)
@@ -497,6 +511,9 @@ def complete_retained_navigation(webspace: str, request_id: str, scenario_id: st
             return False
         if record.target is not None and record.target.scenario_id != scenario_id:
             return False
+        if (expected_projection is not None
+                and retained_projection_contract(webspace, scenario_id) != expected_projection):
+            return None
         _navigation_requests[key] = replace(record, settlement=scenario_id)
         return True
 

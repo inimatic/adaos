@@ -2080,7 +2080,10 @@ def test_ensure_webspace_ready_explicit_scenario_overrides_manifest_home(monkeyp
     ]
 
 
-def test_get_room_uses_manifest_defaults_for_room_seed(monkeypatch) -> None:
+@pytest.mark.parametrize("validation_deferrals", [0, 1, 2])
+def test_get_room_uses_manifest_defaults_for_room_seed(monkeypatch, validation_deferrals) -> None:
+    from adaos.services.yjs.store import YStoreSnapshotValidationDeferred
+
     webspace_id = _pair_preview("gateway-room")
     ensure_workspace(webspace_id)
     set_workspace_manifest(
@@ -2114,6 +2117,8 @@ def test_get_room_uses_manifest_defaults_for_room_seed(monkeypatch) -> None:
                 "prefer_default_scenario": prefer_default_scenario,
             }
         )
+        if len(captured) <= validation_deferrals:
+            raise YStoreSnapshotValidationDeferred("ystore_snapshot_validation_deferred:timeout")
         return {
             "used_provided_ydoc": bool(ydoc is not None),
             "mode": "scenario_projection",
@@ -2140,6 +2145,14 @@ def test_get_room_uses_manifest_defaults_for_room_seed(monkeypatch) -> None:
     gateway_module._YROOM_LIFECYCLE.clear()
     context_token = gateway_module._CURRENT_YWS_ATTEMPT_ID.set("yws-room-seed")
     try:
+        if validation_deferrals == 2:
+            with pytest.raises(YStoreSnapshotValidationDeferred):
+                asyncio.run(server.get_room(webspace_id))
+            assert len(captured) == 2
+            assert webspace_id not in server.rooms
+            assert not materialized_rooms
+            captured.clear()
+            return
         room = asyncio.run(server.get_room(webspace_id))
     finally:
         gateway_module._CURRENT_YWS_ATTEMPT_ID.reset(context_token)
@@ -2156,7 +2169,7 @@ def test_get_room_uses_manifest_defaults_for_room_seed(monkeypatch) -> None:
             "ydoc": room.ydoc,
             "prefer_default_scenario": True,
         }
-    ]
+    ] * (validation_deferrals + 1)
     room_info = gateway_module.gateway_transport_snapshot()["rooms"][webspace_id]
     assert room_info["bootstrap_total"] == 1
     assert room_info["bootstrap_success_total"] == 1
@@ -2169,6 +2182,7 @@ def test_get_room_uses_manifest_defaults_for_room_seed(monkeypatch) -> None:
         "effective_materialized",
         "finalize_rebuild_status",
     }.issubset(room_info["last_bootstrap_step_timings_ms"])
+    assert ("seed_after_snapshot_validation_deferred" in room_info["last_bootstrap_step_timings_ms"]) is bool(validation_deferrals)
     captured.clear()
     materialized_rooms.clear()
     asyncio.run(gateway_module._release_room_refs(webspace_id, room))
@@ -2281,8 +2295,13 @@ def test_get_room_does_not_cancel_slow_durable_materialization(monkeypatch) -> N
     gc.collect()
 
 
-def test_get_room_bootstraps_from_materialized_payload_without_semantic_rebuild(monkeypatch) -> None:
-    webspace_id = _pair_preview("gateway-room-materialized")
+@pytest.mark.parametrize("snapshot_validation", ["ready", "deferred", "superseded"])
+def test_get_room_bootstraps_from_materialized_payload_without_semantic_rebuild(monkeypatch, snapshot_validation) -> None:
+    from adaos.services.yjs import projection_convergence as convergence
+    from adaos.services.yjs.store import YStoreSnapshotValidationDeferred
+
+    webspace_id = _pair_preview(f"gateway-room-materialized-{snapshot_validation}")
+    navigation_id = "nav:materialized-bootstrap"
     ensure_workspace(webspace_id)
     set_workspace_manifest(
         webspace_id,
@@ -2298,6 +2317,11 @@ def test_get_room_bootstraps_from_materialized_payload_without_semantic_rebuild(
 
     async def _fake_seed(ystore, **kwargs):  # noqa: ANN001
         seed_calls.append({"ystore": ystore, **kwargs})
+        if snapshot_validation != "ready" and len(seed_calls) == 1:
+            if snapshot_validation == "superseded":
+                assert convergence.claim_navigation(webspace_id, "nav:replacement",
+                    target=convergence.NavigationTarget("other"))
+            raise YStoreSnapshotValidationDeferred("ystore_snapshot_validation_deferred:timeout")
         return {"scenario_id": kwargs["default_scenario_id"], "mode": "loaded_for_materialized_payload"}
 
     async def _fake_apply(webspace_id_arg, ystore, room, payload, **kwargs):  # noqa: ANN001
@@ -2339,7 +2363,8 @@ def test_get_room_bootstraps_from_materialized_payload_without_semantic_rebuild(
     monkeypatch.setattr(gateway_module, "get_scheduler", lambda: _Scheduler())
     monkeypatch.setattr(gateway_module, "attach_room_observers", lambda _webspace_id, _ydoc: None)
 
-    payload = {"scenario_id": "todo_list", "ui": {"current_scenario": "todo_list"}}
+    payload = {"scenario_id": "todo_list", "navigation_id": navigation_id, "ui": {"current_scenario": "todo_list"}}
+    assert convergence.claim_navigation(webspace_id, navigation_id, target=convergence.NavigationTarget("todo_list"))
     request = {
         "webspace_id": webspace_id,
         "payload": payload,
@@ -2352,12 +2377,22 @@ def test_get_room_bootstraps_from_materialized_payload_without_semantic_rebuild(
     monkeypatch.setattr(server, "start_room", lambda _room: asyncio.sleep(0))
     token = gateway_module._ROOM_BOOTSTRAP_MATERIALIZATION.set(request)
     try:
+        if snapshot_validation == "superseded":
+            with pytest.raises(convergence.NavigationSuperseded):
+                asyncio.run(server.get_room(webspace_id))
+            assert len(seed_calls) == 1
+            assert not apply_calls and not ready_calls
+            assert webspace_id not in server.rooms
+            assert convergence.navigation_is_current(webspace_id, "nav:replacement")
+            seed_calls.clear()
+            return
         room = asyncio.run(server.get_room(webspace_id))
     finally:
         gateway_module._ROOM_BOOTSTRAP_MATERIALIZATION.reset(token)
 
-    assert "emit_event" not in seed_calls[0]
-    assert seed_calls[0]["seed_if_missing"] is False
+    assert len(seed_calls) == (2 if snapshot_validation == "deferred" else 1)
+    assert all("emit_event" not in call and call["seed_if_missing"] is False for call in seed_calls)
+    assert len(apply_calls) == len(ready_calls) == 1
     assert apply_calls[0]["payload"] is payload
     assert apply_calls[0]["reason"] == "test.materialized_bootstrap"
     assert ready_calls[0]["scenario_id"] == "todo_list"
