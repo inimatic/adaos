@@ -1087,8 +1087,10 @@ def test_trial_launcher_materialization_uses_the_current_webspace_placement_cut(
 
 def test_unbound_desktop_observes_the_beta_it_will_open_not_its_old_stable_view(tmp_path, monkeypatch):
     from collections import OrderedDict
+    from contextlib import contextmanager
     from adaos.domain.application import ApplicationReleaseExpectation
     from adaos.services.applications import lifecycle, runtime_placement
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
     from adaos.services.scenario.application_switch_observation import observe_application_switches
     from adaos.services.scenario.webspace_components.cache import WebspaceCacheState
     from adaos.services.skill import service_supervisor
@@ -1160,7 +1162,19 @@ def test_unbound_desktop_observes_the_beta_it_will_open_not_its_old_stable_view(
     assert convergence.claim_navigation(room, request, target=convergence.NavigationTarget("editor"))
     convergence.publish(room, {"generation": "old", "scenario_id": "editor", "payload_hash": "old-hash", "complete": True,
         "navigation_id": request, "identity": old})
-    observation = observe_application_switches(room)
+    original_read = ApplicationNavigationProjection._read
+    cut_reads = []
+    @contextmanager
+    def counted(owner):
+        cut_reads.append(True)
+        with original_read(owner) as con:
+            yield con
+    with monkeypatch.context() as local:
+        local.setattr(ApplicationNavigationProjection, "_read", counted)
+        observation = observe_application_switches(room)
+    # One preliminary basis, one bounded candidate cut, one final
+    # observation recheck. No duplicate cut between basis and the batch.
+    assert cut_reads == [True, True, True]
     assert observation["state"] == "ready"
     assert len(observation["entries"]) == 1
     entry = observation["entries"][0]
@@ -1168,6 +1182,25 @@ def test_unbound_desktop_observes_the_beta_it_will_open_not_its_old_stable_view(
     assert observation["runtime_authority_precondition"] == "application_runtime_authority.v1"
     intended = runtime_selection.addressed_scenario_release_observation(ctx, room, "editor", observe_admission=True)
     assert entry["runtime_authority_digest"] == intended.digest
+    # A real owner change after preliminary capture must be refused by the
+    # batch before any candidate hydration, not disclosed as old readiness.
+    capture = webspace_runtime.prepare_scenario_switch_identity_basis
+    with monkeypatch.context() as local:
+        def change_after_capture(*args, **kwargs):
+            candidate_basis = capture(*args, **kwargs)
+            other = application("other_installed", "other_screen")
+            store.save_application(other, expected_revision=0)
+            other_release = release(other, "other_screen")
+            store.put_release(other_release)
+            store.save_installation(installation(other_release), expected_revision=0)
+            assert not nav.materialization_cut_current(candidate_basis.registry_cut, space="workspace")
+            return candidate_basis
+        local.setattr(webspace_runtime, "prepare_scenario_switch_identity_basis", change_after_capture)
+        local.setattr(webspace_runtime, "_scenario_switch_materialization_identity",
+                      lambda **_: pytest.fail("changed candidate cut expanded stale identity"))
+        changed = observe_application_switches(room)
+        assert changed["state"] == "changing" and changed["entries"] == []
+        assert changed["condition"] == "candidate_cut_unavailable"
     with pytest.raises(FileNotFoundError):
         store.get_runtime_selection(room, app.application_id)
 

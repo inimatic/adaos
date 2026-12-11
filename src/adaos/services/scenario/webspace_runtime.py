@@ -4079,6 +4079,14 @@ def prepare_scenario_switch_identity_basis(
     webspace_id: str, source_mode: str, *, workspace_row: Any = None,
     timing_sink: dict[str, float] | None = None,
 ) -> ScenarioSwitchIdentityBasis | None:
+    """Capture the preliminary shared inputs of one passive aggregate read.
+
+    This is not a current or independently publishable observation. The
+    consumer qualifies its bounded candidate batch under this exact cut
+    before candidate expansion, and rechecks the cut before disclosure
+    (including an empty batch). A separate immediate cut read here would
+    only repeat the next owner check.
+    """
     if _scenario_loader_space(source_mode) == "dev":
         return None
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
@@ -4111,11 +4119,6 @@ def prepare_scenario_switch_identity_basis(
         if workspace_row is not None else _scenario_identity_desktop_overlay(webspace_id)
     )
     timings["shared_basis.overlay"] = _elapsed_ms(phase_started)
-    phase_started = time.perf_counter()
-    current = navigation.materialization_cut_current(registry_cut, space=source_mode)
-    timings["shared_basis.cut_recheck"] = _elapsed_ms(phase_started)
-    if not current:
-        return None
     return ScenarioSwitchIdentityBasis(
         webspace_id, source_mode, registry_cut, skill_fingerprint, tuple(rows), overlay,
     )

@@ -218,6 +218,41 @@ def test_current_cache_envelope_cannot_certify_a_different_release_payload(obser
     assert entry["execution_state"] == "running"
 
 
+@pytest.mark.parametrize("actual_digest,expected_digest,match", [
+    ("sha256:" + "a" * 64, "sha256:" + "a" * 64, True),
+    ("sha256:" + "b" * 64, "sha256:" + "a" * 64, False),
+    (None, "sha256:" + "a" * 64, False),
+    ("sha256:" + "a" * 64, None, False),
+    (None, None, True),
+])
+def test_same_release_payload_must_carry_its_actual_runtime_witness(
+    observation_fixture, actual_digest, expected_digest, match,
+):
+    fixture = observation_fixture
+    identity = runtime.canonical_materialization_identity(
+        webspace_id=fixture.webspace, scenario_id="warm", source_fingerprint="source",
+        application_id="app-warm", application_release_digest="sha256:warm",
+        runtime_authority_digest=expected_digest,
+    )
+    actual = {**identity}
+    if actual_digest:
+        actual["runtime_authority_digest"] = actual_digest
+    else:
+        actual.pop("runtime_authority_digest", None)
+    key = runtime._materialized_webspace_cache_key(identity, cache_mode="payload_only")
+    record = {
+        "identity": identity, "cache_mode": "payload_only", "materialized_payload": {
+            "webspace_id": identity["webspace_id"], "scenario_id": identity["scenario_id"],
+            "metadata": {"materialization": {"identity": actual},
+                "application": {"id": identity["application_id"], "release_digest": identity["application_release_digest"]}},
+        }, "_cache_size_bytes": 100, "created_at": 1.0,
+    }
+    fixture.cache.put_materialized_webspace(key, record, max_entries=16, max_bytes=10240)
+    assert fixture.cache.resident_payload_matches(key, identity) is match
+    assert bool(fixture.cache.get_materialized_webspace(key, identity=identity, cache_mode="payload_only")) is match
+    assert any(item.cache_key == key for item in fixture.cache.resident_payload_identities(fixture.webspace)) is match
+
+
 def test_unprepared_profile_does_not_load_resident_payload_or_service_owners(observation_fixture, monkeypatch):
     monkeypatch.setattr(runtime, "prepare_scenario_switch_identity_basis", lambda *_, **__: None)
     monkeypatch.setattr(service_supervisor, "observe_application_service_execution",

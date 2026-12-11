@@ -49,7 +49,7 @@ def _materialized_record_matches(
 
 
 def materialized_payload_release_matches(identity: Mapping[str, Any], payload: Any) -> bool:
-    """A cache envelope cannot relabel a different actual Application view."""
+    """A cache envelope cannot relabel different release or runtime authority."""
     app_id, release = identity.get("application_id"), identity.get("application_release_digest")
     if not app_id and not release:
         return True  # Non-Application/DEV legacy cache profiles.
@@ -65,6 +65,7 @@ def materialized_payload_release_matches(identity: Mapping[str, Any], payload: A
         and isinstance(actual, Mapping) and actual.get("schema") == "adaos.materialization.identity.v1"
         and all(actual.get(key) == identity.get(key) for key in (
             "webspace_id", "scenario_id", "application_id", "application_release_digest",
+            "runtime_authority_digest",
         ))
         and isinstance(application, Mapping) and application.get("id") == app_id
         and application.get("release_digest") == release
