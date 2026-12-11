@@ -20,6 +20,7 @@ const pairs = Number(process.env.ADAOS_E2E_MEASURED_PAIRS || 20)
 const warmupPairs = Number(process.env.ADAOS_E2E_WARMUP_PAIRS || 2)
 const compact = process.env.ADAOS_E2E_COMPACT === '1'
 const requireBoundRuntime = process.env.ADAOS_E2E_REQUIRE_BOUND_RUNTIME === '1'
+const qualifyPresentation = process.env.ADAOS_E2E_QUALIFY_PRESENTATION === '1'
 const transportRepublishProbe = process.env.ADAOS_E2E_TRANSPORT_REPUBLISH_PROBE === '1'
 const viewport = compact ? {width:390,height:844} : {width:1440,height:900}
 const localHost = value => ['localhost','127.0.0.1','[::1]'].includes(new URL(value).hostname)
@@ -56,7 +57,7 @@ const report = {
   room, cases, viewport, pairs, warmupPairs, samples:[], errors:[],
   clientCommit:process.env.ADAOS_E2E_CLIENT_SHA || null,
   buildDigest:process.env.ADAOS_E2E_CLIENT_BUILD_DIGEST || null,
-  requireBoundRuntime,
+  requireBoundRuntime, qualifyPresentation,
 }
 const checkpoint = () => fs.writeFile(path.join(output,'results.json'), JSON.stringify(report,null,2)+'\n')
 const core = async suffix => {
@@ -189,6 +190,63 @@ const visibleWidgetIds = () => page.locator('ada-desktop [data-webui-widget-id]:
   .evaluateAll(elements=>[...new Set(elements.map(el=>el.getAttribute('data-webui-widget-id')).filter(Boolean))].slice(0,64))
 const ids = new Map()
 
+// Observe the production widget-host readiness contract. No business text,
+// credentials or data contents are collected. A visible layout shell alone
+// does not prove that its dynamic renderer or runtime data is usable.
+function presentationSnapshot({scenario,wantedIds,requireReady=false}) {
+  const button=document.querySelector('ada-application-switcher .scenario-badge')
+  const current=button?.getAttribute('data-scenario-id')===scenario &&
+    new URL(location.href).searchParams.get('scenario_id')===scenario
+  const visible=element=>{
+    const bounds=element.getBoundingClientRect(),style=getComputedStyle(element)
+    return bounds.width>0 && bounds.height>0 && style.visibility!=='hidden' && style.display!=='none'
+  }
+  const all=[...document.querySelectorAll('ada-desktop [data-webui-widget-id]')].filter(visible)
+  const selected=all.filter(el=>!wantedIds.length || wantedIds.includes(el.getAttribute('data-webui-widget-id')))
+  const widgets=selected.slice(0,64).map(el=>({
+    id:el.getAttribute('data-webui-widget-id'),render:el.getAttribute('data-webui-render-state'),
+    dataKind:el.getAttribute('data-webui-data-kind'),dataState:el.getAttribute('data-webui-data-state'),
+    hasValue:el.getAttribute('data-webui-data-has-value')==='true',
+  }))
+  const runtime=widgets.filter(widget=>widget.dataKind && widget.dataKind!=='static')
+  const requiredPresent=wantedIds.every(id=>widgets.some(widget=>widget.id===id))
+  const rendererReady=current && widgets.length>0 && selected.length===widgets.length && requiredPresent &&
+    widgets.every(widget=>widget.render==='ready')
+  const currentDataReady=runtime.length>0 && runtime.every(widget=>widget.dataState==='ready' && widget.hasValue)
+  const retainedDataUsable=runtime.length>0 && runtime.every(widget=>['ready','refreshing'].includes(widget.dataState) && widget.hasValue)
+  const snapshot={current,visibleHosts:all.length,targetHosts:selected.length,requiredPresent,widgets,
+    rendererReady,runtimeDataSources:runtime.length,currentDataReady,retainedDataUsable,
+    state:!current?'target_lost':!rendererReady?'renderer_incomplete':
+      !runtime.length?'renderer_only':currentDataReady?'current_data_ready':'data_incomplete'}
+  return requireReady && !['renderer_only','current_data_ready'].includes(snapshot.state) ? false : snapshot
+}
+
+async function capturePresentation(input,started) {
+  const snapshot=await page.evaluate(presentationSnapshot,input)
+  return {snapshot,observedMs:performance.now()-started}
+}
+
+async function observePresentation(scenario,wantedIds,started,initial=null) {
+  const input={scenario,wantedIds}
+  const first=initial||await capturePresentation(input,started)
+  let final=first,timedOut=false
+  if(qualifyPresentation && !['renderer_only','current_data_ready'].includes(first.snapshot.state)) {
+    try {
+      // Same production host predicate, entirely in the Client. No extra
+      // Core reads or replay of the navigation effect.
+      const handle=await page.waitForFunction(presentationSnapshot,{...input,requireReady:true},{timeout:12000})
+      try { final={snapshot:await handle.jsonValue(),observedMs:performance.now()-started} }
+      finally { await handle.dispose() }
+    } catch {
+      timedOut=true
+      final=await capturePresentation(input,started)
+    }
+  }
+  return {first:first.snapshot,final:final.snapshot,atFirstObservationMs:first.observedMs,
+    observationMs:final.observedMs,timedOut,
+    currentDataReadyMs:final.snapshot.state==='current_data_ready'?final.observedMs:null}
+}
+
 async function visibleTarget(scenario, wantedIds) {
   await page.waitForFunction(({scenario,wantedIds})=>{
     const button=document.querySelector('ada-application-switcher .scenario-badge')
@@ -248,10 +306,14 @@ async function switchTo(target, warmup, index) {
     await entry.click()
     await visibleTarget(target.scenario_id,wanted)
     row.visibleTargetMs=performance.now()-started
+    // Observe the first visible target while the canonical command settles.
+    const firstPresentation=capturePresentation({scenario:target.scenario_id,wantedIds:wanted},started)
+    firstPresentation.catch(()=>{})
     // The URL/paint can settle just before the user's command promise
     // closes its dropdown. Do not toggle that still-open dropdown again.
     await menu.waitFor({state:'hidden',timeout:10000})
     row.selectionSettledMs=performance.now()-started
+    row.presentation=await observePresentation(target.scenario_id,wanted,started,await firstPresentation)
     row.widgetIds=await visibleWidgetIds()
     if (warmup) ids.set(target.scenario_id,row.widgetIds)
     const observation=await materialization()
@@ -408,9 +470,12 @@ async function probeCommittedTransportRepublish(target) {
 }
 
 try {
+  const initialStarted=performance.now()
   await page.goto(client+'/?webspace_id='+encodeURIComponent(room)+'&scenario_id='+encodeURIComponent(initialScenario),
     {waitUntil:'domcontentloaded',timeout:60000})
   await visibleTarget(initialScenario,[])
+  report.initialAttach={profile:'fresh_client_prepared_core',visibleTargetMs:performance.now()-initialStarted,
+    presentation:await observePresentation(initialScenario,[],initialStarted)}
   ids.set(initialScenario,await visibleWidgetIds())
   const first=cases.find(entry=>entry.scenario_id!==initialScenario)
   const second=cases.find(entry=>entry.scenario_id===initialScenario)
@@ -462,7 +527,17 @@ try {
     menuReadyMs:distribution(rows.map(row=>row.menuReadyMs)),
     selectionSettledMs:distribution(rows.map(row=>row.selectionSettledMs)),
     liveUpdateBytes:distribution(rows.map(row=>row.liveUpdateBytes)),
+    currentDataReadyMs:distribution(rows.map(row=>row.presentation?.currentDataReadyMs)),
+    presentationStates:Object.fromEntries([...new Set(rows.map(row=>row.presentation?.final?.state||'unobserved'))]
+      .map(state=>[state,rows.filter(row=>(row.presentation?.final?.state||'unobserved')===state).length])),
   }))
+  const measured=report.samples.filter(row=>!row.warmup)
+  report.presentationQualification={requested:qualifyPresentation,measured:measured.length,
+    rendererReady:measured.filter(row=>row.presentation?.final?.rendererReady===true).length,
+    currentDataReady:measured.filter(row=>row.presentation?.final?.state==='current_data_ready').length,
+    rendererOnly:measured.filter(row=>row.presentation?.final?.state==='renderer_only').length,
+    complete:qualifyPresentation && measured.length===pairs*2 &&
+      measured.every(row=>row.ready && row.presentation?.final?.state==='current_data_ready')}
   report.finishedAt=new Date().toISOString()
   await checkpoint()
   await browser.close()

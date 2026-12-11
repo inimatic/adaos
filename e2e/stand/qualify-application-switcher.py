@@ -63,6 +63,8 @@ def main() -> int:
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--transport-republish-probe", action="store_true",
                         help="Verify a transport-only repair after the warmup, before measured switches")
+    parser.add_argument("--qualify-presentation", action="store_true",
+                        help="Separately wait for current target renderer and declared data-source readiness")
     args = parser.parse_args()
     if args.require_bound_runtime:
         args.require_runtime_authority = True
@@ -111,7 +113,8 @@ def main() -> int:
         "runtime": identity["source"], "runtime_instance_id": identity["runtime_instance_id"],
         "webspace_id": args.webspace, "client_commit": args.client_sha,
         "client_entry_html_digest": hashlib.sha256(index.read_bytes()).hexdigest(),
-        "cases": cases, "actions": [], "ok": False,
+        "cases": cases, "actions": [], "switch_reads": [], "ok": False,
+        "qualify_presentation": args.qualify_presentation,
     }
     receipt = output / "preparation.json"
 
@@ -119,9 +122,26 @@ def main() -> int:
         receipt.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     def observation() -> dict:
-        response = session.get(base + room_path + "/application-switches", timeout=20)
-        response.raise_for_status()
-        return response.json()
+        # Preparation follows the same bounded re-observation law as the UI.
+        # Keep every actual read outcome. No Open/effect is ever retried.
+        deadline = time.monotonic() + 10
+        for attempt in range(3):
+            started = time.perf_counter()
+            response = session.get(base + room_path + "/application-switches",
+                                   timeout=max(.01, deadline - time.monotonic()))
+            response.raise_for_status()
+            body = response.json()
+            report["switch_reads"].append({"state": body.get("state"), "reason": body.get("reason"),
+                "condition": body.get("condition"), "entries": len(body.get("entries", ())),
+                "elapsed_ms": round((time.perf_counter() - started) * 1000, 3)})
+            persist()
+            if body.get("state") != "changing" or attempt == 2:
+                return body
+            delay = (.15, .35)[attempt]
+            if time.monotonic() + delay >= deadline:
+                return body
+            time.sleep(delay)
+        raise AssertionError("unreachable bounded observation")
 
     sampler_stop = threading.Event()
     load_samples: list[dict] = []
@@ -230,6 +250,7 @@ def main() -> int:
                "ADAOS_E2E_MEASURED_PAIRS": str(args.pairs), "ADAOS_E2E_WARMUP_PAIRS": str(args.warmup_pairs),
                "ADAOS_E2E_COMPACT": "1" if args.compact else "0",
                "ADAOS_E2E_REQUIRE_BOUND_RUNTIME": "1" if args.require_bound_runtime else "0",
+               "ADAOS_E2E_QUALIFY_PRESENTATION": "1" if args.qualify_presentation else "0",
                "ADAOS_E2E_TRANSPORT_REPUBLISH_PROBE": "1" if args.transport_republish_probe else "0"}
         with (output / "browser.log").open("wb") as log:
             result = subprocess.run(["node", str(ROOT / "e2e/stand/browser/application-switcher-qualification.mjs")],
