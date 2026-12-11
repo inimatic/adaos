@@ -16,6 +16,7 @@ const geometryTicket = process.env.ADAOS_CW_GEOMETRY_TICKET_WITNESS === '1'
 const coldPreview = process.env.ADAOS_CW_COLD_PREVIEW === '1'
 const contentAdoption = process.env.ADAOS_CW_ACTIVITY_CONTENT_ADOPTION === '1'
 const decisionAdoption = process.env.ADAOS_CW_ACTIVITY_DECISION_ADOPTION === '1'
+const recoveryAdoption = process.env.ADAOS_CW_ACTIVITY_RECOVERY_ADOPTION === '1'
 const activityNative = process.env.ADAOS_CW_ACTIVITY_NATIVE === '1'
 const activityNativeCopy = process.env.ADAOS_CW_ACTIVITY_NATIVE_COPY === '1'
 const activityNativeProposed = process.env.ADAOS_CW_ACTIVITY_NATIVE_PROPOSED === '1'
@@ -50,6 +51,7 @@ assert.ok(!contentAdoption || geometryAdoption)
 assert.ok(!geometryTicket || contentAdoption)
 assert.ok(!coldPreview || (contentAdoption&&!geometryTicket))
 assert.ok(!decisionAdoption || contentAdoption)
+assert.ok(!recoveryAdoption || decisionAdoption)
 assert.ok(!activityNative||((!installed||activityLayoutInstalled)&&!installedNative&&!decisionWitness&&['builder','pm','workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase)
   &&(!authorityNative||activityNativeProposed&&(nativeCase==='builder_fields'||nativeResourceCase||nativeOrdinaryCase))))
 assert.ok(!activityNativeCopy||(activityNative&&nativeCase==='builder'))
@@ -1241,9 +1243,16 @@ async function installedActivityDelivery(){
           const criteria=by('activity-builder-implementation-items')
           assert.ok((await criteria.innerText()).includes('Закрыто в прототипе'))
           assert.equal(recorded.activity.moments.idea.completed,true)
-          const primary=by('design-primary-actions').locator('[data-command-id="implement"]')
+          const currentRecovery=target==='failure'&&recoveryAdoption
+          const primary=currentRecovery
+            ?by('activity-builder-recovery-actions').locator('[data-command-id="review"]')
+            :by('design-primary-actions').locator('[data-command-id="implement"]')
           await primary.waitFor({timeout:15000})
           assert.equal(await primary.getAttribute('data-command-tone'),'primary')
+          if(currentRecovery){
+            assert.match(await primary.innerText(),/Посмотреть, как продолжить/)
+            assert.equal(await by('design-primary-actions').locator('[data-command-id="implement"]').count(),0)
+          }
         }
       }else if(target==='verification'){
         await by('activity-builder-trial-card').waitFor({timeout:20000})
