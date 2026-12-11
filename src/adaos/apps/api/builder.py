@@ -4,7 +4,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import ClientDisconnect
 
 from adaos.apps.api.auth import require_token
@@ -959,6 +959,36 @@ def ui_studio_inventory(
             **service.inventory(f"{object_type.rstrip('s')}:{object_id}"),
         }
     except (BuilderUIStudioError, FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+class BuilderUIStudioActivityAddress(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_ref: str = Field(pattern=r"^scenario:[A-Za-z0-9_.-]{1,128}$")
+    publication_ref: str = Field(pattern=r"^prototype-publication:[0-9a-f]{24}$")
+    revision: str = Field(min_length=1, max_length=128)
+    semantic_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    webui_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+
+
+@router.get("/ui-studio/activity-layout")
+def ui_studio_activity_layout_offer(
+    object_type: str, object_id: str, service: BuilderUIStudioService = Depends(_get_ui_studio_service),
+) -> dict[str, Any]:
+    try:
+        return {"ok": True, "offer": service.activity_layout_offer(f"{object_type.rstrip('s')}:{object_id}")}
+    except (BuilderWorkflowError, FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/ui-studio/activity-layout/experiments")
+def create_ui_studio_activity_layout_experiment(
+    address: BuilderUIStudioActivityAddress, service: BuilderUIStudioService = Depends(_get_ui_studio_service),
+) -> dict[str, Any]:
+    try:
+        return {"ok": True, "experiment": service.create_activity_layout_experiment(address.model_dump()), "model_calls": 0}
+    except (BuilderWorkflowError, FileNotFoundError, ValueError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 

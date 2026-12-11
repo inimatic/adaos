@@ -38,6 +38,9 @@ EXPERIMENT_SCHEMA = "adaos.builder.ui_studio_experiment.v1"
 PROFILE_REF = "geo_explorer.v1"
 WORKBENCH_PROFILE_REF = "workbench_review.v1"
 CONVERSATION_WORKBENCH_PROFILE_REF = "conversation_workbench.v1"
+ACTIVITY_LAYOUT_OFFER_SCHEMA = "adaos.builder.ui_studio_activity_layout_offer.v1"
+ACTIVITY_LAYOUT_OFFER_FILE = "builder.ui_studio_activity_layout_offer.v1.schema.json"
+ACTIVITY_LAYOUT_INTENT_SOURCE = "explicit_activity_proportions"
 CONTEXT_LIMIT_BYTES = 64 * 1024
 EVALUATION_THRESHOLD = 80.0
 COLLECTION_REVIEW_WIDGET = "ui-studio-collection-review"
@@ -435,12 +438,15 @@ def _widget_summary(widget: Mapping[str, Any]) -> dict[str, Any]:
         for action in widget.get("actions") or []
         if isinstance(action, Mapping)
     ][:8]
+    # A layout.group grid also has a `columns` input, but it is a scalar
+    # capacity rather than a collection's column/field inventory.
+    collection_columns = inputs.get("columns")
     columns = [
         {
             "key": str(column.get("key") or column.get("path") or ""),
             "label": str(column.get("label") or ""),
         }
-        for column in inputs.get("columns") or []
+        for column in (collection_columns if isinstance(collection_columns, list) else [])
         if isinstance(column, Mapping)
     ][:20]
     return {
@@ -1751,12 +1757,13 @@ class BuilderUIStudioService:
             raise BuilderUIStudioError(f"scenario source not found: {scenario_id}")
         return scenario_id, root
 
-    def _base(self, project_ref: str) -> tuple[str, Path, dict[str, Any], str | None]:
+    def _base_snapshot(self, project_ref: str) -> tuple[str, Path, dict[str, Any], str | None, dict[str, Any] | None]:
         scenario_id, project_root = self._project(project_ref)
         if self.workflow is not None:
             committed = self.workflow._committed_prototype_publication("scenario", scenario_id)
             if committed is not None:
-                return scenario_id, project_root, copy.deepcopy(committed["compiled"]["webui"]), committed["seed"]["revision"]
+                return (scenario_id, project_root, copy.deepcopy(committed["compiled"]["webui"]),
+                        committed["seed"]["revision"], committed)
         try:
             webui = json.loads((project_root / "webui.json").read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as exc:
@@ -1768,7 +1775,11 @@ class BuilderUIStudioService:
             revision = current.read_text(encoding="utf-8-sig").strip() or None
         except OSError:
             revision = None
-        return scenario_id, project_root, dict(webui), revision
+        return scenario_id, project_root, dict(webui), revision, None
+
+    def _base(self, project_ref: str) -> tuple[str, Path, dict[str, Any], str | None]:
+        scenario, root, webui, revision, _ = self._base_snapshot(project_ref)
+        return scenario, root, webui, revision
 
     def _location(self, experiment_id: str) -> Path:
         token = _safe_token(experiment_id, field="experiment id")
@@ -1800,11 +1811,108 @@ class BuilderUIStudioService:
             "inventory": compact_webui_inventory(webui),
         }
 
+    def _activity_layout(self, project_ref: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """Use the committed meaning and compiler trace, never guess from widgets."""
+        if self.workflow is None:
+            return None
+        scenario, _ = self._project(project_ref)
+        committed = self.workflow._committed_prototype_publication("scenario", scenario)
+        activity = committed["document"]["layout"].get("activity") if committed is not None else None
+        if not activity or not activity["companion_ref"]:
+            return None
+        semantic = committed["document"]
+        base, revision = committed["compiled"]["webui"], committed["seed"]["revision"]
+        focus_region, companion_ref = activity["focus_region_ref"], activity["companion_ref"]
+        companion = next((row for row in semantic.get("capability_surfaces", []) if "surface:" + row["id"] == companion_ref), None)
+        if companion is None or companion["capability_ref"] != "ui.chat":
+            raise BuilderUIStudioError("Activity companion is missing from its committed semantic source")
+        observation = activity["observation"]
+        inspected = observation["initial_inspected_ref"] if observation else activity["moments"][0]["id"]
+        moment = next(row for row in activity["moments"] if row["id"] == inspected)
+        if not moment["focal_refs"]:
+            return None
+        moment_ref = f"moment:{inspected}"
+        widget = f"activity-{activity['id']}-{inspected}-heading"
+        chat = companion["id"]
+        page = _page(base)
+        index = _widget_index(page)
+        trace = committed["compiled"]["source_map"]
+        if not (any(path.endswith(".@" + widget) for path in trace.get(moment_ref, []))
+                and any(path.endswith(".@" + chat) for path in trace.get(companion_ref, []))
+                and _widget_area(page, widget) == focus_region
+                and _widget_area(page, chat) == companion["region_role"]
+                and index[widget]["type"] == "layout.group" and index[chat]["type"] == "ui.chat"):
+            raise BuilderUIStudioError("Activity Studio roles do not match their committed lowering")
+        address = {"project_ref": f"scenario:{scenario}", "publication_ref": committed["publication_ref"],
+                   "revision": revision, "semantic_digest": committed["compiled"]["semantic_digest"],
+                   "webui_digest": committed["webui_digest"]}
+        primary_ref, support_ref = f"view:{widget}", f"view:{chat}"
+        intent = validate_ui_studio_intent({
+            "schema": INTENT_SCHEMA, "intent_id": "ui-intent:activity-proportions-" + _digest(address)[7:39],
+            "project_ref": address["project_ref"], "base_revision": revision, "profile_ref": CONVERSATION_WORKBENCH_PROFILE_REF,
+            "goal": {"kind": "compare", "statement": "Compare room for focal work and its existing companion.", "primary_ref": primary_ref},
+            "views": [{"ref": primary_ref, "widget_id": widget, "role": "primary", "priority": 100},
+                      {"ref": support_ref, "widget_id": chat, "role": "support", "priority": 80}],
+            "relations": [{"id": "existing-peers", "kind": "co_visible", "source_refs": [primary_ref],
+                           "target_refs": [support_ref], "strength": "hard"}],
+            "constraints": [{"id": rule, "rule": rule, "strength": "hard", "weight": 1,
+                             "refs": [primary_ref, support_ref]}
+                            for rule in ("preserve_data_contracts", "preserve_navigation", "compact_reachable")],
+            # The legacy profile metadata is required by the intent ABI.
+            # Its compiler preserves the existing responsive configuration.
+            "responsive": {"wide_min_px": 1180, "compact_strategy": "progressive_disclosure"},
+            "provenance": {"kind": "human", "source": ACTIVITY_LAYOUT_INTENT_SOURCE, "request_id": address["publication_ref"]},
+        })
+        try:
+            sizes = _conversation_workbench_regions(page, intent)
+        except BuilderUIStudioError:
+            return None  # The exact base has no compatible pair in an actual mode.
+        options = [identifier for identifier, bound in (("result", "minPx"), ("dialogue", "maxPx"))
+                   if any(size["preferredPx"] != size.get(bound, 1600) for size in sizes)]
+        if not options:
+            return None
+        offer = _validate({"schema": ACTIVITY_LAYOUT_OFFER_SCHEMA, "address": address,
+                           "meaning": {"activity_ref": "activity:" + activity["id"], "kind": activity["kind"],
+                                       "moment_ref": moment_ref, "focus_region_ref": "region:" + focus_region,
+                                       "companion_ref": companion_ref, "focal_refs": list(moment["focal_refs"])},
+                           "realization": {"profile_ref": CONVERSATION_WORKBENCH_PROFILE_REF,
+                                           "primary_widget_id": widget, "companion_widget_id": chat, "option_ids": options},
+                           "adoption": "separate_experiment_only"}, ACTIVITY_LAYOUT_OFFER_FILE, "Activity layout offer")
+        return offer, intent
+
+    def activity_layout_offer(self, project_ref: str) -> dict[str, Any] | None:
+        found = self._activity_layout(project_ref)
+        return found[0] if found else None
+
+    def create_activity_layout_experiment(self, address: Mapping[str, Any]) -> dict[str, Any]:
+        found = self._activity_layout(str(address.get("project_ref") or ""))
+        if found is None or found[0]["address"] != address:
+            raise BuilderUIStudioError("Activity layout source changed or the offer is unavailable")
+        offer, intent = found
+        return self.create_experiment(intent, option_ids=tuple(offer["realization"]["option_ids"]),
+                                      activity_layout_source_ref=offer["address"]["publication_ref"])
+
+    @staticmethod
+    def _require_activity_layout_source(expected: str | None, committed: Mapping[str, Any] | None) -> None:
+        if expected is not None and (not committed or committed["publication_ref"] != expected):
+            raise BuilderUIStudioError("Activity layout source changed; get a fresh offer")
+
+    @staticmethod
+    def _validate_activity_layout_intent(intent: Mapping[str, Any], source_ref: str | None) -> None:
+        provenance = intent["provenance"]
+        if source_ref is None and provenance["source"] != ACTIVITY_LAYOUT_INTENT_SOURCE:
+            return
+        if not (source_ref and intent["profile_ref"] == CONVERSATION_WORKBENCH_PROFILE_REF
+                and provenance["kind"] == "human" and provenance["source"] == ACTIVITY_LAYOUT_INTENT_SOURCE
+                and provenance.get("request_id") == source_ref):
+            raise BuilderUIStudioError("Activity proportions require their exact source-bound intent")
+
     def create_experiment(
         self,
         intent_value: Mapping[str, Any],
         *,
         option_ids: tuple[str, ...] | None = None,
+        activity_layout_source_ref: str | None = None,
     ) -> dict[str, Any]:
         intent = validate_ui_studio_intent(intent_value)
         profile_ref = intent["profile_ref"]
@@ -1826,7 +1934,9 @@ class BuilderUIStudioService:
         project_ref = self.canonical_project_ref(str(intent["project_ref"]))
         if project_ref != intent["project_ref"]:
             intent = validate_ui_studio_intent({**intent, "project_ref": project_ref})
-        _scenario_id, _project_root, base, revision = self._base(project_ref)
+        _scenario_id, _project_root, base, revision, committed = self._base_snapshot(project_ref)
+        self._validate_activity_layout_intent(intent, activity_layout_source_ref)
+        self._require_activity_layout_source(activity_layout_source_ref, committed)
         if intent.get("base_revision") not in {None, revision}:
             raise BuilderUIStudioError("UI Studio intent is pinned to another base revision")
         index = _widget_index(_page(base))
@@ -1882,6 +1992,7 @@ class BuilderUIStudioService:
                 "selected_option_id": selected["option_id"] if selected else None,
                 "created_at": created_at,
                 "updated_at": created_at,
+                **({"activity_layout_source_ref": activity_layout_source_ref} if activity_layout_source_ref else {}),
             }
             validate_ui_studio_intent(experiment["intent"])
             _validate(
@@ -1914,7 +2025,8 @@ class BuilderUIStudioService:
             ) from exc
         if not isinstance(value, Mapping):
             raise BuilderUIStudioError("UI Studio experiment record is corrupt")
-        validate_ui_studio_intent(value.get("intent") or {})
+        intent = validate_ui_studio_intent(value.get("intent") or {})
+        self._validate_activity_layout_intent(intent, value.get("activity_layout_source_ref"))
         return _validate(
             value,
             "builder.ui_studio_experiment.v1.schema.json",
@@ -2162,9 +2274,10 @@ class BuilderUIStudioService:
             )
             if option is None or not option["evaluation"]["passed"]:
                 raise BuilderUIStudioError("only a passed UI Studio option can be staged")
-            scenario_id, project_root, base, current_revision = self._base(
+            scenario_id, project_root, base, current_revision, committed = self._base_snapshot(
                 str(experiment["project_ref"])
             )
+            self._require_activity_layout_source(experiment.get("activity_layout_source_ref"), committed)
             if _digest(base) != experiment["base_digest"] or current_revision != experiment["base_revision"]:
                 raise BuilderUIStudioError("UI Studio base changed; create a new experiment")
             candidate = self.candidate(experiment_id, selected_id)
@@ -2249,9 +2362,10 @@ class BuilderUIStudioService:
         )
         if option is None or not option["evaluation"]["passed"]:
             raise BuilderUIStudioError("UI Studio revision did not pass evaluation")
-        resolved_scenario, project_root, base, current_revision = self._base(
+        resolved_scenario, project_root, base, current_revision, committed = self._base_snapshot(
             str(experiment["project_ref"])
         )
+        self._require_activity_layout_source(experiment.get("activity_layout_source_ref"), committed)
         if resolved_scenario != scenario_token:
             raise BuilderUIStudioError("UI Studio revision belongs to another scenario")
         if (
@@ -2282,12 +2396,15 @@ class BuilderUIStudioService:
             raise BuilderUIStudioError("UI Studio staged revision authority mismatch")
         result = copy.deepcopy(dict(value))
         if self.workflow is not None:
-            committed = self.workflow._committed_prototype_publication("scenario", scenario_token)
-            if committed is not None:
-                if (committed["seed"]["revision"] != current_revision
-                        or _digest(committed["compiled"]["webui"]) != experiment["base_digest"]):
+            verified = self.workflow._committed_prototype_publication("scenario", scenario_token)
+            self._require_activity_layout_source(experiment.get("activity_layout_source_ref"), verified)
+            if committed is not None and verified is None:
+                raise BuilderUIStudioError("UI Studio locale authority no longer matches its base")
+            if verified is not None:
+                if (verified["seed"]["revision"] != current_revision
+                        or _digest(verified["compiled"]["webui"]) != experiment["base_digest"]):
                     raise BuilderUIStudioError("UI Studio locale authority no longer matches its base")
-                result["locale_dictionaries"] = copy.deepcopy(committed["compiled"].get("locale_dictionaries") or {})
+                result["locale_dictionaries"] = copy.deepcopy(verified["compiled"].get("locale_dictionaries") or {})
         return result
 
     def propose(

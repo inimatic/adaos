@@ -82,8 +82,8 @@ def test_committed_preview_cannot_be_replaced_by_same_revision_legacy_file(commi
     before = (root / "ui_revisions" / (prepared["revision"] + ".json")).read_bytes()
     rendered, space = preview(prepared, operations)
     page = rendered["ui"]["application"]["desktop"]["pageSchema"]
-    # Runtime-only inline translations are the one additional presentation
-    # enrichment from the exact retained publication; owner bytes stay exact.
+    # Runtime-only locale enrichments come from the exact retained
+    # publication; canonical choice values and owner bytes stay exact.
     def without_projection(row, original):
         if isinstance(row, list):
             return [without_projection(a,b) for a,b in zip(row,original,strict=True)]
@@ -92,6 +92,16 @@ def test_committed_preview_cannot_be_replaced_by_same_revision_legacy_file(commi
             for key,value in row.items():
                 if key=="translations" and key not in original:
                     assert all(projection["locale_dictionaries"][locale][row["key"]]==text for locale,text in value.items())
+                elif key=="valueLabelI18n" and key not in original:
+                    prefix = original["valueI18nPrefix"]
+                    expected_specs = {}
+                    for token, label in original["valueLabels"].items():
+                        source_key = prefix + token
+                        translations = {lang: dictionary[source_key] for lang, dictionary in projection["locale_dictionaries"].items()
+                                        if source_key in dictionary}
+                        if translations:
+                            expected_specs[token] = {"key": source_key, "fallback": label, "translations": translations}
+                    assert expected_specs and value == expected_specs
                 else:
                     result[key]=without_projection(value,original[key])
             return result

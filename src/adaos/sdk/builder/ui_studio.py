@@ -33,6 +33,16 @@ def inventory(object_type: str, object_id: str) -> dict[str, Any]:
     return _service().inventory(_project_ref(object_type, object_id))
 
 
+def activity_layout_offer(object_type: str, object_id: str) -> dict[str, Any] | None:
+    """Read exact source-bound proportions available for preview-only exploration."""
+    return _service().activity_layout_offer(_project_ref(object_type, object_id))
+
+
+def explore_activity_layout(address: Mapping[str, Any]) -> dict[str, Any]:
+    """Explore the admitted focal work and companion without model inference."""
+    return _service().create_activity_layout_experiment(address)
+
+
 def state(object_type: str, object_id: str) -> dict[str, Any]:
     """Read the latest isolated experiment for one selected Builder project."""
 
