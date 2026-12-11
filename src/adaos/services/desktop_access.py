@@ -198,9 +198,7 @@ class DesktopAccessService:
         return subjects[-1], f"session:{session_id}" if session_id else None
 
     def _records(self, subjects: tuple[SubjectRef, ...], desktop_id: str | None, *, catalog: bool = False):
-        keys = {subject.ref() for subject in subjects}
-        for original in [*self.access.store.iter_grants(), *self.access.store.iter_memberships()]:
-            record = dict(original)
+        for record in self.access.store.active_desktop_access_records(subjects):
             linked_id = str(record.get("grant_id") or "")
             if linked_id.startswith("membership:"):
                 linked = self.access.store.get_grant(linked_id[len("membership:"):])
@@ -208,8 +206,7 @@ class DesktopAccessService:
                     continue
                 record["metadata"] = linked.get("metadata") or {}
                 record["capabilities"] = linked.get("capabilities") or []
-            subject = record.get("subject") or {}
-            if f"{subject.get('kind')}:{subject.get('id')}" not in keys or not _active(record, time.time()):
+            if not _active(record, time.time()):
                 continue
             scope = record.get("scope") or {}
             if scope.get("kind") == "subnet":
