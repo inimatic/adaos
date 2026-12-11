@@ -201,8 +201,12 @@ def project_builder_experience(workflow: Mapping[str, Any], *, subject_ref: str,
     publication_record = _mapping(workflow.get("publication")) if own_automation else {}
     # Delivery and publication remain separate from Desktop runtime and catalog
     # positions. The Application lifecycle owner supplies those independently.
+    version = delivery.get("candidate_version") or delivery.get("version")
+    release_ref = _text(delivery.get("release"))
+    if not version and delivery.get("candidate_id") and delivery.get("release_digest") and "@" in release_ref:
+        version = release_ref.rsplit("@", 1)[1] or None
     trial: dict[str, Any] = {"candidate_id": delivery.get("candidate_id"), "package_digest": delivery.get("package_digest"),
-                            "status": delivery.get("status"), "version": delivery.get("candidate_version") or delivery.get("version")}
+                            "status": delivery.get("status"), "version": version}
     release: dict[str, Any] = {"status": publication_record.get("status"), "version": publication_record.get("current_version")}
     for row, moment in ((trial, "try"), (release, "release")):
         observation = activity["moments"][moment]

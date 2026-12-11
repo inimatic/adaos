@@ -104,3 +104,11 @@ def test_stale_candidate_and_portfolio_context_cannot_label_new_design_as_ready(
 def test_missing_scope_is_unavailable_not_a_default_idea():
     assert experience({}) == {"schema": "adaos.builder.activity_experience.v1", "subject_ref": "project:loan-register",
                               "generation": None, "state": "unavailable"}
+
+
+def test_a_trial_version_comes_from_the_exact_recorded_release_not_the_working_design():
+    state = owner(delivery={"candidate_id":"candidate-4", "package_digest":"sha256:fixture", "release_digest":"sha256:release",
+                            "release":"loan-register@0.2.1", "status":"trial"})
+    assert experience(state)["trial"]["version"] == "0.2.1"
+    state["delivery"].pop("release_digest")
+    assert experience(state)["trial"]["version"] is None
