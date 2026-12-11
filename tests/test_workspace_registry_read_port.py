@@ -222,3 +222,78 @@ def test_http_uses_verified_sessions_for_the_same_provider(readers):
                           headers=readers.tokens["a"]).json()["status"] == "not_found"
         readers.access.store.update_session(readers.principals["a"].session_id, {"expires_at": time.time() - 1})
         assert client.get(path, headers=readers.tokens["a"]).status_code == 403
+
+
+def test_local_sdk_uses_same_current_descriptor_contract_without_inventing_ingress_authority(readers, monkeypatch):
+    from adaos.sdk.web import webspace_registry_get, webspace_registry_query
+    from adaos.services import node_config
+    from adaos.services.policy import invocation
+    from adaos.services.policy.caller import verified_caller
+
+    monkeypatch.setattr(node_config, "load_config", lambda: SimpleNamespace(role="hub"))
+    app = FastAPI()
+    app.add_api_route("/api/node/yjs/workspace-registry", node_api.node_yjs_workspace_registry,
+                      dependencies=[Depends(require_desktop_caller)])
+    path = "/api/node/yjs/workspace-registry"
+    principal = readers.principals["a"]
+
+    with TestClient(app) as client:
+        http = client.get(path, params={"limit": 1}, headers=readers.tokens["a"]).json()
+        assert http["status"] == "ready" and http["next_cursor"]
+        with verified_caller(principal.actor, readers.scope):
+            sdk = webspace_registry_query(limit=1)
+            assert sdk["status"] == "ready" and sdk["schema"] == http["schema"]
+            assert sdk["cut"] == http["cut"] and sdk["records"] == http["records"]
+            assert json.loads(json.dumps(sdk["profile"])) == http["profile"]
+            exact = webspace_registry_query(limit=1, read={"mode": "exact", "cut": http["cut"]})
+            assert exact["cut"] == http["cut"] and exact["records"] == http["records"]
+            second = webspace_registry_query(limit=1, cursor=http["next_cursor"])
+            assert second["status"] == "ready" and second["cut"] == http["cut"]
+            sdk_cursor = sdk["next_cursor"]
+            hidden = webspace_registry_get("webspace:hidden")
+            assert hidden == webspace_registry_get("webspace:absent")
+            assert hidden["status"] == "not_found" and hidden["records"] == []
+            assert webspace_registry_get("webspace:visible-a1") == client.get(
+                path, params={"resource_ref": "webspace:visible-a1"}, headers=readers.tokens["a"]).json()
+            with pytest.raises(ValueError):
+                webspace_registry_query(read=[])
+        http_second = client.get(path, params={"limit": 1, "cursor": sdk_cursor},
+                                 headers=readers.tokens["a"]).json()
+        assert second["records"] == http_second["records"] and second["cut"] == http_second["cut"]
+        with verified_caller(readers.principals["b"].actor, readers.scope):
+            assert webspace_registry_query(limit=1, cursor=sdk_cursor)["status"] == "resync_required"
+
+    with monkeypatch.context() as guard:
+        guard.setattr(index, "observe_catalog_descriptors",
+                      lambda *_a, **_kw: pytest.fail("unqualified identity reached Workspace owner"))
+        assert webspace_registry_query()["status"] == "denied"
+        for scope in (None, ScopeRef("webspace", "visible-a1"), ScopeRef("subnet", "other")):
+            with verified_caller(principal.actor, scope):
+                assert webspace_registry_query()["status"] == "denied"
+                assert webspace_registry_get("webspace:visible-a1")["status"] == "denied"
+        with verified_caller(SubjectRef("external", "root-mcp.fixture"), readers.scope):
+            assert webspace_registry_query()["status"] == "denied"
+        with verified_caller(principal.actor, readers.scope):
+            guard.setattr(invocation, "current_envelope", lambda: object())
+            assert webspace_registry_get("webspace:visible-a1")["status"] == "denied"
+
+    with verified_caller(principal.actor, readers.scope):
+        readers.policy.revoke(readers.principals["owner"], "visible-a1", readers.grants["visible-a1"])
+        assert webspace_registry_get("webspace:visible-a1")["status"] == "not_found"
+        readers.access.store.update_session(principal.session_id, {"expires_at": time.time() - 1})
+        assert webspace_registry_query()["status"] == "denied"
+
+
+def test_workspace_registry_sdk_contract_is_discoverable_and_bounded():
+    from adaos.sdk.core.exporter import _public_facade_symbols
+
+    symbols = {item["name"]: item for item in _public_facade_symbols("compact")}
+    query_symbol = symbols["adaos.sdk.web.webspace_registry_query"]
+    get_symbol = symbols["adaos.sdk.web.webspace_registry_get"]
+    assert query_symbol["meta"]["boundedness"]["maximum_items"] == 100
+    assert get_symbol["meta"]["boundedness"]["maximum_items"] == 1
+    support = query_symbol["meta"]["runtime_support"]
+    assert support["sdk_ingress"] == "verified_local_desktop_subnet"
+    assert support["application_invocation_mapping"] == "unsupported"
+    assert support["root_mcp_personalization_mapping"] == "unsupported"
+    assert support["registry_read_profile"]["read_modes"] == ["current", "exact"]
