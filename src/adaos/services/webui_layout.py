@@ -36,6 +36,27 @@ LAYOUT_PRESENTATIONS = frozenset(
 )
 
 
+def placement_findings(config: Mapping[str, Any], *, report, path: str = "") -> None:
+    """The split renderer supports ordered bands without changing region roles."""
+    for index, region in enumerate(config.get("regions") or []):
+        if not isinstance(region, Mapping) or "placement" not in region:
+            continue
+        value = region["placement"]
+        at = f"{path}.regions[{index}].placement"
+        if (not isinstance(value, Mapping) or set(value) != {"band", "order"}
+                or value.get("band") not in {"top", "body", "bottom"}
+                or type(value.get("order")) is not int or not 0 <= value["order"] <= 100):
+            report("ui.layout.placement_invalid", at, "Placement needs a supported band and an order from 0 to 100")
+            continue
+        if config.get("pattern") not in {"workbench", "master-detail", "collection-detail"}:
+            report("ui.layout.placement_pattern", at, "Independent placement requires a split/workbench renderer")
+        if region.get("role") in {"main", "collection"} and value["band"] != "body":
+            report("ui.layout.placement_primary", at, "Primary content remains a body pane")
+        presentation = region.get("presentation") or {}
+        if value["band"] != "body" and isinstance(presentation, Mapping) and presentation.get("compact") not in {"pane", "stack"}:
+            report("ui.layout.placement_band_presentation", at, "Bands must remain directly visible on compact viewports")
+
+
 def compact_peer_findings(config: Mapping[str, Any], widgets: list[Any], *, report, path: str = "") -> None:
     """Check the cross-references of an explicitly opted-in compact group.
 
@@ -75,7 +96,9 @@ def compact_peer_findings(config: Mapping[str, Any], widgets: list[Any], *, repo
         role = region.get("role")
         has_primary |= role in {"main", "collection"}
         presentation = region.get("presentation") if isinstance(region.get("presentation"), Mapping) else {}
+        placement = region.get("placement") if isinstance(region.get("placement"), Mapping) else {}
         if (role not in {"main", "collection", "detail", "inspector", "utility"}
+                or placement.get("band", "body") != "body"
                 or presentation.get("wide") != "pane" or presentation.get("compact") != "stack"):
             report("ui.layout.compact_peer_not_body", at, "Peer members must be wide panes/compact stacks in the body, not bands or disclosures")
         if not region.get("label") and not region.get("label_i18n"):
@@ -223,9 +246,11 @@ def layout_v2_findings(
             if isinstance(region, Mapping)
         )
     widgets = page.get("widgets") if isinstance(page.get("widgets"), list) else []
+    placement_findings(layout, report=report)
     compact_peer_findings(layout, widgets, report=report)
     for index, variant in enumerate(layout.get("variants") or []):
         if isinstance(variant, Mapping):
+            placement_findings(variant, report=report, path=f".variants[{index}]")
             compact_peer_findings(variant, widgets, report=report, path=f".variants[{index}]")
     for index, widget in enumerate(widgets):
         if not isinstance(widget, Mapping):

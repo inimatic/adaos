@@ -21,16 +21,19 @@ CONTRACT_PATH = Path(__file__).resolve().parents[1] / "abi" / "ui.collection_edi
 WORKSPACE_CONTRACT_PATH = CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.json")
 _RETAINED_WORKSPACE_CONTRACTS = {
     "1.1.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.1.0.json"),
+    "1.2.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.2.0.json"),
 }
 
 
-def workspace_profile_version(surface_refs) -> str:
+def workspace_profile_version(surface_refs, *, activity: bool = False) -> str:
     """Use the original exact qualified profile unless a reviewed new port needs more."""
+    if activity:
+        return "1.3.0"
     return "1.2.0" if "visual.workspacePreview" in set(surface_refs) else "1.1.0"
 
 
 def _workspace_contract_path(version: str | None = None) -> Path:
-    if version is None or version == "1.2.0":
+    if version is None or version == "1.3.0":
         return WORKSPACE_CONTRACT_PATH
     path = _RETAINED_WORKSPACE_CONTRACTS.get(version)
     if path is None:
@@ -188,22 +191,29 @@ def validate_component_contract(value: Mapping[str, Any]) -> dict[str, Any]:
 
 
 @lru_cache(maxsize=8)
-def _composition_digest(canonical: str, candidate: str, brief: str) -> str:
+def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str | None = None) -> str:
     # Retain all three typed forms of the accepted composition contract.
     shapes = {}
     for name, text in (("semantic", canonical), ("candidate", candidate), ("brief", brief)):
         definitions = json.loads(text)["$defs"]
         from .builder.semantic_workspace import WORKSPACE_DEFINITIONS
         shapes[name] = {key: definitions[key] for key in WORKSPACE_DEFINITIONS}
+        if runtime is not None:
+            from .builder.semantic_activity import ACTIVITY_DEFINITIONS
+            shapes[name].update({key: definitions[key] for key in ACTIVITY_DEFINITIONS})
     if not shapes["semantic"] or not shapes["candidate"] or not shapes["brief"]:
         raise ValueError("component_contract.workspace_composition_unresolved")
+    if runtime is not None:
+        definitions = json.loads(runtime)["$defs"]
+        shapes["runtime"] = {name: definitions[name] for name in ("groupInputs", "stepsListInputs", "fieldPath", "i18nTextSpec")}
+        shapes["runtime"]["layoutRegion.placement"] = definitions["layoutRegion"]["properties"]["placement"]
     return canonical_payload_digest(shapes)
 
 
-def _workspace_composition_grammar_digest() -> str:
+def _workspace_composition_grammar_digest(*, activity: bool = False) -> str:
     return _composition_digest(*(CONTRACT_PATH.with_name(name).read_text(encoding="utf-8") for name in (
         "webui.semantic.v2.schema.json", "builder.semantic_prototype_candidate.v2.schema.json",
-        "builder.prototype_brief.v1.schema.json")))
+        "builder.prototype_brief.v1.schema.json")), runtime=CONTRACT_PATH.with_name("webui.v1.schema.json").read_text(encoding="utf-8") if activity else None)
 
 
 def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -217,7 +227,7 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
     if surface_contracts:
         provenance["semantic_surface_grammar_digest"] = canonical_payload_digest(surface_contracts)
         if contract["contract_id"] == "ui.workspace_observation":
-            provenance["workspace_composition_grammar_digest"] = _workspace_composition_grammar_digest()
+            provenance["workspace_composition_grammar_digest"] = _workspace_composition_grammar_digest(activity=contract["version"] == "1.3.0")
     units = []
     for component in contract["components"]:
         identity = component["id"]
@@ -241,6 +251,12 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
                 content["composition_authoring_bounds"] = provider_schema_bounds({
                     "$defs": {name: definitions[name] for name in WORKSPACE_DEFINITIONS}
                 })
+                if contract["version"] == "1.3.0":
+                    from .builder.semantic_activity import ACTIVITY_DEFINITIONS
+                    content["activity_authoring_bounds"] = provider_schema_bounds({
+                        "properties": {"capability_surfaces": {"maxItems": 24}},
+                        "$defs": {name: definitions[name] for name in ACTIVITY_DEFINITIONS}
+                    })
         locator = {"descriptor_id": "ui_capability_catalog", "item_id": identity,
                    "expected_source_digest": source_digest}
         units.append({"id": identity, "provenance": copy.deepcopy(provenance), "locator": locator,
@@ -256,13 +272,13 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
 def project_workspace_component_contract(version: str | None = None) -> dict[str, Any]:
     paths = (_workspace_contract_path(version), CONTRACT_PATH.with_name("ui.component_contract.v1.schema.json"),
              CONTRACT_PATH.with_name("webui.semantic.v2.schema.json"), CONTRACT_PATH.with_name("builder.semantic_prototype_candidate.v2.schema.json"),
-             CONTRACT_PATH.with_name("builder.prototype_brief.v1.schema.json"))
+             CONTRACT_PATH.with_name("builder.prototype_brief.v1.schema.json"), CONTRACT_PATH.with_name("webui.v1.schema.json"))
     return copy.deepcopy(_workspace_projection_cached(*(path.read_text(encoding="utf-8") for path in paths)))
 
 
 @lru_cache(maxsize=8)
 def _workspace_projection_cached(content: str, schema: str, canonical_schema: str, candidate_schema: str,
-                                 brief_schema: str) -> dict[str, Any]:
+                                 brief_schema: str, runtime_schema: str) -> dict[str, Any]:
     # Schema texts are part of the key, not merely the declaration's version.
     return project_component_contract(_validated_source(content, schema))
 
@@ -323,7 +339,7 @@ def admitted_workspace_surface_refs(brief: Mapping[str, Any] | None) -> set[str]
     layout = interface.get("layout") or {}
     if "functional_surface_refs" in interface:
         selected = set(interface["functional_surface_refs"])
-    elif isinstance(layout, Mapping) and isinstance(layout.get("workspace"), Mapping):
+    elif isinstance(layout, Mapping) and (isinstance(layout.get("workspace"), Mapping) or isinstance(layout.get("activity"), Mapping)):
         # The reviewed composition is itself an opt-in workspace profile.
         selected = set(interface.get("capability_refs") or [])
     else:
@@ -360,10 +376,11 @@ def component_context_for_workspace(brief: Mapping[str, Any] | None) -> dict[str
     interface = ((brief or {}).get("interface_context") or {})
     layout = interface.get("layout") or {}
     composition = layout.get("workspace") if isinstance(layout, Mapping) else None
+    activity = layout.get("activity") if isinstance(layout, Mapping) else None
     surfaces = admitted_workspace_surface_refs(brief)
-    if not surfaces and not isinstance(composition, Mapping):
+    if not surfaces and not isinstance(composition, Mapping) and not isinstance(activity, Mapping):
         return None
-    version = workspace_profile_version(surfaces)
+    version = workspace_profile_version(surfaces, activity=isinstance(activity, Mapping))
     declaration = load_workspace_component_contract(version)
     snapshot = component_family_snapshot(version)
     # Retain the existing resource family because a mixed document may also
@@ -381,6 +398,9 @@ def component_context_for_workspace(brief: Mapping[str, Any] | None) -> dict[str
             mapping_ids.add("workspace.mode")
         if composition.get("compact_peers"):
             mapping_ids.add("workspace.compact_peers")
+    if isinstance(activity, Mapping):
+        roots.add("layout.group")
+        mapping_ids.add("workspace.activity_" + activity["kind"])
     known = {unit["id"] for unit in snapshot["retrieval_units"]}
     roots.update(ref for mapping in declaration["mappings"] if mapping["id"] in mapping_ids
                  for ref in mapping["required"] if ref in known)
@@ -727,9 +747,11 @@ def lowering_receipt(document: Mapping[str, Any], webui: Mapping[str, Any]) -> d
 def _workspace_lowering_receipt(document: Mapping[str, Any], webui: Mapping[str, Any], by_id: Mapping[str, Mapping[str, Any]]) -> dict[str, Any] | None:
     surfaces = [surface for surface in document.get("capability_surfaces") or [] if surface.get("capability_ref") != "visual.sitePreview"]
     composition = (document.get("layout") or {}).get("workspace")
-    if not surfaces and not composition:
+    activity = (document.get("layout") or {}).get("activity")
+    if not surfaces and not composition and not activity:
         return None
-    projection = project_workspace_component_contract(workspace_profile_version(surface["capability_ref"] for surface in surfaces))
+    projection = project_workspace_component_contract(workspace_profile_version(
+        (surface["capability_ref"] for surface in surfaces), activity=bool(activity)))
     mappings = {item["id"]: item for item in projection["mappings"]}
     relations = []
     page = webui["ui"]["application"]["desktop"]["pageSchema"]
@@ -796,6 +818,68 @@ def _workspace_lowering_receipt(document: Mapping[str, Any], webui: Mapping[str,
             if page["layout"].get("compactPeers", {}).get("id") != composition["compact_peers"]["id"]:
                 raise ValueError("component.workspace_peer_realization_missing")
             record("workspace.compact_peers", ["peer:" + composition["compact_peers"]["id"]], [{"ref": "client.workspace_layout"}])
+    if activity:
+        from .builder.semantic_activity import moment_members
+
+        root = "activity-" + activity["id"]
+        goal = widget_member(root + "-goal", "layout.group")
+        members = [goal, {"ref": "client.workspace_layout"}]
+        if by_id[goal["widget_id"]].get("inputs", {}).get("headingLevel") != 1:
+            raise ValueError("component.activity_goal_hierarchy_missing")
+        observation = activity["observation"]
+        cursor = None
+        states = {}
+        if observation:
+            step_id = root + "-steps"
+            members.extend([widget_member(step_id, "ui.list"), {"ref": "client.local_state"}])
+            stepper = by_id[step_id]
+            cursor = stepper.get("inputs", {}).get("selectedStateKey")
+            source = stepper.get("dataSource") or {}
+            states = {row["moment_ref"]: row for row in observation["states"]}
+            expected_rows = [(moment["id"], moment["id"] == observation["current_ref"],
+                states[moment["id"]]["status"] == "completed", not states[moment["id"]]["eligible"])
+                for moment in activity["moments"]]
+            if (stepper.get("inputs", {}).get("variant") != "steps" or not cursor
+                    or page["initialState"].get(cursor) != observation["initial_inspected_ref"]
+                    or source.get("kind") != "static" or source.get("literal") is not True
+                    or [(row["id"], row["current"], row["completed"], row["disabled"]) for row in source.get("value") or []] != expected_rows
+                    or stepper.get("actions") != [{"id": "inspect", "on": "select", "type": "updateState", "params": {cursor: "$event.id"}}]):
+                raise ValueError("component.activity_inspection_authority_changed")
+        regions = {region["id"]: region for region in page["layout"]["regions"]}
+        if (regions[activity["header_region_ref"]].get("placement") != {"band": "top", "order": 0}
+                or regions[activity["focus_region_ref"]].get("placement") != {"band": "body", "order": 10}):
+            raise ValueError("component.activity_placement_changed")
+        if activity["companion_ref"]:
+            companion = widget_member(root + "-companion", "layout.group")
+            members.append(companion)
+            companion_node = by_id[companion["widget_id"]]
+            if (activity["companion_ref"].partition(":")[2] not in {child["id"] for child in companion_node.get("children") or []}
+                    or companion_node.get("visibleIf") is not None
+                    or regions[companion_node["area"]].get("placement") != {"band": "body", "order": 0}):
+                raise ValueError("component.activity_companion_changed")
+        for moment in activity["moments"]:
+            identity = moment["id"]
+            base = root + "-" + identity
+            visible = (f"$state.{cursor} === '{identity}'" if states[identity]["eligible"] else "false") if observation else None
+            heading = widget_member(base + "-heading", "layout.group")
+            members.append(heading)
+            if by_id[heading["widget_id"]].get("visibleIf") != visible:
+                raise ValueError("component.activity_moment_inspection_changed")
+            for role, refs in moment_members(moment):
+                decision = role == "decision.surface_refs"
+                if not refs and not decision:
+                    continue
+                suffix = {"focal_refs": "focal", "supporting_refs": "supporting", "decision.surface_refs": "decision"}[role]
+                member = widget_member(base + "-" + suffix, "layout.group")
+                members.append(member)
+                node = by_id[member["widget_id"]]
+                expected_children = {"workspace-group-" + ref.partition(":")[2] if ref.startswith("group:") else ref.partition(":")[2] for ref in refs}
+                expected_visibility = "false" if decision and observation and identity != observation["current_ref"] else visible
+                if (node.get("visibleIf") != expected_visibility or node.get("actions")
+                        or not expected_children <= {child["id"] for child in node.get("children") or []}):
+                    raise ValueError("component.activity_member_projection_changed:" + identity)
+        record("workspace.activity_" + activity["kind"],
+            ["activity:" + activity["id"], *["moment:" + row["id"] for row in activity["moments"]]], members)
     return {"source": projection["provenance"], "relations": relations}
 
 

@@ -90,6 +90,8 @@ def _node_contract(kind: str) -> str:
         "workspace_group": "workspaceGroup",
         "workspace_mode": "workspaceMode",
         "workspace_compact_peers": "workspaceCompactPeers",
+        "activity_experience": "activityExperience",
+        "activity_moment": "activityMoment",
         "resource": "resource",
         "field": "field",
         "identity_field": "implicitIdentityField",
@@ -192,6 +194,7 @@ def semantic_document_to_graph(document: Mapping[str, Any], *, brief: Mapping[st
     layout = copy.deepcopy(dict(source["layout"]))
     regions = list(layout.pop("regions", []))
     workspace = layout.pop("workspace", None)
+    activity = layout.pop("activity", None)
     layout_ref = f"layout:{document_id}"
     add_node(layout_ref, "layout", layout, "$.layout")
     add_edge(root_ref, "document.layout", layout_ref, dependency=False, ordinal=0, path="$.layout")
@@ -228,6 +231,17 @@ def semantic_document_to_graph(document: Mapping[str, Any], *, brief: Mapping[st
             ref = f"peer:{peers['id']}"
             add_node(ref, "workspace_compact_peers", peers, "$.layout.workspace.compact_peers")
             add_edge(workspace_ref, "workspace.compact_peers", ref, dependency=False, ordinal=0, path="$.compact_peers")
+
+    if activity is not None:
+        activity_ref = f"activity:{activity['id']}"
+        payload = copy.deepcopy(activity)
+        moments = payload.pop("moments")
+        add_node(activity_ref, "activity_experience", payload, "$.layout.activity")
+        add_edge(layout_ref, "layout.activity", activity_ref, dependency=False, ordinal=0, path="$.activity")
+        for ordinal, moment in enumerate(moments):
+            ref = f"moment:{moment['id']}"
+            add_node(ref, "activity_moment", moment, f"$.layout.activity.moments[{ordinal}]")
+            add_edge(activity_ref, "activity.moment", ref, dependency=False, ordinal=ordinal, path=f"$.moments[{ordinal}]")
 
     # Source nodes are created before reference edges so all dependencies can
     # be checked as closed graph references.
@@ -360,6 +374,26 @@ def semantic_document_to_graph(document: Mapping[str, Any], *, brief: Mapping[st
             add_known_dependency(ref, "peer.default_region", f"region:{peers['default_region_ref']}", "$.default_region_ref")
             for ordinal, member in enumerate(peers["members"]):
                 add_known_dependency(ref, "peer.region", f"region:{member['region_ref']}", f"$.members[{ordinal}].region_ref", ordinal)
+
+    if activity is not None:
+        from .semantic_activity import moment_members
+        activity_ref = f"activity:{activity['id']}"
+        for field in ("header_region_ref", "focus_region_ref"):
+            add_known_dependency(activity_ref, "activity.region", f"region:{activity[field]}", f"$.{field}")
+        if activity["companion_ref"] is not None:
+            add_known_dependency(activity_ref, "activity.companion", activity["companion_ref"], "$.companion_ref")
+        observation = activity["observation"]
+        if observation is not None:
+            for field in ("current_ref", "initial_inspected_ref"):
+                add_known_dependency(activity_ref, "activity.observation_moment", f"moment:{observation[field]}", f"$.observation.{field}")
+            for ordinal, state in enumerate(observation["states"]):
+                add_known_dependency(activity_ref, "activity.observation_state", f"moment:{state['moment_ref']}", f"$.observation.states[{ordinal}].moment_ref", ordinal)
+        for moment in activity["moments"]:
+            ref = f"moment:{moment['id']}"
+            add_known_dependency(ref, "moment.experience", activity_ref, "$.owner_activity")
+            for slot, members in moment_members(moment):
+                for ordinal, member in enumerate(members):
+                    add_known_dependency(ref, "moment.member", member, f"$.{slot}[{ordinal}]", ordinal)
 
     # Preserve the dependency semantics already used by bounded semantic
     # admission.  Containment answers where a field is serialized; these
@@ -649,6 +683,14 @@ def _graph_to_document_unchecked(graph: Mapping[str, Any]) -> dict[str, Any]:
             raise SemanticGraphError("semantic graph requires at most one compact peer group")
         workspace["compact_peers"] = copy.deepcopy(index[peers[0]]["payload"]) if peers else None
         layout["workspace"] = workspace
+    activity_refs = _children(graph, layout_ref, "layout.activity")
+    if activity_refs:
+        if len(activity_refs) != 1:
+            raise SemanticGraphError("semantic graph requires at most one activity experience")
+        activity_ref = activity_refs[0]
+        activity = copy.deepcopy(index[activity_ref]["payload"])
+        activity["moments"] = [copy.deepcopy(index[ref]["payload"]) for ref in _children(graph, activity_ref, "activity.moment")]
+        layout["activity"] = activity
     document["layout"] = layout
 
     for collection, _prefix, _kind, relation in _COLLECTIONS:

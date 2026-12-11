@@ -1394,6 +1394,15 @@
         "priority": { "type": "integer", "minimum": 0, "maximum": 100 },
         "scroll": { "enum": ["page", "region", "none"] },
         "size": { "$ref": "#/$defs/layoutRegionSize" },
+        "placement": {
+          "type": "object", "additionalProperties": false,
+          "required": ["band", "order"],
+          "properties": {
+            "band": { "enum": ["top", "body", "bottom"] },
+            "order": { "type": "integer", "minimum": 0, "maximum": 100 }
+          },
+          "description": "Optional presentation placement, independent of semantic region role. Omission preserves the legacy role-based placement and order."
+        },
         "presentation": { "$ref": "#/$defs/layoutRegionPresentation" }
       }
     },
@@ -1647,6 +1656,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "surface": { "enum": ["plain", "outlined", "card", "emphasized"] },
+        "headingSize": { "enum": ["compact", "section", "page"] },
+        "description": { "type": "string", "maxLength": 1200 },
+        "description_i18n": { "$ref": "#/$defs/i18nTextSpec" },
         "layout": {
           "enum": [
             "row",
@@ -1686,7 +1699,7 @@
         },
         "headingLevel": {
           "type": "integer",
-          "minimum": 2,
+          "minimum": 1,
           "maximum": 6
         },
         "layoutGroup": {
@@ -2104,16 +2117,21 @@
     "listInputs": {
       "type": "object",
       "additionalProperties": true,
-      "description": "Inputs for ui.list in rows, grouped rows, or responsive card mode.",
+      "description": "Inputs for ui.list in rows, grouped rows, responsive card mode, or ordered activity steps.",
+      "allOf": [
+        {"if": {"required": ["variant"], "properties": {"variant": {"const": "steps"}}}, "then": {"$ref": "#/$defs/stepsListInputs"}}
+      ],
       "properties": {
         "actionsPresentation": {"enum": ["inline", "autoOverflow"]},
-        "variant": { "type": "string", "enum": ["list", "cards"] },
+        "variant": { "type": "string", "enum": ["list", "cards", "steps"] },
         "itemIdKey": { "$ref": "#/$defs/fieldPath" },
         "selectedStateKey": {
           "type": "string", "minLength": 1,
           "description": "Scoped page-state path holding the inspected record identity (or identities). Selection is changed only by a declared action, not by the marker."
         },
         "currentKey": { "$ref": "#/$defs/fieldPath" },
+        "completedKey": { "$ref": "#/$defs/fieldPath", "description": "Explicit completion fact, independent of the current and selected marks; never inferred from position." },
+        "statusKey": { "$ref": "#/$defs/fieldPath", "description": "Inert human-readable state for the steps presentation." },
         "disabledKey": { "$ref": "#/$defs/fieldPath" },
         "titleKey": { "$ref": "#/$defs/fieldPath" },
         "subtitleKey": { "$ref": "#/$defs/fieldPath" },
@@ -2516,6 +2534,31 @@
       }
     },
 
+    "stepsListInputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Ordered activity inspection. Explicit current, completion, eligibility and status facts; a local inspection cursor. No row mutations, grouping, or implicit advancement.",
+      "required": ["variant", "itemIdKey", "titleKey", "currentKey", "completedKey", "disabledKey", "statusKey", "selectedStateKey"],
+      "properties": {
+        "variant": {"const": "steps"},
+        "itemIdKey": {"$ref": "#/$defs/fieldPath"},
+        "titleKey": {"$ref": "#/$defs/fieldPath"},
+        "subtitleKey": {"$ref": "#/$defs/fieldPath"},
+        "currentKey": {"$ref": "#/$defs/fieldPath"},
+        "completedKey": {"$ref": "#/$defs/fieldPath"},
+        "disabledKey": {"$ref": "#/$defs/fieldPath"},
+        "statusKey": {"$ref": "#/$defs/fieldPath"},
+        "selectedStateKey": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,127}$"},
+        "defaultCurrent": {"type": "boolean", "description": "If the inspection cursor is null, display the explicitly observed current step as inspected. Never writes the cursor or owner state."},
+        "collectionKey": {"$ref": "#/$defs/fieldPath"},
+        "hideTitle": {"type": "boolean"},
+        "emptyText": {"type": "string"},
+        "loadingText": {"type": "string"},
+        "errorText": {"type": "string"},
+        "staleText": {"type": "string"},
+        "refreshMs": {"type": "integer", "minimum": 0}
+      }
+    },
     "actionButton": {
       "type": "object",
       "additionalProperties": false,
@@ -2775,7 +2818,8 @@
       "properties": {
         "version": { "const": 1 },
         "owner": { "type": "string", "minLength": 1 },
-        "label": { "type": "string" },
+        "label": { "type": "string", "description": "Stable conversation scope label. It also serves as the default display label." },
+        "displayLabel": { "type": "string", "description": "Optional human-facing context label; does not change conversation or draft identity." },
         "agent": {
           "type": "object", "additionalProperties": false, "required": ["mode"],
           "properties": {
@@ -2837,6 +2881,7 @@
             "valuePath": { "type": "string", "minLength": 1 },
             "optionsPath": { "type": "string", "minLength": 1 },
             "label": { "type": "string" },
+            "visibleIf": { "type": "string", "minLength": 1, "description": "Presentation-only page-state condition for the model picker. The canonical model, read projection, and model.change action remain owner-controlled." },
             "profilePath": { "type": "string", "minLength": 1, "description": "Owner read-model path to {model,effort_mode,effort,tools,account_binding}; capabilities remain model-specific. model.change receives profile, expected_revision and capability_revision." },
             "revisionPath": { "type": "string", "minLength": 1 }
           },

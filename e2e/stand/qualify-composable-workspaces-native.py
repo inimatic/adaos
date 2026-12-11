@@ -430,12 +430,16 @@ def structural_oracle(before, after, expected_layout):
     return {"exact_protected_source":True,"changed_layout":True,"only_provenance_and_reviewed_layout_changed":True}
 
 
-def generate(name, directory, project_ref, native, metadata, provider, model, effort, *, authority=None, structural=None):
+def generate(name, directory, project_ref, native, metadata, provider, model, effort, *, authority=None, structural=None, activity_profile=False):
     from adaos.services.builder.task_pipeline import prepare_generation_request
     from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
     from adaos.services.builder_context import canonical as message_json, digest
     from adaos.services.builder.model_controls import reasoning_for_model
-    intent, brief = (structural["intent"],structural["brief"]) if structural else reviewed_task(name, project_ref)
+    if activity_profile:
+        from adaos.e2e.activity_experience_conformance import reviewed_activity_native_task
+        intent, brief = reviewed_activity_native_task(ROOT, name, project_ref)
+    else:
+        intent, brief = (structural["intent"],structural["brief"]) if structural else reviewed_task(name, project_ref)
     write(directory / "reviewed-intent.json", intent)
     write(directory / "reviewed-brief.json", brief)
     dynamic = {"scenario_id": project_ref.partition(":")[2], "title": name + " workspace",
@@ -493,7 +497,11 @@ def generate(name, directory, project_ref, native, metadata, provider, model, ef
     Draft202012Validator(prepared["provider_output_schema"]).validate(candidate)
     result = compile_semantic_prototype_candidate(candidate, brief=prepared["prototype_brief"], project_ref="project:"+project_ref.partition(":")[2])
     write(directory / "compiled.json", result)
-    verdict = oracle(name, result, prepared["prototype_brief"])
+    if activity_profile:
+        from adaos.e2e.activity_experience_conformance import native_activity_oracle
+        verdict = native_activity_oracle(ROOT, name, result, prepared["prototype_brief"])
+    else:
+        verdict = oracle(name, result, prepared["prototype_brief"])
     if structural:
         verdict["structural"]=structural_oracle(structural["previous"]["semantic_document"],result["semantic_document"],brief["interface_context"]["layout"])
     write(directory / "primary-oracle.json", verdict)
@@ -610,12 +618,17 @@ def main():
     parser.add_argument("--structural-from", help="Create a reviewed structural PM successor of an exact prior v1 authority run")
     parser.add_argument("--authority-run", action="store_true",
                         help="Use the ordinary v1 Core-owned interpretation, generation Run and Prototype publication protocol")
+    parser.add_argument("--activity-profile", action="store_true",
+                        help="Use the reviewed activity-experience Builder and PM designs; primary fixture authoring only")
     parser.add_argument("--authorized-subscription", action="store_true")
     args = parser.parse_args()
     require(args.run_id.isalnum() or all(part.isalnum() for part in args.run_id.split("-")), "Use a bounded run identity")
     if not args.plan_only: require(args.authorized_subscription, "Explicit subscription authorization is required")
     require(not args.structural_from or (args.authority_run and args.primary_only and not args.followup_from and args.case==["pm"]),
             "Structural qualification is the single exact PM authority successor")
+    require(not args.activity_profile or (args.primary_only and not args.followup_from and not args.structural_from
+            and not args.authority_run and set(args.case) <= {"builder","pm"}),
+            "Activity profile qualification is a separate primary-only fixture authoring series")
     series = args.series_dir.resolve()
     # The named series is a repository-managed scratch task, not user runtime.
     require(".tmp" in series.parts or "tmp" in series.parts, "Use a managed task scratch directory")
@@ -626,13 +639,18 @@ def main():
     receipt = {"schema": "adaos.e2e.composable_workspace_native_qualification.v1", "run_id": args.run_id,
         "model": args.model, "reasoning": args.reasoning, "registry_source_sha256": sha(source.read_bytes()),
         "transport": "qualification_only_existing_signed_in_codex_subscription", "no_paid_api_or_owner_effects": True,
+        "activity_profile": args.activity_profile,
         "cases": []}
     write(run / "receipt.json", receipt)
     if args.plan_only:
         from adaos.services.builder.task_pipeline import admit_task_source
         from adaos.services.builder.source_literals import source_preflight_findings
         for name in args.case:
-            intent, brief = reviewed_task(name, "scenario:cw_native_" + name)
+            if args.activity_profile:
+                from adaos.e2e.activity_experience_conformance import reviewed_activity_native_task
+                intent, brief = reviewed_activity_native_task(ROOT, name, "scenario:cw_native_" + name)
+            else:
+                intent, brief = reviewed_task(name, "scenario:cw_native_" + name)
             task = admit_task_source(intent["statement"], metadata={"prototype_intent": intent, "prototype_brief": brief})
             require(not source_preflight_findings(task["task_spec"]), "Source preflight rejected reviewed synthetic task")
             write(run / name / "reviewed-task.json", task)
@@ -702,7 +720,7 @@ def main():
                         else:
                             authority = authority_workflow(directory, project_ref, name) if args.authority_run else None
                         result, prepared, row["primary"] = generate(name, directory, project_ref, native, metadata, jobs, args.model, args.reasoning,
-                                                                    authority=authority,structural=structural)
+                                                                    authority=authority,structural=structural,activity_profile=args.activity_profile)
                 row["status"] = "primary_passed"
                 if not args.primary_only:
                     request += ":followup"

@@ -41,6 +41,8 @@ parser.add_argument("--bound-preview-witness", action="store_true",
                     help="Compose the exact materialized Preview with the PM operation and decision owner ports")
 parser.add_argument("--native-case-dir", type=Path,
                     help="Retained actual native primary and completed managed follow-up directory")
+parser.add_argument("--native-activity-case-dir", type=Path,
+                    help="Retained actual native activity primary; materialize it as an isolated inspection fixture")
 parser.add_argument("--native-authority-case-dir", type=Path,
                     help="Retained actual native v1 Core-owned publication and source")
 parser.add_argument("--native-case", choices=("builder", "pm", "museum"))
@@ -54,7 +56,12 @@ parser.add_argument("--resume-native-authoring", action="store_true",
                     help="Resume the exact isolated installed runtime after a completed publication; never repeat a model turn")
 parser.add_argument("--automation-retry-witness", action="store_true",
                     help="Use the real local worker with one deterministic authoring adapter and a timed-out packaged test")
+parser.add_argument("--activity-adoption-witness", action="store_true",
+                    help="Activate an exact isolated Builder activity candidate and a local recipe Preview")
 args = parser.parse_args()
+if args.activity_adoption_witness and (not args.builder_packages_dir or args.native_authoring_series
+        or args.native_case or args.decision_witness or args.automation_retry_witness):
+    parser.error("Activity adoption requires its separate installed Builder conformance stand")
 if args.automation_retry_witness and (not args.builder_packages_dir or args.native_authoring_series
         or args.native_case or args.decision_witness):
     parser.error("Automation retry requires its separate isolated installed Builder")
@@ -66,10 +73,12 @@ if args.bound_decision_witness:
         parser.error("Bound decision witness is a separate PM Desktop")
 if args.port in (8777, 8778, 3030):
     parser.error("Do not listen on the developer runtime/Client ports")
-if (bool(args.native_case_dir or args.native_authority_case_dir) != bool(args.native_case)
-        or (args.native_case_dir and args.native_authority_case_dir)
+if (bool(args.native_case_dir or args.native_authority_case_dir or args.native_activity_case_dir) != bool(args.native_case)
+        or sum(bool(value) for value in (args.native_case_dir, args.native_authority_case_dir, args.native_activity_case_dir)) > 1
         or (args.builder_packages_dir and (args.native_case or args.decision_witness))):
     parser.error("Native/decision witness options belong to the separate ordinary host")
+if args.native_activity_case_dir and (args.native_case not in {"builder", "pm"} or args.decision_witness or args.studio_witness):
+    parser.error("Native activity inspection requires its own ordinary Builder or PM fixture")
 if args.studio_witness and (not args.native_authority_case_dir or args.native_case not in {"builder","pm"}):
     parser.error("UI Studio qualification needs a retained native workbench")
 if args.native_authoring_series and not (args.builder_packages_dir and args.native_authoring_run_id
@@ -243,10 +252,10 @@ def write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def scenario(root, identity, webui):
+def scenario(root, identity, webui, *, title=None):
     source = Path(root) / identity
     source.mkdir(parents=True, exist_ok=True)
-    (source / "scenario.yaml").write_text(f"id: {identity}\nname: {identity}\ntitle: {identity}\ntype: desktop\nversion: 0.1.0\nui:\n  manifest: webui.json\ndepends: []\n", encoding="utf-8")
+    (source / "scenario.yaml").write_text(f"id: {identity}\nname: {identity}\ntitle: {json.dumps(title, ensure_ascii=False) if title else identity}\ntype: desktop\nversion: 0.1.0\nui:\n  manifest: webui.json\ndepends: []\n", encoding="utf-8")
     admission=validate_webui_capabilities(webui)
     if not admission["ok"]: raise ValueError(json.dumps(admission["findings"],ensure_ascii=False))
     write_json(source / "webui.json", webui)
@@ -262,6 +271,9 @@ def plain_page(identity, widgets):
 
 
 reference = json.loads((FIXTURES / "builder.compiled.webui.json").read_text(encoding="utf-8"))
+if args.activity_adoption_witness:
+    from adaos.e2e.activity_experience_conformance import recipe_preview_reference
+    reference = recipe_preview_reference()
 if args.automation_retry_witness:
     reference=plain_page(SCENARIO,[{"id":"cw-retry-result","type":"static.markdown","area":"main",
         "inputs":{"markdown":"Isolated readiness check. The exact accepted fixture remains unchanged."}}])
@@ -272,6 +284,7 @@ if args.automation_retry_witness:
     Draft202012Validator(schema).validate(reference)
 native_primary = None
 native_assets = None
+native_activity_locales = None
 authority_projection = None
 authority_source_proofs = {}
 studio_source_proofs = {}
@@ -286,6 +299,24 @@ if args.native_case_dir:
     native_primary = primary["webui"]
     reference = json.loads((managed / "webui.json").read_text(encoding="utf-8"))
     native_assets = managed / "assets/i18n"
+if args.native_activity_case_dir:
+    from adaos.e2e.activity_experience_conformance import native_activity_oracle
+    from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
+    case_dir = args.native_activity_case_dir.resolve()
+    prepared = json.loads((case_dir / "prepared.json").read_text(encoding="utf-8"))
+    candidate = json.loads((case_dir / "actual-candidate.json").read_text(encoding="utf-8"))
+    retained = json.loads((case_dir / "compiled.json").read_text(encoding="utf-8"))
+    recompiled = compile_semantic_prototype_candidate(candidate, brief=prepared["prototype_brief"],
+                                                     project_ref="project:" + SCENARIO)
+    assert recompiled["semantic_document"] == retained["semantic_document"] and recompiled["webui"] == retained["webui"]
+    verdict = native_activity_oracle(ROOT, args.native_case, recompiled, prepared["prototype_brief"])
+    assert verdict == json.loads((case_dir / "primary-oracle.json").read_text(encoding="utf-8"))
+    native_primary = reference = retained["webui"]
+    native_activity_locales = retained["locale_dictionaries"]
+    write_json(base / "native-activity-source-proof.json", {
+        "scope": "retained actual native candidate; isolated source inspection only",
+        "semantic_digest": retained["semantic_digest"], "oracle": verdict,
+        "human_acceptance": False, "production_publication": False})
 if args.native_authority_case_dir:
     from adaos.services.builder.workflow import BuilderWorkflowService
     from adaos.services.builder.generation_authoring import generation_publication_projection
@@ -385,17 +416,22 @@ elif args.resume_native_authoring:
     assert target_source.is_dir()
     revision_sources={}
 else:
-    target_source = scenario(ctx.paths.dev_scenarios_dir(), SCENARIO, reference)
+    target_source = scenario(ctx.paths.dev_scenarios_dir(), SCENARIO, reference,
+                             title="Рецепты и покупки" if args.activity_adoption_witness else None)
     if native_assets:
         for locale in ("en", "ru"):
             write_json(target_source / f"assets/i18n/{locale}.json", json.loads((native_assets / f"{locale}.json").read_text(encoding="utf-8")))
+    if native_activity_locales:
+        for locale, dictionary in native_activity_locales.items():
+            write_json(target_source / f"assets/i18n/{locale}.json", dictionary)
     changed = plain_page(SCENARIO,[{"id":"different-revision-only","type":"static.markdown","area":"main","inputs":{"markdown":"This is the independently selected newer revision."}}])
     revision_sources = {"002":reference, "003":changed}
     if native_primary is not None: revision_sources["001"] = native_primary
+    if native_activity_locales: revision_sources = {"001": reference}
     for revision, webui in revision_sources.items():
         write_json(target_source / "ui_revisions" / (revision + ".json"), {"schema":"adaos.builder.ui_revision.v1",
             "scenario_id":SCENARIO,"revision":revision,"after_webui":webui})
-    (target_source / "ui_revisions/current.txt").write_text("002\n", encoding="utf-8")
+    (target_source / "ui_revisions/current.txt").write_text("001\n" if native_activity_locales else "002\n", encoding="utf-8")
 if args.automation_retry_witness:
     # A typed synthetic source project, not an installed or published business.
     import yaml
@@ -972,9 +1008,33 @@ async def initialize():
     elif installed:
         service.set_active_draft(source_webspace_id="desktop",active_draft_id=None,runtime_scenario_id=SCENARIO,persist_projection=False)
         service.set_selected_project(source_webspace_id="desktop",object_type="scenario",object_id=SCENARIO,
-                                     title="Isolated readiness check" if retry_witness else "Conference translation (isolated fixture)",
+                                     title="Isolated readiness check" if retry_witness else
+                                     "Рецепты и покупки (изолированный образец)" if args.activity_adoption_witness else "Conference translation (isolated fixture)",
                                      persist_projection=False)
         await installed.activate("current" if native_run or retry_witness else "previous")
+        if args.activity_adoption_witness:
+            # Real owner transitions on the stand's synthetic project; no
+            # approval, Automation or publication is simulated as success.
+            from adaos.services.builder.workflow import BuilderWorkflowService
+            workflow = BuilderWorkflowService.from_context()
+            planned = workflow.transition("scenario", SCENARIO, "plan_change_set", metadata={
+                "change_set_id": "CH-activity-recipe",
+                "request": "Хочу планировать меню на неделю и получать один список покупок, чтобы не забывать продукты.",
+                "issues": [{"issue_id": identity, "title": title, "lane": "prototype", "acceptance_criteria": [criterion]}
+                    for identity, title, criterion in (
+                        ("menu", "Планировать блюда на неделю", "Можно добавить блюдо и увидеть его в меню."),
+                        ("shopping", "Собирать список покупок", "После добавления блюда список обновляется."),
+                        ("mobile", "Пользоваться с телефона", "Меню и покупки доступны на узком экране."))],
+            })["workflow"]
+            recorded = workflow.transition("scenario", SCENARIO, "prototype_revision_recorded",
+                expected_generation=planned["generation"], metadata={"revision": "002", "object_type": "scenario",
+                    "prototype_acceptance_required": True})["workflow"]
+            assert recorded["prototype"]["head_revision"] == "002" and not recorded["prototype"]["stable"]
+            observed = workflow.describe("scenario", SCENARIO)
+            assert observed["workflow_description"]["state"] == "prototype_editing"
+            write_json(base / "activity-owner-before.json", {
+                "generation": recorded["generation"], "revision": "002", "accepted": False,
+                "synthetic": True, "state": observed["workflow_description"]["state"]})
     else:
         host=await webspace_runtime.reload_webspace_from_scenario("desktop",scenario_id=HOST)
         if not host.get("ok") or not host.get("accepted") or host.get("scenario_id") != HOST:

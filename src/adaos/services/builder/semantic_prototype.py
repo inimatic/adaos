@@ -890,7 +890,7 @@ def semantic_prototype_candidate_contract(*, version: str = "v1") -> dict[str, A
 from .semantic_schema_bounds import PROVIDER_OMITTED_ASSERTIONS as _PROVIDER_OMITTED_ASSERTIONS, provider_schema_bounds
 
 
-def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequence[str] = ("en", "ru"), brief: Mapping[str, Any] | None = None, _view_variants: bool = True, _strict_objects: bool = True, requirement_mode: str = "explicit", _workspace_candidate: bool = False, _surface_candidate_refs: set[str] | None = None) -> dict[str, Any]:
+def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequence[str] = ("en", "ru"), brief: Mapping[str, Any] | None = None, _view_variants: bool = True, _strict_objects: bool = True, requirement_mode: str = "explicit", _workspace_candidate: bool = False, _surface_candidate_refs: set[str] | None = None, _activity_candidate: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Return the candidate schema projected to the provider strict subset."""
 
     if requirement_mode not in {"explicit", "owner_local", "total"}:
@@ -919,8 +919,10 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
     text_schema["properties"] = {locale: text_schema["properties"][locale] for locale in requested_locales}
     if version == "v2":
         from .semantic_workspace import workspace_provider_profile
+        from .semantic_activity import activity_provider_profile
         from .semantic_surfaces import surface_provider_profile
         workspace_provider_profile(contract, brief, requested_locales, candidate_workspace=_workspace_candidate)
+        activity_provider_profile(contract, brief, requested_locales, candidate_activity=_activity_candidate)
         surface_provider_profile(contract, brief, requested_locales, candidate_refs=_surface_candidate_refs)
         # Bounded repair uses the unpartitioned view grammar, but still sends
         # a strict provider schema. Optional authoring properties must be
@@ -1092,8 +1094,12 @@ def semantic_prototype_generation_guidance() -> dict[str, Any]:
     # sealed with the accepted Brief, rather than in all resource tasks.
     from .semantic_surfaces import SURFACE_DEFINITIONS
     from .semantic_workspace import WORKSPACE_DEFINITIONS
+    from .semantic_activity import ACTIVITY_DEFINITIONS
     guidance_schema = copy.deepcopy(contract)
-    for name in (*SURFACE_DEFINITIONS, *WORKSPACE_DEFINITIONS):
+    guidance_schema.pop("if", None)
+    guidance_schema.pop("else", None)
+    guidance_schema["properties"]["capability_surfaces"]["maxItems"] = 8
+    for name in (*SURFACE_DEFINITIONS, *WORKSPACE_DEFINITIONS, *ACTIVITY_DEFINITIONS):
         guidance_schema["$defs"].pop(name, None)
     constraints = provider_schema_bounds(guidance_schema)
     return {
@@ -1101,7 +1107,7 @@ def semantic_prototype_generation_guidance() -> dict[str, Any]:
         "stage": copy.deepcopy(PROTOTYPE_STAGE_CONTRACT),
         "limits": {
             key: {name: value for name, value in descriptor.items() if name in {"minItems", "maxItems"}}
-            for key, descriptor in contract["properties"].items() if descriptor.get("type") == "array"
+            for key, descriptor in guidance_schema["properties"].items() if descriptor.get("type") == "array"
         },
         "records_per_resource": contract["$defs"]["resource"]["properties"]["records"]["maxItems"],
         "authoring_constraints": constraints,
@@ -3165,6 +3171,7 @@ def _canonicalize_semantic_prototype_candidate_v2(
         Draft202012Validator(
             semantic_prototype_provider_contract(version="v2", locales=_text_locales(candidate["title"]), _view_variants=False, _strict_objects=False,
                 _workspace_candidate=isinstance(candidate.get("layout"), Mapping) and "workspace" in candidate["layout"],
+                _activity_candidate=candidate["layout"].get("activity") if isinstance(candidate.get("layout"), Mapping) else None,
                 _surface_candidate_refs={str(surface.get("capability_ref")) for surface in candidate.get("capability_surfaces") or [] if isinstance(surface, Mapping)})
         ).validate(candidate)
     except ValidationError as exc:
@@ -3613,7 +3620,9 @@ def _canonicalize_semantic_prototype_candidate_v2(
     _unique_v2_ids(normalized_relationships, "relationship")
 
     from .semantic_workspace import normalize_workspace_members, workspace_refs
+    from .semantic_activity import normalize_activity_members, activity_refs
     normalize_workspace_members(candidate.get("layout"), view_ids, surface_ids)
+    normalize_activity_members(candidate.get("layout"), view_ids, surface_ids)
     semantic_namespaces = {
         "resource": resource_ids,
         "relationship": relationship_ids,
@@ -3624,6 +3633,7 @@ def _canonicalize_semantic_prototype_candidate_v2(
         "command": command_ids,
         "state": state_ids,
         **workspace_refs(candidate["layout"] if isinstance(candidate["layout"], Mapping) else {}),
+        **activity_refs(candidate["layout"] if isinstance(candidate["layout"], Mapping) else {}),
     }
     merged_bindings: list[dict[str, Any]] = []
     bindings_by_requirement: dict[str, dict[str, Any]] = {}
@@ -4080,10 +4090,13 @@ def _semantic_v2_model_findings(
 
     findings: list[dict[str, Any]] = _layout_reference_findings(document)
     from .semantic_workspace import workspace_layout_findings, workspace_semantic_refs
-    findings.extend(workspace_layout_findings(document["layout"], {
+    from .semantic_activity import activity_layout_findings, activity_semantic_refs
+    layout_owners = {
         **{f"view:{item['id']}": item for item in document.get("views") or []},
         **{f"surface:{item['id']}": item for item in document.get("capability_surfaces") or []},
-    }))
+    }
+    findings.extend(workspace_layout_findings(document["layout"], layout_owners))
+    findings.extend(activity_layout_findings(document["layout"], layout_owners, list(document.get("commands") or [])))
     from .semantic_surfaces import surface_fixture_findings
     findings.extend(surface_fixture_findings(document))
     resources = {
@@ -4106,6 +4119,7 @@ def _semantic_v2_model_findings(
     }
     known_refs = {
         *workspace_semantic_refs(document["layout"]),
+        *activity_semantic_refs(document["layout"]),
         *(f"resource:{key}" for key in resources),
         *(f"view:{key}" for key in views),
         *(
@@ -4505,10 +4519,12 @@ def _validate_semantic_prototype_v2(
     commands = _unique(document["commands"], "command")
     states = _unique(document["representative_states"], "state")
     from .semantic_workspace import workspace_layout_findings, workspace_semantic_refs
-    workspace_findings = workspace_layout_findings(document["layout"], {
+    from .semantic_activity import activity_layout_findings, activity_semantic_refs
+    layout_owners = {
         **{f"view:{key}": value for key, value in views.items()},
         **{f"surface:{key}": value for key, value in surfaces.items()},
-    })
+    }
+    workspace_findings = workspace_layout_findings(document["layout"], layout_owners) + activity_layout_findings(document["layout"], layout_owners, list(commands.values()))
     if workspace_findings:
         raise SemanticPrototypeValidationError(workspace_findings)
     all_fields: dict[str, dict[str, Any]] = {}
@@ -4740,6 +4756,7 @@ def _validate_semantic_prototype_v2(
     }
     refs = {
         *workspace_semantic_refs(document["layout"]),
+        *activity_semantic_refs(document["layout"]),
         *(f"resource:{identifier}" for identifier in resources),
         *(f"relationship:{identifier}" for identifier in relationships),
         *(f"field:{identifier}" for identifier in all_fields),
@@ -5552,9 +5569,12 @@ def _compile_semantic_prototype_v2(
     compile_sections(document, webui, source_map, dictionaries, localize=_localized)
     from .semantic_workspace import compile_workspace_layout
     compile_workspace_layout(document, webui, source_map, dictionaries, localize=_localized)
-    if document["layout"].get("workspace") and "workspace_component_contract" not in page_schema["meta"]["builder"]:
+    from .semantic_activity import compile_activity_experience
+    compile_activity_experience(document, webui, source_map, dictionaries, localize=_localized)
+    if (document["layout"].get("workspace") or document["layout"].get("activity")) and "workspace_component_contract" not in page_schema["meta"]["builder"]:
         from adaos.services.ui_component_contracts import project_workspace_component_contract
-        page_schema["meta"]["builder"]["workspace_component_contract"] = project_workspace_component_contract("1.1.0")["provenance"]
+        version = "1.3.0" if document["layout"].get("activity") else "1.1.0"
+        page_schema["meta"]["builder"]["workspace_component_contract"] = project_workspace_component_contract(version)["provenance"]
     for check in surface_checks:
         check["observable_runtime_refs"] = copy.deepcopy(source_map.get(f"surface:{check['surface_ref']}") or [])
     for check in state_checks:

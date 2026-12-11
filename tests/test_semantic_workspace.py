@@ -238,7 +238,7 @@ def test_exact_preview_fixture_surface_lowers_through_selected_family_without_ow
     Draft202012Validator.check_schema(provider)
     compiled=compile_semantic_prototype_candidate(candidate,brief=brief,project_ref=f"fixture:preview-{name}")
     page=compiled["webui"]["ui"]["application"]["desktop"]["pageSchema"]
-    assert page["meta"]["builder"]["workspace_component_contract"]==project_workspace_component_contract()["provenance"]
+    assert page["meta"]["builder"]["workspace_component_contract"]==project_workspace_component_contract("1.2.0")["provenance"]
     widget=next(row for row in flatten_widgets(page["widgets"]) if row["id"]==f"{name}-preview-slot")
     assert widget["type"]=="visual.workspacePreview" and not widget.get("actions")
     assert widget["dataSource"]=={"kind":"static","literal":True,"value":{"schema":"adaos.ui.workspace_preview.v1","source_webspace_id":"fixture","status":"not_selected"}}

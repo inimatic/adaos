@@ -154,7 +154,7 @@ def restrict_functional_only_provider(contract: dict[str, Any], brief: Mapping[s
             schema["anyOf"] = [primary]
             schema = primary
         kinds = schema["properties"]["kind"]
-        kinds["enum"] = [kind for kind in kinds["enum"] if kind in {"surface", "group", "mode"}]
+        kinds["enum"] = [kind for kind in kinds["enum"] if kind in {"surface", "group", "mode", "activity", "moment"}]
     # Closed reference reachability over the actual wire schema. Do not carry
     # data/editor/query definitions that the accepted profile cannot emit.
     reached: set[str] = set()
@@ -187,7 +187,7 @@ def _local_token(document_id: str, surface_id: str, role: str) -> str:
     return "workspace_" + role + "_" + hashlib.sha256(f"{document_id}:{surface_id}".encode()).hexdigest()[:16]
 
 
-def _render_fixture(surface, page, document_id, dictionaries, localize):
+def _render_fixture(surface, page, document_id, dictionaries, localize, *, activity_text=False):
     identity = surface["id"]
     fixture = surface["fixture"]
     capability = surface["capability_ref"]
@@ -196,17 +196,22 @@ def _render_fixture(surface, page, document_id, dictionaries, localize):
     key_prefix = f"surface.{identity}.fixture"
     def localized(value, key):
         return localize({"key": key_prefix + "." + key, **value}, dictionaries)[0] if value is not None else ""
+    def display(value, key, field):
+        if value is None:
+            return {field: ""}
+        fallback, spec = localize({"key": key_prefix + "." + key, **value}, dictionaries)
+        return {field: fallback, **({field + "_i18n": spec} if activity_text else {})}
     def literal(value):
         return {"kind": "static", "literal": True, "value": value}
     def caption(en, ru, key):
         return localized({"en": en, "ru": ru}, key)
     if capability == "ui.chat":
         messages = [{"id": item["id"], "from": "user" if item["sender"] == "user" else "hub",
-                     "text": localized(item["text"], "message." + item["id"]), "ts": item["timestamp_ms"]}
+                     **display(item["text"], "message." + item["id"], "text"), "ts": item["timestamp_ms"]}
                     for item in fixture["messages"]]
         widget = {**base, "type": "ui.chat", "dataSource": literal({"messages": messages}),
             "inputs": {"multiline": True, "fillHeight": True, "syncDialogSelection": False, "draftOnly": True,
-                "placeholder": caption("Draft only — no owner bound", "Только черновик — владелец не подключён", "draft"),
+                **display({"en": "Draft only — no owner bound", "ru": "Только черновик — владелец не подключён"}, "draft", "placeholder"),
                 "conversation": {"version": 1, "owner": f"fixture:{document_id}:{identity}:{fixture['conversation_id']}",
                     "label": title, "agent": {"mode": "fixed", "id": "fixture-agent", "label": localized(fixture["agent_label"], "agent")},
                     "voice": False, "history": {"mode": "manual"}}}}
@@ -232,19 +237,20 @@ def _render_fixture(surface, page, document_id, dictionaries, localize):
         for item in fixture["items"]:
             row_key = "record." + item["id"]
             row = {"id": item["id"], "current": item["current"], "disabled": not item["eligible"], "reference": item["reference"],
-                **{key: localized(item[key], row_key + "." + key) for key in ("title", "subtitle", "status", "evidence")}}
+                **{field: value for key in ("title", "subtitle", "status", "evidence")
+                   for field, value in display(item[key], row_key + "." + key, key).items()}}
             records.append(row)
         list_id, details_id = identity + "-collection", identity + "-inspection"
-        fields = [{"key": field, "label": caption(en, ru, "field." + field)} for field, en, ru in (
+        fields = [{"key": field, **display({"en": en, "ru": ru}, "field." + field, "label")} for field, en, ru in (
             ("title", "Result", "Результат"), ("reference", "Exact reference", "Точная ссылка"),
             ("status", "Observed state", "Наблюдаемое состояние"), ("evidence", "Evidence", "Свидетельство"))]
         children = [{"id": list_id, "type": "ui.list", "area": surface["region_role"], "slot": "body",
             "inputs": {"variant": surface["presentation"], "itemIdKey": "id", "titleKey": "title", "subtitleKey": "subtitle",
                 "currentKey": "current", "disabledKey": "disabled", "selectedStateKey": state_key,
-                "meta": [{"key": "status", "label": caption("Status", "Статус", "status"), "kind": "badge"}]},
+                "meta": [{"key": "status", **display({"en": "Status", "ru": "Статус"}, "status", "label"), "kind": "badge"}]},
             "dataSource": literal(records), "actions": [{"on": "select", "type": "updateState", "params": {state_key: "$event.id"}}]},
             {"id": details_id, "type": "item.details", "area": surface["region_role"], "slot": "body",
-             "title": localized(surface["details_title"], "inspection-title"), "inputs": {"selectedStateKey": state_key, "selectionMatch": "exact", "fields": fields},
+             **display(surface["details_title"], "inspection-title", "title"), "inputs": {"selectedStateKey": state_key, "selectionMatch": "exact", "fields": fields},
              "dataSource": literal({row["id"]: row for row in records})}]
         return {**base, "type": "layout.group", "inputs": {"layout": "section", "gap": "sm"}, "children": children}, [list_id, details_id]
     if capability == "static.markdown":
@@ -252,6 +258,12 @@ def _render_fixture(surface, page, document_id, dictionaries, localize):
         # This is an inert textual summary, not a page/template or URL port.
         def markdown_literal(value):
             return re.sub(r"([\\`*_{}\[\]<>#!|])", r"\\\1", value)
+        if activity_text:
+            # The widget already renders its title. Keep only the content in
+            # the literal payload, with explicit localized presentation text.
+            translated = {code: markdown_literal(fixture["text"][code]) for code in ("en", "ru") if code in fixture["text"]}
+            return {**base, "type": capability, "dataSource": {"kind": "static", "literal": True,
+                **display(translated, "summary.body", "value")}}, []
         return {**base, "type": capability, "dataSource": literal("**" + markdown_literal(title) + "**\n\n" + markdown_literal(content))}, []
     if capability == "visual.workspacePreview":
         return {**base,"type":capability,"inputs":{"minHeight":surface["min_height_px"]},
@@ -282,7 +294,8 @@ def compile_capability_surfaces(
         for widget in flatten_widgets((modal.get("schema") or {}).get("widgets") or [])]]
     widget_ids = {str(widget.get("id") or "") for widget in existing}
     checks: list[dict[str, Any]] = []
-    workspace_projection = project_workspace_component_contract(workspace_profile_version(surface["capability_ref"] for surface in document.get("capability_surfaces") or [])) if any(
+    workspace_projection = project_workspace_component_contract(workspace_profile_version((surface["capability_ref"] for surface in document.get("capability_surfaces") or []),
+        activity=bool(document["layout"].get("activity")))) if any(
         surface.get("capability_ref") != "visual.sitePreview" for surface in document.get("capability_surfaces") or []) else None
     legacy_surfaces = []
 
@@ -297,7 +310,8 @@ def compile_capability_surfaces(
             contract = (workspace_projection or {}).get("semantic_surfaces", {}).get(capability_ref)
             if contract is None or surface.get("binding_mode") != "fixture" or surface.get("binding_contract") != contract["binding_contract"]:
                 raise BuilderWorkflowError(f"Unadmitted functional surface or binding {capability_ref!r}")
-            widget, children = _render_fixture(surface, page, document["document_id"], dictionaries, localize)
+            widget, children = _render_fixture(surface, page, document["document_id"], dictionaries, localize,
+                                                activity_text=bool(document["layout"].get("activity")))
             ids = {surface_id, *children}
             if widget_ids & ids:
                 raise BuilderWorkflowError(f"Capability surface realization collides with existing widgets: {sorted(widget_ids & ids)}")

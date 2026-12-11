@@ -74,6 +74,12 @@ def get_process_stages(object_type: str, object_id: str, *, revision: str | None
     return process_stages(get_state(object_type, object_id), revision=revision)
 
 
+def project_activity(workflow_state: Mapping[str, Any], *, subject_ref: str, clarification_pending: bool = False) -> dict[str, Any]:
+    """Read-only experience projection over the already obtained owner snapshot."""
+    from adaos.services.builder.activity_projection import project_builder_activity
+    return project_builder_activity(workflow_state, subject_ref=subject_ref, clarification_pending=clarification_pending)
+
+
 def save_specification_delta(object_type: str, object_id: str, delta: Mapping[str, Any], *,
                              change_id: str, expected_generation: int, actor: str) -> dict[str, Any]:
     """Save explicit add/modify/remove requirements for review, never accept them."""

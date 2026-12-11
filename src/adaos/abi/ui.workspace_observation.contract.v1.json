@@ -1,7 +1,7 @@
 {
   "schema": "adaos.ui.component_contract.v1",
   "contract_id": "ui.workspace_observation",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "owner": "adaos.core.ui",
   "projection_version": "1",
   "semantic_schema": "adaos.webui.semantic.v2",
@@ -14,7 +14,8 @@
     "observation": "labelled bounded fixture; never real owner data",
     "inspection": "independent scoped stable cursor; no approval or activation",
     "mode": "page presentation only",
-    "real_owner_binding": "not admitted by this family version"
+    "real_owner_binding": "not admitted by this family version",
+    "activity": "Purpose, focus, supporting evidence and decision presentation only. Fixture journey observations and inspected cursor are independent; no owner transition."
   },
   "field_types": {
     "short_text": "shortText",
@@ -188,7 +189,12 @@
         "gap": "string",
         "columns": "number",
         "expanded": "boolean",
-        "expandedStateKey": "string"
+        "expandedStateKey": "string",
+        "surface": "string",
+        "headingSize": "string",
+        "description": "string",
+        "description_i18n": "object",
+        "headingLevel": "number"
       },
       "events": [],
       "effects": [
@@ -196,13 +202,16 @@
       ],
       "required_inputs": [],
       "dependencies": [
-        "ui.actions"
+        "ui.actions",
+        "ui.list"
       ],
       "loading": "on_demand",
       "registration": "verified_existing",
       "context_mapping_refs": [
         "workspace.mode",
-        "workspace.compact_peers"
+        "workspace.compact_peers",
+        "workspace.activity_focus",
+        "workspace.activity_journey"
       ]
     },
     {
@@ -444,6 +453,50 @@
         "surface.owner_effects_absent",
         "preview.fixture_unavailable"
       ]
+    },
+    {
+      "id": "workspace.activity_focus",
+      "relation": "projection",
+      "source_roles": [
+        "activity_experience",
+        "activity_moment"
+      ],
+      "condition": "layout.activity.kind=focus: one purpose, focal result, supporting evidence, contextual decision, persistent companion; parallel owners remain independent, no journey inferred.",
+      "required": [
+        "layout.group",
+        "client.workspace_layout"
+      ],
+      "alternatives": [],
+      "obligations": [
+        "activity.purpose_focus",
+        "activity.owner_independent",
+        "composition.source_preserved",
+        "composition.reachability"
+      ]
+    },
+    {
+      "id": "workspace.activity_journey",
+      "relation": "projection",
+      "source_roles": [
+        "activity_experience",
+        "activity_moment"
+      ],
+      "condition": "layout.activity.kind=journey: independently observed current, eligible, completion and local inspection. Only the current moment exposes its existing decision. No stage advancement from clicking a step.",
+      "required": [
+        "layout.group",
+        "ui.list",
+        "client.workspace_layout",
+        "client.local_state"
+      ],
+      "alternatives": [],
+      "obligations": [
+        "activity.purpose_focus",
+        "activity.owner_independent",
+        "activity.decision_current",
+        "activity.fixture_disclosed",
+        "composition.source_preserved",
+        "composition.reachability"
+      ]
     }
   ],
   "constraints": {
@@ -476,10 +529,14 @@
     "composition.source_preserved",
     "composition.reachability",
     "composition.local_only",
-    "preview.fixture_unavailable"
+    "preview.fixture_unavailable",
+    "activity.purpose_focus",
+    "activity.owner_independent",
+    "activity.decision_current",
+    "activity.fixture_disclosed"
   ],
   "discovery_policy": {
-    "inline": "Use only the admitted typed surface and fixture contracts for this workspace.",
+    "inline": "Start with the human objective and meaningful activity; select focus or a genuinely guided journey. Reuse exact functional surfaces and expose only admitted typed bindings; do not invent owner truth or effects.",
     "known_locator": "Read the exact capability descriptor with the selected family source digest.",
     "unknown_identity": "Report an unadmitted realization instead of inventing a renderer or owner port.",
     "unavailable": "No real owner effects are available from this fixture-only family."

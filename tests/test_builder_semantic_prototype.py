@@ -492,6 +492,12 @@ def test_generation_guidance_exposes_nested_authoring_bounds() -> None:
         "maxItems": 3, "uniqueItems": True,
     }
     for pointer, bounds in constraints.items():
+        if pointer == "#/properties/capability_surfaces":
+            # The shared authoring kernel keeps the original eight-surface
+            # budget. The reviewed activity family has its own larger bound.
+            assert bounds["maxItems"] == contract["else"]["properties"]["capability_surfaces"]["maxItems"] == 8
+            assert contract["properties"]["capability_surfaces"]["maxItems"] == 24
+            continue
         node = contract
         for key in pointer.split("/")[1:]:
             node = node[int(key)] if isinstance(node, list) else node[key]

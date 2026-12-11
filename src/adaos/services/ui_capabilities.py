@@ -243,6 +243,9 @@ def _generic_ui_capability_catalog(source_fingerprint: str = "") -> dict[str, An
         if component["id"] in {"visual.imageCompare", "layout.group", "feedback.taskProgress", "visual.workspacePreview"}:
             from adaos.services.ui_widget_inputs import input_contracts
             component["manifest"]["input_contract"] = copy.deepcopy(input_contracts()[component["id"]])
+        if component["id"] == "ui.list":
+            from adaos.services.ui_widget_inputs import input_contracts
+            component["manifest"]["steps_input_contract"] = copy.deepcopy(input_contracts()["ui.list.steps"])
         if component["id"] == "visual.imageCompare":
             component["manifest"]["annotation_document_schema"] = _read_json(_ABI_ROOT / "image.annotations.v1.schema.json")
         if component["id"] == "feedback.taskProgress":
@@ -1559,6 +1562,20 @@ def validate_webui_capabilities(webui: Mapping[str, Any]) -> dict[str, Any]:
                             static_event_state_values.setdefault(
                                 str(state_key), set()
                             ).update(values)
+                        if (candidate.get("type") == "ui.list" and candidate_inputs.get("variant") == "steps"
+                                and candidate_data_source.get("literal") is True
+                                and action.get("on") == "select" and event_field == candidate_inputs.get("itemIdKey")
+                                and state_key == candidate_inputs.get("selectedStateKey")):
+                            # A bounded step inspection can select only the
+                            # explicitly eligible literal identities. This is
+                            # not proof that any owner command is available.
+                            disabled = candidate_inputs.get("disabledKey")
+                            eligible_values = {
+                                str(_read_path(row, event_field)) for row in candidate_rows
+                                if isinstance(row, Mapping) and _read_path(row, str(disabled)) is not True
+                                and isinstance(_read_path(row, event_field), (str, int))
+                            }
+                            controlled_state_values.setdefault(str(state_key), set()).update(eligible_values)
                     if isinstance(value, (str, int, float, bool)) and not str(
                         value
                     ).startswith("$"):

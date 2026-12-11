@@ -1,0 +1,437 @@
+"""Purpose-first activity composition.
+
+An activity is a reviewed presentation of existing semantic owners. It is
+not a workflow, permission, or new source of operational truth. The first
+journey profile deliberately admits only explicit fixture observations.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import re
+from collections.abc import Mapping
+from typing import Any, Iterator
+
+from .workflow import BuilderWorkflowError
+
+
+ACTIVITY_DEFINITIONS = (
+    "activityId", "activityText", "activityMemberRef", "activityExperience",
+    "activityMoment", "activityDecision", "activityFixtureObservation",
+    "activityFixtureMoment",
+)
+
+
+def activity_provider_profile(
+    contract: dict[str, Any], brief: Mapping[str, Any] | None, locales: list[str],
+    *, candidate_activity: Mapping[str, Any] | None = None,
+) -> None:
+    """Only expose activity design for a reviewed interface or local admission."""
+    layout = ((brief or {}).get("interface_context") or {}).get("layout") or {}
+    activity = layout.get("activity") or candidate_activity
+    # Strict providers need the accepted branch, not a conditional schema.
+    contract.pop("if", None)
+    contract.pop("else", None)
+    if not isinstance(activity, Mapping):
+        contract["properties"]["capability_surfaces"]["maxItems"] = 8
+        contract["$defs"]["layout"]["properties"].pop("activity", None)
+        for name in ACTIVITY_DEFINITIONS:
+            contract["$defs"].pop(name, None)
+        for name in ("semanticRef", "coverageTarget"):
+            schema = contract["$defs"][name]
+            if name == "coverageTarget":
+                schema = schema["anyOf"][0]
+            kinds = schema["properties"]["kind"]["enum"]
+            schema["properties"]["kind"]["enum"] = [kind for kind in kinds if kind not in {"activity", "moment"}]
+        return
+    contract["$defs"]["layout"]["required"].append("activity")
+    contract["properties"]["layout"] = {"$ref": "#/$defs/layout"}
+    # Reviewed localized slots must survive strict wire admission unchanged.
+    def text_signatures(value: Any) -> Iterator[tuple[str, ...]]:
+        if isinstance(value, Mapping):
+            if value and set(value) <= {"en", "ru"}:
+                yield tuple(code for code in ("en", "ru") if code in value)
+            else:
+                for child in value.values():
+                    yield from text_signatures(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from text_signatures(child)
+
+    text = contract["$defs"]["activityText"]
+    signatures = sorted(set(text_signatures(activity))) or [tuple(locales)]
+    branches = [{"type": "object", "additionalProperties": False, "required": list(signature),
+                 "properties": {locale: text["properties"][locale] for locale in signature}}
+                for signature in signatures]
+    contract["$defs"]["activityText"] = branches[0] if len(branches) == 1 else {"anyOf": branches}
+
+
+def activity_refs(layout: Mapping[str, Any]) -> dict[str, dict[str, str]]:
+    activity = layout.get("activity") or {}
+    return {
+        "activity": {activity["id"]: activity["id"]} if activity else {},
+        "moment": {moment["id"]: moment["id"] for moment in activity.get("moments") or []},
+    }
+
+
+def activity_semantic_refs(layout: Mapping[str, Any]) -> set[str]:
+    return {f"{kind}:{identity}" for kind, entries in activity_refs(layout).items() for identity in entries}
+
+
+def moment_members(moment: Mapping[str, Any]) -> Iterator[tuple[str, list[str]]]:
+    yield "focal_refs", moment["focal_refs"]
+    yield "supporting_refs", moment["supporting_refs"]
+    if moment["decision"] is not None:
+        yield "decision.surface_refs", moment["decision"]["surface_refs"]
+
+
+def compile_bound_activity_navigation(
+    moments: list[Mapping[str, Any]], *,
+    identifier: str, region: str, owner_state: str, inspected_key: str,
+    subject_key: str, generation_key: str,
+) -> dict[str, Any]:
+    """Trusted source/Automation lowering over an existing owner state read.
+
+    A model-facing Prototype still uses only the fixture grammar. This helper
+    does not grant tools or create a dataSource for an arbitrary owner; the
+    caller must bind the exact typed activity observation through its existing
+    admitted owner read. Only local inspection is generated.
+    """
+    path_pattern = r"[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*"
+    for value in (owner_state, subject_key, generation_key):
+        if not re.fullmatch(path_pattern, value):
+            raise BuilderWorkflowError("Activity owner binding needs a bounded state path")
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,127}", inspected_key):
+        raise BuilderWorkflowError("Activity inspection needs a bounded local state key")
+    ids = [row["id"] for row in moments]
+    if not 2 <= len(ids) <= 8 or len(set(ids)) != len(ids) or any(not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", identity) for identity in ids):
+        raise BuilderWorkflowError("Bound journey needs distinct declared moment identities")
+    owner = "$state." + owner_state
+    cursor = "$state." + inspected_key
+    # A late or foreign project read cannot make decisions or new inspection
+    # states visible in the currently selected subject.
+    authority = (f"{owner}.state === 'ready' && {owner}.schema === 'adaos.ui.activity_observation.v1' && "
+                 f"{owner}.subject_ref === $state.{subject_key} && {owner}.generation === $state.{generation_key}")
+    rows, guards, decisions = [], {}, {}
+    for moment in moments:
+        identity = moment["id"]
+        value = f"{owner}.moments.{identity}"
+        label = dict(moment["label"])
+        row = {"id": identity, "title": label.get("en") or label.get("ru"), "title_i18n": {"translations": label},
+               "status": value + ".status_label", "status_i18n": value + ".status_label_i18n",
+               "current": value + ".current", "completed": value + ".completed", "disabled": value + ".disabled"}
+        if moment.get("caption"):
+            caption = dict(moment["caption"])
+            row.update(subtitle=caption.get("en") or caption.get("ru"), subtitle_i18n={"translations": caption})
+        rows.append(row)
+        selected = f"({cursor} === '{identity}' || ({cursor} == null && {owner}.current_ref === '{identity}'))"
+        guard = f"({authority}) && {value}.disabled === false && {selected}"
+        guards[identity] = guard
+        decisions[identity] = f"({guard}) && {owner}.current_ref === '{identity}'"
+    nav = {"id": identifier, "type": "ui.list", "area": region,
+           "title": "Your work", "title_i18n": {"translations": {"en": "Your work", "ru": "Ваша работа"}},
+           "visibleIf": authority,
+           "inputs": {"variant": "steps", "itemIdKey": "id", "titleKey": "title", "subtitleKey": "subtitle",
+                      "statusKey": "status", "currentKey": "current", "completedKey": "completed",
+                      "disabledKey": "disabled", "selectedStateKey": inspected_key, "defaultCurrent": True},
+           "dataSource": {"kind": "static", "value": rows},
+           "actions": [{"id": "inspect", "on": "select", "type": "updateState", "params": {inspected_key: "$event.id"}}]}
+    return {"navigation": nav, "authority_guard": authority, "moment_guards": guards, "decision_guards": decisions,
+            "historical_guard": f"({authority}) && {cursor} != null && {cursor} !== {owner}.current_ref",
+            "unreachable_guard": f"({authority}) && !({' || '.join('(' + guard + ')' for guard in guards.values())})",
+            "return_action": {"on": "click:return", "type": "updateState", "params": {inspected_key: None}}}
+
+
+def normalize_activity_members(layout: Any, view_ids: Mapping[str, str], surface_ids: Mapping[str, str]) -> None:
+    if not isinstance(layout, dict) or not layout.get("activity"):
+        return
+    activity = layout["activity"]
+
+    def normalize(ref: str) -> str:
+        kind, _, identity = ref.partition(":")
+        identifiers = {"view": view_ids, "surface": surface_ids, "group": {}}[kind]
+        return f"{kind}:{identifiers.get(identity, identity)}"
+
+    if activity["companion_ref"] is not None:
+        activity["companion_ref"] = normalize(activity["companion_ref"])
+    for moment in activity["moments"]:
+        for _, members in moment_members(moment):
+            members[:] = [normalize(ref) for ref in members]
+
+
+def activity_layout_findings(
+    layout: Mapping[str, Any], owners: Mapping[str, Mapping[str, Any]] | None = None,
+    commands: list[Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    activity = layout.get("activity")
+    if not isinstance(activity, Mapping):
+        return []
+    findings: list[dict[str, Any]] = []
+    activity_ref = f"activity:{activity['id']}"
+
+    def report(code: str, path: str, detail: str, *refs: str) -> None:
+        findings.append({"code": "semantic.activity_" + code, "path": "$.layout.activity" + path,
+                         "detail": detail, "semantic_refs": [activity_ref, *refs]})
+
+    regions = {row["id"]: row for row in layout.get("regions") or []}
+    header, focus = activity["header_region_ref"], activity["focus_region_ref"]
+    if (layout.get("pattern") not in {"workbench", "split"}
+            or regions.get(header, {}).get("role") != "toolbar"
+            or regions.get(focus, {}).get("role") not in {"main", "collection"}):
+        report("region_invalid", "", "Activity needs a toolbar header and a distinct primary region in an explicit workbench/split layout")
+    elif any(regions[identity].get("wide") != "pane" or regions[identity].get("compact") not in {"pane", "stack"}
+             for identity in (header, focus)):
+        report("region_unreachable", "", "The activity header and primary focus must remain directly reachable on wide and compact viewports")
+    workspace = layout.get("workspace") or {}
+    mode_switcher = workspace.get("mode_switcher") or {}
+    for mode in mode_switcher.get("modes") or []:
+        if not {header, focus} <= set(mode["region_refs"]):
+            report("mode_unreachable", "", "Every experience mode must retain its goal header and focus", f"mode:{mode['id']}")
+    group_owners = {f"group:{row['id']}": {"region_role": row["region_ref"]} for row in workspace.get("groups") or []}
+    groups_by_ref = {f"group:{row['id']}": row for row in workspace.get("groups") or []}
+    grouped = {member["ref"] for row in workspace.get("groups") or [] for member in row["members"]}
+    top_owners = {**{key: row for key, row in (owners or {}).items() if key not in grouped}, **group_owners}
+    companion = activity["companion_ref"]
+    if companion is not None:
+        if not companion.startswith("surface:"):
+            report("companion_invalid", ".companion_ref", "A companion must reference a conversation surface", companion)
+        if owners is not None:
+            owner = top_owners.get(companion) or {}
+            region = regions.get(owner.get("region_role"), {})
+            if owner.get("capability_ref") != "ui.chat" or region.get("role") not in {"detail", "inspector", "utility"}:
+                report("companion_invalid", ".companion_ref", "A companion must be an independently placed, inline conversation in a supporting body region", companion)
+            elif region.get("wide") != "pane" or region.get("compact") == "hidden":
+                report("companion_unreachable", ".companion_ref", "The companion needs a reachable presentation in its declared modes", companion)
+
+    moments = activity["moments"]
+    ids = [moment["id"] for moment in moments]
+    if len(set(ids)) != len(ids):
+        report("moment_identity_invalid", ".moments", "Moment IDs must be unique")
+    observation = activity["observation"]
+    if activity["kind"] == "journey":
+        if len(ids) < 2 or observation is None:
+            report("observation_required", ".observation", "A journey needs at least two moments and an explicit fixture observation")
+        else:
+            states = {row["moment_ref"]: row for row in observation["states"]}
+            if len(states) != len(observation["states"]) or set(states) != set(ids):
+                report("observation_incomplete", ".observation.states", "Observation must specify each moment exactly once")
+            for key in ("current_ref", "initial_inspected_ref"):
+                if not states.get(observation[key], {}).get("eligible") or observation[key] not in ids:
+                    report("inspection_unreachable", ".observation." + key, "Current and initially inspected moments must be explicitly reachable")
+    elif len(ids) != 1 or observation is not None:
+        report("focus_invalid", "", "An independent focus has exactly one moment and no invented journey state")
+
+    assigned: set[str] = set()
+    mutable_resources = {owners.get(f"view:{command['view_ref']}", {}).get("resource_ref")
+                         for command in (commands or []) if owners is not None}
+    mutable_resources.discard(None)
+    for index, moment in enumerate(moments):
+        moment_ref = f"moment:{moment['id']}"
+        for slot, references in moment_members(moment):
+            for ref in references:
+                path = f".moments[{index}].{slot}"
+                if ref in assigned or ref == companion or ref in grouped:
+                    report("member_conflict", path, "This profile moves each top-level realization into exactly one moment role", moment_ref, ref)
+                assigned.add(ref)
+                if owners is not None or ref.startswith("group:"):
+                    owner = top_owners.get(ref)
+                    if owner is None or owner.get("region_role") != focus:
+                        report("member_unresolved", path, "Moment content must resolve to a top-level owner in the focus region", moment_ref, ref)
+                    elif ref.startswith("view:") and (owner.get("surface") not in {None, "inline"} or owner.get("section")):
+                        report("member_composition_conflict", path, "Modal or section view ownership cannot be moved", moment_ref, ref)
+                # A historical moment is an inspection, not another editor
+                # of current fixture state. A collection can realize commands
+                # owned by another view of the same resource; refuse that
+                # ambiguous historical realization rather than hiding buttons
+                # after compilation or guessing the command attachment.
+                if owners is not None and observation and moment["id"] != observation["current_ref"] and slot != "decision.surface_refs":
+                    members = [entry["ref"] for entry in groups_by_ref[ref]["members"]] if ref in groups_by_ref else [ref]
+                    if any(member.startswith("view:") and owners.get(member, {}).get("resource_ref") in mutable_resources
+                           for member in members):
+                        report("historical_mutation_ambiguous", path, "Historical moment content must not expose a mutable resource realization", moment_ref, ref)
+    if owners is not None:
+        remaining = {ref for ref, owner in top_owners.items()
+                     if owner.get("region_role") == focus and ref not in assigned
+                     and (not ref.startswith("view:") or owner.get("surface") in {None, "inline"} and not owner.get("section"))}
+        if remaining:
+            report("member_unassigned", ".moments", "Activity focus owners must have an explicit human-purpose role: " + ", ".join(sorted(remaining)), *sorted(remaining))
+    return findings
+
+
+def compile_activity_experience(
+    document: Mapping[str, Any], webui: dict[str, Any], source_map: dict[str, list[str]],
+    dictionaries: dict[str, dict[str, str]], *, localize: Any,
+) -> None:
+    """Lower the admitted activity to ordinary, typed, declarative widgets."""
+    activity = document["layout"].get("activity")
+    if not activity:
+        return
+    page = webui["ui"]["application"]["desktop"]["pageSchema"]
+    widgets = page["widgets"]
+    prefix = "ui.application.desktop.pageSchema"
+    root = "activity-" + activity["id"]
+    header, focus = activity["header_region_ref"], activity["focus_region_ref"]
+    by_ref = {f"surface:{row['id']}": row for row in document.get("capability_surfaces") or []}
+
+    def text(value, key):
+        return localize({"key": f"activity.{document['document_id']}.{activity['id']}.{key}", **value}, dictionaries)
+
+    def path(identifier):
+        return prefix + ".widgets.@" + identifier
+
+    from adaos.services.ui_widget_inputs import flatten_widgets
+    reserved = {widget["id"] for widget in flatten_widgets(widgets)}
+
+    def reserve(identifier):
+        if identifier in reserved:
+            raise BuilderWorkflowError(f"Activity projection collides with widget {identifier!r}")
+        reserved.add(identifier)
+        return identifier
+
+    def group(identifier, area, title, description=None, *, surface="card", heading="section", level=2,
+              children=None, visible=None):
+        inputs = {"layout": "stack", "gap": "md", "surface": surface, "headingSize": heading, "headingLevel": level}
+        node = {"id": reserve(identifier), "type": "layout.group", "area": area, "inputs": inputs, "children": children or []}
+        if title is not None:
+            node["title"], node["title_i18n"] = text(title, identifier + ".title")
+        if description is not None:
+            inputs["description"], inputs["description_i18n"] = text(description, identifier + ".description")
+        if visible is not None:
+            node["visibleIf"] = visible
+        return node
+
+    def take_members(refs):
+        children = []
+        for ref in refs:
+            kind, _, identity = ref.partition(":")
+            identifier = "workspace-group-" + identity if kind == "group" else identity
+            owned = {identifier}
+            if kind == "view":
+                owned.update({"queries-" + identity, "open-" + identity})
+            found = [widget for widget in widgets if widget["id"] in owned]
+            if not any(widget["id"] == identifier for widget in found):
+                raise BuilderWorkflowError(f"Activity member {ref!r} has no inline realization")
+            children.extend({**widget, "slot": "body"} for widget in found)
+            widgets[:] = [widget for widget in widgets if widget["id"] not in owned]
+        return children
+
+    def remap_members(parent, children):
+        for child in children:
+            old = path(child["id"])
+            new = path(parent["id"]) + ".children.@" + child["id"]
+            for references in source_map.values():
+                references[:] = [new + ref[len(old):] if ref == old or ref.startswith(old + ".") else ref for ref in references]
+
+    # Unlike a step wizard, inspection has its own cursor. It neither changes
+    # current owner state nor completes anything, even when looking backward.
+    observation = activity["observation"]
+    nav = None
+    inspected_key = None
+    current = observation["current_ref"] if observation else None
+    if observation:
+        inspected_key = "activity_" + hashlib.sha256(f"{document['document_id']}:{activity['id']}".encode()).hexdigest()[:16] + "_inspected"
+        if inspected_key in page["initialState"]:
+            raise BuilderWorkflowError("Activity inspection key collides with existing state")
+        page["initialState"][inspected_key] = observation["initial_inspected_ref"]
+        states = {row["moment_ref"]: row for row in observation["states"]}
+        rows = []
+        for moment in activity["moments"]:
+            identity = moment["id"]
+            state = states[identity]
+            title, localized = text(moment["label"], identity + ".label")
+            status, status_i18n = text(state["status_label"], identity + ".status")
+            row = {"id": identity, "title": title, "title_i18n": localized, "status": status, "status_i18n": status_i18n,
+                   "completed": state["status"] == "completed", "current": identity == current, "disabled": not state["eligible"]}
+            if moment["caption"] is not None:
+                row["subtitle"], row["subtitle_i18n"] = text(moment["caption"], identity + ".caption")
+            rows.append(row)
+        label, localized = text({"en": "Activity · demonstration state", "ru": "Этапы работы · демонстрационные данные"}, "steps")
+        nav = {"id": reserve(root + "-steps"), "type": "ui.list", "area": header, "title": label, "title_i18n": localized,
+               "inputs": {"variant": "steps", "itemIdKey": "id", "titleKey": "title", "subtitleKey": "subtitle", "statusKey": "status",
+                          "currentKey": "current", "completedKey": "completed", "disabledKey": "disabled", "selectedStateKey": inspected_key},
+               "dataSource": {"kind": "static", "literal": True, "value": rows},
+               "actions": [{"id": "inspect", "on": "select", "type": "updateState", "params": {inspected_key: "$event.id"}}]}
+
+    goal = group(root + "-goal", header, {k: v for k, v in document["title"].items() if k in {"en", "ru"}},
+                 activity["goal"], surface="plain", heading="page", level=1)
+    widgets.insert(0, goal)
+    activity_paths = [path(goal["id"])]
+    if nav:
+        # Keep the existing mode switcher before steps when present.
+        toolbar = [i for i, widget in enumerate(widgets) if widget["area"] == header]
+        widgets.insert(max(toolbar) + 1, nav)
+        activity_paths.append(path(nav["id"]))
+
+    companion_region = None
+    if activity["companion_ref"]:
+        companion_region = by_ref[activity["companion_ref"]]["region_role"]
+        children = take_members([activity["companion_ref"]])
+        companion = group(root + "-companion", companion_region, None, children=children)
+        widgets.append(companion)
+        remap_members(companion, children)
+        activity_paths.append(path(companion["id"]))
+
+    for moment in activity["moments"]:
+        identity = moment["id"]
+        eligible = not observation or states[identity]["eligible"]
+        visible = (f"$state.{inspected_key} === '{identity}'" if eligible else "false") if inspected_key else None
+        base = root + "-" + identity
+        moment_paths = []
+        if observation and eligible and identity != current:
+            current_label = next(row["label"] for row in activity["moments"] if row["id"] == current)
+            message = {code: template.format(label=current_label.get(code) or next(iter(current_label.values())))
+                       for code, template in (("en", "You are inspecting a different moment. Current work: {label}."),
+                                              ("ru", "Вы просматриваете другой этап. Текущая работа: {label}."))}
+            label, localized = text({"en": "Return to current work", "ru": "К текущей работе"}, "return")
+            command = {"id": reserve(base + "-return"), "type": "ui.actions", "area": focus, "slot": "body",
+                       "inputs": {"buttons": [{"id": "return", "label": label, "label_i18n": localized}]},
+                       "actions": [{"on": "click:return", "type": "updateState", "params": {inspected_key: current}}]}
+            context = group(base + "-context", focus, None, message, surface="emphasized", children=[command], visible=visible)
+            widgets.append(context)
+            moment_paths.append(path(context["id"]))
+        heading = group(base + "-heading", focus, moment["purpose"], moment["guidance"],
+                        surface="plain", heading="page", visible=visible)
+        widgets.append(heading)
+        moment_paths.append(path(heading["id"]))
+        for role, refs in moment_members(moment):
+            if role == "decision.surface_refs":
+                decision = moment["decision"]
+                title, description = decision["question"], decision["guidance"]
+                suffix, surface = "decision", "emphasized"
+                if observation and identity != current:
+                    # No historical decision may silently become current.
+                    # Keep source ownership, but do not show these controls.
+                    node_visible = "false"
+                else:
+                    node_visible = visible
+            else:
+                if not refs:
+                    continue
+                title, description = None, None
+                suffix = "focal" if role == "focal_refs" else "supporting"
+                surface = "card" if role == "focal_refs" else "outlined"
+                node_visible = visible
+            children = take_members(refs)
+            node = group(base + "-" + suffix, focus, title, description,
+                         surface=surface, children=children, visible=node_visible)
+            widgets.append(node)
+            remap_members(node, children)
+            moment_paths.append(path(node["id"]))
+        source_map[f"moment:{identity}"] = moment_paths
+        activity_paths.extend(moment_paths)
+
+    # Role describes behavior, not a hard-coded position in the visual grid.
+    layout = page["layout"]
+    for projection in [layout, *layout.get("variants", [])]:
+        for region in projection["regions"]:
+            if region["id"] == header:
+                region["placement"] = {"band": "top", "order": 0}
+            elif region["id"] == companion_region:
+                region["placement"] = {"band": "body", "order": 0}
+            elif region["id"] == focus:
+                region["placement"] = {"band": "body", "order": 10}
+    source_map["activity:" + activity["id"]] = activity_paths + [prefix + ".layout"]
+    page["meta"]["builder"]["activity_experience"] = {
+        "id": activity["id"], "kind": activity["kind"],
+        "observation": "fixture" if observation else "none",
+    }

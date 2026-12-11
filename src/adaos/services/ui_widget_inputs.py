@@ -1,6 +1,7 @@
 """Strict ABI-backed inputs and bounded structural composition for WebUI."""
 from __future__ import annotations
 
+import copy
 import json
 from collections.abc import Mapping
 from functools import lru_cache
@@ -14,6 +15,7 @@ INPUT_DEFINITIONS = {
     "layout.group": "groupInputs",
     "feedback.taskProgress": "taskProgressInputs",
     "visual.workspacePreview": "workspacePreviewInputs",
+    "ui.list.steps": "stepsListInputs",
 }
 
 
@@ -62,6 +64,13 @@ def static_widget_data_findings(document: Mapping[str, Any]) -> list[dict[str, A
                 if item.get('type') == 'layout.group':
                     yield from widget_paths(item.get('children'), at+'.children', depth+1)
 
+    def read_path(value, path):
+        if isinstance(value, Mapping) and isinstance(path, str) and path in value:
+            return value[path]
+        for part in str(path or '').split('.'):
+            value = value.get(part) if isinstance(value, Mapping) else None
+        return value
+
     def visit(value, path='$', depth=0):
         if depth > 24:
             return
@@ -70,6 +79,33 @@ def static_widget_data_findings(document: Mapping[str, Any]) -> list[dict[str, A
                 if index >= 500:
                     break
                 source = widget.get('dataSource') or {}
+                inputs = widget.get('inputs') or {}
+                if (widget.get('type') == 'ui.list' and isinstance(inputs, Mapping) and inputs.get('variant') == 'steps'
+                        and isinstance(source, Mapping) and source.get('kind') == 'static' and source.get('literal') is True):
+                    rows = source.get('value')
+                    if isinstance(rows, Mapping):
+                        rows = read_path(rows, inputs.get('collectionKey') or 'items')
+                    identities = []
+                    valid = isinstance(rows, list) and 1 <= len(rows) <= 32
+                    if valid:
+                        for row in rows:
+                            identity = read_path(row, inputs.get('itemIdKey'))
+                            title = read_path(row, inputs.get('titleKey'))
+                            status = read_path(row, inputs.get('statusKey'))
+                            flags = [read_path(row, inputs.get(key)) for key in ('currentKey', 'completedKey', 'disabledKey')]
+                            if (not isinstance(row, Mapping) or not isinstance(identity, (str, int)) or isinstance(identity, bool)
+                                    or not str(identity).strip() or not isinstance(title, str) or not title.strip()
+                                    or not isinstance(status, str) or any(type(flag) is not bool for flag in flags)
+                                    or (flags[0] and flags[2])):
+                                valid = False
+                                break
+                            identities.append(str(identity))
+                        if valid:
+                            valid = len(set(identities)) == len(rows) and sum(read_path(row, inputs['currentKey']) is True for row in rows) <= 1
+                    if not valid:
+                        findings.append({"code": "ui.component.data_invalid", "severity": "error",
+                            "path": at + ".dataSource.value",
+                            "message": "Literal steps need distinct stable identities, text and explicit boolean observation flags, with at most one eligible current step."})
                 if (widget.get('type') == 'visual.workspacePreview' and isinstance(source, Mapping)
                         and source.get('kind') == 'static'):
                     record = source.get('value')
@@ -126,7 +162,38 @@ def input_contracts() -> dict[str, Any]:
 @lru_cache(maxsize=1)
 def _input_contracts(source: str, modified: int, size: int) -> dict[str, Any]:
     definitions = json.loads(Path(source).read_text(encoding="utf-8"))["$defs"]
-    return {widget: definitions[name] for widget, name in INPUT_DEFINITIONS.items()}
+    return project_input_contracts(definitions)
+
+
+def project_input_contracts(definitions: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep each standalone input contract closed over its referenced ABI defs."""
+    def references(value: Any):
+        if isinstance(value, Mapping):
+            for key, child in value.items():
+                if key == "$ref" and isinstance(child, str):
+                    if not child.startswith("#/$defs/"):
+                        raise ValueError("Input contracts require local ABI references")
+                    yield child.removeprefix("#/$defs/")
+                else:
+                    yield from references(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from references(child)
+
+    contracts = {}
+    for widget, name in INPUT_DEFINITIONS.items():
+        contract = copy.deepcopy(definitions[name])
+        included = {}
+        pending = list(references(contract))
+        while pending:
+            child = pending.pop()
+            if child not in included:
+                included[child] = copy.deepcopy(definitions[child])
+                pending.extend(references(included[child]))
+        if included:
+            contract["$defs"] = {key: included[key] for key in sorted(included)}
+        contracts[widget] = contract
+    return contracts
 
 
 def flatten_widgets(widgets: Any, depth: int = 0) -> list[Mapping[str, Any]]:
@@ -172,10 +239,22 @@ def widget_input_findings(document: Mapping[str, Any]) -> list[dict[str, Any]]:
                         if identity in ids:
                             report(at + ".id", "Widget ids must be unique across the complete surface, including groups.")
                         ids.add(identity)
-                    contract = contracts.get(item.get("type"))
+                    inputs = item.get("inputs") or {}
+                    is_steps = item.get("type") == "ui.list" and isinstance(inputs, Mapping) and inputs.get("variant") == "steps"
+                    contract = contracts.get("ui.list.steps" if is_steps else item.get("type"))
                     if contract:
                         for error in Draft202012Validator(contract).iter_errors(item.get("inputs", {})):
                             report(at + ".inputs" + "".join(f".{part}" for part in error.path), error.message)
+                    if is_steps:
+                        key = inputs.get("selectedStateKey")
+                        identity = inputs.get("itemIdKey")
+                        actions = item.get("actions") or []
+                        if (not isinstance(key, str) or not isinstance(identity, str) or item.get("collection")
+                                or not isinstance(actions, list) or len(actions) != 1 or not isinstance(actions[0], Mapping)
+                                or set(actions[0]) - {"id", "on", "type", "params"}
+                                or actions[0].get("on") != "select" or actions[0].get("type") != "updateState"
+                                or actions[0].get("params") != {key: "$event." + identity}):
+                            report(at + ".actions", "Steps may only select an inspected identity in one local cursor; owner commands remain independently exposed.")
                     children = item.get("children")
                     if children is not None:
                         if item.get("type") != "layout.group" or not isinstance(children, list) or len(children) > 100:

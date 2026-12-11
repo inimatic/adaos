@@ -1015,11 +1015,15 @@ def _validated_interface_context(value: Mapping[str, Any]) -> dict[str, Any]:
 
     region_by_id = {str(region["id"]): region for region in regions}
     workspace = context["layout"].get("workspace")
-    if workspace is not None:
-        from adaos.services.builder.semantic_workspace import workspace_layout_findings
-        findings = workspace_layout_findings(context["layout"])
-        if findings:
-            raise ValueError("Prototype interface composition is invalid: " + findings[0]["detail"])
+    from adaos.services.builder.semantic_workspace import workspace_layout_findings
+    from adaos.services.builder.semantic_activity import activity_layout_findings, moment_members
+    findings = workspace_layout_findings(context["layout"]) + activity_layout_findings(context["layout"])
+    if findings:
+        raise ValueError("Prototype interface composition is invalid: " + findings[0]["detail"])
+    if context.get("functional_only") and context["layout"].get("activity"):
+        if any(ref.startswith("view:") for moment in context["layout"]["activity"]["moments"]
+               for _, members in moment_members(moment) for ref in members):
+            raise ValueError("Functional-only activity cannot reference resource views")
     budgets = context.get("region_content_budgets") or []
     budget_refs = [str(item["region_ref"]) for item in budgets]
     if len(budget_refs) != len(set(budget_refs)):

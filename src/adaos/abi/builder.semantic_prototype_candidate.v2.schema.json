@@ -9,6 +9,8 @@
     {"required": ["schema", "document_id", "title", "layout", "resources", "relationships", "views", "capability_surfaces", "commands", "representative_states", "requirement_bindings", "capability_gaps"], "not": {"required": ["preserve_baseline"]}},
     {"required": ["preserve_baseline"], "propertyNames": {"enum": ["schema", "preserve_baseline"]}}
   ],
+  "if": {"required": ["layout"], "properties": {"layout": {"type": "object", "required": ["activity"]}}},
+  "else": {"properties": {"capability_surfaces": {"maxItems": 8}}},
   "properties": {
     "schema": { "type": "string", "const": "adaos.builder.semantic_prototype_candidate.v2" },
     "preserve_baseline": {"type": "object", "additionalProperties": false, "required": ["baseline_digest"], "properties": {"baseline_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}}},
@@ -41,7 +43,7 @@
       }
     },
     "capability_surfaces": {
-      "type": "array", "maxItems": 8,
+      "type": "array", "maxItems": 24,
       "description": "Allowlisted non-CRUD surfaces expressed as semantic capabilities. The compiler, not the model, owns their runtime widget and URL contracts.",
       "items": { "$ref": "#/$defs/capabilitySurface" }
     },
@@ -100,7 +102,9 @@
         {
           "type": "object", "additionalProperties": false, "required": ["kind", "id"],
           "properties": {
-            "kind": { "type": "string", "enum": ["resource", "relationship", "view", "section", "query", "surface", "command", "state", "group", "mode"] },
+            "kind": { "type": "string", "enum": ["resource", "relationship", "view", "section", "query", "surface", "command", "state", "group", "mode",
+              "activity",
+              "moment"] },
             "id": { "$ref": "#/$defs/id" }
           }
         },
@@ -169,9 +173,279 @@
         },
         "workspace": {
           "$ref": "#/$defs/workspaceComposition"
+        },
+        "activity": {
+          "$ref": "#/$defs/activityExperience"
         }
       },
       "description": "Explicit workspace geometry. Region sizes are the usable inline pixel budget after the application shell, not viewport percentages."
+    },
+    "activityId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+    },
+    "activityText": {
+      "type": "object",
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "en"
+          ]
+        },
+        {
+          "required": [
+            "ru"
+          ]
+        }
+      ],
+      "properties": {
+        "en": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "ru": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        }
+      }
+    },
+    "activityMemberRef": {
+      "type": "string",
+      "pattern": "^(view|surface|group):[A-Za-z0-9_.-]+$",
+      "maxLength": 160
+    },
+    "activityExperience": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "goal",
+        "header_region_ref",
+        "focus_region_ref",
+        "companion_ref",
+        "moments",
+        "observation"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/activityId"
+        },
+        "kind": {
+          "enum": [
+            "journey",
+            "focus"
+          ]
+        },
+        "goal": {
+          "$ref": "#/$defs/activityText"
+        },
+        "header_region_ref": {
+          "$ref": "#/$defs/activityId"
+        },
+        "focus_region_ref": {
+          "$ref": "#/$defs/activityId"
+        },
+        "companion_ref": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/activityMemberRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "moments": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/activityMoment"
+          }
+        },
+        "observation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/activityFixtureObservation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "activityMoment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "caption",
+        "purpose",
+        "guidance",
+        "focal_refs",
+        "supporting_refs",
+        "decision"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/activityId"
+        },
+        "label": {
+          "$ref": "#/$defs/activityText"
+        },
+        "caption": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/activityText"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "purpose": {
+          "$ref": "#/$defs/activityText"
+        },
+        "guidance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/activityText"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "focal_refs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+            "$ref": "#/$defs/activityMemberRef"
+          },
+          "uniqueItems": true
+        },
+        "supporting_refs": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 12,
+          "items": {
+            "$ref": "#/$defs/activityMemberRef"
+          },
+          "uniqueItems": true
+        },
+        "decision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/activityDecision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "activityDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "question",
+        "guidance",
+        "surface_refs"
+      ],
+      "properties": {
+        "question": {
+          "$ref": "#/$defs/activityText"
+        },
+        "guidance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/activityText"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "surface_refs": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 12,
+          "items": {
+            "$ref": "#/$defs/activityMemberRef"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "activityFixtureObservation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "binding_mode",
+        "current_ref",
+        "initial_inspected_ref",
+        "states"
+      ],
+      "properties": {
+        "binding_mode": {
+          "const": "fixture"
+        },
+        "current_ref": {
+          "$ref": "#/$defs/activityId"
+        },
+        "initial_inspected_ref": {
+          "$ref": "#/$defs/activityId"
+        },
+        "states": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/activityFixtureMoment"
+          }
+        }
+      }
+    },
+    "activityFixtureMoment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "moment_ref",
+        "status",
+        "eligible",
+        "status_label"
+      ],
+      "properties": {
+        "moment_ref": {
+          "$ref": "#/$defs/activityId"
+        },
+        "status": {
+          "enum": [
+            "completed",
+            "working",
+            "ready",
+            "waiting",
+            "blocked",
+            "failed",
+            "unknown",
+            "not_started"
+          ]
+        },
+        "eligible": {
+          "type": "boolean"
+        },
+        "status_label": {
+          "$ref": "#/$defs/activityText"
+        }
+      }
     },
     "workspaceId": {
       "type": "string",
@@ -1652,7 +1926,9 @@
       "additionalProperties": false,
       "required": ["kind", "id"],
       "properties": {
-        "kind": { "type": "string", "enum": ["resource", "relationship", "field", "view", "query", "surface", "command", "state", "group", "mode"] },
+        "kind": { "type": "string", "enum": ["resource", "relationship", "field", "view", "query", "surface", "command", "state", "group", "mode",
+              "activity",
+              "moment"] },
         "id": { "$ref": "#/$defs/id" }
       }
     },

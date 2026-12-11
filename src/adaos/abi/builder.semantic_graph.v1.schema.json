@@ -74,6 +74,7 @@
             "workspace_group",
             "workspace_mode",
             "workspace_compact_peers",
+            "activity_experience", "activity_moment",
             "resource",
             "field",
             "identity_field",

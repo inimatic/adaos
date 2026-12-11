@@ -9,6 +9,8 @@ const app = new URL(process.env.ADAOS_CW_PREVIEW_APP_URL || 'http://127.0.0.1:99
 const core = new URL(process.env.ADAOS_CW_PREVIEW_CORE_URL || 'http://127.0.0.1:9990/')
 const runtime = new URL(process.env.ADAOS_CW_PREVIEW_RUNTIME_AUTHORITY || 'http://127.0.0.1:8778/')
 const installed = process.env.ADAOS_CW_BUILDER_DELIVERY === '1'
+const activityAdoption = process.env.ADAOS_CW_ACTIVITY_ADOPTION === '1'
+const activityNative = process.env.ADAOS_CW_ACTIVITY_NATIVE === '1'
 const resumeInstalled = process.env.ADAOS_CW_BUILDER_DELIVERY_RESUME === '1'
 const installedNative = process.env.ADAOS_CW_INSTALLED_NATIVE === '1'
 const automationRetry = process.env.ADAOS_CW_AUTOMATION_RETRY === '1'
@@ -24,6 +26,8 @@ assert.ok(['','builder','pm','museum'].includes(nativeCase))
 assert.ok(!structuralNative||(authorityNative&&nativeCase==='pm'))
 assert.ok(!studioNative||(authorityNative&&['builder','pm'].includes(nativeCase)&&!structuralNative))
 assert.ok(!installedNative||(!installed&&['builder','pm'].includes(nativeCase)))
+assert.ok(!activityAdoption||(installed&&!nativeCase&&!installedNative&&!automationRetry&&!decisionWitness))
+assert.ok(!activityNative||(!installed&&!installedNative&&!authorityNative&&!decisionWitness&&['builder','pm'].includes(nativeCase)))
 const hostScenario = installed||installedNative||automationRetry?'builder':boundDecision?'pm_reference':'cw_preview_host'
 const previewWidget = installed||installedNative?'design-preview-inline':'host-preview'
 const targetScenario = nativeCase?'cw_native_'+nativeCase:'builder_reference'
@@ -811,15 +815,184 @@ async function installedDelivery(){
   checks.push({check:'actual_installed_builder_basic_pro_compact_and_owner_read',selection:selected.release_digest,lock:upgraded.lock.lock_digest,
     owner:owner.preview_inspection,materialization:observed,unsentDraft:true})
 }
+async function installedActivityDelivery(){
+  const prior=await api('/fixture/builder-delivery')
+  // Only the isolated fixture may be activated here. A retry observes its
+  // already completed exact upgrade instead of submitting it twice.
+  let current
+  if(prior.records.length===1){
+    current=await api('/fixture/builder-delivery/upgrade','POST')
+    assert.equal(current.operation.status,'completed')
+  }else{
+    assert.equal(prior.records.at(-1).operation.status,'completed')
+    current={lock:prior.current_lock}
+  }
+  const release=slot(current.lock).release_digest
+  const work=()=>toolRead('builder_sdk_control_skill:get_workbench',{object_type:'scenario',object_id:'builder_reference',webspace_id:'desktop'})
+  const before=await work()
+  assert.equal(before.activity.schema,'adaos.ui.activity_observation.v1')
+  assert.equal(before.activity.current_ref,'prototype')
+  assert.equal(before.activity.moments.prototype.completed,false)
+  assert.equal(before.activity.moments.build.disabled,true)
+  const exact=await api('/fixture/receipts')
+  assert.equal(exact.preview_target.revision,'002')
+  const wide=await openPage(1440,960,{lang:'ru',theme:'dark'})
+  const page=wide.page
+  const step=id=>page.locator(`[data-webui-widget-id="activity-builder-steps"] [data-focus-ref="${id}"]`)
+  await step('prototype').waitFor({timeout:90000})
+  assert.equal(await step('prototype').getAttribute('aria-current'),'step')
+  assert.equal(await step('prototype').getAttribute('aria-pressed'),'true')
+  assert.equal(await step('build').isDisabled(),true)
+  await page.getByRole('heading',{name:'Рецепты и покупки',exact:true}).first().waitFor({timeout:15000})
+  const companion=page.locator('[data-webui-widget-id="design-conversation-side-task"]')
+  await companion.waitFor({timeout:15000})
+  assert.equal(await companion.getByLabel('Conversation model',{exact:true}).isVisible(),false)
+  await companion.getByText('Рецепты и покупки',{exact:true}).waitFor({timeout:15000})
+  const geometry=await page.locator('ada-workspace-layout').first().evaluate(el=>{
+    const result=el.querySelector('[data-region-id="main"]')?.getBoundingClientRect()
+    const dialogue=el.querySelector('[data-region-id="conversation"]')?.getBoundingClientRect()
+    return {result:result?.x,dialogue:dialogue?.x,bodyTop:result?.y,overflow:document.documentElement.scrollWidth-innerWidth}
+  })
+  assert.ok(geometry.dialogue<geometry.result&&geometry.overflow<=2)
+  const panel=page.locator('[data-webui-widget-id="design-preview-inline"]')
+  await panel.locator('[data-preview-status="ready"]').waitFor({timeout:90000})
+  let frame=await (await panel.locator('iframe').elementHandle()).contentFrame()
+  await frame.locator('[data-webui-widget-id="recipe-menu-cards"]').waitFor({timeout:40000})
+  const child=await snapshot(frame)
+  assert.equal(child.fingerprint,'prototype_sha256_'+exact.receipts.at(-1).observed.destination.expected_ui_digest.slice(7))
+  assert.ok(child.ready)
+  await page.screenshot({path:path.join(output,'builder-activity-prototype-wide.png'),animations:'disabled'})
+  await step('idea').click()
+  await page.locator('[data-webui-widget-id="activity-builder-idea-card"]:visible').waitFor({timeout:15000})
+  assert.equal(await step('prototype').getAttribute('aria-current'),'step')
+  assert.equal(await step('idea').getAttribute('aria-pressed'),'true')
+  assert.equal(await page.locator('[data-webui-widget-id="activity-builder-decision"]').isVisible(),false)
+  await page.screenshot({path:path.join(output,'builder-activity-idea-wide.png'),animations:'disabled'})
+  assert.deepEqual((await work()).activity,before.activity)
+  await page.locator('[data-webui-widget-id="activity-builder-return-current"] [data-command-id="return"]').click()
+  await panel.locator('[data-preview-status="ready"]').waitFor({timeout:60000})
+  frame=await (await panel.locator('iframe').elementHandle()).contentFrame()
+  await frame.locator('[data-webui-widget-id="recipe-add"] [data-command-id="add"]').click({timeout:20000})
+  await frame.getByText('Салат с огурцом',{exact:true}).waitFor({timeout:10000})
+  await frame.locator('[data-webui-widget-id="recipe-sections"] [data-command-id="shopping"]').click()
+  await frame.getByText('Огурцы · 2 шт.',{exact:true}).waitFor({timeout:10000})
+  await page.screenshot({path:path.join(output,'builder-activity-test-shopping-wide.png'),animations:'disabled'})
+  await page.locator('[data-webui-widget-id="activity-builder-mode"] [data-command-id="detailed"]').click()
+  await page.locator('[data-webui-widget-id="builder-runtime-revisions"]:visible').waitFor({timeout:15000})
+  await companion.getByLabel('Conversation model',{exact:true}).waitFor({timeout:15000})
+  await page.screenshot({path:path.join(output,'builder-activity-pro-wide.png'),animations:'disabled'})
+  await page.locator('[data-webui-widget-id="activity-builder-mode"] [data-command-id="basic"]').click()
+  await step('prototype').waitFor({timeout:15000})
+  assert.equal(await step('prototype').getAttribute('aria-current'),'step')
+  assert.equal(await companion.getByLabel('Conversation model',{exact:true}).isVisible(),false)
+  assert.deepEqual((await work()).activity,before.activity)
+  await wide.context.close();active=undefined
+
+  const compact=await openPage(390,844,{lang:'ru',theme:'dark'})
+  await compact.page.locator('[data-webui-widget-id="activity-builder-steps"] [aria-current="step"]').waitFor({timeout:90000})
+  await compact.page.locator('[data-region-peer="conversation"]').waitFor({timeout:15000})
+  await compact.page.screenshot({path:path.join(output,'builder-activity-prototype-390.png'),animations:'disabled'})
+  await compact.page.locator('[data-region-peer="conversation"]').click()
+  const draft=compact.page.locator('[data-webui-widget-id="design-conversation-side-task"] textarea')
+  await draft.fill('Неотправленное уточнение (изолированный образец)',{timeout:20000})
+  await compact.page.locator('[data-region-peer="main"]').click()
+  await compact.page.locator('[data-region-peer="conversation"]').click()
+  assert.equal(await draft.inputValue(),'Неотправленное уточнение (изолированный образец)')
+  await compact.page.screenshot({path:path.join(output,'builder-activity-dialogue-390.png'),animations:'disabled'})
+  assert.deepEqual((await work()).activity,before.activity)
+  const after=await api('/fixture/receipts')
+  assert.deepEqual(after.preview_target,exact.preview_target)
+  assert.equal(after.receipts.length,exact.receipts.length)
+  await compact.context.close();active=undefined
+  checks.push({check:'actual_installed_source_activity_owner_and_local_recipe_preview',release,geometry,
+    exactPreview:exact.receipts.at(-1).observed.destination,child,ownerBefore:before.activity,
+    ownerGenerationUnchanged:true,localRecipeInteractions:true,unsentDraft:true,realHumanAcceptance:false})
+}
+async function nativeActivityDelivery(){
+  for(const width of [1440,390]){
+    const {context,page}=await openPage(width,width===1440?960:844,{lang:'ru',theme:'dark'})
+    const panel=page.locator('[data-webui-widget-id="host-preview"]')
+    await panel.locator('[data-preview-status="ready"]').waitFor({timeout:75000})
+    const iframe=panel.locator('iframe')
+    const child=await (await iframe.elementHandle()).contentFrame()
+    const builder=nativeCase==='builder'
+    const root=builder?'activity-create-app':'activity-first-user'
+    const widget=id=>child.locator(`[data-webui-widget-id="${id}"]`)
+    const mode=id=>widget('workspace-mode-switcher').locator(`[data-command-id="${id}"]`)
+    const peer=id=>child.locator(`[data-region-peer="${id}"]`)
+    const chat=widget(nativeCase+'-dialogue').locator('textarea')
+    const receipt=await api('/fixture/receipts')
+    const exact=receipt.receipts.at(-1).observed.destination
+    await widget(root+'-goal').waitFor({timeout:30000})
+    const observed=await snapshot(child)
+    assert.equal(observed.scenario,targetScenario)
+    assert.equal(observed.revision,'001')
+    assert.equal(observed.fingerprint,'prototype_sha256_'+exact.expected_ui_digest.slice(7))
+    const geometry=await child.evaluate(()=>{
+      const dialogue=document.querySelector('[data-region-id="dialogue"]')?.getBoundingClientRect()
+      const result=document.querySelector('[data-region-id="result"]')?.getBoundingClientRect()
+      return {width:innerWidth,overflow:document.documentElement.scrollWidth-innerWidth,dialogue:dialogue?.x,result:result?.x}
+    })
+    assert.ok(geometry.overflow<=2)
+    if(width===1440)assert.ok(geometry.dialogue<geometry.result)
+    if(await peer('result').isVisible())await peer('result').click()
+    if(builder){
+      const step=id=>widget(root+'-steps').locator(`[data-focus-ref="${id}"]`)
+      await step('prototype').waitFor({timeout:15000})
+      assert.equal(await step('prototype').getAttribute('aria-current'),'step')
+      assert.equal(await step('build').isDisabled(),true)
+      await widget('sample-menu').locator('[data-focus-ref="rice"]').click()
+      await widget('sample-menu-inspection').getByText('sample:meal:rice',{exact:true}).waitFor({timeout:15000})
+      await page.screenshot({path:path.join(output,`native-activity-${nativeCase}-prototype-${width}.png`),animations:'disabled'})
+      await step('idea').click()
+      await widget(root+'-idea-focal').waitFor({timeout:15000})
+      assert.equal(await step('prototype').getAttribute('aria-current'),'step')
+      assert.equal(await step('idea').getAttribute('aria-pressed'),'true')
+      assert.equal(await widget(root+'-prototype-decision').isVisible(),false)
+      await page.screenshot({path:path.join(output,`native-activity-${nativeCase}-idea-${width}.png`),animations:'disabled'})
+      await widget(root+'-idea-return').locator('[data-command-id="return"]').click()
+      await widget(root+'-prototype-decision').waitFor({timeout:15000})
+    }else{
+      assert.equal(await widget('pm-operation').locator('[data-task-id="operation-build-9"]').getAttribute('data-task-status'),'running')
+      assert.equal(await widget('pm-site-operation').locator('[data-task-id="operation-site-12"]').getAttribute('data-task-status'),'completed')
+      assert.equal(await widget('pm-next').locator('[data-task-id="external-acceptance-unbound"]').getAttribute('data-task-status'),'unknown')
+      await widget('executors').locator('[data-focus-ref="executor-site"]').click()
+      await widget('executors-inspection').getByText('site:landing/rev-12',{exact:true}).waitFor({timeout:15000})
+      assert.equal(await widget('executors').locator('[data-focus-ref="executor-app"]').getAttribute('aria-current'),'step')
+      assert.equal(await widget('pm-operation').locator('[data-task-id="operation-build-9"]').getAttribute('data-task-status'),'running')
+      await page.screenshot({path:path.join(output,`native-activity-${nativeCase}-focus-${width}.png`),animations:'disabled'})
+    }
+    if(await peer('dialogue').isVisible())await peer('dialogue').click()
+    await chat.fill('Неотправленное уточнение (образец)',{timeout:15000})
+    await mode(builder?'pro':'presentation').click()
+    if(builder){
+      await widget('preview-slot').waitFor({state:'attached',timeout:15000})
+      assert.equal(await widget('preview-slot').locator('iframe').count(),0)
+    }else{
+      await widget('pm-goal').waitFor({state:'attached',timeout:15000})
+    }
+    await mode(builder?'basic':'work').click()
+    if(await peer('dialogue').isVisible())await peer('dialogue').click()
+    assert.equal(await chat.inputValue({timeout:15000}),'Неотправленное уточнение (образец)')
+    assert.deepEqual((await api('/fixture/receipts')).preview_target,receipt.preview_target)
+    checks.push({check:'actual_model_activity_source_in_exact_isolated_preview',case:nativeCase,width,geometry,
+      owner:exact,inspectedSource:observed,unsentDraft:true,humanAcceptance:false})
+    await context.close();active=undefined
+  }
+}
 try{
   if(automationRetry){
     await installedAutomationRetry()
   }else if(installedNative){
     await installedNativeDelivery()
+  }else if(activityAdoption){
+    await installedActivityDelivery()
   }else if(installed){
     await installedDelivery()
   }else if(boundDecision){
     await boundDecisions()
+  }else if(activityNative){
+    await nativeActivityDelivery()
   }else if(nativeCase){
     await nativeDelivery()
   }else if(decisionWitness && decisionOnly){
