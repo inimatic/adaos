@@ -80,6 +80,72 @@ def review_environment(notification_runtime, monkeypatch):
     return service, clock, active, source, selected, principal
 
 
+def test_settled_equal_review_render_avoids_writer_binding_hydration_but_new_outcome_rechecks(review_environment, monkeypatch):
+    from adaos.services.notifications import delivery
+
+    service, clock, active, source, selected, principal = review_environment
+    interaction = reviews._interaction("trial-review.addressed", principal, active, "ru")
+    reviews._notify(service.ctx, active, interaction, principal, "ru")
+    for channel in ("max", "telegram"):
+        assert conversation_delivery.dispatch_once(transport=channel, now=clock[0])
+    with service.store.connect(read_only=True) as con:
+        originals = dict(con.execute("""SELECT r.transport,i.intent_id FROM conversation_output_intents i
+            JOIN conversation_reply_routes r ON r.route_id=i.route_id"""))
+    mids = {"telegram": ["593"], "max": ["mid.fixture"]}
+    for channel in ("max", "telegram"):
+        confirmed(service, originals[channel], channel, mids[channel])
+    source["verdict"] = "accept_result"
+    clock[0] += 11
+    assert reconcile_message_updates(service) == 2
+    accepted = current_edits(service)
+    for channel, envelope in accepted.items():
+        assert conversation_delivery.dispatch_once(transport=channel, now=clock[0])
+        confirmed(service, envelope["envelope_id"], channel, mids[channel])
+    accepted = current_edits(service)
+    from adaos.services.notifications import message_updates
+    real_record = delivery._row_record
+    reads = []
+    def observe_record(con, notification_id):
+        reads.append(con.in_transaction)
+        return real_record(con, notification_id)
+    monkeypatch.setattr(delivery, "_row_record", observe_record)
+    clock[0] += 11
+    assert reconcile_message_updates(service) == 0
+    assert reads and not any(reads)  # one source observation, no effect binding under the writer
+    assert current_edits(service) == accepted
+    with service.store.connect(read_only=True) as con:
+        rows = con.execute("SELECT check_after FROM notification_message_updates WHERE original_intent_id IN (?,?)",
+                           tuple(originals.values())).fetchall()
+        assert len(rows) == 2 and all(row[0] == clock[0] + message_updates._CHECK_SECONDS for row in rows)
+    source["verdict"] = "revise"
+    clock[0] += 11
+    reads.clear()
+    assert reconcile_message_updates(service) == 2
+    assert any(reads)  # a genuinely changed render still enters full current binding/effect
+    assert current_edits(service) != accepted
+
+
+def test_no_outcome_atomically_updates_only_due_schedule(review_environment):
+    from adaos.services.notifications.message_updates import _record_check, _CHECK_SECONDS
+
+    service, clock, *_ = review_environment
+    now = clock[0]
+    with service.store.connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        con.executemany("INSERT INTO notification_message_updates VALUES(?,?,?)", [
+            ("future", now + 50, None),
+            ("registered", now - 10, "legacy.exact"),
+            ("due", now - 20, None),
+        ])
+        for key in ("future", "registered", "due", "missing"):
+            assert _record_check(service, con, key, None, now) == 0
+        rows = {row[0]: tuple(row[1:]) for row in con.execute(
+            "SELECT original_intent_id,check_after,update_intent_id FROM notification_message_updates")}
+        con.commit()
+    assert rows == {"future": (now + 50, None), "registered": (now - 10, "legacy.exact"),
+                    "due": (now + _CHECK_SECONDS, None), "missing": (now + _CHECK_SECONDS, None)}
+
+
 def test_review_edits_the_two_receipted_originals_through_acceptance_and_stable(review_environment):
     service, clock, active, source, selected, principal = review_environment
     ctx, nid = service.ctx, active["notice_id"]

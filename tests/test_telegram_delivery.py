@@ -47,6 +47,72 @@ def test_telegram_outbound_attempt_is_idempotent_and_receipted() -> None:
     assert telegram_delivery.get_attempt(first["attempt_id"]) == delivered
 
 
+def test_prepared_existing_claim_and_attempt_lookup_are_addressed_read_only(monkeypatch):
+    from adaos.services.agent_context import get_ctx
+
+    telegram_delivery.ensure_schema()
+    sql = get_ctx().sql
+    connect = sql.connect
+    modes = []
+    def observe(*, read_only=False):
+        modes.append(read_only)
+        return connect(read_only=read_only)
+    monkeypatch.setattr(sql, "connect", observe)
+    args = dict(hub_id="hub", bot_id="bot", chat_id="42", message_count=1)
+    first = telegram_delivery.claim_outbound("tg-fixture:addressed", **args)
+    assert modes == [True, False]  # missing key rechecked by native writer
+    modes.clear()
+    assert telegram_delivery.claim_outbound("tg-fixture:addressed", **args) == first
+    assert modes == [True]
+    modes.clear()
+    assert telegram_delivery.get_attempt(first["attempt_id"]) == first
+    assert modes == [True]
+    modes.clear()
+    with pytest.raises(telegram_delivery.TelegramDeliveryError, match="idempotency conflict"):
+        telegram_delivery.claim_outbound("tg-fixture:addressed", **{**args, "chat_id": "43"})
+    assert modes == [True]
+    # Native database ownership, not a process-lifetime readiness cache.
+    with connect() as con:
+        con.execute("DROP INDEX idx_telegram_outbound_attempts_status")
+        con.commit()
+    modes.clear()
+    telegram_delivery.ensure_schema()
+    assert modes == [True, False]
+    with connect(read_only=True) as con:
+        assert telegram_delivery._schema_current(con)
+    modes.clear()
+    assert telegram_delivery.get_attempt(first["attempt_id"]) == first and modes == [True]
+
+
+def test_concurrent_missing_telegram_claims_recheck_unique_owner_in_writer(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from adaos.services.agent_context import get_ctx, use_ctx
+
+    ctx = get_ctx()
+    telegram_delivery.ensure_schema()
+    sql = ctx.sql
+    connect = sql.connect
+    ready_to_write = Barrier(2, timeout=15)
+    def observe(*, read_only=False):
+        if not read_only:
+            # Both addressed reads were missing before either native write.
+            ready_to_write.wait()
+        return connect(read_only=read_only)
+    monkeypatch.setattr(sql, "connect", observe)
+    def claim():
+        with use_ctx(ctx):
+            return telegram_delivery.claim_outbound("tg-fixture:concurrent", hub_id="hub", bot_id="bot",
+                                                    chat_id="42", message_count=1)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(claim) for _ in range(2)]
+        receipts = [f.result(timeout=30) for f in futures]
+    assert receipts[0] == receipts[1]
+    with connect(read_only=True) as con:
+        assert con.execute("SELECT COUNT(*) FROM telegram_outbound_attempts WHERE operation_key=?",
+                           ("tg-fixture:concurrent",)).fetchone()[0] == 1
+
+
 def test_telegram_outbound_attempt_rejects_operation_key_conflict() -> None:
     telegram_delivery.claim_outbound(
         "tg-dialog:conflict",
