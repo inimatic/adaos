@@ -6671,7 +6671,7 @@ async def node_yjs_webspace_rebuild_state(
 
 
 @router.get("/yjs/webspaces/{webspace_id}/application-switches", dependencies=[Depends(require_desktop_caller)])
-async def node_yjs_application_switches(webspace_id: str) -> dict[str, Any]:
+async def node_yjs_application_switches(webspace_id: str, request: Request = None) -> dict[str, Any]:
     from adaos.apps.api.desktop_access import current_switch_ingress_timing
     from adaos.services.desktop_access import DesktopAccessService
     from adaos.services.runtime_executor import run_runtime_interactive
@@ -6691,6 +6691,7 @@ async def node_yjs_application_switches(webspace_id: str) -> dict[str, Any]:
         timings.update({f"ingress.{phase}": duration for phase, duration in ingress.phases_ms.items()})
         timings["ingress.total"] = round((ingress.finished - ingress.started) * 1000, 3)
         timings["ingress.to_handler"] = round((submitted - ingress.finished) * 1000, 3)
+    admitted_manifest = getattr(request.state, "adaos_switch_workspace_manifest", None) if request is not None else None
 
     def read():
         timings["interactive_queue"] = round((time.perf_counter() - submitted) * 1000, 3)
@@ -6701,9 +6702,11 @@ async def node_yjs_application_switches(webspace_id: str) -> dict[str, Any]:
         # execution state until application-level visibility is qualified.
         if principal.actor != policy.access.owner:
             return unavailable_application_switches(target, "visibility_profile_unqualified")
-        # Attachment already performs the ordinary current policy check.
-        # Keep the before/after checks, not two copies of each.
-        workspace_row = policy.require_attachment_manifest(principal, target)
+        # The HTTP ingress already authorized the exact manifest. Internal calls
+        # and a differently normalized address still need their own admission.
+        workspace_row = admitted_manifest
+        if workspace_row is None or workspace_row.workspace_id != target:
+            workspace_row = policy.require_attachment_manifest(principal, target)
         timings["access_before"] = round((time.perf_counter() - started) * 1000, 3)
         result = observe_application_switches(target, timing_sink=timings, workspace_row=workspace_row)
         started = time.perf_counter()

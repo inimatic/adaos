@@ -125,7 +125,12 @@ async def require_desktop_caller(request: Request):
             if administrative:
                 await asyncio.to_thread(policy.require, principal, desktop, administer=True)
             if desktop:
-                await _observed_desktop_thread(timings, "attachment", policy.require_attachment, principal, desktop)
+                if request.method == "GET" and suffix == f"/{desktop}/application-switches":
+                    request.state.adaos_switch_workspace_manifest = await _observed_desktop_thread(
+                        timings, "attachment", policy.require_attachment_manifest, principal, desktop,
+                    )
+                else:
+                    await _observed_desktop_thread(timings, "attachment", policy.require_attachment, principal, desktop)
         if request.method in {'POST', 'PATCH'} and request.headers.get('content-type', '').startswith('application/json'):
             if isinstance(payload, dict) and (payload.get('set_home') or payload.get('persist_home') or payload.get('recreate_room')):
                 await asyncio.to_thread(policy.require, principal, desktop, administer=True)

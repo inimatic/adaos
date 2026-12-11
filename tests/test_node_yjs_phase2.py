@@ -66,6 +66,64 @@ def test_application_switch_observation_requires_qualified_owner_visibility(monk
         asyncio.run(node_api_module.node_yjs_application_switches("desktop"))
 
 
+def test_application_switch_http_reuses_attachment_manifest_and_rechecks_access(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from adaos.apps.api import desktop_access as http_access
+    from adaos.domain.personalization_access import SubjectRef
+    from adaos.services import desktop_access
+    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.scenario import application_switch_observation
+
+    actor = SubjectRef("user", "owner")
+    principal = desktop_access.DesktopPrincipal(actor)
+    manifest = SimpleNamespace(workspace_id="desktop")
+    calls = []
+    revoked = False
+    revoke_during_read = False
+
+    def require_manifest(caller, webspace):
+        assert caller == principal and webspace == "desktop"
+        calls.append("manifest")
+        return manifest
+
+    def require_attachment(caller, webspace):
+        assert caller == principal and webspace == "desktop"
+        calls.append("attachment")
+        if revoked:
+            raise CallerAccessDenied("desktop_access_denied")
+
+    def observe(webspace, *, workspace_row, **_):
+        nonlocal revoked
+        assert webspace == "desktop" and workspace_row is manifest
+        calls.append("observe")
+        if revoke_during_read:
+            revoked = True
+        return {"state": "ready", "entries": [{"scenario_id": "warm"}]}
+
+    policy = SimpleNamespace(access=SimpleNamespace(owner=actor),
+                             require_attachment_manifest=require_manifest, require_attachment=require_attachment)
+    monkeypatch.setattr(http_access, "connection_principal", lambda _: principal)
+    monkeypatch.setattr(http_access, "DesktopAccessService", lambda: policy)
+    monkeypatch.setattr(desktop_access, "DesktopAccessService", lambda: policy)
+    monkeypatch.setattr(node_api_module, "default_webspace_id", lambda: "desktop")
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(application_switch_observation, "observe_application_switches", observe)
+    app = FastAPI()
+    app.include_router(node_api_module.router, prefix="/api/node")
+    with TestClient(app) as client:
+        endpoint = "/api/node/yjs/webspaces/desktop/application-switches"
+        response = client.get(endpoint)
+        assert response.status_code == 200 and response.json()["entries"] == [{"scenario_id": "warm"}]
+        assert calls == ["manifest", "observe", "attachment"]
+
+        calls.clear()
+        revoke_during_read = True
+        response = client.get(endpoint)
+        assert response.status_code == 403 and response.json() == {"detail": "desktop_access_denied"}
+        assert calls == ["manifest", "observe", "attachment"]
+
+
 def test_materialization_snapshot_cache_identity_tracks_fresh_source_fingerprint() -> None:
     base = {
         "scenario_id": "builder",
