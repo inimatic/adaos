@@ -44,7 +44,7 @@ def qualify_windows_runtime(python: Path, destination: Path, case: Path, env: di
         api_port, supervisor_port, slot_a, slot_b = (listener.getsockname()[1] for listener in sockets)
     runtime_env = dict(env, ADAOS_SUPERVISOR_HOST='127.0.0.1', ADAOS_SUPERVISOR_PORT=str(supervisor_port),
                        ADAOS_SUPERVISOR_SLOT_A_PORT=str(slot_a), ADAOS_SUPERVISOR_SLOT_B_PORT=str(slot_b),
-                       ADAOS_REALTIME_ENABLE='0')
+                       ADAOS_REALTIME_ENABLE='0', ENV_TYPE='prod')
     api_base = f'http://127.0.0.1:{api_port}'
     controller = f'http://127.0.0.1:{supervisor_port}'
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -91,12 +91,15 @@ def qualify_windows_runtime(python: Path, destination: Path, case: Path, env: di
                                stdout=log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
                                timeout=15, check=False)
             process.wait(timeout=30)
-            for port in (api_port, supervisor_port):
-                try:
-                    with socket.create_connection(('127.0.0.1', port), timeout=.5):
-                        raise RuntimeError('supervised Windows qualification left a listener')
-                except ConnectionRefusedError:
-                    pass
+            probe = (
+                'import json, psutil, sys; ports = set(map(int, sys.argv[1:])); '
+                'print(json.dumps(sorted({c.laddr.port for c in psutil.net_connections(kind="tcp") '
+                'if c.status == psutil.CONN_LISTEN and c.laddr.port in ports})))'
+            )
+            listeners = json.loads(subprocess.check_output([str(python), '-I', '-c', probe, str(api_port),
+                str(supervisor_port), str(slot_a), str(slot_b)], cwd=destination, env=runtime_env, timeout=15))
+            if listeners:
+                raise RuntimeError('supervised Windows qualification left a listener')
 
 
 def qualify_windows(args, output: Path, record: dict) -> None:
