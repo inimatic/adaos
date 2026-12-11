@@ -34,12 +34,21 @@ import scenario_switch_benchmark as benchmark  # noqa: E402
 
 
 class LocalBuildHandler(SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def end_headers(self) -> None:
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
     def log_message(self, *_args) -> None:
         pass
+
+
+class LocalBuildServer(ThreadingHTTPServer):
+    # This is the private static artifact carrier, not the Core/browser
+    # workload. A burst of module requests must not fail at the default small
+    # Python accept queue before the actual navigation can be measured.
+    request_queue_size = 128
 
 
 def main() -> int:
@@ -166,7 +175,7 @@ def main() -> int:
 
     def launch_browser() -> int:
         nonlocal server
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), partial(LocalBuildHandler, directory=str(build)))
+        server = LocalBuildServer(("127.0.0.1", args.port), partial(LocalBuildHandler, directory=str(build)))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         env = {**os.environ, "ADAOS_E2E_API": base, "ADAOS_E2E_CLIENT": f"http://127.0.0.1:{args.port}",
                "ADAOS_E2E_HUB_TOKEN": token, "ADAOS_E2E_WEBSPACE": args.webspace,

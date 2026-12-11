@@ -112,6 +112,18 @@ const launcherReads = new Map()
 const rebuildReads = new Map()
 report.rebuildReads = []
 report.launcherReads = []
+// Distinguish the local qualification artifact carrier from an admitted
+// Core observation or an Open failure. Retain only static path metadata, not
+// query credentials, document text or business response bodies.
+report.staticAssetFailures = []
+report.staticAssetFailureTotal = 0
+const recordStaticAssetFailure=(request,condition)=>{
+  const url=new URL(request.url())
+  if(url.origin!==new URL(client).origin || !['script','stylesheet','font','image'].includes(request.resourceType())) return
+  report.staticAssetFailureTotal++
+  if(report.staticAssetFailures.length<32)report.staticAssetFailures.push({path:url.pathname.slice(0,200),
+    resourceType:request.resourceType(),condition})
+}
 const openIntents = new Map()
 const recordOpenIntent = (payload, transport) => {
   if ((!requireBoundRuntime && !coldLauncherProbe) || !payload || typeof payload !== 'object' ||
@@ -161,10 +173,12 @@ page.on('request', request => {
   }
 })
 page.on('response', response => {
+  if(response.status()>=400)recordStaticAssetFailure(response.request(),'http_'+response.status())
   const row=launcherReads.get(response.request())
   if(row) row.responseAtMs=performance.now()
 })
 page.on('requestfailed', request => {
+  recordStaticAssetFailure(request,String(request.failure()?.errorText||'request_failed').slice(0,100))
   const launcher=launcherReads.get(request)
   if(launcher) {
     launcher.durationMs=performance.now()-launcher.started
