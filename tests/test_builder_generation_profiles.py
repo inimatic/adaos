@@ -13,6 +13,17 @@ def test_existing_projects_keep_the_default_route(name):
     assert profile_metadata(name) == {}
 
 
+def test_activity_profile_is_explicit_first_prototype_choice_with_normal_owner_protocol():
+    name='s2-inline-activity-observation-v3'
+    metadata=profile_metadata(name)
+    assert metadata['builder_activity_design_profile']=='activity-observation-v3'
+    assert metadata['builder_generation_run_protocol']=='v1'
+    assert metadata['builder_task_pipeline']=='1' and metadata['builder_provider_call_limit']==2
+    assert metadata['builder_candidate_repair_limit']==0
+    assert not any('model' in key or 'resource' in key or 'binding' in key for key in metadata)
+    assert profile_metadata(None)=={}
+
+
 @pytest.mark.parametrize('name',['s2-inline-semantic-input-v1','s1-facts-inline-semantic-input-v1',
     's1-facts-inline-bounded-v1','s2-inline-bounded-v1','s2-inline-semantic-json-bounded-v1'])
 def test_semantic_input_profiles_are_project_scoped_without_changing_the_account(name):

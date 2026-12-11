@@ -5,6 +5,15 @@ from __future__ import annotations
 def profile_metadata(name):
     if name in (None, "default"):
         return {}
+    if name == "s2-inline-activity-observation-v3":
+        # An explicit per-Project DEV choice for the first observation-only
+        # Prototype, not an automatic classification or a new account/model.
+        # Both normal model stages and the ordinary owner-bound Run remain.
+        from .activity_design_proposal import PROFILE_V3
+        return {"builder_generation_profile":name,"builder_generation_run_protocol":"v1",
+                "builder_task_pipeline":"1","builder_context_strategy":"full","builder_context_retrieval":"inline",
+                "builder_interpretation_output_mode":"typed","builder_activity_design_profile":PROFILE_V3,
+                "builder_provider_call_limit":2,"builder_candidate_repair_limit":0}
     modes = {"s2-inline-typed-v1": "typed",
              "s2-inline-json-envelope-v1": "json_text_envelope",
              "s2-inline-semantic-input-v1":"typed",
