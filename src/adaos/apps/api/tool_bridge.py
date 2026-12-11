@@ -4547,7 +4547,7 @@ async def _execute_exact_local_invocation(
 
     dispatch_started = time.perf_counter()
 
-    def run_local():
+    def run_local(on_read_execution_deadline=None):
         admitted_body = body.model_copy(update={"arguments": payload, "invocation_context_ref": None})
         _reject_obsolete_projection_read(body, mutating=mutating)
         budget = remaining()
@@ -4562,11 +4562,44 @@ async def _execute_exact_local_invocation(
                     if budget is not None and budget <= 0:
                         raise InvocationAdmissionError("deadline_exceeded", "deadline_before_dispatch")
                     return manager.run_tool(skill, public_tool, payload, timeout=budget)
-            return manager.run_tool(skill, public_tool, payload, timeout=budget)
+            return manager.run_tool(
+                skill, public_tool, payload, on_read_execution_deadline=on_read_execution_deadline,
+            )
 
     try:
         with admitted_invocation(envelope, attempt=attempt):
-            result_value = await anyio.to_thread.run_sync(run_local)
+            budget = remaining()
+            if budget is not None and budget <= 0:
+                raise InvocationAdmissionError("deadline_exceeded", "deadline_before_dispatch")
+            if mutating:
+                result_value = await anyio.to_thread.run_sync(run_local)
+            else:
+                # Bound the read waiter separately so the dispatch worker can
+                # run the handler and keep its capacity slot until it exits.
+                loop = asyncio.get_running_loop()
+                read_timeout = asyncio.timeout(budget)
+                waiting_for_read = True
+
+                def shorten_read_deadline(deadline_at: float) -> None:
+                    current_deadline = read_timeout.when()
+                    if waiting_for_read and not read_timeout.expired() and (
+                        current_deadline is None or deadline_at < current_deadline
+                    ):
+                        read_timeout.reschedule(deadline_at)
+
+                def on_read_execution_deadline(deadline_at: float) -> None:
+                    loop_deadline = loop.time() + (deadline_at - time.monotonic())
+                    loop.call_soon_threadsafe(shorten_read_deadline, loop_deadline)
+
+                async with read_timeout:
+                    worker = asyncio.create_task(anyio.to_thread.run_sync(run_local, on_read_execution_deadline))
+                    try:
+                        result_value = await asyncio.shield(worker)
+                    except asyncio.CancelledError:
+                        worker.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+                        raise
+                    finally:
+                        waiting_for_read = False
         if not attempt.accepted():
             raise InvocationAdmissionError("authority_invalid", "attempt_acceptance_missing")
         _reject_obsolete_projection_read(body, mutating=mutating)

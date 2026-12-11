@@ -22,7 +22,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Mapping, Optional
 
 import yaml
 from packaging.requirements import InvalidRequirement, Requirement
@@ -3677,6 +3677,7 @@ class SkillManager:
         allow_inactive: bool = False,
         slot: str | None = None,
         bypass_yjs_guard: bool = False,
+        on_read_execution_deadline: Callable[[float], None] | None = None,
     ) -> Any:
         from adaos.services.policy.invocation import (
             bind_accepted_executor_facts, current_envelope, invocation_execution_scope,
@@ -3684,6 +3685,11 @@ class SkillManager:
         )
 
         envelope = current_envelope()
+        if on_read_execution_deadline is not None:
+            from adaos.services.skill.tool_contract import side_effects_are_read_only
+
+            if envelope is None or not side_effects_are_read_only(envelope.effect):
+                raise ValueError("a caller-owned execution deadline requires an admitted read")
         if envelope is not None:
             from adaos.domain.artifact_release import canonical_payload_digest
             from adaos.domain.invocation import InvocationAdmissionError
@@ -3894,6 +3900,11 @@ class SkillManager:
         call_timings: dict[str, float] = {}
         call_meta = payload.get("_meta") if isinstance(payload.get("_meta"), Mapping) else {}
         execution_submitted_at = 0.0
+        read_execution_deadline = None
+
+        def check_read_execution_deadline() -> None:
+            if read_execution_deadline is not None and time.monotonic() >= read_execution_deadline:
+                raise TimeoutError(f"tool '{target_tool}' timed out after {execution_timeout} seconds")
 
         def _call_tool() -> Any:
             from adaos.services.applications.runtime_selection import application_execution
@@ -3922,6 +3933,7 @@ class SkillManager:
                     )
                     execution_grant = verify_current_invocation_access(ctx, envelope)
                     self._load_runtime_data_projections(data, skill_name=name)
+                    check_read_execution_deadline()
                     durable_acceptance = mark_invocation_accepted()
                     if durable_acceptance:
                         # The journal's fsync may have waited behind another
@@ -3931,6 +3943,7 @@ class SkillManager:
                         execution_grant = verify_current_invocation_access(ctx, envelope)
                     if envelope.control.deadline_at is not None and time.time() >= envelope.control.deadline_at:
                         raise InvocationAdmissionError("deadline_exceeded", "deadline_before_handler")
+                    check_read_execution_deadline()
                     bind_accepted_executor_facts(
                         execution_contract, execution_grant,
                         resource_declaration_binding=resource_binding_sink[0],
@@ -3967,7 +3980,13 @@ class SkillManager:
             )
             execution_submitted_at = time.perf_counter()
 
-            if execution_timeout:
+            if on_read_execution_deadline is not None:
+                if execution_timeout:
+                    read_execution_deadline = time.monotonic() + execution_timeout
+                    on_read_execution_deadline(read_execution_deadline)
+                result = _call_tool()
+                check_read_execution_deadline()
+            elif execution_timeout:
                 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
                 from contextvars import copy_context
 

@@ -576,6 +576,65 @@ def test_changed_actual_slot_contract_fails_before_handler(executor, monkeypatch
     assert not (executor.ctx.paths.state_dir() / "fixture-write-count.txt").exists()
 
 
+def test_exact_read_runs_handler_in_existing_dispatch_worker(executor, monkeypatch):
+    from adaos.services.skill import manager as manager_module
+
+    ref = issue_modal(executor.world).ref
+    dispatch_threads, handler_threads = [], []
+    run_tool = executor.manager.run_tool
+    execute_tool = manager_module.execute_tool
+
+    def observe_dispatch(*args, **kwargs):
+        dispatch_threads.append(threading.get_ident())
+        return run_tool(*args, **kwargs)
+
+    def observe_handler(*args, **kwargs):
+        handler_threads.append(threading.get_ident())
+        return execute_tool(*args, **kwargs)
+
+    monkeypatch.setattr(executor.manager, "run_tool", observe_dispatch)
+    monkeypatch.setattr(manager_module, "execute_tool", observe_handler)
+    result = call(executor, ref, args={"value": 5})
+
+    assert result.status_code == 200, result.text
+    assert result.json()["attempt"]["accepted"] is True
+    assert len(dispatch_threads) == 1
+    assert handler_threads == dispatch_threads
+
+
+@pytest.mark.parametrize("request_timeout,tool_timeout", [(2, None), (30, 2)])
+def test_exact_read_reports_deadline_while_accepted_worker_drains(executor, monkeypatch, request_timeout, tool_timeout):
+    from adaos.services.skill import manager as manager_module
+
+    if tool_timeout is not None:
+        executor.resolved["tools"]["read"]["timeout_seconds"] = tool_timeout
+        executor.manager._write_resolved_manifest(executor.slot, executor.resolved)
+    ref = issue_modal(executor.world).ref
+    started, release, completed = threading.Event(), threading.Event(), threading.Event()
+    execute_tool = manager_module.execute_tool
+
+    def held_handler(*args, **kwargs):
+        started.set()
+        try:
+            if not release.wait(timeout=8):
+                raise RuntimeError("test read handler was never released")
+            return execute_tool(*args, **kwargs)
+        finally:
+            completed.set()
+
+    monkeypatch.setattr(manager_module, "execute_tool", held_handler)
+    try:
+        result = call(executor, ref, args={"value": 5}, request_id="read-deadline", timeout=request_timeout)
+        assert result.status_code == 408, result.text
+        detail = result.json()["detail"]
+        assert detail["code"] == "deadline_exceeded"
+        assert detail["attempt"]["accepted"] is True
+        assert started.is_set() and not completed.is_set()
+    finally:
+        release.set()
+        assert not started.is_set() or completed.wait(timeout=8)
+
+
 def test_accepted_timeout_does_not_repeat_mutation(executor):
     ref = issue_modal(executor.world).ref
     first = call(executor, ref, tool="write", args={"delay": 3}, request_id="timeout-write", timeout=2)
