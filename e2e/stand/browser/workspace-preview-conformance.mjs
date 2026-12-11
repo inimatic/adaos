@@ -12,6 +12,7 @@ const installed = process.env.ADAOS_CW_BUILDER_DELIVERY === '1'
 const activityAdoption = process.env.ADAOS_CW_ACTIVITY_ADOPTION === '1'
 const activityCopyAdoption = process.env.ADAOS_CW_ACTIVITY_COPY_ADOPTION === '1'
 const geometryAdoption = process.env.ADAOS_CW_GEOMETRY_ADOPTION === '1'
+const geometryTicket = process.env.ADAOS_CW_GEOMETRY_TICKET_WITNESS === '1'
 const contentAdoption = process.env.ADAOS_CW_ACTIVITY_CONTENT_ADOPTION === '1'
 const decisionAdoption = process.env.ADAOS_CW_ACTIVITY_DECISION_ADOPTION === '1'
 const activityNative = process.env.ADAOS_CW_ACTIVITY_NATIVE === '1'
@@ -39,6 +40,7 @@ assert.ok(!activityAdoption||(installed&&!nativeCase&&!installedNative&&!automat
 assert.ok(!activityCopyAdoption || activityAdoption)
 assert.ok(!geometryAdoption || activityCopyAdoption)
 assert.ok(!contentAdoption || geometryAdoption)
+assert.ok(!geometryTicket || contentAdoption)
 assert.ok(!decisionAdoption || contentAdoption)
 assert.ok(!activityNative||(!installed&&!installedNative&&!decisionWitness&&['builder','pm','workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase)
   &&(!authorityNative||activityNativeProposed&&(nativeCase==='builder_fields'||nativeResourceCase||nativeOrdinaryCase))))
@@ -934,6 +936,12 @@ async function installedActivityDelivery(){
     await separator.waitFor({timeout:15000})
     const beforeWidth=Math.round((await conversation.boundingBox()).width)
     const beforeHeight=Math.round((await panel.locator('iframe').boundingBox()).height)
+    const tickets=async()=>{
+      const {items}=await api('/api/development-tickets?source=surface_size_controls')
+      return items
+    }
+    const preferences=async()=>(await api('/api/personalization/current-user/preferences')).preferences
+    if(geometryTicket)assert.deepEqual(await tickets(),[])
     const exactFrame=frame
     await frame.locator('[data-webui-widget-id="recipe-add"] [data-command-id="add"]').click({timeout:15000})
     await frame.getByText('Салат с огурцом',{exact:true}).waitFor({timeout:10000})
@@ -942,7 +950,7 @@ async function installedActivityDelivery(){
     await page.mouse.down();await page.mouse.move(start.x+start.width/2+100,start.y+Math.min(start.height/2,100),{steps:8});await page.mouse.up()
     const width=Math.round((await conversation.boundingBox()).width)
     assert.ok(width>=beforeWidth+80,`Horizontal pane must grow: ${beforeWidth} -> ${width}`)
-    const saveShared=async()=>{
+    const saveShared=async(withTicket=false)=>{
       const controls=page.locator('.geometry-controls:visible').first()
       await controls.waitFor({timeout:15000})
       const select=controls.locator('select')
@@ -950,21 +958,63 @@ async function installedActivityDelivery(){
       await select.nth(0).selectOption('all');await select.nth(1).selectOption('all')
       const ticket=controls.locator('input[type=checkbox]')
       await ticket.waitFor({timeout:10000});assert.equal(await ticket.isChecked(),false)
-      // Real scoped preference, but never create a ticket merely by saving.
+      if(withTicket)await ticket.check()
+      const ticketResponse=withTicket?page.waitForResponse(item=>new URL(item.url()).pathname==='/api/development-tickets'&&
+        item.request().method()==='POST',{timeout:15000}):null
+      // Saving a scoped preference is not an implicit ticket.
       const save=controls.locator('.geometry-scope button').first()
       await save.waitFor({state:'visible',timeout:15000})
       await save.click({timeout:15000})
+      const reply=ticketResponse?await ticketResponse:null
+      if(reply)assert.equal(reply.status(),201)
       await controls.locator('.geometry-feedback button').waitFor({timeout:15000})
       await controls.locator('.geometry-feedback button').click()
+      return reply?await reply.json():null
     }
     await saveShared()
-    await viewportGrip.press('Shift+ArrowUp');await viewportGrip.press('Shift+ArrowUp')
+    if(geometryTicket)assert.deepEqual(await tickets(),[])
+    await viewportGrip.press('Shift+ArrowUp')
+    if(geometryTicket){
+      const saved=await preferences(),temp=Math.round((await panel.locator('iframe').boundingBox()).height)
+      const scope=page.locator('.geometry-controls:visible .geometry-scope').first()
+      await scope.locator('select').nth(0).selectOption('all');await scope.locator('select').nth(1).selectOption('all')
+      const consent=scope.locator('input[type=checkbox]')
+      await consent.check()
+      await viewportGrip.press('ArrowDown');await viewportGrip.press('ArrowUp')
+      assert.equal(await consent.isChecked(),false,'A new size edit must invalidate earlier ticket consent')
+      await consent.check()
+      await scope.locator('button').nth(1).click()
+      assert.equal(Math.round((await panel.locator('iframe').boundingBox()).height),temp)
+      assert.deepEqual(await preferences(),saved);assert.deepEqual(await tickets(),[])
+    }
+    await viewportGrip.press('Shift+ArrowUp')
     const height=Math.round((await panel.locator('iframe').boundingBox()).height)
     assert.ok(height<=beforeHeight-80&&height>=280,`Vertical viewport must shrink: ${beforeHeight} -> ${height}`)
-    await saveShared()
+    let ticketProof
+    const first=await saveShared(geometryTicket)
+    if(geometryTicket){
+      assert.equal(first.ticket_duplicate,false)
+      const saved=first.ticket
+      assert.equal(saved.component_ref,'widget:design-preview-inline')
+      assert.equal(saved.kind,'feedback');assert.equal(saved.status,'proposed')
+      assert.equal(saved.target_scope.scenario_id,'builder');assert.equal(saved.target_scope.webspace_id,'desktop')
+      assert.deepEqual(saved.metadata.requested_size,{axis:'height',extent_px:height})
+      assert.deepEqual(saved.metadata.requested_scope,{devices:'all',desktops:'all',scenario:'builder'})
+      assert.equal(saved.metadata.surface.ref,saved.component_ref);assert.ok(saved.metadata.surface.page)
+      assert.equal((await tickets()).length,1)
+      await viewportGrip.press('Shift+ArrowDown');await viewportGrip.press('Shift+ArrowUp')
+      assert.equal(Math.round((await panel.locator('iframe').boundingBox()).height),height)
+      const repeated=await saveShared(true)
+      assert.equal(repeated.ticket_duplicate,true);assert.equal(repeated.ticket.ticket_id,saved.ticket_id)
+      const persisted=await tickets();assert.equal(persisted.length,1);assert.equal(persisted[0].ticket_id,saved.ticket_id)
+      assert.equal(persisted[0].occurrence_count,2)
+      ticketProof={ticketId:saved.ticket_id,target:saved.target_scope,surface:saved.metadata.surface,
+        extent:saved.metadata.requested_size,status:saved.status,ordinarySaveWithoutTicket:true,temporaryWithoutTicket:true,
+        newEditNeedsConsent:true,repeatedSameTicket:true,isolatedOnly:true}
+    }
     assert.equal(await (await panel.locator('iframe').elementHandle()).contentFrame(),exactFrame)
     await exactFrame.getByText('Салат с огурцом',{exact:true}).waitFor({timeout:10000})
-    const prefs=(await api('/api/personalization/current-user/preferences')).preferences
+    const prefs=await preferences()
     const rules=Object.entries(prefs).filter(([key])=>key.startsWith('ui.surface_size.v1:')).map(([,value])=>value)
     assert.ok(rules.some(rule=>rule.id==='conversation'&&rule.axis==='width'&&rule.extentPx===width&&rule.webspace==='*'))
     assert.ok(rules.some(rule=>rule.id==='design-preview-inline'&&rule.axis==='height'&&rule.extentPx===height&&rule.webspace==='*'))
@@ -976,7 +1026,8 @@ async function installedActivityDelivery(){
     await page.setViewportSize({width:1440,height:960})
     await page.waitForFunction(expected=>Math.abs(document.querySelector('ada-workspace-layout [data-region-id="conversation"]').getBoundingClientRect().width-expected)<2,width)
     assert.deepEqual((await api('/api/personalization/current-user/preferences')).preferences,prefs)
-    resizedGeometry={beforeWidth,width,beforeHeight,height,exactFramePreserved:true,localInteractionPreserved:true,passiveClampUnchanged:true}
+    resizedGeometry={beforeWidth,width,beforeHeight,height,exactFramePreserved:true,localInteractionPreserved:true,
+      passiveClampUnchanged:true,...(ticketProof?{ticket:ticketProof}:{})}
   }
   await page.screenshot({path:path.join(output,'builder-activity-prototype-wide.png'),animations:'disabled'})
   await page.setViewportSize({width:1405,height:1227})

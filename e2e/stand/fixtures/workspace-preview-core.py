@@ -60,11 +60,15 @@ parser.add_argument("--activity-adoption-witness", action="store_true",
                     help="Activate an exact isolated Builder activity candidate and a local recipe Preview")
 parser.add_argument("--activity-content-witness", action="store_true",
                     help="Read real retained dialogue and exercise the synthetic owner journey's review states")
+parser.add_argument("--geometry-ticket-witness", action="store_true",
+                    help="Admit normal Dev Ticket ingress exclusively in the isolated installed Builder")
 parser.add_argument("--advisory-reference",choices=("builder","pm"),
                     help="Compile an independently reviewed synthetic semantic advice reference")
 args = parser.parse_args()
 if args.activity_content_witness and not args.activity_adoption_witness:
     parser.error("Activity content qualification is restricted to the isolated recipe Builder witness")
+if args.geometry_ticket_witness and not args.activity_content_witness:
+    parser.error("Geometry feedback requires the separate isolated installed Builder witness")
 if args.activity_adoption_witness and (not args.builder_packages_dir or args.native_authoring_series
         or args.native_case or args.decision_witness or args.automation_retry_witness):
     parser.error("Activity adoption requires its separate installed Builder conformance stand")
@@ -1262,6 +1266,12 @@ app.include_router(gateway.router)
 app.include_router(node_api.router,prefix='/api/node')
 app.include_router(personalization.router,prefix='/api')
 app.include_router(builder.router,prefix='/api/builder')
+if args.geometry_ticket_witness:
+    from adaos.apps.api import development_tickets
+    # Actual owner ingress in a new fenced runtime, not a fixture ticket
+    # response or a request against an existing development backlog.
+    assert development_tickets._get_service().root.resolve().is_relative_to(base)
+    app.include_router(development_tickets.router,prefix='/api/development-tickets')
 if native_resource_binding is not None or native_directory_bindings is not None:
     # Real production resource ingress, not a fixture-specific read or write
     # response. The copied immutable publication owns these local records.
