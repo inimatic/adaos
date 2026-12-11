@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from . import semantic_edit_requests, semantic_options
+from .activity_order_revision import parse_order_refinement
 from .attended_activity_order_scope import discover_order_suggestion_scope, parse_order_suggestion
 from .attended_copy_refinement import parse_copy_refinement
 from .attended_model_scope import discover_copy_scope, parse_copy_suggestion
@@ -25,7 +26,10 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
             or turn.get("ingress_route_id") != "voice_chat"
             or not actor or actor != turn.get("user_ref") or not actor.startswith("user:")):
         return None
-    refinement = parse_copy_refinement(turn["text"])
+    order_reply = parse_order_refinement(turn["text"])
+    refinement = order_reply if order_reply is not None else parse_copy_refinement(turn["text"])
+    refinement_kind = "order" if order_reply is not None else "copy"
+    refinement_family = "activity_order" if order_reply is not None else "copy"
     literal = semantic_edit_requests.parse_request(turn["text"]) if refinement is None else None
     order_request = literal is not None and (literal["kind"] == "moment_order"
         or literal.get("reason") == "exact_panel_and_activity_names_required")
@@ -58,9 +62,9 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
 
     if refinement is not None:
         if turn.get("addressed_projects"):
-            return hint("copy_refinement_unavailable")
-        if refinement["status"] != "exact_text":
-            return hint("copy_refinement_expected")
+            return hint(refinement_family + "_refinement_unavailable")
+        if refinement["status"] not in {"exact_text", "exact_pair"}:
+            return hint(refinement_family + "_refinement_expected")
     if turn.get("addressed_projects") and (order_suggestion or order_request):
         return hint("activity_order_suggestion_scope")
     service = SemanticAdmissionService.from_context()
@@ -68,7 +72,7 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
         head = service.graph.workflow._committed_prototype_publication("scenario", identity, include_snapshot=False)
         if head is None:
             if refinement is not None:
-                return hint("copy_refinement_unavailable")
+                return hint(refinement_family + "_refinement_unavailable")
             if order_request or order_suggestion:
                 return hint("activity_order_needs_prototype")
             return hint("copy_suggestion_needs_prototype") if suggestion is not None else None
@@ -92,7 +96,7 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
             address = {"conversation_id": turn["conversation_id"], "thread_id": turn["thread_id"],
                        "webspace_id": turn["webspace_id"], "principal_scope": [actor], "locale": locale}
             if refinement is not None:
-                result = semantic_options.present_copy_refinement(service, turn, focus["prototype_revision"])
+                result = semantic_options.present_refinement(service, turn, focus["prototype_revision"], refinement_kind)
             elif proposal is not None:
                 decision = semantic_options.present_model_decision(service, project_ref=project,
                     admission_id=proposal["admission_id"], allow_chat_refinement=True, **address)
@@ -107,7 +111,7 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
                     "The current Prototype already matches. No new revision is needed.")}
             if result["status"] != "review_ready":
                 if refinement is not None:
-                    return hint("copy_" + result["status"])
+                    return hint(refinement_family + "_" + result["status"])
                 if order_request:
                     if result.get("reason") == "panel_order_names_unavailable":
                         return hint("activity_order_names_unavailable")

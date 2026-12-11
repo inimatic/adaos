@@ -18,6 +18,7 @@ COMMAND = "builder.semantic.option.accept"
 REFINE_COMMAND = "builder.semantic.option.refine"
 OWNER = "builder.semantic_options"
 REPLAY_CONTRACT = "adaos.builder.semantic_option_set.replay.v1"
+_REFINEMENT_ORIGIN_FIELDS = {"copy": "copy_origin_message_id", "order": "order_origin_message_id"}
 
 
 def present_options(
@@ -47,11 +48,11 @@ def present_verbatim_review(admission: SemanticAdmissionService, *, project_ref:
         source_message_id=source_message_id, expected_revision=expected_revision)
     if result['status'] != 'review_ready':
         return result
-    copy_origin = _refinement_origin(admission, result['option_set'], scopes, allow_chat_refinement)
+    refinement = _refinement_origin(admission, result['option_set'], scopes, allow_chat_refinement)
     order_prompt = _order_review_prompt(admission, result['option_set'], locale)
     _require_order_topic(order_prompt, scopes, project_ref, thread_id, webspace_id)
     return {**result, **_present_frozen(result['option_set'], conversation_id, scopes, locale, webspace_id, thread_id,
-                                       copy_origin=copy_origin, extra_prompt=order_prompt)}
+                                       refinement=refinement, extra_prompt=order_prompt)}
 
 
 def present_model_decision(admission: SemanticAdmissionService, *, project_ref: str, admission_id: str,
@@ -60,18 +61,18 @@ def present_model_decision(admission: SemanticAdmissionService, *, project_ref: 
                            allow_chat_refinement: bool = False) -> dict[str, Any]:
     scopes = _review_principals(conversation_id, principal_scope)
     option_set = admission.read_model_decision(project_ref=project_ref, admission_id=admission_id)
-    copy_origin = _refinement_origin(admission, option_set, scopes, allow_chat_refinement)
+    refinement = _refinement_origin(admission, option_set, scopes, allow_chat_refinement)
     order_prompt = _order_review_prompt(admission, option_set, locale)
     _require_order_topic(order_prompt, scopes, project_ref, thread_id, webspace_id)
     return _present_frozen(option_set, conversation_id, scopes, locale, webspace_id, thread_id,
-                           copy_origin=copy_origin, extra_prompt=order_prompt)
+                           refinement=refinement, extra_prompt=order_prompt)
 
 
 def _refinement_origin(admission, option_set, scopes, enabled):
     if not enabled or len(scopes) != 1 or not scopes[0].startswith("user:"):
         return None
-    target = admission.copy_refinement_target(**{key: option_set[key] for key in ("project_ref", "admission_id", "option_set_id")})
-    return target["source_message_id"] if target else None
+    target = admission.refinement_target(**{key: option_set[key] for key in ("project_ref", "admission_id", "option_set_id")})
+    return (target["kind"], target["source_message_id"]) if target else None
 
 
 def _order_review_prompt(admission, option_set, locale):
@@ -102,13 +103,14 @@ def _require_order_topic(prompt, scopes, project_ref, thread_id, webspace_id):
         raise BuilderWorkflowError("presentation order requires one authenticated Web project topic")
 
 
-def present_copy_refinement(admission: SemanticAdmissionService, turn: Mapping[str, Any], expected_revision: str) -> dict[str, Any]:
+def present_refinement(admission: SemanticAdmissionService, turn: Mapping[str, Any],
+                       expected_revision: str, kind: str) -> dict[str, Any]:
     """Join the verified current Web turn to the exact earlier trusted Refine gesture."""
     project = turn["project_ref"]
     actor = turn["actor_ref"]
     address = {"conversation_id": turn["conversation_id"], "thread_id": turn["thread_id"], "webspace_id": turn["webspace_id"]}
     source_id = turn["source_message_id"]
-    observed = conversation_store.read_latest_topic_copy_decision(source_id, **address,
+    observed = conversation_store.read_latest_topic_semantic_decision(source_id, **address,
         channel_id=conversation_links.BUILDER_CHANNEL_ID, message_owner=conversation_links.BUILDER_OWNER,
         decision_owner=OWNER, actor_id=actor, exact_text=turn["text"])
     if not observed:
@@ -121,7 +123,10 @@ def present_copy_refinement(admission: SemanticAdmissionService, turn: Mapping[s
     refine = next((action for action in interaction.get("actions", []) if action["action_id"] == "refine"), {})
     outcome = dispatch.get("outcome") or {}
     ready_epoch = outcome.get("refinement_ready_epoch")
-    if (not origin or origin != metadata.get("copy_origin_message_id") or response.get("actor_id") != actor
+    origin_field = _REFINEMENT_ORIGIN_FIELDS[kind]
+    assurance = response.get("assurance_receipt") or {}
+    if (not origin or origin != metadata.get(origin_field) or response.get("actor_id") != actor
+            or any(metadata.get(field) for field in _REFINEMENT_ORIGIN_FIELDS.values() if field != origin_field)
             or interaction.get("status") not in {"accepted", "cancelled"}
             or metadata.get("pending_action_kind") != KIND or metadata.get("project_ref") != project
             or interaction["interaction_id"] != "interaction." + str(metadata.get("option_set_id"))
@@ -130,6 +135,8 @@ def present_copy_refinement(admission: SemanticAdmissionService, turn: Mapping[s
             or (command.get("semantics") or {}).get("executor") != OWNER
             or response.get("source") != "action" or refine.get("principal_scope") != [actor]
             or (command.get("assurance") or {}).get("trusted_interface_required") is not True
+            or not assurance.get("admitted") or not (assurance.get("capabilities") or {}).get("trusted_interface")
+            or not assurance.get("presentation_id") or response.get("presentation_id") != assurance["presentation_id"]
             or dispatch.get("command") != command
             or dispatch.get("response_id") != response_id or dispatch.get("status") != "cancelled"
             or outcome.get("reason_code") != "semantic_option_refinement_requested"
@@ -137,13 +144,16 @@ def present_copy_refinement(admission: SemanticAdmissionService, turn: Mapping[s
         return {"status": "refinement_unavailable"}
     if not observed["reply_epoch"] >= ready_epoch:
         return {"status": "refinement_answer_too_early"}
-    result = admission.prepare_copy_refinement(project_ref=project, admission_id=metadata["admission_id"],
+    result = admission.prepare_refinement(kind=kind, project_ref=project, admission_id=metadata["admission_id"],
         option_set_id=metadata["option_set_id"], response_id=response_id, origin_message_id=origin,
         source_message_id=source_id, instruction=turn["text"], expected_revision=expected_revision)
     if result["status"] != "review_ready":
         return result
+    locale = turn.get("locale") or "en"
+    order_prompt = _order_review_prompt(admission, result["option_set"], locale)
+    _require_order_topic(order_prompt, [actor], project, address["thread_id"], address["webspace_id"])
     return {**result, **_present_frozen(result["option_set"], address["conversation_id"], [actor],
-        turn.get("locale") or "en", address["webspace_id"], address["thread_id"], copy_origin=source_id)}
+        locale, address["webspace_id"], address["thread_id"], refinement=(kind, source_id), extra_prompt=order_prompt)}
 
 
 def _review_principals(conversation_id: str, principal_scope: Sequence[str]) -> list[str]:
@@ -156,7 +166,7 @@ def _review_principals(conversation_id: str, principal_scope: Sequence[str]) -> 
     return scopes
 
 
-def _present_frozen(option_set, conversation_id, scopes, locale, webspace_id, thread_id, *, copy_origin=None, extra_prompt=None):
+def _present_frozen(option_set, conversation_id, scopes, locale, webspace_id, thread_id, *, refinement=None, extra_prompt=None):
     identifier = "interaction." + option_set["option_set_id"]
     metadata = {
         "domain": "builder",
@@ -170,13 +180,15 @@ def _present_frozen(option_set, conversation_id, scopes, locale, webspace_id, th
         metadata["reply_webspace_id"] = webspace_id
     if thread_id:
         metadata["thread_id"] = thread_id
+    origin_field = _REFINEMENT_ORIGIN_FIELDS[refinement[0]] if refinement else None
     existing = conversation_store.get_interaction(identifier)
     if existing is not None:
         retained = existing.get("metadata") or {}
         if (existing.get("owner") != OWNER or existing.get("conversation_id") != conversation_id
                 or existing.get("thread_id") not in (None, thread_id)
                 or any(retained.get(key) != value for key, value in metadata.items())
-                or (copy_origin is not None and retained.get("copy_origin_message_id") not in (None, copy_origin))
+                or (origin_field is not None and (retained.get(origin_field) not in (None, refinement[1])
+                    or any(retained.get(field) for field in _REFINEMENT_ORIGIN_FIELDS.values() if field != origin_field)))
                 or any(action.get("principal_scope") != scopes for action in existing.get("actions", []))):
             raise BuilderWorkflowError("frozen semantic options already have a different acceptance binding")
         return {"option_set": option_set, "interaction": existing}
@@ -208,11 +220,12 @@ def _present_frozen(option_set, conversation_id, scopes, locale, webspace_id, th
     prompt = ("Проверьте изменение прототипа. Оно вступит в силу только после подтверждения." if russian else
               "Review the Prototype change. It will take effect only after you confirm.") if single else (
               "Какой вариант применить?" if russian else "Which option should be applied?")
-    if copy_origin:
+    if origin_field:
         from .surface import builder_turn_decision
 
-        metadata["copy_origin_message_id"] = copy_origin
-        prompt += " " + builder_turn_decision("copy_refinement_hint", locale)
+        metadata[origin_field] = refinement[1]
+        hint = "copy_refinement_hint" if refinement[0] == "copy" else "activity_order_refinement_hint"
+        prompt += " " + builder_turn_decision(hint, locale)
     if extra_prompt:
         prompt += " " + extra_prompt
     interaction = conversation_interactions.create_interaction(
@@ -294,7 +307,7 @@ def execute_response(admission: SemanticAdmissionService, interaction_id: str, r
     outcome: dict[str, Any]
     if command == REFINE_COMMAND and option_id == "refine":
         outcome = {"reason_code": "semantic_option_refinement_requested"}
-        if metadata.get("copy_origin_message_id"):
+        if sum(bool(metadata.get(field)) for field in _REFINEMENT_ORIGIN_FIELDS.values()) == 1:
             # Interaction response timestamps have whole-second resolution.
             # A queued turn before the trusted choice cannot use it, even
             # when both arrived within the same second.

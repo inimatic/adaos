@@ -8,12 +8,15 @@ const oldOrder=['group:executor_inspection','group:parallel_observations']
 const newOrder=oldOrder.toReversed()
 const direction='Перемести панель «Независимые наблюдения» перед «Обзор исполнителей» в «Обзор независимых результатов» на русском'
 const suggestion='Предложи порядок основных панелей в «Обзор независимых результатов»: сначала покажи независимые наблюдения.'
+const refinement='Уточнение порядка: «Независимые наблюдения» перед «Обзор исполнителей»'
+const originalOrderReply='Уточнение порядка: «Обзор исполнителей» перед «Независимые наблюдения»'
 const names={
   en:['Executor review','Independent observations'],
   ru:['Обзор исполнителей','Независимые наблюдения'],
 }
 
-export async function installedNativeActivityOrder({api,openPage,snapshot,output,checks,checkSuggestion=false}) {
+export async function installedNativeActivityOrder({api,openPage,snapshot,output,checks,checkSuggestion=false,checkRefinement=false}) {
+  assert.ok(!checkRefinement||checkSuggestion)
   const request=checkSuggestion?suggestion:direction
   const unknown=checkSuggestion?suggestion.replace('Обзор независимых результатов','Несуществующий экран'):
     direction.replace('Независимые наблюдения','Неизвестная панель')
@@ -53,12 +56,12 @@ export async function installedNativeActivityOrder({api,openPage,snapshot,output
     assert.deepEqual(proposed.state.admitted_model_requests,[{write_masks:[{ref:'moment:review',properties:['focal_refs']}],
       max_ops:1,operation_kinds:['activity.moment.members.reorder']}])
   }
-  const [option]=proposed.matched.review.alternatives
+  let [option]=proposed.matched.review.alternatives
   assert.deepEqual(option.facts,[{kind:'presentation_order',subject_ref:'moment:review',property:'focal_refs',
     before:oldOrder,after:newOrder,captions:Object.fromEntries(['en','ru'].map(lang=>
       [lang,Object.fromEntries(oldOrder.map((ref,i)=>[ref,names[lang][i]]))]))}])
   await initial.context.close()
-  async function reviewAt(width,height,prefs){
+  async function reviewAt(width,height,prefs,screen='presentation-order-review'){
     const witness=await openPage(width,height,prefs)
     const trigger=witness.page.locator('ion-button.pending-actions-trigger')
     await trigger.waitFor({timeout:20000})
@@ -74,17 +77,59 @@ export async function installedNativeActivityOrder({api,openPage,snapshot,output
     assert.equal(await difference.locator('.after dd').innerText(),expected.toReversed().join(' → '))
     assert.equal(await difference.locator('.fact-label').innerText(),prefs.lang==='ru'?'Порядок панелей':'Panel order')
     assert.equal((await read()).publication_ref,original.publication_ref)
-    await witness.page.screenshot({path:path.join(output,`presentation-order-review-${prefs.lang}.png`),animations:'disabled'})
+    await witness.page.screenshot({path:path.join(output,`${screen}-${prefs.lang}.png`),animations:'disabled'})
     return {...witness,panel}
   }
   const wide=await reviewAt(1440,960,en);await wide.context.close()
-  const compact=await reviewAt(390,844,ru)
+  let compact=await reviewAt(390,844,ru)
   checks.push({check:checkSuggestion?'ordinary_model_proposes_only_one_existing_panel_role_before_human_review':
     'ordinary_named_panel_order_is_exact_reviewed_copy_not_owner_precedence',effect:option.facts[0],
     languageAndWidth:[['en',1440],['ru',390]],realModelRequests:0,
     admittedSyntheticRequests:checkSuggestion?1:0,unknownNameNoEffect:true})
+  let decision=proposed.matched
+  if(checkRefinement){
+    await compact.panel.getByText(/Хотите другой порядок/i).first().waitFor({timeout:15000})
+    await compact.panel.getByRole('button',{name:/Уточнить запрос/i}).press('Enter',{timeout:15000})
+    const declined=await observe(state=>state.decisions.find(row=>
+      row.interaction_id===decision.interaction_id&&row.dispatch?.status==='cancelled'),
+    'Refine must close the original model proposal without a publication')
+    assert.equal(declined.matched.dispatch.outcome.reason_code,'semantic_option_refinement_requested')
+    assert.equal(declined.state.publication_ref,original.publication_ref)
+    assert.equal(declined.state.generation,original.generation)
+    await compact.context.close()
+    const topic=await openPage(1440,960,ru)
+    const message=topic.page.locator(`${chat} textarea`)
+    await message.fill(originalOrderReply,{timeout:25000});await message.press('Enter')
+    await topic.page.locator(chat).getByText(/В текущем прототипе уже так/i).waitFor({timeout:40000})
+    const noChange=await read()
+    assert.equal(noChange.decisions.length,1);assert.equal(noChange.publication_ref,original.publication_ref)
+    await message.fill(refinement,{timeout:25000});await message.press('Enter')
+    const followup=await observe(state=>state.decisions.find(row=>row.source.text===refinement&&!row.dispatch),
+      'The original chat must produce one new review from the exact authored order')
+    assert.notEqual(followup.matched.interaction_id,decision.interaction_id)
+    assert.equal(followup.state.publication_ref,original.publication_ref)
+    assert.equal(followup.state.generation,original.generation)
+    assert.equal(followup.state.synthetic_provider_attempts,1)
+    assert.deepEqual(followup.matched.review.source,decision.review.source)
+    const [replacement]=followup.matched.review.alternatives
+    // The retained real PM has only two primary members. The opposite
+    // permutation is the current state (the no-op above); the author may
+    // independently request the same change under a *new* decision.
+    assert.deepEqual(replacement.facts,option.facts)
+    assert.notEqual(replacement.effect_digest,option.effect_digest)
+    await message.fill(refinement+' на русском',{timeout:20000});await message.press('Enter')
+    await topic.page.locator(chat).getByText(/Вы уже предложили другой порядок/i).waitFor({timeout:40000})
+    assert.equal((await read()).decisions.length,2)
+    await topic.context.close()
+    option=replacement
+    decision=followup.matched
+    compact=await reviewAt(390,844,ru,'presentation-order-refinement')
+    checks.push({check:'ordinary_order_refinement_reuses_one_existing_role_and_requires_its_own_choice',
+      originalRefused:declined.matched.source,newHumanTurn:decision.source,typedEffect:replacement.facts[0],
+      currentArrangementNoop:true,duplicateReplyRefused:true,newModelRequests:0})
+  }
   await compact.panel.getByRole('button',{name:'Применить изменение'}).press('Enter',{timeout:15000})
-  const applied=await observe(state=>state.decisions.find(row=>row.interaction_id===proposed.matched.interaction_id&&row.dispatch?.status==='succeeded'),
+  const applied=await observe(state=>state.decisions.find(row=>row.interaction_id===decision.interaction_id&&row.dispatch?.status==='succeeded'),
     'The browser decision must commit the selected authored arrangement')
   const current=applied.state
   assert.equal(current.revision,'002');assert.equal(current.generation,original.generation+1)

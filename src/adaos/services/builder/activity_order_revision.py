@@ -18,6 +18,11 @@ _REQUEST = re.compile(
     rf"\s+(?:in|в)\s+{_QUOTED}(?:\s+(in English|in Russian|на английском|на русском))?\s*[.!]?$", re.I
 )
 _PREFIX = re.compile(r"^(?:move panel|перемести панель)\b", re.I)
+_REFINEMENT_PREFIX = re.compile(r"^(?:Order refinement|Уточнение порядка)[ \t]*:", re.I)
+_REFINEMENT = re.compile(
+    rf"^{_QUOTED}[ \t]+(?:before|перед)[ \t]+{_QUOTED}"
+    r"(?:[ \t]+(in English|in Russian|на английском|на русском))?[.!]?$", re.I
+)
 _LANGUAGES = {"in english": "en", "in russian": "ru", "на английском": "en", "на русском": "ru"}
 ORDER_ROLES = ("focal", "supporting")
 
@@ -34,6 +39,23 @@ def parse_order_request(instruction: str) -> dict[str, Any] | None:
         return {"kind": "clarification", "reason": "exact_panel_and_activity_names_required"}
     return {"kind": "moment_order", "move": values[0], "before": values[1], "moment": values[2],
             "locale": _LANGUAGES.get((match[13] or "").casefold())}
+
+
+def parse_order_refinement(instruction: str) -> dict[str, Any] | None:
+    """An explicit reply in the current topic, not a way to address a new moment."""
+    statement = instruction.strip()
+    prefix = _REFINEMENT_PREFIX.match(statement)
+    if prefix is None:
+        return None
+    body = statement[prefix.end():].strip()
+    match = _REFINEMENT.fullmatch(body) if len(body) <= 400 and len(body.splitlines()) == 1 else None
+    if match is None:
+        return {"status": "clarification_required"}
+    values = [next(value for value in match.groups()[start:start + 4] if value is not None) for start in (0, 4)]
+    if any(not value.strip() or len(value) > 160 or any(ord(char) < 32 for char in value) for value in values):
+        return {"status": "clarification_required"}
+    return {"status": "exact_pair", "move": values[0], "before": values[1],
+            "locale": _LANGUAGES.get((match[9] or "").casefold())}
 
 
 def current_order(document: Mapping[str, Any], ref: str, role: str) -> list[str]:
@@ -116,6 +138,30 @@ def plan_order_request(document, parsed):
     op = {"seq": 1, "kind": MOMENT_MEMBER_ORDER, "ref": ref, "role": role, "expected": order, "member_refs": result}
     return {"status": "planned", "ops": [op], "write_refs": [ref],
             "semantic_digest": reduce_graph(document, [op], write_refs=[ref])["semantic_digest"]}
+
+
+def plan_order_refinement(document, brief, target, parsed):
+    """Move one existing named panel within the exact original reviewed role."""
+    ref, role = target["ref"], target["role"]
+    before, captions = reviewable_order(document, brief, ref, role)
+    if before != target["before"]:
+        raise BuilderWorkflowError("order refinement cannot use a different published sequence")
+    locales = (parsed["locale"],) if parsed["locale"] else ("en", "ru")
+    addresses = {(moving, anchor) for language in locales
+                 for moving in before if captions[language][moving] == parsed["move"]
+                 for anchor in before if captions[language][anchor] == parsed["before"]}
+    if len(addresses) != 1:
+        return {"status": "refinement_needs_exact_panels"}
+    moving, anchor = addresses.pop()
+    if moving == anchor:
+        return {"status": "refinement_needs_exact_panels"}
+    after = list(before)
+    after.remove(moving)
+    after.insert(after.index(anchor), moving)
+    if after == before:
+        return {"status": "no_change"}
+    return {"status": "planned", "operation": {"seq": 1, "kind": MOMENT_MEMBER_ORDER, "ref": ref, "role": role,
+                                                 "expected": before, "member_refs": after}}
 
 
 def is_order_revision(ops) -> bool:

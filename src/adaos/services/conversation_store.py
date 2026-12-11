@@ -5157,9 +5157,9 @@ def read_topic_action_outcomes(message_id: str, *, conversation_id: str, thread_
             for row in rows if isinstance(row["operation"], str)]
 
 
-def read_latest_topic_copy_decision(message_id: str, *, conversation_id: str, thread_id: str, webspace_id: str,
-                                    channel_id: str, message_owner: str, decision_owner: str, actor_id: str,
-                                    exact_text: str) -> dict[str, Any] | None:
+def read_latest_topic_semantic_decision(message_id: str, *, conversation_id: str, thread_id: str, webspace_id: str,
+                                        channel_id: str, message_owner: str, decision_owner: str, actor_id: str,
+                                        exact_text: str) -> dict[str, Any] | None:
     """Observe one last causal choice in an exact, verified participant topic.
 
     Do not look past a newer choice with a different meaning. A named origin
@@ -5180,7 +5180,9 @@ def read_latest_topic_copy_decision(message_id: str, *, conversation_id: str, th
                  JOIN conversation_interaction_responses r ON r.interaction_id=i.interaction_id
                        AND r.actor_id=json_extract(m.meta_json, '$.verified_user_ref')
                  LEFT JOIN conversation_interaction_dispatches d ON d.response_id=r.response_id
-                 LEFT JOIN conversation_messages origin ON origin.message_id=json_extract(i.payload_json, '$.metadata.copy_origin_message_id')
+                 LEFT JOIN conversation_messages origin ON origin.message_id=COALESCE(
+                       json_extract(i.payload_json, '$.metadata.copy_origin_message_id'),
+                       json_extract(i.payload_json, '$.metadata.order_origin_message_id'))
                        AND origin.conversation_id=m.conversation_id AND origin.thread_id=m.thread_id
                        AND origin.webspace_id=m.webspace_id AND origin.channel_id=m.channel_id
                        AND origin.owner=m.owner AND origin.route_id='voice_chat' AND origin.role='user'
