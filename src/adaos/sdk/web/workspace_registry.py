@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import asdict
 from typing import Annotated, Any, Literal, TypedDict
 
-from adaos.domain.personalization_access import ScopeRef
 from adaos.ports.resource_registry import (
     DEFAULT_REGISTRY_PAGE_ITEMS,
     MAX_REGISTRY_CURSOR_LENGTH,
@@ -18,8 +17,9 @@ from adaos.ports.resource_registry import (
 )
 from adaos.sdk._registry_read import RegistryCutInput, RegistryReadInput
 from adaos.sdk.core.contracts import public_contract
-from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
+from adaos.services.desktop_access import DesktopAccessService
 from adaos.services.workspaces.registry_read import WorkspaceRegistryReadProvider, workspace_registry_read_profile
+from ._desktop_read_binding import local_desktop_read_binding
 
 
 class WorkspaceDescriptorValue(TypedDict):
@@ -61,23 +61,17 @@ def _provider() -> WorkspaceRegistryReadProvider | RegistryPage:
     entitlement. Root MCP/service/device identities and narrower or absent
     effective scopes are intentionally unqualified by this first adapter.
     """
-    from adaos.services.node_config import load_config
-    from adaos.services.personalization_runtime import current_subnet_id
-    from adaos.services.policy.caller import current_caller, current_caller_scope
-    from adaos.services.policy.invocation import current_envelope
     from adaos.services.root_mcp.opaque_cursor import encode_opaque_cursor, decode_opaque_cursor
 
-    actor = current_caller()
-    if actor is None or actor.kind not in {"user", "session"} or current_envelope() is not None:
-        return RegistryPage("denied", reason_code="registry_scope_denied")
+    binding = local_desktop_read_binding()
+    if isinstance(binding, str):
+        reasons = {"denied": "registry_scope_denied", "unsupported": "registry_local_hub_required",
+                   "unavailable": "registry_owner_unavailable"}
+        return RegistryPage(binding, reason_code=reasons[binding])
+    principal, scope = binding
     try:
-        scope = ScopeRef("subnet", current_subnet_id())
-        if current_caller_scope() != scope:
-            return RegistryPage("denied", reason_code="registry_scope_denied")
-        if str(getattr(load_config(), "role", "")).strip().lower() != "hub":
-            return RegistryPage("unsupported", reason_code="registry_local_hub_required")
         return WorkspaceRegistryReadProvider(
-            principal=DesktopPrincipal(actor, actor.id if actor.kind == "session" else None),
+            principal=principal,
             scope=scope,
             policy=DesktopAccessService(subnet_id=scope.id),
             cursor_codec=RegistryCursorCodec(encode_opaque_cursor, decode_opaque_cursor),

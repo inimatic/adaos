@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Mapping
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Mapping, TypedDict
 import sqlite3
 import time
 
@@ -22,9 +22,40 @@ LAUNCHER_SCHEMA = "adaos.webspace.application_launcher.v1"
 MAX_ENTRIES = 16
 
 
+class _ApplicationLauncherObservation(TypedDict):
+    schema: Literal["adaos.webspace.application_launcher.v1"]
+    webspace_id: str
+    scenario_id: str
+    observed_at: float
+
+
+class ApplicationLauncherReady(_ApplicationLauncherObservation):
+    state: Literal["ready"]
+    open_precondition: Literal["application_runtime_authority.v1"]
+    application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}]
+    release_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    runtime_authority_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    placement_state: Literal["logical", "placed", "installed"]
+
+
+class ApplicationLauncherNotReady(_ApplicationLauncherObservation):
+    state: Literal["changing", "unavailable"]
+    reason: str
+
+
+ApplicationLauncherObservation = ApplicationLauncherReady | ApplicationLauncherNotReady
+
+
+def unavailable_application_launcher(webspace_id: str, scenario_id: str, reason: str, *,
+                                     state: Literal["changing", "unavailable"] = "unavailable",
+                                     ) -> ApplicationLauncherNotReady:
+    return {"schema": LAUNCHER_SCHEMA, "webspace_id": webspace_id, "scenario_id": scenario_id,
+            "state": state, "reason": reason, "observed_at": time.time()}
+
+
 def observe_application_launcher(webspace_id: str, scenario_id: str,
                                  expectation: ApplicationReleaseExpectation,
-                                 principal: DesktopPrincipal) -> dict[str, Any]:
+                                 principal: DesktopPrincipal) -> ApplicationLauncherObservation:
     """Read one exact current local launcher, without a runtime placement or Open.
 
     The caller already knows the immutable release from its desktop catalog.
@@ -44,9 +75,8 @@ def observe_application_launcher(webspace_id: str, scenario_id: str,
     from adaos.services.desktop_applications import application_launcher_access_allowed
     from adaos.services.policy.caller import CallerAccessDenied
 
-    def status(state: str, reason: str) -> dict[str, Any]:
-        return {"schema": LAUNCHER_SCHEMA, "webspace_id": webspace_id, "scenario_id": scenario_id,
-                "state": state, "reason": reason, "observed_at": time.time()}
+    def status(state: Literal["changing", "unavailable"], reason: str) -> ApplicationLauncherNotReady:
+        return unavailable_application_launcher(webspace_id, scenario_id, reason, state=state)
 
     ctx = get_ctx()
     state_dir = Path(ctx.paths.state_dir())

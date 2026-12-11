@@ -161,6 +161,137 @@ def test_addressed_launcher_rechecks_current_authority_and_policy_before_disclos
     assert r.store.read_application_runtime_channel(r.beta.application_id).placements == ()
 
 
+def test_local_sdk_and_http_observe_same_current_native_launcher_and_delegated_policy(native_launcher, monkeypatch):
+    from fastapi import Depends, FastAPI
+    from fastapi.testclient import TestClient
+    from adaos.apps.api import node_api
+    from adaos.apps.api.desktop_access import require_desktop_caller
+    from adaos.domain.personalization_access import ScopeRef, SessionKey, SubjectRef
+    from adaos.sdk.web import webspace_application_launcher_observe
+    from adaos.services import node_config, personalization_runtime
+    from adaos.services.desktop_access import DesktopPrincipal
+    from adaos.services.policy.caller import CallerAccessDenied, verified_caller
+    import time
+
+    r = native_launcher
+    scope = ScopeRef("subnet", "launcher-sdk-fixture-subnet")
+    monkeypatch.setattr(personalization_runtime, "current_subnet_id", lambda *_: scope.id)
+    monkeypatch.setattr(personalization_runtime, "current_user_id", lambda *_: r.owner.actor.id)
+    monkeypatch.setattr(node_config, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(node_api, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setenv("ADAOS_TOKEN", "fixture-launcher-owner-token")
+    session_id = "launcher-sdk-fixture-session"
+    r.policy.access.put_session(SessionKey(session_id=session_id, key_id="fixture", subject=r.visitor.actor,
+                                          expires_at=time.time() + 3600))
+    principal = DesktopPrincipal(SubjectRef("session", session_id), session_id)
+    headers = {"X-AdaOS-Desktop-Credential": r.policy.issue_credential(principal)["access_token"]}
+    owner_token = {"X-AdaOS-Token": "fixture-launcher-owner-token"}
+    app = FastAPI()
+    app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/application-launchers/{scenario_id}",
+                      node_api.node_yjs_application_launcher_observation,
+                      dependencies=[Depends(require_desktop_caller)])
+    path = f"/api/node/yjs/webspaces/{r.room}/application-launchers/family_tasks"
+    expected = {"application_id": r.beta.application_id, "release_digest": r.beta.release_digest}
+    native_before = r.store.read_application_runtime_channel(r.beta.application_id)
+
+    def same_observation(a, b):
+        assert {k: v for k, v in a.items() if k != "observed_at"} == {k: v for k, v in b.items() if k != "observed_at"}
+
+    with TestClient(app) as client:
+        http = client.get(path, params=expected, headers=headers)
+        assert http.status_code == 200 and http.json()["placement_state"] == "logical"
+        with verified_caller(principal.actor, scope):
+            sdk = webspace_application_launcher_observe(r.room, "family_tasks", **expected)
+            same_observation(sdk, http.json())
+        wrong = {**expected, "release_digest": "sha256:" + "f" * 64}
+        with verified_caller(r.owner.actor, scope):
+            unavailable = webspace_application_launcher_observe(r.room, "family_tasks", **wrong)
+            assert unavailable["state"] == "changing" and "runtime_authority_digest" not in unavailable
+            same_observation(unavailable, client.get(path, params=wrong, headers=owner_token).json())
+        r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision, issuer_ref=r.owner.actor.ref())
+        assert client.get(path, params=expected, headers=headers).status_code == 403
+        with verified_caller(principal.actor, scope):
+            with pytest.raises(CallerAccessDenied, match="desktop_application_unavailable"):
+                webspace_application_launcher_observe(r.room, "family_tasks", **expected)
+        r.policy.access.store.update_session(session_id, {"expires_at": time.time() - 1})
+        with verified_caller(principal.actor, scope):
+            with pytest.raises(CallerAccessDenied):
+                webspace_application_launcher_observe(r.room, "family_tasks", **expected)
+        assert client.get(path, params=expected, headers=headers).status_code == 403
+    assert r.store.read_application_runtime_channel(r.beta.application_id) == native_before
+
+
+def test_launcher_sdk_does_not_map_unqualified_subject_scope_or_invocation(native_launcher, monkeypatch):
+    from adaos.domain.personalization_access import ScopeRef, SubjectRef
+    from adaos.sdk.web import application_launcher as sdk
+    from adaos.services import node_config, personalization_runtime
+    from adaos.services.policy import invocation
+    from adaos.services.policy.caller import CallerAccessDenied, verified_caller
+
+    r = native_launcher
+    scope = ScopeRef("subnet", "launcher-sdk-fixture-subnet")
+    monkeypatch.setattr(personalization_runtime, "current_subnet_id", lambda *_: scope.id)
+    monkeypatch.setattr(node_config, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(sdk, "observe_application_launcher", lambda *_: pytest.fail("unqualified scope reached native launcher"))
+    def observe():
+        return sdk.webspace_application_launcher_observe(r.room, "family_tasks",
+            application_id=r.beta.application_id, release_digest=r.beta.release_digest)
+
+    with pytest.raises(CallerAccessDenied, match="launcher_scope_denied"):
+        observe()
+    for actor, actual_scope in ((r.owner.actor, None), (r.owner.actor, ScopeRef("webspace", r.room)),
+                                (r.owner.actor, ScopeRef("subnet", "another-subnet")),
+                                (SubjectRef("external", "root-mcp.fixture"), scope),
+                                (SubjectRef("service", "fixture-service"), scope)):
+        with verified_caller(actor, actual_scope):
+            with pytest.raises(CallerAccessDenied, match="launcher_scope_denied"):
+                observe()
+    with verified_caller(r.owner.actor, scope):
+        with monkeypatch.context() as guard:
+            guard.setattr(node_config, "load_config", lambda: SimpleNamespace(role="member"))
+            result = observe()
+            assert result["state"] == "unavailable" and result["reason"] == "launcher_local_hub_required"
+            assert "runtime_authority_digest" not in result
+        with monkeypatch.context() as guard:
+            guard.setattr(invocation, "current_envelope", lambda: object())
+            with pytest.raises(CallerAccessDenied, match="launcher_scope_denied"):
+                observe()
+        with pytest.raises(ValueError, match="invalid_application_launcher"):
+            sdk.webspace_application_launcher_observe(" ", "family_tasks",
+                application_id=r.beta.application_id, release_digest=r.beta.release_digest)
+
+
+def test_launcher_sdk_discovery_describes_exact_ready_and_nonready_contract(native_launcher, monkeypatch):
+    from jsonschema import Draft202012Validator
+    from adaos.domain.personalization_access import ScopeRef
+    from adaos.sdk.core.exporter import _public_facade_symbols
+    from adaos.sdk.web import webspace_application_launcher_observe
+    from adaos.services import node_config, personalization_runtime
+    from adaos.services.policy.caller import verified_caller
+
+    r = native_launcher
+    scope = ScopeRef("subnet", "launcher-sdk-fixture-subnet")
+    monkeypatch.setattr(personalization_runtime, "current_subnet_id", lambda *_: scope.id)
+    monkeypatch.setattr(node_config, "load_config", lambda: SimpleNamespace(role="hub"))
+    symbol = next(s for s in _public_facade_symbols("compact")
+                  if s["name"] == "adaos.sdk.web.webspace_application_launcher_observe")
+    assert symbol["meta"]["boundedness"] == {"kind": "addressed_read", "maximum_items": 1}
+    support = symbol["meta"]["runtime_support"]
+    assert support["sdk_ingress"] == "verified_local_desktop_subnet"
+    assert support["application_invocation_mapping"] == support["root_mcp_personalization_mapping"] == "unsupported"
+    assert support["read_modes"] == ["current"] and support["execution_or_mutation_authority"] is False
+    validator = Draft202012Validator(symbol["output_schema"])
+    with verified_caller(r.owner.actor, scope):
+        ready = webspace_application_launcher_observe(r.room, "family_tasks",
+            application_id=r.beta.application_id, release_digest=r.beta.release_digest)
+        changed = webspace_application_launcher_observe(r.room, "family_tasks",
+            application_id=r.beta.application_id, release_digest="sha256:" + "f"*64)
+    assert ready["state"] == "ready" and changed["state"] == "changing"
+    assert validator.is_valid(ready) and validator.is_valid(changed)
+    assert not validator.is_valid({**ready, "runtime_authority_digest": "invalid"})
+    assert not validator.is_valid({**changed, "runtime_authority_digest": ready["runtime_authority_digest"]})
+
+
 @pytest.fixture
 def observation_fixture(monkeypatch, tmp_path):
     from adaos.services import application_registry_projection as registry_module
