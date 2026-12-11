@@ -254,6 +254,59 @@ def test_parameterized_copy_rejects_ambiguous_or_invented_sources(fault):
     assert any(row["code"] == "semantic.activity_copy_binding_invalid" for row in exc.value.findings)
 
 
+def test_automation_handoff_separates_accepted_copy_dependencies_from_functional_obligations(tmp_path):
+    from adaos.services.builder.semantic_activity import accepted_presentation_copy_handoff
+    from adaos.services.resources.prototype import prototype_webui_digest
+    from adaos.services.skill_factory_worker import LocalSkillFactoryWorker
+
+    candidate, brief = parameterized_activity_reference(ROOT, "builder")
+    result = compile_semantic_prototype_candidate(candidate, brief=brief, project_ref="scenario:copy_fixture")
+    acceptance = {
+        "decision": "accepted", "revision": "001", "webui_digest": prototype_webui_digest(result["webui"]),
+        "admitted_meaning": {"semantic_digest": result["semantic_digest"],
+                             "publication_ref": "prototype-publication:" + "a" * 24},
+        "automation_requirements": [],
+    }
+    receipt = accepted_presentation_copy_handoff(result["semantic_document"], acceptance)
+    assert receipt["automation_requirement_refs"] == []
+    assert len(receipt["message_sources"]) == 2
+    assert receipt["message_sources"][0]["parameters"] == [
+        {"name": "result", "surface_ref": "surface:sample-menu", "field": "title", "binding_mode": "fixture"},
+        {"name": "secondary", "surface_ref": "surface:sample-shopping", "field": "title", "binding_mode": "fixture"},
+    ]
+    changed = copy.deepcopy(result["semantic_document"])
+    changed["layout"]["activity"]["moments"][1]["guidance"]["translations"]["ru"] = "Другой текст"
+    with pytest.raises(ValueError, match="exact semantic source digest"):
+        accepted_presentation_copy_handoff(changed, acceptance)
+    with pytest.raises(ValueError, match="Automation obligations differ"):
+        accepted_presentation_copy_handoff(result["semantic_document"], {
+            **acceptance, "automation_requirements": [{"requirement_ref": "invented-from-caption"}],
+        })
+    assert accepted_presentation_copy_handoff(result["semantic_document"], {**acceptance, "decision": "rejected"}) is None
+
+    workspace = tmp_path / "workspace"
+    source = workspace / "scenarios" / "copy_fixture"
+    source.mkdir(parents=True)
+    (source / "webui.json").write_text(json.dumps(result["webui"], ensure_ascii=False), encoding="utf-8")
+    (source / "semantic.webui.json").write_text(json.dumps(result["semantic_document"], ensure_ascii=False), encoding="utf-8")
+    assignment = {"task_id": "task.copy-fixture", "target": {"type": "scenario", "id": "copy_fixture"},
+                  "forge": {"sparse_paths": ["scenarios/copy_fixture/"]},
+                  "realize_request": {"artifacts": {"implementation_brief": "Preserve the accepted presentation.",
+                                               "prototype_acceptance": acceptance}}}
+    worker = LocalSkillFactoryWorker(state_dir=tmp_path / "state", repo_root=ROOT,
+        dev_skills_root=tmp_path / "dev/skills", dev_scenarios_root=tmp_path / "dev/scenarios")
+    packet = worker._build_packet(assignment, workspace, tmp_path / "input")
+    stored = Path(packet["presentation_copy_handoff_ref"])
+    assert json.loads(stored.read_text("utf-8")) == receipt
+    assert stored.parent == (tmp_path / "input").resolve()
+    prompt = (tmp_path / "input/task.md").read_text(encoding="utf-8")
+    assert "presentation-copy-dependencies.json" in prompt
+    assert "A fixture parameter is not an obligation" in prompt
+    (source / "semantic.webui.json").write_text(json.dumps(changed, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="exact semantic source digest"):
+        worker._build_packet(assignment, workspace, tmp_path / "stale-input")
+
+
 def test_raw_steps_are_bounded_to_local_inspection_and_bands_do_not_hide_peers(compiled):
     name, _, _, result = compiled
     page = copy.deepcopy(page_of(result))

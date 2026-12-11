@@ -9,7 +9,9 @@ from __future__ import annotations
 import copy
 import hashlib
 import re
+import json
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, Iterator
 
 from .workflow import BuilderWorkflowError
@@ -104,6 +106,50 @@ def activity_copy_findings(activity, owners):
                 except ValueError as exc:
                     findings.append((path + f".parameters[{index}]", str(exc), (parameter["surface_ref"],)))
     return findings
+
+
+def accepted_presentation_copy_handoff(document: Mapping[str, Any], acceptance: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Independent Worker input projection of already accepted source meaning.
+
+    There is no new data port or grant. Emit the copy dependency inventory
+    separately from the exact existing Automation obligations, never derive
+    an obligation from a message, parameter field or fixture value.
+    """
+    layout = document.get("layout") or {}
+    activity = layout.get("activity") if isinstance(layout, Mapping) else None
+    meaning = acceptance.get("admitted_meaning")
+    if (document.get("schema") != "adaos.webui.semantic.v2"
+            or not isinstance(activity, Mapping) or not activity_uses_messages(activity)
+            or acceptance.get("decision") != "accepted" or not isinstance(meaning, Mapping)):
+        return None
+    from adaos.domain.artifact_release import canonical_payload_digest
+    semantic_digest = canonical_payload_digest(document)
+    if meaning.get("semantic_digest") != semantic_digest:
+        raise ValueError("Accepted typed presentation copy differs from its exact semantic source digest")
+    owners = {"surface:" + row["id"]: row for row in document.get("capability_surfaces") or []}
+    if activity_copy_findings(activity, owners):
+        raise ValueError("Accepted presentation copy has unresolved data dependencies")
+    accepted_refs = sorted({row["requirement_ref"] for row in acceptance.get("automation_requirements") or []})
+    semantic_refs = sorted({row["requirement_ref"] for row in document.get("automation_requirements") or []})
+    if accepted_refs != semantic_refs:
+        raise ValueError("Accepted Automation obligations differ from the exact semantic source")
+    result = {
+        "schema": "adaos.builder.presentation_copy_handoff.v1",
+        "semantic_digest": semantic_digest, "publication_ref": meaning.get("publication_ref"),
+        "prototype_revision": acceptance.get("revision"), "webui_digest": acceptance.get("webui_digest"),
+        "message_sources": [
+            {"owner_ref": f"moment:{moment}" if moment else f"activity:{activity['id']}",
+             "path": "$.layout.activity" + path,
+             "parameters": [{**copy.deepcopy(parameter), "binding_mode": "fixture"} for parameter in value["parameters"]]}
+            for moment, path, value in activity_text_slots(activity) if value.get("kind") == "message"
+        ],
+        "automation_requirement_refs": accepted_refs,
+        "policy": "accepted_requirements_only; presentation_copy_never_grants_authority",
+    }
+    from jsonschema import Draft202012Validator
+    schema = Path(__file__).resolve().parents[2] / "abi/builder.presentation_copy_handoff.v1.schema.json"
+    Draft202012Validator(json.loads(schema.read_text("utf-8"))).validate(result)
+    return result
 
 
 def activity_provider_profile(

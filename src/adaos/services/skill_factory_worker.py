@@ -12369,6 +12369,25 @@ class LocalSkillFactoryWorker:
             packet["accepted_prototype_identity_ref"] = (
                 (input_dir / "accepted-prototype-identity.json").resolve().as_posix()
             )
+            # Only a source matching the accepted Prototype and admitted
+            # semantic digest may supply this read-only copy inventory. The
+            # projection is an input artifact, not an application source file.
+            semantic_path = workspace / "scenarios" / target_id / "semantic.webui.json"
+            accepted = artifacts.get("prototype_acceptance")
+            if (target_type == "scenario" and accepted_prototype_identity.get("matches_acceptance") is True
+                    and isinstance(accepted, Mapping) and isinstance(accepted.get("admitted_meaning"), Mapping)
+                    and semantic_path.is_file()):
+                if (semantic_path.is_symlink() or not semantic_path.resolve().is_relative_to(workspace.resolve())
+                        or semantic_path.stat().st_size > 32 * 1024 * 1024):
+                    raise ValueError("Accepted semantic copy source is not a bounded workspace file")
+                from adaos.services.builder.semantic_activity import accepted_presentation_copy_handoff
+                copy_handoff = accepted_presentation_copy_handoff(
+                    json.loads(semantic_path.read_text("utf-8")), accepted
+                )
+                if copy_handoff is not None:
+                    handoff_path = input_dir / "presentation-copy-dependencies.json"
+                    _write_json(handoff_path, copy_handoff)
+                    packet["presentation_copy_handoff_ref"] = handoff_path.resolve().as_posix()
         _write_json(input_dir / "packet.json", packet)
         from adaos.services.conversational_communication_contract import automation_contract
 
@@ -12855,6 +12874,13 @@ do not invent business rules, integrations or tools to satisfy display copy.
 If a required authoritative value is unavailable, disclose that gap rather
 than substituting a fabricated production fact.
 """
+        if packet.get("presentation_copy_handoff_ref"):
+            accepted_identity_section += (
+                "\nRead `" + str(packet["presentation_copy_handoff_ref"]) + "` for the exact "
+                "accepted message parameter source/field inventory and the separate "
+                "Automation requirement refs. A fixture parameter is not an obligation "
+                "to invent a service. Preserve the distinction.\n"
+            )
         resource_implementation_section = resource_implementation_section.replace(
             "`prototype-resource-handoff.json`",
             f"`{(input_dir / 'prototype-resource-handoff.json').resolve().as_posix()}`",

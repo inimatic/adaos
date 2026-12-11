@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "adaos.builder.presentation_copy_handoff.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "semantic_digest", "publication_ref", "prototype_revision", "webui_digest",
+    "message_sources", "automation_requirement_refs", "policy"],
+  "properties": {
+    "schema": { "const": "adaos.builder.presentation_copy_handoff.v1" },
+    "semantic_digest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+    "publication_ref": { "type": "string", "pattern": "^prototype-publication:[a-f0-9]{24}$" },
+    "prototype_revision": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "webui_digest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+    "message_sources": {
+      "type": "array", "minItems": 1, "maxItems": 64,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["owner_ref", "path", "parameters"],
+        "properties": {
+          "owner_ref": { "type": "string", "pattern": "^(activity|moment):[a-z][a-z0-9_-]{0,63}$" },
+          "path": { "type": "string", "pattern": "^\\$\\.layout\\.activity\\.", "maxLength": 240 },
+          "parameters": {
+            "type": "array", "maxItems": 8,
+            "items": { "type": "object", "additionalProperties": false,
+              "required": ["name", "surface_ref", "field", "binding_mode"],
+              "properties": {
+                "name": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,31}$" },
+                "surface_ref": { "type": "string", "pattern": "^surface:[A-Za-z0-9_.-]+$", "maxLength": 160 },
+                "field": { "enum": ["title", "fixture.text", "fixture.label", "fixture.value"] },
+                "binding_mode": { "const": "fixture" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "automation_requirement_refs": {
+      "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+    },
+    "policy": { "const": "accepted_requirements_only; presentation_copy_never_grants_authority" }
+  }
+}
