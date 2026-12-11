@@ -6,7 +6,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from adaos.services.builder.activity_design_proposal import (
-    PROFILE, PROPOSAL_SCHEMA, compile_design, planned_surface_findings,
+    PROFILE, PROFILE_V1, PROPOSAL_SCHEMA, compile_design, planned_surface_findings,
     proposal_contract,
 )
 from adaos.services.builder.task_interpretation import (
@@ -68,6 +68,7 @@ def test_fresh_source_design_extends_the_same_interpretation_and_preserves_requi
     assert context["authority"] == "admitted_prototype_design"
     assert context["design_candidate"]["source_digest"] == intent["digest"]
     assert context["design_candidate"]["review_state"] == "proposal"
+    assert context["design_candidate"]["candidate_layout_mode"] == "core_owned_v1"
     assert context["layout"]["activity"]["geometry"] == {"region_refs":["dialogue"],"viewport_refs":[]}
     assert context["layout"]["workspace"]["compact_peers"]["default_region_ref"] == "result"
     assert not context["acceptance"] and not brief["operations"]
@@ -162,6 +163,7 @@ def test_exact_surface_families_and_ids_are_frozen_for_the_second_stage():
     context = brief["interface_context"]
     schema = semantic_prototype_provider_contract(version="v2", locales=("en","ru"),brief=brief)
     Draft202012Validator.check_schema(schema)
+    assert "layout" not in schema["properties"] and "layout" not in schema["required"]
     assert schema["$defs"]["workspaceSummarySurface"]["properties"]["id"]["enum"] == ["readiness-summary"]
     assert schema["$defs"]["workspaceConversationSurface"]["properties"]["region_role"]["enum"] == ["dialogue"]
     rows = [{key:row[key] for key in ("id","capability_ref","region_role")} | {"binding_mode":"fixture"}
@@ -169,6 +171,61 @@ def test_exact_surface_families_and_ids_are_frozen_for_the_second_stage():
     assert not planned_surface_findings({"capability_surfaces":rows},context)
     for changed in (rows[:-1], [{**rows[0],"id":"other"},rows[1]], [{**rows[0],"region_role":"inspector"},rows[1]]):
         assert planned_surface_findings({"capability_surfaces":changed},context)[0]["code"] == "semantic.activity_design_surface_plan_changed"
+
+
+def test_focus_and_journey_are_discriminated_in_the_strict_authoring_grammar():
+    _,_,task,_,design=prepared()
+    validator=Draft202012Validator(proposal_contract(task,provider=True))
+    assert validator.is_valid(design)
+    duplicate=copy.deepcopy(design)
+    duplicate['activity']['moments'].append({**duplicate['activity']['moments'][0],'id':'another'})
+    assert not validator.is_valid(duplicate)
+    observed=copy.deepcopy(design)
+    observed['activity']['observation']={'binding_mode':'fixture','current_ref':'review','initial_inspected_ref':'review',
+        'states':[{'moment_ref':'review','status':'ready','eligible':True,'status_label':tr('Ready','Готово')}]}
+    assert not validator.is_valid(observed)
+    observed['activity']['kind']='journey'
+    assert not validator.is_valid(observed)  # An ordered journey needs multiple moments.
+    prior=seal({**task,'activity_design_profile':PROFILE_V1})
+    assert Draft202012Validator(proposal_contract(prior)).is_valid(duplicate)
+
+
+def test_core_layout_wire_omission_compiles_exactly_without_a_model_copy():
+    from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate, SemanticPrototypeValidationError
+    from adaos.services.builder.prototype_context import prototype_model_requirement_inventory, compile_prototype_model_context
+    from adaos.e2e.activity_experience_conformance import summary
+    intent,_,task,base,design=prepared()
+    _,brief=admit_interpretation(task,{**base,'activity_design':design},intent)
+    chat={'id':'discussion','capability_ref':'ui.chat','region_role':'dialogue','title':tr('Discussion','Диалог'),
+        'binding_mode':'fixture','binding_contract':'adaos.ui.workspace_conversation_fixture.v1',
+        'fixture':{'conversation_id':'sample-discussion','agent_label':tr('Companion','Помощник'),'messages':[]},
+        'proof':{'kind':'conversation_history','message_count':0}}
+    owners=[summary('readiness-summary',tr('Seed exchange','Обмен семенами'),tr('Sample readiness','Пример готовности')),chat]
+    inventory=prototype_model_requirement_inventory(brief)
+    candidate={'schema':'adaos.builder.semantic_prototype_candidate.v2','document_id':'seed-exchange',
+        'title':tr('Seed exchange','Обмен семенами'),'resources':[],'views':[],'relationships':[],
+        'capability_surfaces':owners,'commands':[],'representative_states':[],
+        'requirement_bindings':[{'requirement_ref':row['id'],'semantic_refs':[{'kind':'surface','id':'readiness-summary'},
+            {'kind':'surface','id':'discussion'}]} for row in inventory],
+        'capability_gaps':[],'automation_requirements':[]}
+    # Strict wire requires explicit owner-local declaration slots on these
+    # surfaces only if the current provider grammar asks for them.
+    wire=semantic_prototype_provider_contract(version='v2',locales=('en','ru'),brief=brief)
+    for surface in owners:
+        definition='workspaceSummarySurface' if surface['capability_ref']=='static.markdown' else 'workspaceConversationSurface'
+        if 'fulfills' in wire['$defs'][definition]['required']:surface['fulfills']=[]
+    Draft202012Validator(wire).validate(candidate)
+    original=copy.deepcopy(candidate)
+    compiled=compile_semantic_prototype_candidate(candidate,brief=brief,project_ref='project:seed-exchange')
+    assert candidate==original and compiled['semantic_document']['layout']==brief['interface_context']['layout']
+    assert any(row['kind']=='core_owned_activity_layout' for row in compiled['normalizations'])
+    assert 'candidate_layout_policy' in compile_prototype_model_context(brief,compact=True)
+    with pytest.raises(SemanticPrototypeValidationError,match='must omit'):
+        compile_semantic_prototype_candidate({**candidate,'layout':brief['interface_context']['layout']},brief=brief)
+    prior=seal({**task,'activity_design_profile':PROFILE_V1})
+    _,old=admit_interpretation(prior,{**base,'activity_design':design},intent)
+    assert 'candidate_layout_mode' not in old['interface_context']['design_candidate']
+    assert 'layout' in semantic_prototype_provider_contract(version='v2',locales=('en','ru'),brief=old)['properties']
 
 
 def test_exact_source_display_values_bind_to_existing_inspection_without_new_requirements():

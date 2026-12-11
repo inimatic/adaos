@@ -1031,6 +1031,8 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
             total_coverage_provider_contract(contract,brief)
         from .semantic_surfaces import restrict_functional_only_provider
         restrict_functional_only_provider(contract, brief)
+        from .activity_design_proposal import project_candidate_layout_contract
+        project_candidate_layout_contract(contract,brief)
     schema_map_keys = {"$defs", "definitions", "properties"}
     schema_list_keys = {"allOf", "anyOf", "oneOf", "prefixItems"}
     schema_value_keys = {
@@ -5772,6 +5774,8 @@ def compile_semantic_prototype_candidate(
     previous: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     from .prototype_context import expand_prototype_requirement_aliases
+    from .activity_design_proposal import bind_candidate_layout
+    value, layout_normalizations = bind_candidate_layout(value, brief)
 
     if value.get('schema')==SEMANTIC_PROTOTYPE_CANDIDATE_V2_SCHEMA and 'preserve_baseline' in value:
         from .semantic_preservation import compile_preservation_candidate
@@ -5784,7 +5788,7 @@ def compile_semantic_prototype_candidate(
         value, construction_receipts = lower_constructions(
             value, brief, semantic_prototype_candidate_contract(version="v2"))
     expanded = expand_prototype_requirement_aliases(value, brief)
-    alias_normalizations = []
+    alias_normalizations = list(layout_normalizations)
     if expanded != value:
         def bound_refs(candidate, group):
             rows = candidate.get(group)

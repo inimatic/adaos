@@ -26,7 +26,9 @@ _ATTRIBUTE = re.compile(
     r"(?P<field>[\w.-]+)(?:\s*[:=—–]\s*|\s+)(?P<literal>.+)", re.UNICODE
 )
 _DISPLAY_LIST_HEAD = re.compile(
-    r"\bexact\s+(?P<locale>English|Russian)\s+(?:names|labels|captions)\s*$", re.I
+    r"(?:\bexact\s+(?P<locale>English|Russian)\s+(?:names|labels|captions)"
+    r"|\bточн(?:ые|ыми)\s+(?P<ru_locale>английск(?:ие|ими)|русск(?:ие|ими))\s+"
+    r"(?:названия(?:ми)?|подписи|подписями))\s*$", re.I
 )
 
 
@@ -127,8 +129,9 @@ def _display_label_list(header, body, *, source_digest, clause, start, end, stat
         values.append(value)
     if not 1 <= len(values) <= 32 or len(set(values)) != len(values):
         return None
+    locale=(match["locale"] or match["ru_locale"]).casefold()
     row = {"clause_id": clause["id"], "start":start, "end":end, "statement":statement,
-           "locale":"en" if match["locale"].casefold()=="english" else "ru", "values":values}
+           "locale":"en" if locale=="english" or locale.startswith("английск") else "ru", "values":values}
     row["id"] = "source-display:" + digest({"source":source_digest, **row})[7:31]
     return row
 
@@ -339,7 +342,7 @@ def _inventory(statement, source_digest, clause_view):
             "schema": "adaos.builder.source_literal_inventory.v1",
             "source_digest": source_digest,
             "offset_unit": "unicode_codepoint",
-            "grammar": "colon_and_qualified_semicolon_records_v3",
+            "grammar": "colon_qualified_records_and_locale_display_lists_v4" if display_lists else "colon_and_qualified_semicolon_records_v3",
             "authority": "lexical_evidence_not_added_product_requirements",
             "atoms": atoms,
             "unsupported_segments": unsupported,

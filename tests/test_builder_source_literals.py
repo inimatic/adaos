@@ -54,6 +54,14 @@ def test_explicit_locale_display_constructor_does_not_relax_record_or_negative_g
     assert 'display_label_lists' not in assignments and len(assignments['atoms'])==2
 
 
+def test_russian_explicit_display_names_retain_exact_locale_and_unicode_values():
+    text='Покажи проверки с точными русскими названиями: «Семенной запас», «Готовый стол». '
+    inventory=literal_inventory(task_for(text))
+    [row]=inventory['display_label_lists']
+    assert row['locale']=='ru' and row['values']==['Семенной запас','Готовый стол']
+    assert text[row['start']:row['end']]==row['statement'] and not inventory['atoms']
+
+
 @pytest.mark.parametrize('header,subject', [
     ('В разделе «Копии» покажи копию RU-backup для сервера RU', 'RU-backup'),
     ('Show record L1 for account A1', 'L1'),

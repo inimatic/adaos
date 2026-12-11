@@ -279,8 +279,8 @@ def interpretation_messages(task, *, previous_brief=None, source_references=Fals
             if key not in {'clause_ids', 'record_evidence', 'field_evidence'}},
         'source_digest': row['source_digest']}
         for row in prior_rows if row['status'] == 'active' and row['kind'] == 'assertion']
-    from .activity_design_proposal import PROFILE as ACTIVITY_DESIGN_PROFILE, design_guidance
-    activity_design_requested = task.get("activity_design_profile") == ACTIVITY_DESIGN_PROFILE
+    from .activity_design_proposal import PROFILES as ACTIVITY_DESIGN_PROFILES, design_guidance
+    activity_design_requested = task.get("activity_design_profile") in ACTIVITY_DESIGN_PROFILES
     return [
         {"role": "system", "content": (
             "Interpret the exact user evidence for an AdaOS local Prototype. Return only the typed proposal. "
@@ -415,7 +415,7 @@ def interpretation_messages(task, *, previous_brief=None, source_references=Fals
                 'unchanged_or_unmentioned': 'Keep active. Never supersede an unrelated assertion or a whole collection merely to alter one field.'
             } if prior_assertions else None,
             "allowed_families": ["value", "transition", "preservation", "query", "layout", "locale", "policy", "runtime"],
-            **({"activity_design_guidance": design_guidance()} if activity_design_requested else {}),
+            **({"activity_design_guidance": design_guidance(task["activity_design_profile"])} if activity_design_requested else {}),
         }})},
     ]
 

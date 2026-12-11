@@ -433,6 +433,13 @@ def compile_prototype_model_context(brief: Mapping[str, Any], *, compact: bool =
         context["interface_context"] = copy.deepcopy(
             dict(value["interface_context"])
         )
+        from .activity_design_proposal import core_owns_candidate_layout
+        if core_owns_candidate_layout(value):
+            context["candidate_layout_policy"] = (
+                "The exact admitted activity layout is bound by Core and omitted from the provider output schema. "
+                "Do not emit layout or recopy/refine its captions, geometry or membership. Fill the exact planned "
+                "functional surface IDs/ports and target existing activity/moment/group refs in evidence. "
+                "This is an unreviewed Prototype design proposal, not human approval.")
         from adaos.services.ui_component_contracts import component_context_for_workspace
         workspace_context = component_context_for_workspace(value)
         if workspace_context:

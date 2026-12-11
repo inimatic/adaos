@@ -72,9 +72,9 @@ def admit_task_source(instruction, *, metadata=None):
     task = compile_task_spec(intent, brief)
     design_profile = metadata.get("builder_activity_design_profile")
     if design_profile is not None:
-        from .activity_design_proposal import PROFILE
+        from .activity_design_proposal import PROFILES
         from .task_spec import seal
-        if (design_profile != PROFILE or brief.get("interface_context") or brief.get("task_contract")
+        if (not isinstance(design_profile,str) or design_profile not in PROFILES or brief.get("interface_context") or brief.get("task_contract")
                 or task["authority"]["runtime_scope"] != "prototype"
                 or task["authority"]["external_effects"] == "allowed"
                 or task["authority"]["destructive_effects"] == "allowed"):
@@ -385,6 +385,14 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
             or (request.get("dynamic_request") or {}).get("reviewed_prototype_plan")):
         raise TaskInterpretationRejected([{"code":"task.activity_design_scope_invalid","gate":"G0","owner":"source_admission",
             "detail":"A new activity proposal needs an explicitly enabled fresh semantic TaskSpec, not retained source or revision replacement"}])
+    from .activity_design_proposal import PROFILE as CORE_ACTIVITY_PROFILE
+    if metadata.get("builder_activity_design_profile")==CORE_ACTIVITY_PROFILE:
+        # The first Core-layout wire is a fresh primary-only profile. A
+        # repair route must not reintroduce model-authored layout authority.
+        if metadata.get("builder_candidate_repair_limit") not in {None,0}:
+            raise TaskInterpretationRejected([{"code":"task.activity_design_repair_not_admitted","gate":"G0","owner":"source_admission",
+                "detail":"Core-owned fresh activity layout has no admitted candidate repair route"}])
+        metadata={**metadata,"builder_candidate_repair_limit":0}
     profile = metadata.get('builder_semantic_input_profile')
     interpretation_mode=metadata.get('builder_task_interpretation_mode','model_assisted')
     if interpretation_mode not in {'model_assisted','deterministic_facts'}:

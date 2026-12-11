@@ -18,9 +18,12 @@ from jsonschema import Draft202012Validator
 from adaos.services.builder_context import digest
 
 
-PROFILE = "activity-observation-v1"
+PROFILE_V1 = "activity-observation-v1"
+PROFILE = "activity-observation-v2"
+PROFILES = frozenset({PROFILE_V1, PROFILE})
 PROPOSAL_SCHEMA = "adaos.builder.activity_design_proposal.v1"
 CANDIDATE_SCHEMA = "adaos.builder.activity_design_candidate.v1"
+CORE_LAYOUT_MODE = "core_owned_v1"
 
 
 def _definitions():
@@ -49,6 +52,19 @@ def proposal_contract(task: Mapping[str, Any], *, provider: bool = False) -> dic
     activity = defs["activityExperience"]["properties"]
     activity["header_region_ref"] = {"type": "string", "const": "toolbar"}
     activity["focus_region_ref"] = {"type": "string", "const": "result"}
+    if task.get("activity_design_profile") == PROFILE:
+        # An independent focus does not acquire a synthetic journey merely
+        # because several owners are observed. The wire grammar itself now
+        # discriminates the two forms, not just post-generation validation.
+        focus = copy.deepcopy(defs["activityExperience"])
+        focus["properties"]["kind"] = {"type":"string","const":"focus"}
+        focus["properties"]["moments"].update(minItems=1,maxItems=1)
+        focus["properties"]["observation"] = {"type":"null"}
+        journey = copy.deepcopy(defs["activityExperience"])
+        journey["properties"]["kind"] = {"type":"string","const":"journey"}
+        journey["properties"]["moments"]["minItems"] = 2
+        journey["properties"]["observation"] = {"$ref":"#/$defs/activityFixtureObservation"}
+        defs["activityExperience"] = {"anyOf":[focus,journey]}
     # Both locales are required in this bilingual authoring lane. The ordinary
     # retained single-locale Activity profiles keep their original contract.
     text = defs["activityText"]["anyOf"]
@@ -86,7 +102,7 @@ def proposal_contract(task: Mapping[str, Any], *, provider: bool = False) -> dic
 
 
 def project_interpretation_contract(contract: dict[str, Any], task: Mapping[str, Any], *, provider=False) -> None:
-    if task.get("activity_design_profile") != PROFILE:
+    if task.get("activity_design_profile") not in PROFILES:
         return
     design = proposal_contract(task, provider=provider)
     definitions = design.pop("$defs")
@@ -97,9 +113,9 @@ def project_interpretation_contract(contract: dict[str, Any], task: Mapping[str,
     contract["required"].append("activity_design")
 
 
-def design_guidance() -> dict[str, Any]:
+def design_guidance(profile=PROFILE) -> dict[str, Any]:
     return {
-        "profile": PROFILE,
+        "profile": profile,
         "role": "Design for the person's outcome, not a catalogue of tools. This approved authoring mode requests a reversible, fixture-only activity proposal alongside the separately grounded source interpretation.",
         "meaning": "Use journey only for an explicit ordered human process with distinct inspectable moments and supplied illustrative stage facts. Use focus for one decision with parallel independent observations; do not invent a linear process. The proposal is not human acceptance. Status/eligibility/current/inspected facts are illustrative, never installation, permission or live approval.",
         "surfaces": {"ui.chat": "Persistent project companion in dialogue, local unsent draft only.",
@@ -213,7 +229,7 @@ def validate_admitted_context(context):
 def compile_design(task: Mapping[str, Any], proposal: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Admit structure and evidence, then deterministically select the layout."""
     Draft202012Validator(proposal_contract(task)).validate(proposal)
-    if task.get("activity_design_profile") != PROFILE or task.get("reviewed_interface_context"):
+    if task.get("activity_design_profile") not in PROFILES or task.get("reviewed_interface_context"):
         raise ValueError("Fresh activity design requires its explicit authoring profile")
     authority = task.get("authority", {})
     if (authority.get("runtime_scope") != "prototype" or authority.get("external_effects") == "allowed"
@@ -266,9 +282,60 @@ def compile_design(task: Mapping[str, Any], proposal: Mapping[str, Any]) -> tupl
         "initial_selection":None,"capability_refs":capabilities,"functional_only":True,"functional_surface_refs":capabilities,"acceptance":[],
         "design_candidate": {"schema": CANDIDATE_SCHEMA,"source_digest":task["source"]["digest"],"proposal_digest":proposal_digest,
                              "proposal_ref":"activity-design:"+proposal_digest[7:31],"review_state":"proposal","surface_plan":rows,
+                             **({"candidate_layout_mode":CORE_LAYOUT_MODE} if task["activity_design_profile"]==PROFILE else {}),
                              **({"display_literals":display_literals} if display_literals else {})}}
     from adaos.services.builder_intent import _validated_interface_context
     return _validated_interface_context(context), knowledge
+
+
+def core_owns_candidate_layout(brief):
+    context=(brief or {}).get("interface_context") or {}
+    return (context.get("authority")=="admitted_prototype_design"
+            and (context.get("design_candidate") or {}).get("candidate_layout_mode")==CORE_LAYOUT_MODE)
+
+
+def project_candidate_layout_contract(contract, brief):
+    """The second model fills semantic ports; it does not recopy Core layout."""
+    if not core_owns_candidate_layout(brief):
+        return
+    contract["properties"].pop("layout")
+    contract["required"].remove("layout")
+    available=contract.pop("$defs")
+    reachable=set()
+    def visit(node):
+        if isinstance(node,Mapping):
+            ref=node.get("$ref")
+            if isinstance(ref,str) and ref.startswith("#/$defs/"):
+                key=ref.removeprefix("#/$defs/")
+                if key not in reachable:
+                    reachable.add(key)
+                    visit(available[key])
+            for value in node.values(): visit(value)
+        elif isinstance(node,list):
+            for value in node: visit(value)
+    visit(contract)
+    contract["$defs"]={key:value for key,value in available.items() if key in reachable}
+
+
+def bind_candidate_layout(candidate, brief):
+    """Attach the exact admitted compiler-owned field, never a model value."""
+    if not core_owns_candidate_layout(brief):
+        return candidate, []
+    from .semantic_prototype import SemanticPrototypeValidationError
+    from .task_spec import verify_identity
+    try:
+        verify_identity(brief,id_key="brief_id",prefix="brief:")
+        validate_design_source(brief["interface_context"],brief["task_contract"]["source"])
+    except (ValueError,KeyError,TypeError) as error:
+        raise SemanticPrototypeValidationError([{"code":"semantic.activity_layout_source_conflict","path":"$.layout",
+            "detail":"Core-owned layout requires its exact admitted source identity"}]) from error
+    if ("layout" in candidate or candidate.get("schema")!="adaos.builder.semantic_prototype_candidate.v2"
+            or "preserve_baseline" in candidate):
+        raise SemanticPrototypeValidationError([{"code":"semantic.activity_layout_wire_authority_conflict",
+            "path":"$.layout","detail":"This admitted activity profile binds layout in Core; the model candidate must omit it"}])
+    layout=copy.deepcopy(brief["interface_context"]["layout"])
+    return {**candidate,"layout":layout}, [{"kind":"core_owned_activity_layout","from":"omitted_on_provider_wire",
+        "to":digest(layout),"target":"$.layout"}]
 
 
 def planned_surface_findings(document, context):
