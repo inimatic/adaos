@@ -268,6 +268,113 @@ def test_explicit_primary_authoring_still_has_a_separate_effect_boundary(authori
             projects.write_file("scenario", "fixture", "scenario.yaml", "id: changed")
 
 
+@pytest.fixture
+def owner_preview(tmp_path, monkeypatch):
+    """A real one-level self-host relation and a stub for the owner transport."""
+    from adaos.services.builder.workbench import BuilderWorkbenchService
+    from adaos.services.workspaces.relations import BUILDER_SELF_HOST, WebspaceRelationshipRegistry
+    from test_builder_preview_architecture import _Sql
+
+    registry = WebspaceRelationshipRegistry(_Sql(tmp_path / "preview-relation.db"))
+    registry.sql.workspace("desktop")
+    registry.ensure("desktop", purpose=BUILDER_SELF_HOST, scenario_id="builder")
+    registry.sql.workspace("desktop-dev", kind="dev", scenario="builder")
+    service = BuilderWorkbenchService(state_dir=tmp_path / "preview-state", relationship_registry=registry)
+    binding = {"selection": {"object_type": "scenario", "object_id": "builder"}}
+    monkeypatch.setattr(BuilderWorkbenchService, "get_workspace_binding", lambda _self, _source: binding)
+    monkeypatch.setattr(preview, "_service", lambda: service)
+    calls = []
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"ok": True, "accepted": True, "preview_operation_id": "exact-operation"}
+
+    class Session:
+        def post(self, url, **kwargs):
+            calls.append((url, kwargs["json"]))
+            return Response()
+
+        def close(self):
+            pass
+
+    credentials = []
+    monkeypatch.setattr("requests.Session", Session)
+    monkeypatch.setattr("adaos.apps.cli.active_control.resolve_control_base_url", lambda **kw: "http://owner.test")
+    monkeypatch.setattr("adaos.apps.cli.active_control.resolve_control_token",
+                        lambda **kw: credentials.append(True) or "fixture-token")
+    return SimpleNamespace(service=service, binding=binding, calls=calls, credentials=credentials)
+
+
+def test_navigation_selects_and_materializes_exact_owner_preview(authoring_case, owner_preview, monkeypatch):
+    from adaos.services.builder.workflow import BuilderWorkflowService
+
+    case = authoring_case(effect="ui_navigation")
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: SimpleNamespace(describe=lambda *_: {
+        "active_phase": "prototype", "capabilities": {"can_preview_prototype": True},
+        "prototype": {"head_revision": "013"},
+    }))
+    monkeypatch.setattr(preview, "select_project", lambda *a, **kw: {
+        "ok": True, "preview_webspace_id": "desktop-dev", "binding": owner_preview.binding,
+    })
+    monkeypatch.setattr("adaos.sdk.data.events.publish", lambda *a, **kw: None)
+    monkeypatch.setattr(type(owner_preview.service.reconciler), "describe", lambda _self, _source: {
+        "operation_id": "exact-operation", "status": "ready", "preview_webspace_id": "desktop-dev",
+        "selected_project": {"kind": "scenario", "id": "builder"}, "desired_scenario": "builder",
+        "exact_target": {"stage": "prototype", "revision": "013"},
+    })
+    monkeypatch.setattr(type(owner_preview.service), "set_preview_target", lambda _self, **kw: owner_preview.binding)
+    with accepted(case):
+        result = preview.select_target("scenario", "builder", stage="prototype", source_webspace_id="desktop")
+        assert result["ok"] and result["target"]["revision"] == "013"
+        assert get_ctx() is case.trial
+        with pytest.raises(CallerAccessDenied, match="effect_ceiling"):
+            projects.write_file("scenario", "fixture", "scenario.yaml", "id: changed")
+        for kw in ({"source_webspace_id": "another-desktop"}, {"via_owner": False}):
+            with pytest.raises(CallerAccessDenied, match="navigation_scope_mismatch"):
+                preview.select_target("scenario", "builder", stage="prototype", **kw)
+    assert owner_preview.credentials == [True]
+    assert len(owner_preview.calls) == 1
+    url, body = owner_preview.calls[0]
+    assert url == "http://owner.test/api/node/yjs/webspaces/desktop-dev/builder-materialize"
+    assert body["source_webspace_id"] == "desktop" and body["exact_preview_operation"] is True
+    assert body["revision"] == "013" and body["user_id"] == "guest"
+
+
+@pytest.mark.parametrize("overrides", [
+    {"event_payload": {"source_webspace_id": "desktop"}},
+    {"event_payload": {"source_webspace_id": "another-desktop", "exact_preview_operation": True}},
+    {"webspace_id": "another-desktop-dev"}, {"scenario_id": "another-app"},
+    {"revision": None}, {"preview_stage": None},
+    {"user_id": "another-user"}, {"roles": ["editor"]},
+    {"source_fingerprint": "other-bytes"}, {"policy_fingerprint": "other-policy"},
+    {"prewarm_room": True},
+    {"event_payload": {"source_webspace_id": "desktop", "exact_preview_operation": True, "draft_id": "draft.other"}},
+    {"event_payload": {"source_webspace_id": "desktop", "exact_preview_operation": True, "_meta": {"cmd_id": "other"}}},
+])
+def test_navigation_materializer_rejects_unbounded_scope_before_owner_access(authoring_case, owner_preview, overrides):
+    case = authoring_case(effect="ui_navigation")
+    kw = {"webspace_id": "desktop-dev", "scenario_id": "builder", "revision": "013",
+          "preview_stage": "prototype", "event_payload": {"source_webspace_id": "desktop", "exact_preview_operation": True}}
+    with accepted(case), pytest.raises(CallerAccessDenied, match="navigation_scope_mismatch"):
+        preview.materialize_revision_via_owner(**{**kw, **overrides})
+    assert not owner_preview.credentials and not owner_preview.calls
+
+
+@pytest.mark.parametrize("options, reason", [
+    ({"effect": "none"}, "effect_ceiling"),
+    ({"effect": "local_write", "primary": "workspace.write"}, "effect_ceiling"),
+    ({"effect": "ui_navigation", "capability_in_grant": False}, "permission_not_granted"),
+])
+def test_owner_preview_does_not_expand_primary_or_secondary_authority(authoring_case, owner_preview, options, reason):
+    case = authoring_case(**options)
+    with accepted(case), pytest.raises(CallerAccessDenied, match=reason):
+        preview.materialize_revision_via_owner("desktop-dev", scenario_id="builder", revision="013",
+            preview_stage="prototype", event_payload={"source_webspace_id": "desktop", "exact_preview_operation": True})
+    assert not owner_preview.credentials and not owner_preview.calls
+
+
 def test_finished_attempt_cannot_delegate_another_sdk_operation(authoring_case):
     case = authoring_case()
     with accepted(case) as attempt:

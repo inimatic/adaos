@@ -3851,6 +3851,56 @@ def test_snapshot_current_prototype_preserves_embedded_revision_sequence(
     assert (revision_dir / "current.txt").read_text(encoding="utf-8").strip() == "035"
 
 
+def test_current_source_review_preserves_failed_parallel_change_and_pins_exact_bytes(workflow_project):
+    from adaos.services.resources.prototype import prototype_webui_digest
+
+    service, root = workflow_project
+    service.transition("scenario", "recipes", "plan_change_set", metadata={
+        "change_set_id": "CS-old", "request": "Earlier implementation",
+        "issues": [{"title": "Earlier implementation", "lane": "automation",
+                    "acceptance_criteria": ["Complete earlier work."]}]})
+    service.transition("scenario", "recipes", "automation_started",
+                       metadata=_confirmed({"task_id": "task.old"}))
+    failed = service.transition("scenario", "recipes", "automation_failed",
+        metadata={"task_id": "task.old", "error": "Earlier worker failed"})["workflow"]
+    assert failed["automation"]["status"] == "failed"
+    planned = service.transition("scenario", "recipes", "plan_change_set",
+        expected_generation=failed["generation"], metadata={
+            "change_set_id": "CS-source-review", "request": "Inspect the current source",
+            "parallel": True, "prototype_acceptance_required": True,
+            "issues": [{"title": "Inspect current UI", "lane": "prototype",
+                        "acceptance_criteria": ["The review shows the exact current source."]}],
+        })["workflow"]
+    assert planned["active_phase"] == "prototype"
+    assert planned["change"]["change_id"] == "CS-source-review"
+    original = (root / "webui.json").read_bytes()
+    digest = prototype_webui_digest(json.loads(original))
+    with pytest.raises(BuilderWorkflowError, match="exact WebUI digest"):
+        service.snapshot_current_prototype("scenario", "recipes",
+            source_review_ref="sha256:" + "a" * 64, expected_webui_digest="sha256:" + "b" * 64)
+    assert (root / "ui_revisions" / "current.txt").read_text().strip() == "001"
+    snapshot = service.snapshot_current_prototype("scenario", "recipes",
+        source_review_ref="sha256:" + "a" * 64, expected_webui_digest=digest)
+    result = service.transition("scenario", "recipes", "prototype_revision_recorded",
+        expected_generation=planned["generation"], metadata={
+            "object_type": "scenario", "revision": snapshot["revision"],
+            "change_id": "CS-source-review", "prototype_acceptance_required": True,
+            "evidence_refs": ["sha256:" + "a" * 64],
+        })["workflow"]
+    assert result["prototype"]["head_revision"] == "002"
+    assert result["prototype"]["status"] == "working" and not result["prototype"].get("acceptance")
+    assert result["automation"]["status"] == "not_started"
+    assert result["change_portfolio"]["CS-old"]["automation"]["status"] == "failed"
+    assert result["change_portfolio"]["CS-old"]["automation"]["head_task_id"] == "task.old"
+    recorded = json.loads((root / "ui_revisions" / "002.json").read_text(encoding="utf-8"))
+    assert recorded["patch"]["operation"] == "capture_current_source_for_review"
+    assert recorded["patch"]["source_task_id"] is None
+    assert recorded["patch"]["webui_digest"] == digest
+    assert prototype_webui_digest(recorded["after_webui"]) == digest
+    assert (root / "webui.json").read_bytes() == original
+    assert (root / "ui_revisions" / "001.json").exists()
+
+
 def test_return_to_prototype_marks_checkpoint_delivery_stale(
     workflow_project: tuple[BuilderWorkflowService, Path],
 ) -> None:

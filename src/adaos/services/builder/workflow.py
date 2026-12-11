@@ -9962,6 +9962,8 @@ class BuilderWorkflowService:
         *,
         source_task_id: str | None = None,
         request_text: str | None = None,
+        source_review_ref: str | None = None,
+        expected_webui_digest: str | None = None,
     ) -> dict[str, Any]:
         kind = _kind(object_type)
         if kind != "scenario":
@@ -9982,6 +9984,19 @@ class BuilderWorkflowService:
             raise BuilderWorkflowError(
                 "cannot snapshot prototype: webui.json has no ui object"
             )
+        review_ref = str(source_review_ref or "").strip()
+        if review_ref or expected_webui_digest is not None:
+            from adaos.services.resources.prototype import prototype_webui_digest
+
+            # This is a working inspection revision, not an accepted Prototype
+            # or a completed Automation. Its caller supplies the verified
+            # source identity and an exact digest of the current presentation.
+            if (
+                source_task_id
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", review_ref)
+                or prototype_webui_digest(webui) != expected_webui_digest
+            ):
+                raise BuilderWorkflowError("Current source review requires its exact WebUI digest and source reference")
         revision_dir = root / "ui_revisions"
         revision_dir.mkdir(parents=True, exist_ok=True)
         numbers = [
@@ -10019,15 +10034,19 @@ class BuilderWorkflowService:
             "scenario_id": _project_id(object_id),
             "request": {
                 "text": str(
-                    request_text or "Derived safe prototype from Automation result"
+                    request_text or (
+                        "Inspect current qualified source" if review_ref
+                        else "Derived safe prototype from Automation result"
+                    )
                 )
             },
             "patch": {
-                "id": f"workflow-return-{revision}",
+                "id": f"source-review-{revision}" if review_ref else f"workflow-return-{revision}",
                 "target": "ui",
-                "operation": "derive_prototype_from_automation",
+                "operation": "capture_current_source_for_review" if review_ref else "derive_prototype_from_automation",
                 "status": "applied",
                 "source_task_id": str(source_task_id or "").strip() or None,
+                **({"source_review_ref": review_ref, "webui_digest": expected_webui_digest} if review_ref else {}),
             },
             "after_webui": copy.deepcopy(dict(webui)),
             "preview_state": {},

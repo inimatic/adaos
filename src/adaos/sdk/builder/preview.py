@@ -741,6 +741,17 @@ def _matches_current_exact_operation(
         return False
 
 
+def _navigation_invocation():
+    from adaos.services.policy.invocation import current_envelope
+    from adaos.services.skill.tool_contract import normalize_side_effects
+
+    envelope = current_envelope()
+    return (
+        envelope if envelope is not None
+        and normalize_side_effects(envelope.effect) == "ui_navigation" else None
+    )
+
+
 def select_target(
     object_type: str,
     object_id: str,
@@ -770,6 +781,11 @@ def select_target(
     if not follow_active and stage_token not in {"prototype", "automation"}:
         raise ValueError("Preview is DEV-only; use production placement navigation")
     source = canonical_source_webspace_id(source_webspace_id)
+    navigation = _navigation_invocation()
+    if navigation is not None and (source != navigation.origin.webspace_id or not via_owner):
+        from adaos.services.policy.caller import CallerAccessDenied
+
+        raise CallerAccessDenied("invocation_preview_navigation_scope_mismatch")
 
     scenario_id = project_id
     if kind == "project":
@@ -828,6 +844,8 @@ def select_target(
             raise ValueError("only the current Automation result can be shown in Preview")
         target_revision = current_automation
         display_revision = current_automation_version or "current"
+    if navigation is not None and not target_revision:
+        raise ValueError("Preview navigation requires an exact revision")
     delivery_timings["resolve_identity"] = round((time.perf_counter() - delivery_started) * 1000, 3)
     stage_started = time.perf_counter()
     selected = select_project(
@@ -1380,6 +1398,47 @@ def _retained_experiment_materialization(
         return None
 
 
+def _require_owner_materialization_access(webspace_id: str, body: Mapping[str, Any]) -> None:
+    """Navigation may deliver only an exact Preview owned by its origin.
+
+    The general materializer retains the primary development permission and
+    mutation-effect gate. A navigation tool must not use it to override the
+    room's identity, policy, source bytes or another Webspace's selection.
+    Verify scope before resolving any owner-control credential.
+    """
+    from adaos.sdk.core.authoring import _require_authoring_access
+    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.policy.invocation import current_envelope
+
+    envelope = current_envelope()
+    if envelope is None:
+        return  # The normal SDK wrapper governs trusted local callers.
+    navigation = _navigation_invocation()
+    if navigation is None:
+        _require_authoring_access(effect="primary")
+        return
+    source = body.get("source_webspace_id")
+    if (
+        body.get("exact_preview_operation") is not True
+        or not source or source != navigation.origin.webspace_id
+        or body.get("preview_stage") not in {"prototype", "automation"}
+        or not body.get("revision") or not body.get("scenario_id")
+        or body.get("user_id") != "guest" or body.get("roles")
+        or body.get("source_fingerprint") or body.get("policy_fingerprint")
+        or body.get("draft_id") or body.get("prewarm_room")
+        or body.get("request_id") not in {None, navigation.control.request_id}
+    ):
+        raise CallerAccessDenied("invocation_preview_navigation_scope_mismatch")
+    try:
+        _service().exact_preview_selection(
+            source_webspace_id=source,
+            preview_webspace_id=webspace_id,
+            scenario_id=body["scenario_id"],
+        )
+    except ValueError as exc:
+        raise CallerAccessDenied("invocation_preview_navigation_scope_mismatch") from exc
+
+
 def materialize_revision_via_owner(
     webspace_id: str,
     *,
@@ -1405,8 +1464,6 @@ def materialize_revision_via_owner(
 
     from adaos.apps.cli.active_control import resolve_control_base_url, resolve_control_token
 
-    base_url = resolve_control_base_url(prefer_local=True)
-    token = resolve_control_token(base_url=base_url)
     if preview_stage not in {None, "prototype", "automation"}:
         raise ValueError("Preview is DEV-only; use production placement navigation")
     source_event = event_payload if isinstance(event_payload, Mapping) else {}
@@ -1427,6 +1484,9 @@ def materialize_revision_via_owner(
     }
     if source_event.get("exact_preview_operation") is True:
         body["exact_preview_operation"] = True
+    _require_owner_materialization_access(webspace_id, body)
+    base_url = resolve_control_base_url(prefer_local=True)
+    token = resolve_control_token(base_url=base_url)
     session = requests.Session()
     session.trust_env = False
     try:

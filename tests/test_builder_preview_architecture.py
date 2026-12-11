@@ -120,6 +120,98 @@ def test_candidate_materialization_falls_back_from_dormant_self_host(tmp_path):
     assert service.resolve_candidate_materialization_host("desktop-dev") == "desktop-dev"
 
 
+def test_exact_builder_self_preview_requires_its_own_paired_host_and_scenario(tmp_path, monkeypatch):
+    from adaos.services.builder.workflow import BuilderWorkflowService
+
+    registry = WebspaceRelationshipRegistry(_Sql(tmp_path / "relations.db"))
+    registry.sql.workspace("desktop")
+    relation, _ = registry.ensure("desktop", purpose=BUILDER_SELF_HOST, scenario_id="builder")
+    registry.sql.workspace(relation.target_webspace_id, kind="dev", scenario="builder")
+    other, _ = registry.ensure(relation.target_webspace_id, purpose=BUILDER_PROJECT_PREVIEW,
+                               scenario_id="recipes")
+    registry.sql.workspace(other.target_webspace_id, kind="dev", scenario="recipes")
+    service = BuilderWorkbenchService(state_dir=tmp_path / "state", relationship_registry=registry)
+    selection = {"object_type": "project", "object_id": "adaos_builder", "primary_ref": "scenario:builder"}
+    monkeypatch.setattr(BuilderWorkbenchService, "get_workspace_binding",
+                        lambda _self, _source=None: {"selection": selection})
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: object())
+    monkeypatch.setattr("adaos.services.builder.authoring_scope.resolve_authoring_scope",
+                        lambda _workflow, ref: {"object_type": "scenario", "object_id": "builder"})
+    assert service.exact_preview_selection(source_webspace_id="desktop", preview_webspace_id="desktop-dev",
+                                           scenario_id="builder") == {"kind": "project", "id": "adaos_builder"}
+    for source, target, scenario in (
+        ("another-desktop", "desktop-dev", "builder"),
+        ("desktop", "desktop-dev", "recipes"),
+        ("desktop", "desktop-dev", "prompt_engineer_scenario"),
+        ("desktop", "desktop-dev-dev", "builder"),
+        ("desktop-dev", "desktop-dev-dev", "builder"),
+    ):
+        with pytest.raises(ValueError):
+            service.begin_exact_preview_materialization(source_webspace_id=source, preview_webspace_id=target,
+                                                        scenario_id=scenario, stage="prototype", revision="013")
+    assert service.reconciler.describe("desktop")["generation"] == 0
+    operation = service.begin_exact_preview_materialization(source_webspace_id="desktop",
+        preview_webspace_id="desktop-dev", scenario_id="builder", stage="automation", revision="task.qualified")
+    assert operation["selected_project"] == {"kind": "project", "id": "adaos_builder"}
+    assert operation["exact_target"] == {"stage": "automation", "revision": "task.qualified"}
+
+
+@pytest.mark.asyncio
+async def test_exact_self_host_materializer_receipt_attests_parent_not_its_child(monkeypatch, tmp_path):
+    from adaos.services.builder import workbench
+    from adaos.services.scenario import webspace_runtime
+    from adaos.sdk import navigation
+
+    registry = WebspaceRelationshipRegistry(_Sql(tmp_path / "relations.db"))
+    registry.sql.workspace("desktop")
+    relation, _ = registry.ensure("desktop", purpose=BUILDER_SELF_HOST, scenario_id="builder")
+    preview = relation.target_webspace_id
+    registry.sql.workspace(preview, kind="dev", scenario="builder")
+    child, _ = registry.ensure(preview, purpose=BUILDER_PROJECT_PREVIEW, scenario_id="recipes")
+    registry.sql.workspace(child.target_webspace_id, kind="dev", scenario="recipes")
+    service = BuilderWorkbenchService(state_dir=tmp_path / "state", relationship_registry=registry)
+    monkeypatch.setattr(workbench, "BuilderWorkbenchService", lambda: service)
+    operation, _ = service.reconciler.request(source_webspace_id="desktop", preview_webspace_id=preview,
+        project_kind="project", project_id="adaos_builder", desired_scenario="builder",
+        target_stage="automation", target_revision="task.qualified")
+    parent_id = operation["operation_id"]
+    identity = {"schema": "adaos.materialization.identity.v1", "webspace_id": preview,
+                "scenario_id": "builder", "revision": "task.qualified",
+                "source_fingerprint": "automation_sha256_" + "c" * 64}
+    event = SimpleNamespace(type="builder.preview.materialized", payload={
+        "webspace_id": preview, "scenario_id": "builder", "request_id": "apply-1", "operation_id": parent_id})
+    receipt = {"request_id": "apply-1", "operation_id": parent_id, "identity": identity}
+    # Normal reload (including nested host activity) cannot certify exact bytes.
+    await workbench._on_builder_preview_webspace_reloaded(SimpleNamespace(
+        type="desktop.webspace.reloaded", payload={"webspace_id": preview, "scenario_id": "builder"}))
+    assert not service.reconciler.describe("desktop").get("review_evidence")
+    monkeypatch.setattr(webspace_runtime, "describe_webspace_rebuild_state", lambda _: {
+        "builder_preview_receipt": {**receipt, "operation_id": "stale"}})
+    await workbench._on_builder_preview_webspace_reloaded(event)
+    assert not service.reconciler.describe("desktop").get("review_evidence")
+    monkeypatch.setattr(webspace_runtime, "describe_webspace_rebuild_state", lambda _: {
+        "builder_preview_receipt": receipt})
+    await workbench._on_builder_preview_webspace_reloaded(event)
+    ready = service.reconciler.describe("desktop")
+    assert ready["status"] == "ready" and ready["review_evidence"]["ui_digest"] == "sha256:" + "c" * 64
+    service.set_preview_target(source_webspace_id="desktop", target={
+        "object_type": "project", "object_id": "adaos_builder", "scenario_id": "builder",
+        "stage": "automation", "revision": "task.qualified", "follow_active": False})
+    monkeypatch.setattr(navigation, "runtime_scope", lambda: {"zone": "lo", "subnet_id": "sn_review"})
+    link = service.review_preview_destination("desktop", parent_id, base_url="http://localhost:8100")
+    assert link["destination"]["expected_scenario_id"] == "builder"
+    assert link["destination"]["expected_ui_digest"] == ready["review_evidence"]["ui_digest"]
+    assert service.preview_inspection("desktop", "builder")["status"] == "ready"
+    assert service.feedback_preview_ref(preview, link["destination"])["id"] == parent_id
+    with pytest.raises(ValueError):
+        service.feedback_preview_ref(child.target_webspace_id, link["destination"])
+    # The nested DEV Builder changing what it is rendering revokes the parent's
+    # exact inspection but cannot silently replace the parent's selected target.
+    await workbench._on_builder_preview_webspace_reloaded(SimpleNamespace(
+        type="desktop.webspace.reloaded", payload={"webspace_id": preview, "scenario_id": "another-app"}))
+    assert service.preview_inspection("desktop", "builder")["status"] == "stale"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stale_binding", [False, True])
 async def test_direct_dev_creation_requires_builder_pair_and_rebinds_after_delete(monkeypatch, stale_binding):

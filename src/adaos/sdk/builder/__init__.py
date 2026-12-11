@@ -61,7 +61,7 @@ _bind_authoring(preview, observe=(
     "dialog_widget_config", "list_development_skills", "match_retained_preview_materialization",
 ), navigate=(
     "ensure_selected_target", "select_project", "select_target",
-    "set_selected_project", "set_active_draft",
+    "set_selected_project", "set_active_draft", "materialize_revision_via_owner",
 ))
 _bind_authoring(project_catalog, observe=("list_projects",))
 _bind_authoring(releases, observe=("rollback_plan",))

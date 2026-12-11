@@ -48,6 +48,24 @@ def safe_source_webspace_id(value: Any) -> str:
     return token or fallback
 
 
+def _matches_exact_preview_relation(relation: Any, source: str, scenario_id: Any) -> bool:
+    """Match the owned relation purpose of the *addressed* presentation.
+
+    A Builder presentation is also a bounded DEV host. Its parent's exact
+    Preview is still an owned destination; it does not acquire ownership of
+    that host's own child or of another project's Preview.
+    """
+    scenario = str(scenario_id or "").strip()
+    if not relation or not scenario or relation.source_webspace_id != source:
+        return False
+    purpose = relation_purpose_for_scenario(scenario)
+    if relation.purpose != purpose:
+        return False
+    if purpose == BUILDER_SELF_HOST:
+        return (getattr(relation, "metadata", {}) or {}).get("scenario_id") == scenario
+    return True
+
+
 def source_webspace_id_for(value: Any) -> str:
     """Resolve a Builder host from explicit topology, without parsing its id."""
     token = safe_source_webspace_id(value)
@@ -1802,7 +1820,7 @@ class BuilderWorkbenchService:
         """Verify the current relation and logical component without changing either."""
         source = safe_source_webspace_id(source_webspace_id)
         relation = self.relationships.require_preview_target(preview_webspace_id)
-        if relation.purpose != BUILDER_PROJECT_PREVIEW or relation.source_webspace_id != source:
+        if not _matches_exact_preview_relation(relation, source, scenario_id):
             raise ValueError("Exact Preview source does not own the destination")
         selection = self.get_workspace_binding(source).get("selection") or {}
         kind, identity = selection.get("object_type"), str(selection.get("object_id") or "").strip()
@@ -1853,9 +1871,12 @@ class BuilderWorkbenchService:
         current = self.reconciler.describe(source)
         evidence = current.get("review_evidence") or {}
         preview = str(evidence.get("preview_webspace_id") or "")
-        relation = self.relationships.get_incoming(preview) if preview else None
+        try:
+            relation = self.relationships.require_preview_target(preview) if preview else None
+        except ValueError:
+            relation = None
         if (current.get("status") != "ready" or not operation_id or evidence.get("operation_id") != operation_id
-                or not relation or relation.purpose != BUILDER_PROJECT_PREVIEW or relation.source_webspace_id != source):
+                or not _matches_exact_preview_relation(relation, source, evidence.get("scenario_id"))):
             raise ValueError("Reopen the selected Alpha revision in Builder to renew its Preview")
         selected = self.existing_preview_target(preview) or {}
         scenario = selected.get("scenario_id") or selected.get("object_id")
@@ -1946,8 +1967,12 @@ class BuilderWorkbenchService:
         claimed = navigation.validate_destination(destination)
         if not claimed.get("expected_ui_digest") or claimed.get("webspace_id") != webspace_id:
             raise ValueError("Open the reviewed Alpha before attaching feedback to its revision")
-        relation = self.relationships.get_incoming(webspace_id)
-        if relation is None or relation.purpose != BUILDER_PROJECT_PREVIEW:
+        try:
+            relation = self.relationships.require_preview_target(webspace_id)
+        except ValueError:
+            relation = None
+        if relation is None or not _matches_exact_preview_relation(
+                relation, relation.source_webspace_id, claimed.get("expected_scenario_id")):
             raise ValueError("The reviewed Alpha belongs to a different desktop")
         source = relation.source_webspace_id
         operation = self.reconciler.describe(source).get("operation_id")
@@ -2979,7 +3004,29 @@ async def _on_builder_preview_webspace_reloaded(evt: Any) -> None:
         service.relationships.get_incoming,
         preview_webspace_id,
     )
-    if incoming is None or incoming.purpose != BUILDER_PROJECT_PREVIEW:
+    if incoming is None:
+        return
+    self_host_operation = None
+    if incoming.purpose == BUILDER_SELF_HOST:
+        # A self-hosted DEV Builder manages its own Preview as well. Observe
+        # the parent's exact operation only, never adopt that child's activity
+        # as a new parent selection (or weaken the ordinary topology guard).
+        self_host_operation = await asyncio.to_thread(
+            service.reconciler.describe, incoming.source_webspace_id,
+        )
+        if (
+            self_host_operation.get("preview_webspace_id") != preview_webspace_id
+            or not self_host_operation.get("exact_target")
+            or not _matches_exact_preview_relation(
+                incoming, incoming.source_webspace_id, self_host_operation.get("desired_scenario"),
+            )
+        ):
+            return
+        try:
+            await asyncio.to_thread(service.relationships.require_preview_target, preview_webspace_id)
+        except ValueError:
+            return
+    elif incoming.purpose != BUILDER_PROJECT_PREVIEW:
         return
     core_identity = None
     if getattr(evt, "type", None) == "builder.preview.materialized":
@@ -2992,6 +3039,11 @@ async def _on_builder_preview_webspace_reloaded(evt: Any) -> None:
             return
         core_identity = completed.get("identity")
         if not isinstance(core_identity, Mapping) or core_identity.get("scenario_id") != observed_scenario:
+            return
+        if self_host_operation is not None and (
+            completed.get("operation_id") != self_host_operation.get("operation_id")
+            or observed_scenario != self_host_operation.get("desired_scenario")
+        ):
             return
     await asyncio.to_thread(
         service.reconciler.observe,
