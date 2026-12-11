@@ -121,3 +121,39 @@ def test_observation_profile_excludes_business_fact_and_transition_arrays_but_le
     old=interpretation_contract(task=seal({**task,'activity_design_profile':PROFILE_V1}),provider=True)
     assert old['properties']['facts'].get('maxItems',1)>0
     assert 'ui.list.summary' not in old['$defs']['activityDesignSurface']['properties']['capability_ref']['enum']
+
+
+def test_unavailable_future_moment_has_navigation_but_no_invented_body_or_data():
+    from adaos.services.builder.activity_design_proposal import compile_design,proposal_contract
+    candidate,_=information_candidate()
+    intent,_,task,base,design=prepared()
+    design['surface_plan'][0]['capability_ref']='item.details'
+    design['surface_plan'].append({'id':'review-criteria','capability_ref':'ui.list.summary','region_role':'result',
+        'source_clause_refs':['clause:001'],'purpose':'Read independent sample criteria without selection'})
+    activity=design['activity']
+    activity['moments'][0]['focal_refs'].append('surface:review-criteria')
+    activity['moments'].append({'id':'later','label':tr('Later','Позже'),'caption':None,
+        'purpose':tr('Future handoff','Будущая передача'),'guidance':None,'focal_refs':[],
+        'supporting_refs':[],'decision':None})
+    activity['kind']='journey'
+    activity['observation']={'binding_mode':'fixture','current_ref':'review','initial_inspected_ref':'review','states':[
+        {'moment_ref':'review','status':'ready','eligible':True,'status_label':tr('Review','Проверка')},
+        {'moment_ref':'later','status':'not_started','eligible':False,'status_label':tr('Unavailable','Недоступно')}]}
+    _,brief=admit_interpretation(task,{**base,'activity_design':design},intent)
+    assert brief['interface_context']['layout']['activity']['deferred_content']=='navigation_only'
+    result=compile_semantic_prototype_candidate(candidate,brief=brief,project_ref='project:information-readiness')
+    page=result['webui']['ui']['application']['desktop']['pageSchema']
+    by_id={row['id']:row for row in flatten_widgets(page['widgets'])}
+    steps=by_id['activity-readiness-steps']
+    assert steps['dataSource']['value'][-1]['disabled'] is True
+    assert not any(key.startswith('activity-readiness-later-') for key in by_id)
+    assert result['source_map']['moment:later']==['ui.application.desktop.pageSchema.widgets.@activity-readiness-steps']
+    assert page['meta']['builder']['workspace_component_contract']['version']=='1.7.0'
+    assert len(result['semantic_document']['capability_surfaces'])==3
+    assert not result['automation_requirements']
+    invalid=copy.deepcopy(design)
+    invalid['activity']['observation']['states'][-1]['eligible']=True
+    with pytest.raises(ValueError,match='eligible moment needs focal'):
+        compile_design(task,invalid)
+    legacy=seal({**task,'activity_design_profile':PROFILE_V1})
+    assert not Draft202012Validator(proposal_contract(legacy)).is_valid(design)

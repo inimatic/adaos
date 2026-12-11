@@ -27,6 +27,7 @@ _RETAINED_WORKSPACE_CONTRACTS = {
     "1.4.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.4.0.json"),
     "1.5.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.5.0.json"),
     "1.6.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.6.0.json"),
+    "1.7.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.7.0.json"),
 }
 WORKSPACE_INFORMATION_SURFACES = frozenset({"item.details", "ui.list.summary"})
 
@@ -34,6 +35,8 @@ WORKSPACE_INFORMATION_SURFACES = frozenset({"item.details", "ui.list.summary"})
 def workspace_profile_version(surface_refs, *, activity: bool | Mapping[str, Any] = False) -> str:
     """Use the original exact qualified profile unless a reviewed new port needs more."""
     surface_refs = set(surface_refs)
+    if isinstance(activity,Mapping) and activity.get("deferred_content")=="navigation_only":
+        return "1.7.0"
     if surface_refs & WORKSPACE_INFORMATION_SURFACES:
         return "1.6.0"
     if activity:
@@ -206,7 +209,8 @@ def validate_component_contract(value: Mapping[str, Any]) -> dict[str, Any]:
 
 @lru_cache(maxsize=8)
 def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str | None = None,
-                        typed_copy: bool = False, geometry: bool = False, information: bool = False) -> str:
+                        typed_copy: bool = False, geometry: bool = False, information: bool = False,
+                        deferred_content: bool = False) -> str:
     # Retain all three typed forms of the accepted composition contract.
     shapes = {}
     for name, text in (("semantic", canonical), ("candidate", candidate), ("brief", brief)):
@@ -215,7 +219,7 @@ def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str
         shapes[name] = {key: definitions[key] for key in WORKSPACE_DEFINITIONS}
         if runtime is not None:
             from .builder.semantic_activity import activity_definition_shapes, legacy_activity_text_shape
-            shapes[name].update(activity_definition_shapes(definitions, geometry=geometry))
+            shapes[name].update(activity_definition_shapes(definitions, geometry=geometry,deferred_content=deferred_content))
             if not typed_copy:
                 shapes[name]["activityText"] = legacy_activity_text_shape(definitions["activityText"])
     if not shapes["semantic"] or not shapes["candidate"] or not shapes["brief"]:
@@ -237,11 +241,11 @@ def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str
 
 
 def _workspace_composition_grammar_digest(*, activity: bool = False, typed_copy: bool = False, geometry: bool = False,
-                                          information: bool = False) -> str:
+                                          information: bool = False,deferred_content: bool = False) -> str:
     return _composition_digest(*(CONTRACT_PATH.with_name(name).read_text(encoding="utf-8") for name in (
         "webui.semantic.v2.schema.json", "builder.semantic_prototype_candidate.v2.schema.json",
         "builder.prototype_brief.v1.schema.json")), runtime=CONTRACT_PATH.with_name("webui.v1.schema.json").read_text(encoding="utf-8") if activity else None,
-        typed_copy=typed_copy, geometry=geometry, information=information)
+        typed_copy=typed_copy, geometry=geometry, information=information,deferred_content=deferred_content)
 
 
 def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -256,9 +260,10 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
         provenance["semantic_surface_grammar_digest"] = canonical_payload_digest(surface_contracts)
         if contract["contract_id"] == "ui.workspace_observation":
             provenance["workspace_composition_grammar_digest"] = _workspace_composition_grammar_digest(
-                activity=contract["version"] in {"1.3.0", "1.4.0", "1.5.0", "1.6.0"},
-                typed_copy=contract["version"] in {"1.4.0", "1.5.0", "1.6.0"},
-                geometry=contract["version"] in {"1.5.0", "1.6.0"}, information=contract["version"]=="1.6.0")
+                activity=contract["version"] in {"1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0"},
+                typed_copy=contract["version"] in {"1.4.0", "1.5.0", "1.6.0", "1.7.0"},
+                geometry=contract["version"] in {"1.5.0", "1.6.0", "1.7.0"}, information=contract["version"] in {"1.6.0","1.7.0"},
+                deferred_content=contract["version"]=="1.7.0")
     units = []
     for component in contract["components"]:
         identity = component["id"]
@@ -282,9 +287,10 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
                 content["composition_authoring_bounds"] = provider_schema_bounds({
                     "$defs": {name: definitions[name] for name in WORKSPACE_DEFINITIONS}
                 })
-                if contract["version"] in {"1.3.0", "1.4.0", "1.5.0", "1.6.0"}:
+                if contract["version"] in {"1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0"}:
                     from .builder.semantic_activity import activity_definition_shapes, legacy_activity_text_shape
-                    shapes = activity_definition_shapes(definitions, geometry=contract["version"] in {"1.5.0", "1.6.0"})
+                    shapes = activity_definition_shapes(definitions, geometry=contract["version"] in {"1.5.0", "1.6.0", "1.7.0"},
+                                                        deferred_content=contract["version"]=="1.7.0")
                     if contract["version"] == "1.3.0":
                         shapes["activityText"] = legacy_activity_text_shape(definitions["activityText"])
                     content["activity_authoring_bounds"] = provider_schema_bounds({
@@ -909,6 +915,11 @@ def _workspace_lowering_receipt(document: Mapping[str, Any], webui: Mapping[str,
         for moment in activity["moments"]:
             identity = moment["id"]
             base = root + "-" + identity
+            if (observation and not states[identity]["eligible"] and not moment["focal_refs"]
+                    and activity.get("deferred_content")=="navigation_only"):
+                if any(base+suffix in by_id for suffix in ("-heading","-focal","-supporting","-decision","-context")):
+                    raise ValueError("component.activity_unavailable_content_invented")
+                continue
             visible = (f"$state.{cursor} === '{identity}'" if states[identity]["eligible"] else "false") if observation else None
             heading = widget_member(base + "-heading", "layout.group")
             members.append(heading)

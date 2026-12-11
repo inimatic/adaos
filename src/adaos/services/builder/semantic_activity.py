@@ -48,12 +48,16 @@ def activity_uses_geometry(activity: Mapping[str, Any]) -> bool:
     return isinstance(activity.get("geometry"), Mapping)
 
 
-def activity_definition_shapes(definitions: Mapping[str, Any], *, geometry: bool = False) -> dict[str, Any]:
+def activity_definition_shapes(definitions: Mapping[str, Any], *, geometry: bool = False,
+                               deferred_content: bool = False) -> dict[str, Any]:
     """The new optional projection may not change the retained 1.3/1.4 pins."""
     shapes = {name: copy.deepcopy(definitions[name]) for name in ACTIVITY_DEFINITIONS}
     if not geometry:
         shapes.pop("activityGeometry")
         shapes["activityExperience"]["properties"].pop("geometry", None)
+    if not deferred_content:
+        shapes["activityExperience"]["properties"].pop("deferred_content",None)
+        shapes["activityMoment"]["properties"]["focal_refs"]["minItems"]=1
     return shapes
 
 
@@ -194,6 +198,11 @@ def activity_provider_profile(
     else:
         contract["$defs"]["activityExperience"]["properties"].pop("geometry", None)
         contract["$defs"].pop("activityGeometry", None)
+    if activity.get("deferred_content")=="navigation_only":
+        contract["$defs"]["activityExperience"]["required"].append("deferred_content")
+    else:
+        contract["$defs"]["activityExperience"]["properties"].pop("deferred_content",None)
+        contract["$defs"]["activityMoment"]["properties"]["focal_refs"]["minItems"]=1
     # Reviewed localized slots must survive strict wire admission unchanged.
     def text_signatures(value: Any) -> Iterator[tuple[str, ...]]:
         if isinstance(value, Mapping):
@@ -392,6 +401,7 @@ def activity_layout_findings(
     if len(set(ids)) != len(ids):
         report("moment_identity_invalid", ".moments", "Moment IDs must be unique")
     observation = activity["observation"]
+    states = {}
     if activity["kind"] == "journey":
         if len(ids) < 2 or observation is None:
             report("observation_required", ".observation", "A journey needs at least two moments and an explicit fixture observation")
@@ -404,6 +414,15 @@ def activity_layout_findings(
                     report("inspection_unreachable", ".observation." + key, "Current and initially inspected moments must be explicitly reachable")
     elif len(ids) != 1 or observation is not None:
         report("focus_invalid", "", "An independent focus has exactly one moment and no invented journey state")
+
+    empty=[moment for moment in moments if not moment["focal_refs"]]
+    navigation_only=activity.get("deferred_content")=="navigation_only"
+    if navigation_only and not empty:
+        report("deferred_content_invalid",".deferred_content","Navigation-only content needs an explicitly unavailable moment")
+    for moment in empty:
+        if (not navigation_only or not observation or states.get(moment["id"],{}).get("eligible") is not False
+                or moment["supporting_refs"] or moment["decision"] is not None):
+            report("focal_missing",".moments", "An eligible moment needs focal work; only an explicitly unavailable navigation-only moment may omit all body content",f"moment:{moment['id']}")
 
     assigned: set[str] = set()
     mutable_resources = {owners.get(f"view:{command['view_ref']}", {}).get("resource_ref")
@@ -569,6 +588,11 @@ def compile_activity_experience(
     for moment in activity["moments"]:
         identity = moment["id"]
         eligible = not observation or states[identity]["eligible"]
+        if not eligible and not moment["focal_refs"] and activity.get("deferred_content")=="navigation_only":
+            # The exact disabled step retains identity/status/eligibility;
+            # do not create a hidden fake result or another source of data.
+            source_map[f"moment:{identity}"]=[path(nav["id"])]
+            continue
         visible = (f"$state.{inspected_key} === '{identity}'" if eligible else "false") if inspected_key else None
         base = root + "-" + identity
         moment_paths = []

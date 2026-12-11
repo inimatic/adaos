@@ -34,7 +34,9 @@ def proposal_contract(task: Mapping[str, Any], *, provider: bool = False) -> dic
     """Reuse the actual Activity grammar, not another prose/layout checklist."""
     from .semantic_activity import activity_definition_shapes
     definitions = _definitions()
-    defs = activity_definition_shapes(definitions, geometry=False)
+    defs = activity_definition_shapes(definitions, geometry=False,deferred_content=task.get("activity_design_profile")==PROFILE)
+    # Core, not the model, chooses the navigation-only lowering marker.
+    defs["activityExperience"]["properties"].pop("deferred_content",None)
     # Canonical JSON Schema permits an enum/const without an explicit type.
     # The strict-output provider does not. Preserve the same string domain
     # while projecting these reused definitions into its typed grammar.
@@ -138,7 +140,8 @@ def design_guidance(profile=PROFILE) -> dict[str, Any]:
                      "static.markdown": "Read-only explanation or summary. Source parameters are existing fixture values, not new data stores.",
                      "visual.metricTile": "An observed source value, not inferred business success.",
                      "visual.workspacePreview": "An unbound Preview placeholder only; no invented runtime destination."},
-        "composition": "Use header_region_ref=toolbar and focus_region_ref=result. Declare each surface exactly once. A single chat companion, if requested, belongs in dialogue; diagnostics may be inspector-only. Every result surface belongs to exactly one moment focal/support/decision role, directly or inside one result group. A group reference is group:<id>; other refs are surface:<id>. Do not repeat a grouped surface in a moment. Never add a resource view, command or other authority. Core chooses viewport bounds, adaptive modes and user-controlled geometry.",
+        "composition": "Use header_region_ref=toolbar and focus_region_ref=result. Declare each surface exactly once. A single chat companion, if requested, belongs in dialogue; diagnostics may be inspector-only. Every result surface belongs to exactly one moment focal/support/decision role, directly or inside one result group. A group reference is group:<id>; other refs are surface:<id>. Do not repeat a grouped surface in a moment. Never add a resource view, command or other authority. Core chooses viewport bounds, adaptive modes and user-controlled geometry." + (
+            " An eligible moment always needs focal work. An explicitly unavailable future moment may have empty focal_refs and supporting_refs and decision=null; Core will retain its essential navigation observation without inventing a hidden result." if profile==PROFILE else ""),
         "copy": "For fixed instructions return bilingual en/ru. For context-dependent display text use kind=message, bilingual translations with {name} placeholders, and parameters referencing already planned surface data (title; static.markdown fixture.text; visual.metricTile fixture.label or fixture.value). Separate reusable instructions from data and never turn a sample phrase into a requirement. Keep contextual values out of fixed language where practical.",
         "source": "Each planned surface cites one or more exact source clause IDs, with a short purpose. Audience/outcome may be null; if explicit, use an exact source quote. Do not move presentation choices into requirements/facts/operations. An explicit locale-qualified display_label_lists entry is literal presentation evidence: retain the exact list in a UI/collection requirement and cite it from one planned collection, never invent record fields from its words. Describe requested observation/inspection as information/UI as appropriate; do not invent a persisted business state or mutation merely because a preview includes a local cursor/draft. Distinct required source behaviors and verification remain in the ordinary grounded interpretation." + (
             " In this observation-only profile facts and transitions are empty. Retain current/eligible/status/evidence observations in exact source-linked information/UI/data_state requirements and the planned read-only fixture port; never encode them as business resource fields with invented boolean literals. If actual records or mutations are required, this profile is insufficient." if profile==PROFILE else ""),
@@ -264,6 +267,8 @@ def compile_design(task: Mapping[str, Any], proposal: Mapping[str, Any]) -> tupl
     rows = copy.deepcopy(proposal["surface_plan"])
     display_literals = _display_literals(task["source"]["statement"],task["source"]["digest"],rows)
     activity = copy.deepcopy(proposal["activity"])
+    if task["activity_design_profile"]==PROFILE and any(not moment["focal_refs"] for moment in activity["moments"]):
+        activity["deferred_content"]="navigation_only"
     companion = any(row["region_role"] == "dialogue" for row in rows)
     inspector = any(row["region_role"] == "inspector" for row in rows)
     regions = [_region("toolbar", "toolbar", 85, "none"), _region("result", "main", 100, "region", 300, 760, grow=1)]

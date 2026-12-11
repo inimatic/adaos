@@ -366,6 +366,10 @@
         },
         "geometry": {
           "$ref": "#/$defs/activityGeometry"
+        },
+        "deferred_content": {
+          "const": "navigation_only",
+          "description": "An explicitly unavailable journey moment may retain navigation state without an authored focal realization."
         }
       }
     },
@@ -442,7 +446,7 @@
         },
         "focal_refs": {
           "type": "array",
-          "minItems": 1,
+          "minItems": 0,
           "maxItems": 12,
           "items": {
             "$ref": "#/$defs/activityMemberRef"
