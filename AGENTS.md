@@ -89,4 +89,14 @@
   Release gitlinks remain exact revisions and `.gitmodules` keeps its main defaults.
 - Runtime repositories and recovery/source-checkpoint worktrees are operational
   state, not ordinary development checkouts. Preserve their assigned branch/role.
+- Give each isolated parallel development task its own named branch based on
+  the current `dev2027` and a managed task lease. Before completing that task,
+  record the integration commit in the target development list, or explicitly
+  record why its work is intentionally retained without integration. Check
+  staged, unstaged, untracked and detached-HEAD changes as well as branch history.
+- Branches under `archive/YYYY-MM-DD/` and refs under `refs/archive/parallel-*`
+  are historical evidence, not active development branches. Start new work
+  from the current `dev2027` and selectively recover reviewed changes if needed.
+  Keep active leases, locked worktrees and operational source roles intact;
+  an archival reference alone does not authorize moving or deleting a checkout.
 - See `.github/BRANCHING.md` for qualification and delivery boundaries.
