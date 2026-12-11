@@ -7,7 +7,7 @@ after its own admission; an eligible placement is not access authority.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, TYPE_CHECKING
 
@@ -94,6 +94,7 @@ class LogicalServiceRouteObservation:
     # Core-private exact semantic witness; not part of operator projections
     # or comparison on an unrelated WorkspaceLock member's revision.
     active_binding: ActiveApplicationBindingObservation = field(repr=False, compare=False)
+    executor_observation: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
     @property
     def selected(self) -> LogicalRouteCandidate | None:
@@ -118,6 +119,8 @@ class LogicalServiceRouteObservation:
         }
         if include_operation_contract:
             result["execution_contract"] = self._operation_contract_projection()
+        if self.executor_observation is not None:
+            result["executor_observation"] = dict(self.executor_observation)
         return result
 
     def _operation_contract_projection(self) -> dict[str, Any]:
@@ -322,14 +325,47 @@ def _collect(
 def observe_logical_service(
     runtime: DistributedRuntime, *, group_id: str | None = None, application_ref: str, project_release_digest: str,
     capability_ref: str, operation_id: str, principal: DistributedPrincipal, requirement_ref: str | None = None,
+    include_executor_observation: bool = False,
 ) -> LogicalServiceRouteObservation:
     """Operator/current owner observation; no Application or caller grant is minted."""
     principal.require("distributed.topology.inspect")
-    return _observe_logical_service_owner(
-        runtime, group_id=group_id, application_ref=application_ref,
+    if type(include_executor_observation) is not bool:
+        raise LogicalServiceRouteUnavailable("invalid_logical_service_address")
+    address = dict(group_id=group_id, application_ref=application_ref,
         project_release_digest=project_release_digest, capability_ref=capability_ref,
         operation_id=operation_id, requirement_ref=requirement_ref,
     )
+    observed = _observe_logical_service_owner(runtime, **address)
+    if not include_executor_observation:
+        return observed
+    from .executor_observation import (
+        build_executor_observation_request, unavailable_executor, validate_executor_observation,
+    )
+    from .operations import TopologyExecutionError
+
+    candidate = observed.selected
+    if candidate is None:
+        return replace(observed, executor_observation=unavailable_executor(None, "executor_route_unavailable"))
+    if runtime.logical_executor_observer is None:
+        return replace(observed, executor_observation=unavailable_executor(None, "executor_observer_not_configured"))
+    try:
+        request = build_executor_observation_request(observed.active_binding, candidate,
+                                                     issuer_node_id=str(runtime.local_node_id or ""))
+    except TopologyExecutionError as exc:
+        return replace(observed, executor_observation=unavailable_executor(None, str(exc)))
+    try:
+        witness = runtime.logical_executor_observer(request)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        witness = unavailable_executor(request, "executor_member_link_unavailable")
+    # Actual link/slot observation is not a retained route or entitlement.
+    # Recheck the same semantic/desired selection, including unique-group
+    # resolution when requested, before disclosing the receiver witness.
+    current = _observe_logical_service_owner(runtime, **address)
+    if (current.binding_digest != observed.binding_digest or current.group_id != observed.group_id
+            or current.group_revision != observed.group_revision or current.topology_generation != observed.topology_generation
+            or current.selected != candidate):
+        return replace(current, executor_observation=unavailable_executor(None, "executor_route_changed"))
+    return replace(current, executor_observation=validate_executor_observation(request, witness))
 
 
 def _observe_logical_service_owner(

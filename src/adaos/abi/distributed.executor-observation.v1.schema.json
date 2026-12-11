@@ -1,0 +1,165 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "distributed.executor-observation.v1.schema.json",
+  "title": "Exact executor observation",
+  "description": "Non-authorizing physical witness. Correlated ready/unavailable responses are private member-link results; an uncorrelated unavailable response can be produced locally before a probe or when the route changes. Correlation and current owner identity are validated in Core, not by JSON Schema alone.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "execution_authority",
+        "state",
+        "request_digest",
+        "node_id",
+        "activation_id",
+        "runtime_generation",
+        "package_digest",
+        "policy_digest",
+        "input_schema_digest",
+        "output_schema_digest",
+        "resolved_manifest_digest",
+        "runtime_slot_ref"
+      ],
+      "properties": {
+        "schema": {
+          "const": "adaos.distributed.executor_observation.v1"
+        },
+        "execution_authority": {
+          "const": false
+        },
+        "state": {
+          "const": "ready"
+        },
+        "request_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "node_id": {
+          "$ref": "#/$defs/token"
+        },
+        "activation_id": {
+          "$ref": "#/$defs/token"
+        },
+        "runtime_generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "package_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "policy_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "input_schema_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "output_schema_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "resolved_manifest_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "runtime_slot_ref": {
+          "type": "string",
+          "pattern": "^slot:.+:[AB]$",
+          "maxLength": 507
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "execution_authority",
+        "state",
+        "reason_code"
+      ],
+      "properties": {
+        "schema": {
+          "const": "adaos.distributed.executor_observation.v1"
+        },
+        "execution_authority": {
+          "const": false
+        },
+        "state": {
+          "const": "unavailable"
+        },
+        "reason_code": {
+          "enum": [
+            "executor_activation_unavailable",
+            "executor_activation_changed",
+            "executor_runtime_unavailable",
+            "executor_runtime_contract_changed",
+            "executor_observation_changed",
+            "executor_probe_expired",
+            "executor_member_link_unavailable",
+            "executor_response_invalid",
+            "executor_observer_not_configured",
+            "executor_contract_unprepared",
+            "executor_route_changed",
+            "executor_route_unavailable"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "execution_authority",
+        "state",
+        "reason_code",
+        "request_digest",
+        "node_id"
+      ],
+      "properties": {
+        "schema": {
+          "const": "adaos.distributed.executor_observation.v1"
+        },
+        "execution_authority": {
+          "const": false
+        },
+        "state": {
+          "const": "unavailable"
+        },
+        "reason_code": {
+          "enum": [
+            "executor_activation_unavailable",
+            "executor_activation_changed",
+            "executor_runtime_unavailable",
+            "executor_runtime_contract_changed",
+            "executor_observation_changed",
+            "executor_probe_expired",
+            "executor_member_link_unavailable",
+            "executor_response_invalid",
+            "executor_observer_not_configured",
+            "executor_contract_unprepared",
+            "executor_route_changed",
+            "executor_route_unavailable"
+          ]
+        },
+        "request_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "node_id": {
+          "$ref": "#/$defs/token"
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "token": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 500,
+      "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    }
+  }
+}

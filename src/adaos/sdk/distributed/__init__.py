@@ -389,6 +389,34 @@ class LogicalOperationContractObservation(TypedDict):
     errors: NotRequired[list[str]]
 
 
+class LogicalExecutorReadyObservation(TypedDict):
+    schema: Literal["adaos.distributed.executor_observation.v1"]
+    state: Literal["ready"]
+    execution_authority: Literal[False]
+    request_digest: str
+    node_id: str
+    activation_id: str
+    runtime_generation: Annotated[int, {"minimum": 1}]
+    package_digest: str
+    policy_digest: str
+    input_schema_digest: str
+    output_schema_digest: str
+    runtime_slot_ref: str
+    resolved_manifest_digest: str
+
+
+class LogicalExecutorUnavailableObservation(TypedDict):
+    schema: Literal["adaos.distributed.executor_observation.v1"]
+    state: Literal["unavailable"]
+    execution_authority: Literal[False]
+    reason_code: str
+    request_digest: NotRequired[str]
+    node_id: NotRequired[str]
+
+
+LogicalExecutorObservation = LogicalExecutorReadyObservation | LogicalExecutorUnavailableObservation
+
+
 class LogicalServiceObservation(TypedDict):
     schema: Literal["adaos.distributed.logical_service_observation.v1"]
     state: Literal["ready", "unavailable"]
@@ -405,6 +433,7 @@ class LogicalServiceObservation(TypedDict):
     selected_instance_id: str | None
     execution_authority: Literal[False]
     execution_contract: NotRequired[LogicalOperationContractObservation]
+    executor_observation: NotRequired[LogicalExecutorObservation]
 
 
 @public_contract(
@@ -420,7 +449,8 @@ class LogicalServiceObservation(TypedDict):
             "logical_activation_observation_changed", "logical_route_owner_changed",
             "logical_group_capacity_inconsistent", "addressed_node_inventory_unavailable"),
     boundedness={"kind": "addressed_current_stateless_group", "maximum_items": 1000, "group_resolution_maximum": 2,
-                 "operation_contract_max_bytes": 262144},
+                 "operation_contract_max_bytes": 262144, "executor_observation_max_bytes": 16384,
+                 "executor_probe_max_age_seconds": 15},
     stability="experimental",
     runtime_support={"authority": "existing_internal_skill_topology_inspection",
                      "required_capability": "distributed.topology.inspect",
@@ -428,6 +458,7 @@ class LogicalServiceObservation(TypedDict):
                      "read_modes": ["current"], "state_space": "unsupported",
                      "group_selection": "explicit_group_or_unique_current_binding",
                      "operation_contract": "optional_exact_prepared_package_declaration",
+                     "executor_observation": "optional_current_exact_selected_local_or_member_slot",
                      "route_grant": False, "execution_or_mutation_authority": False,
                      "remote_placement_observation": True, "remote_invocation": False},
 )
@@ -439,6 +470,7 @@ def observe_logical_service(
     operation_id: Annotated[str, {"minLength": 1, "maxLength": 200}],
     requirement_ref: Annotated[str, {"pattern": "^requirement:", "maxLength": 300}] | None = None,
     include_operation_contract: bool = False,
+    include_executor_observation: bool = False,
 ) -> LogicalServiceObservation:
     """Observe one exact logical stateless service with current topology inspection.
 
@@ -450,19 +482,23 @@ def observe_logical_service(
     never a route token or permission to invoke the selected member.
     Optional operation detail uses the existing immutable admitted package
     declaration, not the selected node's slot or an execution decision.
+    Optional executor observation checks that selected node's actual current
+    native activation/slot against this declaration, via the existing member
+    link when remote. It is a bounded read, not remote invocation admission.
     """
     from adaos.services.policy.caller import current_caller
     from adaos.services.policy.invocation import current_envelope
 
     if current_caller() is not None or current_envelope() is not None:
         raise PermissionError("logical_service_observation_operator_only")
-    if type(include_operation_contract) is not bool:
+    if type(include_operation_contract) is not bool or type(include_executor_observation) is not bool:
         raise ValueError("invalid_logical_service_address")
     principal = _principal(("distributed.topology.inspect",))
     return get_distributed_runtime().observe_logical_service(
         group_id=group_id, application_ref=application_ref,
         project_release_digest=project_release_digest, capability_ref=capability_ref,
         operation_id=operation_id, principal=principal, requirement_ref=requirement_ref,
+        include_executor_observation=include_executor_observation,
     ).to_dict(include_operation_contract=include_operation_contract)
 
 

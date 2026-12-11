@@ -942,14 +942,29 @@ def configure_default_distributed_runtimes(
                     "service_invocation_skill_timeout"
                 ) from exc
 
+        remote_service = MemberLinkServiceInvocationTransport(
+            rpc_call=member_rpc, source_node_id=str(conf.node_id),
+        )
         distributed.service_invoker = RoutingServiceInvocationAdapter(
             local_node_id=str(conf.node_id),
             local_executor=execute_service_tool,
-            remote=MemberLinkServiceInvocationTransport(
-                rpc_call=member_rpc,
-                source_node_id=str(conf.node_id),
-            ),
+            remote=remote_service,
         )
+        from adaos.services.distributed_runtime.executor_observation import observe_local_executor
+
+        def observe_executor(request, authenticated_issuer_node_id):
+            return observe_local_executor(
+                request, local_node_id=str(conf.node_id),
+                authenticated_issuer_node_id=authenticated_issuer_node_id,
+                store=deployment.store, manager=AdaOSComponentLifecycleHooks(current)._skill_manager(),
+            )
+
+        def observe_selected_executor(request):
+            if request.target_node_id == str(conf.node_id):
+                return observe_executor(request, str(conf.node_id))
+            return remote_service.observe_executor(request)
+
+        distributed.logical_executor_observer = observe_selected_executor
         register_local_deployment_receiver(local_adapter, node_id=str(conf.node_id))
         register_topology_phase_receiver(
             execute_topology_tool,
@@ -958,6 +973,7 @@ def configure_default_distributed_runtimes(
         register_service_invocation_receiver(
             execute_service_tool,
             node_id=str(conf.node_id),
+            observer=observe_executor,
         )
         from adaos.services.applications import (
             GitStableSourcePublisher,

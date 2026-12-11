@@ -173,6 +173,13 @@ class MemberLinkServiceInvocationTransport:
     rpc_call: Callable[..., Any]
     source_node_id: str
 
+    def observe_executor(self, request) -> dict[str, Any]:
+        from .executor_observation import observe_member_executor
+
+        if request.issuer_node_id != self.source_node_id:
+            raise TopologyExecutionError("executor_observation_scope_mismatch")
+        return observe_member_executor(self.rpc_call, request)
+
     def invoke(
         self,
         *,
@@ -273,17 +280,42 @@ _receiver_node_id = ""
 _receiver_executor: Callable[
     [ServiceInstance, str, Mapping[str, Any], float], Any
 ] | None = None
+_receiver_observer: Callable[[Any, str], Mapping[str, Any]] | None = None
 
 
 def register_service_invocation_receiver(
     executor: Callable[[ServiceInstance, str, Mapping[str, Any], float], Any] | None,
     *,
     node_id: str = "",
+    observer: Callable[[Any, str], Mapping[str, Any]] | None = None,
 ) -> None:
-    global _receiver_executor, _receiver_node_id
+    global _receiver_executor, _receiver_node_id, _receiver_observer
     with _receiver_lock:
         _receiver_executor = executor
         _receiver_node_id = str(node_id or "").strip()
+        _receiver_observer = observer
+
+
+def observe_registered_service_executor(payload: Mapping[str, Any], *,
+                                        authenticated_issuer_node_id: str) -> dict[str, Any]:
+    from .executor_observation import (
+        ExecutorObservationRequest, unavailable_executor, validate_executor_observation,
+    )
+
+    request = ExecutorObservationRequest.from_mapping(payload)
+    with _receiver_lock:
+        observer, node_id = _receiver_observer, _receiver_node_id
+    if request.issuer_node_id != authenticated_issuer_node_id or not authenticated_issuer_node_id:
+        raise TopologyExecutionError("executor_observation_scope_mismatch")
+    if node_id and request.target_node_id != node_id:
+        raise TopologyExecutionError("executor_observation_scope_mismatch")
+    if observer is None or not node_id:
+        return unavailable_executor(request, "executor_observer_not_configured")
+    result = observer(request, authenticated_issuer_node_id)
+    with _receiver_lock:
+        if observer is not _receiver_observer or node_id != _receiver_node_id:
+            return unavailable_executor(request, "executor_observation_changed")
+    return validate_executor_observation(request, result)
 
 
 def execute_registered_service_invocation(payload: Mapping[str, Any]) -> dict[str, Any]:

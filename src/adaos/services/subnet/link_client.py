@@ -2076,7 +2076,7 @@ class MemberLinkClient:
         except Exception:
             return
 
-    async def _on_rpc(self, ws, msg: dict[str, Any]) -> None:
+    async def _on_rpc(self, ws, msg: dict[str, Any], *, executor_link_witness=None) -> None:
         rid = msg.get("id")
         method = msg.get("method")
         params = msg.get("params") or {}
@@ -2090,6 +2090,7 @@ class MemberLinkClient:
             "distributed.topology.phase",
             "distributed.topology.transfer",
             "distributed.service.invoke",
+            "distributed.service.observe_executor",
         }
         if method not in allowed_methods:
             await self._send_ws_message(
@@ -2116,14 +2117,32 @@ class MemberLinkClient:
         started_at = time.time()
         self._rpc_started_total += 1
         try:
-            result = await asyncio.to_thread(
-                self._run_rpc,
-                method,
-                dict(params),
-                timeout,
-                dev,
-                intent,
-            )
+            if method == "distributed.service.observe_executor":
+                from adaos.services.distributed_runtime.service_invocation import observe_registered_service_executor
+
+                # The issuer comes from this actual authenticated Hub
+                # handshake, not from the request. A link replacement while
+                # observing must not publish a current receiver witness.
+                link = executor_link_witness
+                if (not link or not link[0] or not self._hello_ack_ok or not self._connected.is_set()
+                        or link != (self._hub_node_id, self._hello_ack_at, self._connected_at)):
+                    raise PermissionError("executor_observation_link_unavailable")
+                result = await asyncio.to_thread(
+                    observe_registered_service_executor, dict(params),
+                    authenticated_issuer_node_id=link[0],
+                )
+                if (not self._connected.is_set() or not self._hello_ack_ok
+                        or link != (self._hub_node_id, self._hello_ack_at, self._connected_at)):
+                    raise PermissionError("executor_observation_link_changed")
+            else:
+                result = await asyncio.to_thread(
+                    self._run_rpc,
+                    method,
+                    dict(params),
+                    timeout,
+                    dev,
+                    intent,
+                )
             duration_s = max(0.0, time.time() - started_at)
             self._rpc_completed_total += 1
             self._rpc_last_result = {
@@ -2205,7 +2224,12 @@ class MemberLinkClient:
             return
         params = (msg.get("params") or {}) if isinstance(msg.get("params"), dict) else {}
         rpc_name = str(params.get("tool") or msg.get("method") or "unknown")
-        task = asyncio.create_task(self._on_rpc(ws, msg), name=f"subnet-rpc:{rpc_name[:80]}")
+        witness_args = ({"executor_link_witness": (self._hub_node_id, self._hello_ack_at, self._connected_at)}
+                        if msg.get("method") == "distributed.service.observe_executor" else {})
+        task = asyncio.create_task(
+            self._on_rpc(ws, msg, **witness_args),
+            name=f"subnet-rpc:{rpc_name[:80]}",
+        )
         self._rpc_tasks.add(task)
         task.add_done_callback(self._rpc_tasks.discard)
 

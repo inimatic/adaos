@@ -118,6 +118,7 @@ class DistributedRuntime:
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
     local_node_id: str | None = None
     logical_binding_observer: Callable[..., ActiveApplicationBindingObservation] | None = None
+    logical_executor_observer: Callable[[Any], Mapping[str, Any]] | None = None
     _membership_lock: RLock = field(default_factory=RLock, init=False, repr=False)
 
     def define_service(
@@ -215,13 +216,15 @@ class DistributedRuntime:
         self, *, group_id: str | None = None, application_ref: str, project_release_digest: str,
         capability_ref: str, operation_id: str, principal: DistributedPrincipal,
         requirement_ref: str | None = None,
+        include_executor_observation: bool = False,
     ) -> LogicalServiceRouteObservation:
         """Observe the current eligible stateless binding, never invoke it."""
         from .logical_service import observe_logical_service
 
         return observe_logical_service(self, group_id=group_id, application_ref=application_ref,
             project_release_digest=project_release_digest, capability_ref=capability_ref,
-            operation_id=operation_id, principal=principal, requirement_ref=requirement_ref)
+            operation_id=operation_id, principal=principal, requirement_ref=requirement_ref,
+            include_executor_observation=include_executor_observation)
 
     def save_topology_plan(
         self, plan: TopologyPlan, *, principal: DistributedPrincipal
