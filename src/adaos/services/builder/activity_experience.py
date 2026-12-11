@@ -40,7 +40,7 @@ def _copy(target: dict[str, Any], key: str, en: str, ru: str, *, paths=None, **p
 _ISSUE_STATUS = {
     "open": ("In the plan", "В плане"),
     "in_progress": ("In progress", "В работе"),
-    "resolved": ("Resolved", "Решено"),
+    "resolved": ("Issue closed", "Задача закрыта"),
     "deferred": ("Deferred", "Отложено"),
 }
 
@@ -60,7 +60,11 @@ def _issue_rows(issues) -> list[dict[str, Any]]:
         row = {"id": identity, "title": title, "criteria": criteria,
                "subtitle": "\n".join(criteria), "status": status,
                "lane": issue.get("lane"), "source_ref": "issue:" + identity}
-        _copy(row, "status_label", *_ISSUE_STATUS.get(status, ("Not observed", "Нет наблюдения")))
+        # An accepted prototype requirement is not implementation evidence.
+        # Keep its actual lane visible even in the later implementation plan.
+        label = (("Closed in Prototype", "Закрыто в прототипе") if status == "resolved" and issue.get("lane") == "prototype"
+                 else _ISSUE_STATUS.get(status, ("Not observed", "Нет наблюдения")))
+        _copy(row, "status_label", *label)
         rows.append(row)
     return rows
 

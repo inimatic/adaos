@@ -73,7 +73,19 @@ def project_builder_activity(workflow: Mapping[str, Any], *, subject_ref: str, c
         eligible = current == identity or (available if available is not None else any(not rows[stage]["disabled"] for stage in stages))
         moments[identity] = _status(status, en, ru, current=current == identity, eligible=eligible)
 
-    if change.get("status") in _ACCEPTED_CHANGE:
+    acceptance = prototype.get("acceptance") or {}
+    change_id = change.get("change_id") or change.get("change_set_id")
+    # Starting/failing the exact implementation changes the Change's working
+    # status to in_progress/blocked. It does not revoke its earlier design
+    # agreement. Require the explicit automation gate and exact still-accepted
+    # head (not an ordinal step or an unreviewed legacy stable flag).
+    retained_agreement = (change.get("status") in {"in_progress", "blocked"}
+                          and change.get("gate") == "automation"
+                          and rows["prototype"]["status"] == "accepted"
+                          and acceptance.get("revision") == prototype.get("head_revision")
+                          and bool(acceptance.get("revision"))
+                          and (not acceptance.get("change_id") or acceptance["change_id"] == change_id))
+    if change.get("status") in _ACCEPTED_CHANGE or retained_agreement:
         show("idea", "completed", "Agreed change", "Изменение согласовано", "change")
     elif change.get("request"):
         show("idea", "ready", "Idea recorded", "Замысел зафиксирован", "change")

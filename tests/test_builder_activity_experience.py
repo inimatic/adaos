@@ -112,3 +112,16 @@ def test_a_trial_version_comes_from_the_exact_recorded_release_not_the_working_d
     assert experience(state)["trial"]["version"] == "0.2.1"
     state["delivery"].pop("release_digest")
     assert experience(state)["trial"]["version"] is None
+
+
+def test_accepted_prototype_criteria_do_not_appear_as_implementation_success():
+    state=owner()
+    state["change"]["issues"][0]["status"]="resolved"
+    state["change"]["issues"][1]["status"]="resolved"
+    state["automation"]["status"]="not_started"
+    result=experience(state)
+    rows={row['id']:row for row in result['implementation_items']}
+    assert rows['lend']['status']=='resolved'
+    assert rows['lend']['status_label_i18n']['translations']['ru']=='Закрыто в прототипе'
+    assert rows['storage']['status_label']=='Issue closed'
+    assert all('status_label' not in row for row in result['review_items'])

@@ -65,6 +65,21 @@ def test_failure_and_clarification_are_not_successful_completion():
     assert observation["moments"]["build"]["status"] == "waiting"
 
 
+def test_exact_agreement_survives_implementation_failure_without_inventing_a_new_acceptance():
+    state=owner(change={"change_id":"change-3","request":"Plan meals","status":"blocked","gate":"automation"},
+        automation={"source_prototype_revision":"003","status":"failed","head_task_id":"task-3"},delivery={},
+        workflow_description={"state":"automation_failed"})
+    state["prototype"]["acceptance"]["change_id"]="change-3"
+    result=project_builder_activity(state,subject_ref="project:sample")
+    assert result["moments"]["idea"]["completed"] and result["moments"]["prototype"]["completed"]
+    assert result["moments"]["build"]["status"]=="failed"
+    for invalid in ("different-change","different-revision"):
+        wrong=copy.deepcopy(state)
+        if invalid=="different-change":wrong["prototype"]["acceptance"]["change_id"]="change-2"
+        else:wrong["prototype"]["head_revision"]="004"
+        assert not project_builder_activity(wrong,subject_ref="project:sample")["moments"]["idea"]["completed"]
+
+
 def test_missing_owner_generation_cannot_assert_current_or_availability():
     observation = project_builder_activity({}, subject_ref="project:sample")
     assert observation["state"] == "unavailable" and observation["current_ref"] is None
