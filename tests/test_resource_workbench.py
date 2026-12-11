@@ -615,6 +615,8 @@ def test_resource_api_uses_verified_caller_for_query_and_operation_audit(
     operation_trace = service.traces(resource_type="demo.metric_note", limit=1)[0]
     assert operation_trace["actor"] == {"id": "user:verified", "role": "owner"}
     assert operation_trace["subject"] == {"id": "user:verified", "kind": "user"}
+    assert operation_trace["access_decision"]["profile"] == "verified_node_owner"
+    assert operation_trace["access_decision"]["capability_admission"] == "node_owner"
     assert operated.json()["event"]["actor"] == operation_trace["actor"]
 
 

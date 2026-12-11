@@ -186,10 +186,11 @@ def operate_resource(
 ) -> dict[str, Any]:
     try:
         payload = body.model_dump(by_alias=True, exclude={"resume_ref"})
-        payload.update(_verified_resource_identity(request))
+        authority = ResourceReadAuthority.node_owner(_verified_resource_caller(request))
         if body.resume_ref:
-            return service.operate(payload, recovery_key=_recovery_key(request, body.idempotency_key, body.resume_ref))
-        return service.operate(payload)
+            return service.operate(payload, recovery_key=_recovery_key(request, body.idempotency_key, body.resume_ref),
+                                   operation_authority=authority)
+        return service.operate(payload, operation_authority=authority)
     except ResourceAccessDenied as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except ResourceConflict as exc:

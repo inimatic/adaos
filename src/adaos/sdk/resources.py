@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal, TypedDict
 
 from adaos.domain.personalization_access import SubjectRef
 from adaos.sdk.core import SdkRuntimeNotInitialized
+from adaos.sdk.core.contracts import public_contract
 from adaos.sdk.data.context import get_current_skill
 from adaos.services.resources.read_authority import ResourceReadAuthority
 from adaos.services.resources.workbench import ResourceWorkbenchService
@@ -39,7 +40,7 @@ def _read_authority(actor: Mapping[str, str]) -> ResourceReadAuthority:
     lifecycle = current_lifecycle_authority()
     if lifecycle is not None:
         service = SubjectRef("service", "skill_lifecycle")
-        return ResourceReadAuthority.scoped_skill(skill_name, service, access.require)
+        return ResourceReadAuthority.scoped_skill(skill_name, service, access.require, recheck=access._recheck_current)
     envelope = current_envelope()
     if envelope is not None:
         if caller is None or caller != envelope.principal.actor:
@@ -51,10 +52,11 @@ def _read_authority(actor: Mapping[str, str]) -> ResourceReadAuthority:
         return ResourceReadAuthority.scoped_skill(
             skill_name, caller, access.require, subject=envelope.principal.subject,
             default_capability=envelope.permission_id,
+            recheck=access._recheck_current,
         )
     if caller is None:
         return ResourceReadAuthority.internal_skill(skill_name)
-    return ResourceReadAuthority.scoped_skill(skill_name, caller, access.require)
+    return ResourceReadAuthority.scoped_skill(skill_name, caller, access.require, recheck=access._recheck_current)
 
 
 def definition(resource_type: str) -> dict[str, Any] | None:
@@ -93,6 +95,47 @@ def query(
     return ResourceWorkbenchService().query(request, read_authority=_read_authority(actor))
 
 
+class LocalResourceOperationValue(TypedDict):
+    record: dict[str, Any] | None
+    records: list[dict[str, Any]] | None
+    record_id: str
+    deleted: bool
+    generation: int
+    owner_ref: str
+
+
+class _ResourceOperationOutcome(TypedDict):
+    ok: Literal[True]
+    resource_type: str
+    operation_id: str
+    result: LocalResourceOperationValue
+
+
+class ResourceOperationCompleted(_ResourceOperationOutcome):
+    trace: dict[str, Any]
+    event: dict[str, Any]
+
+
+class ResourceOperationReplayed(_ResourceOperationOutcome):
+    replayed: Literal[True]
+
+
+@public_contract(
+    effects=("resource_owned_operation",),
+    errors=("resource_capability_denied", "resource_caller_required", "resource_owner_scope_mismatch",
+            "resource_scoped_policy_unavailable", "resource_operation_policy_invalid",
+            "resource_operation_policy_unavailable", "resource_operation_profile_unavailable",
+            "resource_delegation_profile_unavailable", "resource_owner_declaration_changed",
+            "resource_legacy_receipt_requires_resolution"),
+    boundedness={"kind": "one_declared_operation", "mutation_maximum_records": 1, "legacy_list_unbounded": True},
+    stability="experimental",
+    runtime_support={"provider": "current_skill_local_crud", "qualified_caller": "verified_skill_scope",
+                     "callerless_profile": "skill_internal_without_declared_caller_capability",
+                     "mutation_default_permission": "workspace.write",
+                     "declared_operation_capabilities": "current_policy_required",
+                     "scoped_field_row_policy": "unsupported", "delegation_mapping": "unsupported",
+                     "receipt": "existing_owner_bounded_retention", "legacy_receipt": "conflict_without_replay"},
+)
 def operate(
     resource_type: str,
     operation_id: str,
@@ -101,8 +144,13 @@ def operate(
     payload: Mapping[str, Any] | None = None,
     expected_revision: int | str | None = None,
     idempotency_key: str | None = None,
-) -> dict[str, Any]:
-    """Invoke one declared operation for a current-skill resource."""
+) -> ResourceOperationCompleted | ResourceOperationReplayed:
+    """Invoke one declared current-skill operation under the actual caller law.
+
+    An admitted read is not a mutation grant. Current command admission and
+    the native declaration are rechecked at the owner boundary; existing
+    exact receipts are observed without a second effect.
+    """
 
     token, actor = _owned_type(resource_type)
     request: dict[str, Any] = {
@@ -117,7 +165,7 @@ def operate(
         request["expected_revision"] = expected_revision
     if idempotency_key:
         request["idempotency_key"] = str(idempotency_key)
-    return ResourceWorkbenchService().operate(request)
+    return ResourceWorkbenchService().operate(request, operation_authority=_read_authority(actor))
 
 
 __all__ = ["definition", "operate", "query"]

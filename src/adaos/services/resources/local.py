@@ -7,7 +7,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from jsonschema import Draft202012Validator, ValidationError
 
@@ -415,6 +415,8 @@ class LocalCrudResourceService:
         command_id: str | None = None,
         guard_draft: Mapping[str, Any] | None = None,
         intent: OperationIntent | None = None,
+        current_check: Callable[[Mapping[str, Any], Mapping[str, Any]], None] | None = None,
+        legacy_intent: OperationIntent | None = None,
     ) -> dict[str, Any]:
         with mutation_lock(self.lock_path, timeout_s=30.0):
             registry = self._read_registry()
@@ -433,11 +435,21 @@ class LocalCrudResourceService:
             )
             if operation is None:
                 raise ValueError(f"unsupported local resource operation: {resource_type}.{operation_id}")
+            if current_check is not None:
+                if state.get("owner_ref") != (definition.get("metadata") or {}).get("owner_ref"):
+                    raise LocalResourceConflict("resource_owner_scope_mismatch")
+                current_check(definition, operation)
             operation_kind = _text(operation.get("kind") or operation_id)
             if operation_kind in {"create", "update", "delete"}:
                 retained = operation_receipt(state, intent)
                 if retained is not None:
                     return {**retained, "_replayed": True}
+                if (intent is not None and legacy_intent is not None and legacy_intent.identity != intent.identity
+                        and legacy_intent.identity in (state.get("operation_receipts") or {})):
+                    # Historical SDK receipts did not distinguish caller or
+                    # subject. They cannot certify this qualified intent or
+                    # its result, but must fence a second effect.
+                    raise LocalResourceConflict("resource_legacy_receipt_requires_resolution")
             values = normalize_mutation_payload(operation_kind, payload)
             records = [dict(item) for item in state.get("records") or [] if isinstance(item, Mapping)]
             identifier = _text(record_id or payload.get("id"))

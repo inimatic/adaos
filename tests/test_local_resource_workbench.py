@@ -254,6 +254,164 @@ def test_sdk_current_skill_resource_read_uses_native_caller_policy_and_rechecks(
     assert service.traces(limit=1)[0]["status"] == "permission_denied"
 
 
+def _sdk_owned_command_fixture(tmp_path, monkeypatch, caller_access, *, configure=None):
+    from adaos.domain.personalization_access import Grant, ScopeRef
+    from adaos.sdk import resources
+    from adaos.services.personalization_access import PersonalizationAccessService, PersonalizationAccessStore
+    from test_sdk_caller_access import OWNER, READER
+
+    ctx, path = caller_access
+    bundle = _bundle()
+    resource_type = "skill.sample.work_items"
+    bundle["owner_ref"] = "skill:sample"
+    definition = bundle["resource_definition"]
+    definition["resource_type"] = resource_type
+    definition["authority"]["binding"] = "sample"
+    if configure:
+        configure(definition)
+    native = LocalCrudResourceService(state_dir=tmp_path)
+    native.materialize(bundle)
+    workbench = ResourceWorkbenchService(state_dir=tmp_path, local_service=native)
+    policy = PersonalizationAccessService(PersonalizationAccessStore(path), owner=OWNER)
+
+    def grant_writer():
+        policy.put_grant(Grant(grant_id="writer-data", subject=READER, scope=ScopeRef("skill", "sample"),
+                               capabilities=("workspace.write",), issued_by=OWNER), actor=OWNER)
+
+    monkeypatch.setattr(resources, "get_current_skill", lambda: ctx.skill_ctx.get())
+    monkeypatch.setattr(resources, "ResourceWorkbenchService", lambda: workbench)
+    return resources, resource_type, native, workbench, policy, grant_writer, bundle
+
+
+def test_sdk_resource_command_binds_current_caller_and_never_replays_after_revocation(tmp_path, monkeypatch, caller_access):
+    from adaos.domain.personalization_access import ScopeRef
+    from adaos.services.resources import ResourceAccessDenied
+    from adaos.services.policy.caller import verified_caller
+    from test_sdk_caller_access import OWNER, READER
+
+    sdk, kind, native, workbench, policy, grant_writer, _ = _sdk_owned_command_fixture(tmp_path, monkeypatch, caller_access)
+    scope = ScopeRef("skill", "sample")
+    before = native.snapshot(kind)
+    with verified_caller(READER, scope):
+        assert sdk.operate(kind, "show", record_id="one")["result"]["record"]["id"] == "one"
+        with monkeypatch.context() as guard:
+            guard.setattr(LocalCrudResourceService, "operate", lambda *_a, **_kw: pytest.fail("read-only caller entered mutation owner"))
+            with pytest.raises(ResourceAccessDenied, match="resource_capability_denied"):
+                sdk.operate(kind, "update", record_id="one", payload={"title": "Denied"}, expected_revision=1)
+    assert native.snapshot(kind) == before
+    grant_writer()
+    request = {"record_id": "one", "expected_revision": 1, "payload": {"title": "Written once"}, "idempotency_key": "qualified-update"}
+    def allow_audits():
+        return len(policy.list_audit(event_type="policy.allow", limit=200))
+    # Every accepted command has one initial policy allow audit; the same
+    # current pre-effect check must not rewrite another successful audit.
+    count = allow_audits()
+    with verified_caller(READER, scope):
+        first = sdk.operate(kind, "update", **request)
+        assert first["result"]["record"]["revision"] == 2
+        trace = first["trace"]
+        assert trace["actor"] == {"id": READER.ref(), "role": "member"}
+        assert trace["subject"] == {"id": READER.ref(), "kind": "user"}
+        assert trace["access_decision"]["profile"] == "verified_skill_scope"
+        assert trace["access_decision"]["required_capabilities"] == ["workspace.write"]
+        assert allow_audits() == count + 1
+        replay = sdk.operate(kind, "update", **request)
+        assert replay["replayed"] and replay["result"] == first["result"]
+        from adaos.sdk.core.exporter import _public_facade_symbols
+        from jsonschema import Draft202012Validator
+        contract = next(s for s in _public_facade_symbols("compact") if s["name"] == "adaos.sdk.resources.operate")
+        assert contract["meta"]["runtime_support"]["mutation_default_permission"] == "workspace.write"
+        assert contract["meta"]["runtime_support"]["legacy_receipt"] == "conflict_without_replay"
+        schema = Draft202012Validator(contract["output_schema"])
+        assert schema.is_valid(first) and schema.is_valid(replay)
+    after = native.snapshot(kind)
+    assert after["generation"] == before["generation"] + 1
+    policy.revoke_grant("writer-data", actor=OWNER)
+    with verified_caller(READER, scope), pytest.raises(ResourceAccessDenied, match="resource_capability_denied"):
+        sdk.operate(kind, "update", **request)
+    assert native.snapshot(kind) == after
+    assert workbench.traces(limit=1)[0]["status"] == "permission_denied"
+
+
+@pytest.mark.parametrize("changed", ["grant", "declaration"])
+def test_sdk_resource_command_current_owner_boundary_refuses_intervening_change(tmp_path, monkeypatch, caller_access, changed):
+    from adaos.domain.personalization_access import ScopeRef
+    from adaos.services.resources import ResourceAccessDenied
+    from adaos.services.policy.caller import verified_caller
+    from test_sdk_caller_access import OWNER, READER
+
+    sdk, kind, native, workbench, policy, grant_writer, bundle = _sdk_owned_command_fixture(tmp_path, monkeypatch, caller_access)
+    grant_writer()
+    before = native.snapshot(kind)
+    original = LocalCrudResourceService.operate
+    def change_then_operate(provider, *args, **kwargs):
+        if changed == "grant":
+            policy.revoke_grant("writer-data", actor=OWNER)
+        else:
+            revised = copy.deepcopy(bundle)
+            revised["resource_definition"]["title"] = "Different current declaration"
+            native.materialize(revised)
+        return original(provider, *args, **kwargs)
+    monkeypatch.setattr(LocalCrudResourceService, "operate", change_then_operate)
+    with verified_caller(READER, ScopeRef("skill", "sample")):
+        error = ResourceAccessDenied if changed == "grant" else ResourceConflict
+        with pytest.raises(error, match="resource_capability_denied" if changed == "grant" else "resource_owner_declaration_changed"):
+            sdk.operate(kind, "update", record_id="one", expected_revision=1,
+                        payload={"title": "Must not execute"}, idempotency_key="current-boundary")
+    after = native.snapshot(kind)
+    assert after["records"] == before["records"] and after["generation"] == before["generation"]
+    assert after.get("operation_receipts") == before.get("operation_receipts")
+    assert workbench.traces(limit=1)[0]["status"] == ("permission_denied" if changed == "grant" else "conflict")
+
+
+def test_sdk_resource_legacy_internal_receipt_is_fenced_not_replayed_as_qualified_caller(tmp_path, monkeypatch, caller_access):
+    from adaos.domain.personalization_access import ScopeRef
+    from adaos.services.policy.caller import verified_caller
+    from test_sdk_caller_access import OWNER
+
+    sdk, kind, native, _, _, _, _ = _sdk_owned_command_fixture(tmp_path, monkeypatch, caller_access)
+    # Execute the historical no-caller intent shape explicitly, then the
+    # upgraded internal SDK must retain the exact existing receipt identity.
+    request = {"resource_type": kind, "operation_id": "update", "record_id": "one", "expected_revision": 1,
+               "payload": {"title": "Legacy internal effect"}, "idempotency_key": "legacy-internal",
+               "actor": {"id": "skill:sample", "role": "member"}}
+    first = ResourceWorkbenchService(state_dir=tmp_path).operate(request)
+    after = native.snapshot(kind)
+    sdk_params = {k: request[k] for k in ("record_id", "expected_revision", "payload", "idempotency_key")}
+    with verified_caller(None):
+        replay = sdk.operate(kind, "update", **sdk_params)
+        assert replay["replayed"] and replay["result"] == first["result"]
+    with verified_caller(OWNER, ScopeRef("skill", "sample")), pytest.raises(ResourceConflict, match="resource_legacy_receipt_requires_resolution"):
+        sdk.operate(kind, "update", **sdk_params)
+    assert native.snapshot(kind) == after
+
+
+def test_sdk_internal_command_cannot_claim_declared_caller_capability(tmp_path, monkeypatch, caller_access):
+    from adaos.services.resources import ResourceAccessDenied
+    from adaos.services.policy.caller import verified_caller
+    def configure(definition):
+        next(op for op in definition["operations"] if op["id"] == "update")["required_capabilities"] = ["workspace.write"]
+    sdk, kind, native, _, _, _, _ = _sdk_owned_command_fixture(tmp_path, monkeypatch, caller_access, configure=configure)
+    before = native.snapshot(kind)
+    with verified_caller(None), pytest.raises(ResourceAccessDenied, match="resource_caller_required"):
+        sdk.operate(kind, "update", record_id="one", payload={"title": "Denied"})
+    assert native.snapshot(kind) == before
+
+
+def test_scoped_mutation_declaration_cannot_substitute_collection_read(tmp_path, monkeypatch, caller_access):
+    from adaos.domain.personalization_access import ScopeRef
+    from adaos.services.resources import ResourceAccessDenied
+    from adaos.services.policy.caller import verified_caller
+    from test_sdk_caller_access import READER
+    def configure(definition):
+        next(op for op in definition["operations"] if op["id"] == "update")["required_capabilities"] = ["workspace.read"]
+    sdk, kind, native, _, _, _, _ = _sdk_owned_command_fixture(tmp_path, monkeypatch, caller_access, configure=configure)
+    before = native.snapshot(kind)
+    with verified_caller(READER, ScopeRef("skill", "sample")), pytest.raises(ResourceAccessDenied, match="resource_operation_policy_invalid"):
+        sdk.operate(kind, "update", record_id="one", payload={"title": "Denied"})
+    assert native.snapshot(kind) == before
+
+
 def test_sdk_owned_read_keeps_the_exact_accepted_invocation_ceiling(tmp_path, monkeypatch, caller_access, graph):
     from dataclasses import replace
     from types import SimpleNamespace
@@ -299,6 +457,23 @@ def test_sdk_owned_read_keeps_the_exact_accepted_invocation_ceiling(tmp_path, mo
         assert result["trace"]["subject"]["id"] == "user:effective-subject"
         with pytest.raises(PermissionError, match="resource_capability_denied"):
             resources.query("skill.worker.restricted_items", limit=1)
+        before = owner.snapshot("skill.worker.work_items")
+        with pytest.raises(PermissionError, match="resource_capability_denied"):
+            resources.operate("skill.worker.work_items", "update", record_id="one", expected_revision=1,
+                              payload={"title": "Read invocation must not mutate"})
+        assert owner.snapshot("skill.worker.work_items") == before
+
+    write = replace(original, permission_id="workspace.write",
+        principal=replace(original.principal, subject=SubjectRef("user", "effective-writer")))
+    with verified_caller(write.principal.actor), verified_invocation(
+        request_id=write.control.request_id, idempotency_key=write.control.idempotency_key, webspace_id="desktop",
+    ), admitted_invocation(write, attempt=LocalInvocationAttempt(write)), invocation_execution_scope():
+        mark_invocation_accepted()
+        result = resources.operate("skill.worker.work_items", "update", record_id="one", expected_revision=1,
+            payload={"title": "Exact accepted writer"}, idempotency_key="accepted-writer")
+        assert result["result"]["record"]["revision"] == 2
+        assert result["trace"]["subject"]["id"] == "user:effective-writer"
+        assert result["trace"]["access_decision"]["admission_bases"] == ["application_invocation_authorized"]
 
 
 def test_sdk_definition_rechecks_actual_owner_after_read_admission(tmp_path, monkeypatch, caller_access):
@@ -353,6 +528,11 @@ def test_scoped_read_refuses_unqualified_field_or_row_policy(tmp_path, extension
     with pytest.raises(PermissionError, match="resource_scoped_policy_unavailable"):
         service.query({"resource_type": definition["resource_type"]}, read_authority=authority)
     assert service.traces(limit=1)[0]["status"] == "permission_denied"
+    before = owner.snapshot(definition["resource_type"])
+    with pytest.raises(PermissionError, match="resource_scoped_policy_unavailable"):
+        service.operate({"resource_type": definition["resource_type"], "operation_id": "update",
+                         "record_id": "one", "payload": {"title": "Denied"}}, operation_authority=authority)
+    assert owner.snapshot(definition["resource_type"]) == before
 
 
 def test_scoped_read_does_not_treat_unsupported_role_condition_as_allow(tmp_path):
