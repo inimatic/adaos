@@ -13,11 +13,14 @@ import re
 import secrets
 import sqlite3
 import time
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, TYPE_CHECKING
 
 from adaos.domain.personalization_access import Grant, GrantConstraint, ScopeRef, SubjectRef
 from adaos.services.personalization_access import PersonalizationAccessService, PersonalizationAccessError
 from adaos.services.policy.caller import CallerAccessDenied
+
+if TYPE_CHECKING:
+    from adaos.services.workspaces.index import WebspaceManifest
 
 
 ADMIN_ROLES = frozenset({"owner", "co_owner", "admin"})
@@ -316,6 +319,18 @@ class DesktopAccessService:
             raise PersonalizationAccessError("workspace_catalog_unavailable") from exc
         if not present:
             raise CallerAccessDenied("desktop_access_denied")
+
+    def require_attachment_manifest(self, principal: DesktopPrincipal | None, desktop_id: str) -> WebspaceManifest:
+        """Current attachment admission where the consumer needs the same row."""
+        self.require(principal, desktop_id)
+        from adaos.services.workspaces.index import observe_workspace_manifest
+        try:
+            manifest = observe_workspace_manifest(desktop_id)
+        except (sqlite3.Error, OSError) as exc:
+            raise PersonalizationAccessError("workspace_catalog_unavailable") from exc
+        if manifest is None:
+            raise CallerAccessDenied("desktop_access_denied")
+        return manifest
 
     def require_owner_session_attachment(self, principal: DesktopPrincipal | None, desktop_id: str) -> None:
         """The bounded sidecar authority may admit only an actual owner session."""

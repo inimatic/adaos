@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Literal, Mapping
+import sqlite3
 import time
 
 
@@ -87,6 +88,7 @@ def _navigation_change_condition(
 
 def observe_application_switches(
     webspace_id: str, *, timing_sink: dict[str, float] | None = None,
+    workspace_row: Any = None,
 ) -> dict[str, Any]:
     """Observe only currently admitted primary launchers in a verified desktop.
 
@@ -114,9 +116,13 @@ def observe_application_switches(
 
     stage_started = time.perf_counter()
     webspace_id = str(webspace_id or "").strip()
-    row = workspaces.get_workspace(webspace_id)
+    try:
+        row = workspace_row if workspace_row is not None else workspaces.observe_workspace_manifest(webspace_id)
+    except (sqlite3.Error, OSError, RuntimeError, ValueError):
+        row = None
     mark("workspace", stage_started)
-    if row is None or row.is_dev:
+    if (row is None or row.is_dev
+            or (workspace_row is not None and row.workspace_id != webspace_id)):
         return unavailable_application_switches(webspace_id, "workspace_profile_unavailable")
     ctx = runtime.get_ctx()
     state_dir = Path(ctx.paths.state_dir())
@@ -165,7 +171,7 @@ def observe_application_switches(
             stage_started = time.perf_counter()
             changed: SwitchObservationCondition | None
             try:
-                current_workspace = workspaces.get_workspace(webspace_id)
+                current_workspace = workspaces.observe_workspace_manifest(webspace_id)
                 if (current_workspace is None or current_workspace.is_dev
                         or current_workspace.effective_source_mode != row.effective_source_mode):
                     changed = "workspace_scope_changed"
@@ -181,7 +187,7 @@ def observe_application_switches(
                         elif any(_guest_shared(item.identity, webspace_id) for item in
                                  cache.resident_payload_identities(webspace_id, limit=MAX_ENTRIES)):
                             changed = "residency_changed"
-            except (NavigationProjectionUnavailable, OSError, RuntimeError, ValueError):
+            except (NavigationProjectionUnavailable, sqlite3.Error, OSError, RuntimeError, ValueError):
                 changed = "owner_observation_unavailable"
             mark("current_cut_recheck", stage_started)
             timings["shared_basis"] = 0.0
@@ -393,7 +399,7 @@ def observe_application_switches(
     # observation. Actual Open still goes through normal admission.
     stage_started = time.perf_counter()
     try:
-        current_workspace = workspaces.get_workspace(webspace_id)
+        current_workspace = workspaces.observe_workspace_manifest(webspace_id)
         if (current_workspace is None or current_workspace.is_dev
                 or current_workspace.effective_source_mode != basis.source_mode):
             changed = "workspace_scope_changed"
@@ -407,7 +413,7 @@ def observe_application_switches(
             changed = _navigation_change_condition(
                 webspace_id, fence=fence, projected=projected, status=status,
             )
-    except (OSError, RuntimeError, ValueError):
+    except (sqlite3.Error, OSError, RuntimeError, ValueError):
         changed = "owner_observation_unavailable"
     mark("current_cut_recheck", stage_started)
     if changed is not None:

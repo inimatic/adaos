@@ -6703,9 +6703,9 @@ async def node_yjs_application_switches(webspace_id: str) -> dict[str, Any]:
             return unavailable_application_switches(target, "visibility_profile_unqualified")
         # Attachment already performs the ordinary current policy check.
         # Keep the before/after checks, not two copies of each.
-        policy.require_attachment(principal, target)
+        workspace_row = policy.require_attachment_manifest(principal, target)
         timings["access_before"] = round((time.perf_counter() - started) * 1000, 3)
-        result = observe_application_switches(target, timing_sink=timings)
+        result = observe_application_switches(target, timing_sink=timings, workspace_row=workspace_row)
         started = time.perf_counter()
         policy.require_attachment(principal, target)
         timings["access_after"] = round((time.perf_counter() - started) * 1000, 3)

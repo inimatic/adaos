@@ -28,7 +28,8 @@ def observation_fixture(monkeypatch, tmp_path):
         assert target == webspace
         workspace_reads.append(target)
         return row
-    monkeypatch.setattr(index, "get_workspace", get_workspace)
+    monkeypatch.setattr(index, "observe_workspace_manifest", get_workspace)
+    monkeypatch.setattr(index, "get_workspace", lambda *_: pytest.fail("passive read entered Workspace mutation owner"))
     monkeypatch.setattr(index, "ensure_workspace", lambda *_: pytest.fail("passive observation created a Workspace"))
     names = ("active", "warm", "recent", "preparing", "background", "stale", "private", "foreign")
     rows = tuple((name, name.title(), "apps-outline", "", f"app-{name}") for name in names)
@@ -164,7 +165,7 @@ def test_observes_first_changed_owner_condition_without_stale_entries(observatio
             return result
         changed = True
         if condition == "workspace_scope_changed":
-            monkeypatch.setattr(index, "get_workspace", lambda _: None)
+            monkeypatch.setattr(index, "observe_workspace_manifest", lambda _: None)
             monkeypatch.setattr(runtime, "_scenario_identity_desktop_overlay",
                                 lambda *_, **__: pytest.fail("read after changed workspace scope"))
         elif condition == "desktop_overlay_changed":
@@ -177,7 +178,7 @@ def test_observes_first_changed_owner_condition_without_stale_entries(observatio
         elif condition == "rebuild_changed":
             fixture.status.update(status="running", pending=True)
         else:
-            monkeypatch.setattr(index, "get_workspace", unavailable)
+            monkeypatch.setattr(index, "observe_workspace_manifest", unavailable)
         return result
 
     monkeypatch.setattr(runtime, "_scenario_switch_materialization_identity", resolve_during_change)
@@ -278,7 +279,7 @@ def test_empty_switcher_qualifies_owner_cut_without_shared_content_expansion(
     monkeypatch.setattr(runtime, "_RUNTIME", replace(runtime._RUNTIME, cache=WebspaceCacheState()))
     monkeypatch.setattr(runtime, "get_ctx", lambda: SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path)))
     row = SimpleNamespace(is_dev=False, effective_source_mode="workspace")
-    monkeypatch.setattr(index, "get_workspace", lambda _: row)
+    monkeypatch.setattr(index, "observe_workspace_manifest", lambda _: row)
     monkeypatch.setattr(runtime, "describe_webspace_rebuild_state", lambda _: {})
     monkeypatch.setattr(runtime, "prepare_scenario_switch_identity_basis",
                         lambda *a, **k: pytest.fail("empty candidate set expanded shared content"))
@@ -312,3 +313,15 @@ def test_running_service_without_resident_view_still_uses_exact_basis(observatio
     assert result["state"] == "ready"
     assert any(item["scenario_id"] == "background" and item["view_state"] == "cold"
                and item["execution_state"] == "listener_ready" for item in result["entries"])
+
+
+def test_switch_observation_consumes_initial_attachment_row_but_rechecks_current_workspace(observation_fixture):
+    fixture = observation_fixture
+    fixture.row.workspace_id = fixture.webspace
+    result = observe_application_switches(fixture.webspace, workspace_row=fixture.row)
+    assert result["state"] == "ready"
+    assert fixture.workspace_reads == [fixture.webspace]
+    fixture.row.workspace_id = "other"
+    rejected = observe_application_switches(fixture.webspace, workspace_row=fixture.row)
+    assert rejected["state"] == "unavailable" and rejected["entries"] == []
+    assert fixture.workspace_reads == [fixture.webspace]

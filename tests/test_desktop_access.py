@@ -19,6 +19,31 @@ def principal(name):
     return DesktopPrincipal(SubjectRef('user', name))
 
 
+def test_current_attachment_manifest_reuses_exact_owner_row_without_separate_existence(policy, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+    from adaos.services.personalization_access import PersonalizationAccessError
+    from adaos.services.workspaces import index
+
+    row = SimpleNamespace(workspace_id="desktop-a")
+    reads = []
+    def observe(target):
+        reads.append(target)
+        if target == "unavailable":
+            raise sqlite3.OperationalError("fixture unavailable catalog")
+        return row if target == row.workspace_id else None
+    monkeypatch.setattr(index, "observe_workspace_manifest", observe)
+    monkeypatch.setattr(index, "workspace_exists", lambda *_: pytest.fail("duplicated row existence check"))
+    assert policy.require_attachment_manifest(principal("owner"), row.workspace_id) is row
+    with pytest.raises(CallerAccessDenied):
+        policy.require_attachment_manifest(principal("visitor"), row.workspace_id)
+    assert reads == [row.workspace_id]
+    with pytest.raises(CallerAccessDenied):
+        policy.require_attachment_manifest(principal("owner"), "missing")
+    with pytest.raises(PersonalizationAccessError, match="workspace_catalog_unavailable"):
+        policy.require_attachment_manifest(principal("owner"), "unavailable")
+
+
 @pytest.mark.parametrize('role', ['owner', 'co_owner', 'admin'])
 def test_builtin_administrators_manage_desktops_and_sharing(policy, role):
     actor = principal(role + '-user')

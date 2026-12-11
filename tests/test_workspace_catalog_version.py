@@ -5,6 +5,8 @@ import json
 import sqlite3
 from types import SimpleNamespace
 
+import pytest
+
 from adaos.sdk.io.context import io_meta
 from adaos.services.workspaces import index as workspace_index
 from adaos.services.workspaces.relations import (
@@ -84,6 +86,37 @@ def test_workspace_classification_is_a_read_only_owner_observation(monkeypatch, 
             assert application_workspace_is_dev(ctx, "known") is False
             assert workspace_index.get_workspace_kind("missing") is None
     assert workspace_index.workspace_catalog_version() == version
+
+
+def test_addressed_manifest_observation_projects_defaults_without_writer_or_schema(monkeypatch, tmp_path):
+    sql = _Sql(tmp_path / "manifest-observation.db")
+    monkeypatch.setattr(workspace_index, "get_ctx", lambda: SimpleNamespace(sql=sql))
+    monkeypatch.setattr(workspace_index, "ystore_path_for_webspace", lambda target: tmp_path / f"{target}.yjs")
+    with sql.connect() as con:
+        con.execute("CREATE TABLE y_workspaces(workspace_id TEXT PRIMARY KEY, path TEXT, created_at INTEGER)")
+    with pytest.raises(sqlite3.OperationalError):
+        workspace_index.observe_workspace_manifest("missing")
+    with sql.connect() as con:
+        assert len(con.execute("PRAGMA table_info(y_workspaces)").fetchall()) == 3
+
+    workspace_index.ensure_workspace("legacy")
+    with sql.connect() as con:
+        con.execute("UPDATE y_workspaces SET display_name=NULL, kind=NULL, source_mode=NULL, "
+                    "owner_scope=NULL, profile_scope=NULL WHERE workspace_id='legacy'")
+    version = workspace_index.workspace_catalog_version()
+    with monkeypatch.context() as guard:
+        guard.setattr(workspace_index, "_ensure_schema", lambda *_: pytest.fail("observation prepared schema"))
+        with sql.connect() as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            observed = workspace_index.observe_workspace_manifest("legacy")
+            assert observed.workspace_id == "legacy" and observed.effective_kind == "workspace"
+            assert workspace_index.observe_workspace_manifest("missing") is None
+            assert writer.execute("SELECT display_name, kind, source_mode FROM y_workspaces WHERE workspace_id='legacy'").fetchone() == (None, None, None)
+    assert workspace_index.workspace_catalog_version() == version
+    # Ordinary owner normalization is separately authorized and yields the
+    # same manifest as the previously passive observation.
+    assert workspace_index.get_workspace("legacy") == observed
+    assert workspace_index.workspace_catalog_version() == version + 1
 
 
 def test_workspace_schema_identity_detects_database_replacement_without_realpath(monkeypatch, tmp_path):

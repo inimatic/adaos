@@ -38,6 +38,8 @@ def test_application_switch_observation_requires_qualified_owner_visibility(monk
     policy = SimpleNamespace(
         access=SimpleNamespace(owner="owner"),
         require=lambda *_: pytest.fail("attachment already checks the current scope"),
+        require_attachment_manifest=lambda actor, desktop: (
+            calls.append(("manifest", actor.actor, desktop)) or SimpleNamespace(workspace_id=desktop)),
         require_attachment=lambda actor, desktop: calls.append(("attachment", actor.actor, desktop)),
     )
     monkeypatch.setattr(desktop_access, "DesktopAccessService", lambda: policy)
@@ -54,8 +56,14 @@ def test_application_switch_observation_requires_qualified_owner_visibility(monk
     result = asyncio.run(node_api_module.node_yjs_application_switches("desktop"))
     assert result["entries"] == [{"scenario_id": "warm"}]
     assert calls == [
-        ("attachment", "owner", "desktop"), ("observe", "desktop"), ("attachment", "owner", "desktop"),
+        ("manifest", "owner", "desktop"), ("observe", "desktop"), ("attachment", "owner", "desktop"),
     ]
+    from adaos.services.policy.caller import CallerAccessDenied
+    def disappeared(*_):
+        raise CallerAccessDenied("desktop_access_denied")
+    policy.require_attachment = disappeared
+    with pytest.raises(CallerAccessDenied):
+        asyncio.run(node_api_module.node_yjs_application_switches("desktop"))
 
 
 def test_materialization_snapshot_cache_identity_tracks_fresh_source_fingerprint() -> None:

@@ -24,6 +24,7 @@ def authority(tmp_path, monkeypatch):
     monkeypatch.setenv('ADAOS_TOKEN', 'owner-node-secret')
     from adaos.services.workspaces import index
     monkeypatch.setattr(index, 'get_workspace', lambda target: SimpleNamespace(workspace_id=target))
+    monkeypatch.setattr(index, 'observe_workspace_manifest', lambda target: SimpleNamespace(workspace_id=target))
     monkeypatch.setattr(index, 'workspace_exists', lambda target: True)
     monkeypatch.setattr(index, 'existing_workspace_ids', lambda targets: set(targets))
     return policy
@@ -84,7 +85,8 @@ def test_switch_observation_records_actual_ingress_and_handler_phases(authority,
     from adaos.services.scenario import application_switch_observation
 
     seen = []
-    def observe(webspace_id, *, timing_sink):
+    def observe(webspace_id, *, timing_sink, workspace_row):
+        assert workspace_row.workspace_id == webspace_id
         seen.append(timing_sink)
         return {"state": "ready", "entries": []}
     monkeypatch.setattr(application_switch_observation, "observe_application_switches", observe)

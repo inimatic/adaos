@@ -1039,6 +1039,20 @@ def workspace_exists(workspace_id: str) -> bool:
     return bool(existing_workspace_ids((workspace_id,)))
 
 
+def observe_workspace_manifest(workspace_id: str) -> Optional[WebspaceManifest]:
+    """Current addressed owner read without schema/default persistence.
+
+    The same manifest defaults are projected in memory; commands and startup
+    own their durable normalization. An unavailable current schema is not a
+    request-time authorization to initialize or repair the catalog.
+    """
+    workspace_id = _normalize_workspace_id(workspace_id)
+    with get_ctx().sql.connect(read_only=True) as con:
+        row = con.execute(f"SELECT {_ROW_SELECT} FROM y_workspaces WHERE workspace_id=?",
+                          (workspace_id,)).fetchone()
+    return _row_from_db(row) if row is not None else None
+
+
 def get_workspace(workspace_id: str) -> Optional[WebspaceManifest]:
     workspace_id = _normalize_workspace_id(workspace_id)
     sql = get_ctx().sql

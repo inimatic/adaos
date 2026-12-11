@@ -1074,6 +1074,7 @@ def test_switch_observation_reuses_real_addressed_catalog_and_exact_payload_iden
     monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
     row = SimpleNamespace(is_dev=False, effective_source_mode="workspace", desktop_overlay={})
     monkeypatch.setattr(index, "get_workspace", lambda _: row)
+    monkeypatch.setattr(index, "observe_workspace_manifest", lambda _: row)
     monkeypatch.setattr(index, "ensure_workspace", lambda *_: pytest.fail("passive observation created a Workspace"))
     monkeypatch.setattr(webspace_runtime, "_skill_sources_fingerprint_for_materialization", lambda *_, **__: "skills")
     monkeypatch.setattr(webspace_runtime, "_scenario_source_fingerprint_for_materialization", lambda *_, **__: "source")
@@ -1197,6 +1198,7 @@ def test_unbound_desktop_observes_the_beta_it_will_open_not_its_old_stable_view(
     room = "unbound-desktop"
     row = SimpleNamespace(is_dev=False, effective_source_mode="workspace", effective_kind="workspace")
     monkeypatch.setattr(index, "get_workspace", lambda _: row)
+    monkeypatch.setattr(index, "observe_workspace_manifest", lambda _: row)
     monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
     admission = lambda *_, **__: {"admission": "admitted", "admission_kind": "installed_local_beta"}
     monkeypatch.setattr(lifecycle, "observe_runtime_admission", admission)
