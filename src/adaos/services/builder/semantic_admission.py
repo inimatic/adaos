@@ -391,6 +391,22 @@ class SemanticAdmissionService:
                 raise BuilderWorkflowError('applied effect does not match the retained option')
             return {**result, 'option_set_id': option_set_id, 'option_id': option_id, 'response_id': response_id}
 
+    def read_option_review(self, *, project_ref: str, admission_id: str, option_set_id: str) -> dict[str, Any]:
+        """Explain an already frozen option set without reading mutable application source."""
+        from .option_review import project_frozen_review
+
+        _root, path = self._location(project_ref, admission_id)
+        retained = _read(path)
+        self._verify_admission_digest(retained)
+        frozen = retained.get('option_set') or {}
+        descriptor = frozen.get('descriptor') or {}
+        if (descriptor.get('option_set_id') != option_set_id or descriptor.get('project_ref') != project_ref
+                or descriptor.get('admission_id') != admission_id
+                or descriptor.get('base_hash') != retained.get('base_hash')):
+            raise BuilderWorkflowError('review does not identify this frozen semantic option set')
+        requests = {row['option_id']: self._option_request(frozen, row['option_id']) for row in descriptor['options']}
+        return project_frozen_review(descriptor, requests)
+
     @staticmethod
     def _option_request(frozen, option_id):
         descriptor = frozen['descriptor']

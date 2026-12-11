@@ -12,6 +12,9 @@ import threading
 from jsonschema import Draft202012Validator
 
 from adaos.services import conversation_store
+from adaos.services.pending_action_review import (
+    bound_review, read_owner_review, review_schema_identity, validate_review,
+)
 
 
 PROJECTION_SCHEMA = "adaos.pending_action.projection.v1"
@@ -73,6 +76,13 @@ def _validate(value: Mapping[str, Any]) -> dict[str, Any]:
     if errors:
         location = ".".join(str(item) for item in errors[0].absolute_path) or "$"
         raise PendingActionProjectionError(f"invalid Pending Action projection at {location}: {errors[0].message}")
+    if "review_evidence" in record:
+        from jsonschema.exceptions import ValidationError
+
+        try:
+            validate_review(record["review_evidence"])
+        except ValidationError as exc:
+            raise PendingActionProjectionError(f"invalid Pending Action review evidence: {exc.message}") from exc
     return record
 
 
@@ -102,6 +112,7 @@ def project_pending_action(
     decision_receipt: Mapping[str, Any] | None = None,
     execution_receipt: Mapping[str, Any] | None = None,
     outcome_receipt: Mapping[str, Any] | None = None,
+    review_evidence: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Project canonical Interaction/GWR state; never create an independent PA state machine."""
 
@@ -241,6 +252,11 @@ def project_pending_action(
         "created_at": str(semantic.get("created_at") or "").strip(),
         "updated_at": str(semantic.get("updated_at") or semantic.get("created_at") or "").strip(),
     }
+    if review_evidence:
+        source_actions = [item for item in semantic.get("actions") or [] if isinstance(item, Mapping)]
+        joined = bound_review(review_evidence, source_actions, {item["id"] for item in choices})
+        if joined is not None:
+            record["review_evidence"] = joined
     return _validate(record)
 
 
@@ -280,7 +296,7 @@ def project_pending_action_from_store(
         raise PendingActionProjectionError("interaction is unavailable")
     if str(interaction.get("interaction_id") or "") != identity:
         raise PendingActionProjectionError("interaction identity mismatch")
-    from adaos.services.conversation_interactions import principal_can_read_interaction
+    from adaos.services.conversation_interactions import _principal_in_scope, principal_can_read_interaction
 
     if not principal_can_read_interaction(interaction, principal):
         raise PendingActionProjectionError("interaction principal is not authorized")
@@ -306,8 +322,13 @@ def project_pending_action_from_store(
     # Authorization always runs above, including on a cache hit. A view is
     # reusable only for the exact current canonical inputs and ABI revision;
     # changes to decisions, dispatch outcomes or presentation invalidate it.
+    review_actor = (f"user:{principal.get('id')}" if principal.get("kind") == "user" and principal.get("id")
+                    and interaction.get("owner") == "builder.semantic_options" else None)
+    if principal.get("actor_id", review_actor) != review_actor:
+        review_actor = None
     cache_key = (*_schema_identity(), _digest({"interaction": interaction, "response": response,
-                                             "presentation": presentation, "dispatch": dispatch}))
+                                             "presentation": presentation, "dispatch": dispatch}),
+                 (review_actor, review_schema_identity()) if review_actor else None)
     with _PROJECTION_CACHE_LOCK:
         cached = _PROJECTION_CACHE.get(cache_key)
         if cached is not None:
@@ -337,12 +358,21 @@ def project_pending_action_from_store(
                 "status": dispatch["status"],
                 **_mapping(dispatch.get("outcome")),
             }
+    review_evidence = read_owner_review(interaction) if review_actor else None
+    if review_evidence:
+        scoped_choices = {action["action_id"] for action in interaction.get("actions", [])
+                          if _principal_in_scope(review_actor, action.get("principal_scope") or [])}
+        review_evidence = {**review_evidence, "alternatives": [row for row in review_evidence["alternatives"]
+                           if row["choice_id"] in scoped_choices]}
+        if not review_evidence["alternatives"]:
+            review_evidence = None
     result = project_pending_action(
         interaction,
         presentation,
         decision_receipt=decision_receipt,
         execution_receipt=execution_receipt,
         outcome_receipt=outcome_receipt,
+        review_evidence=review_evidence,
     )
     weight = len(_canonical(result))
     if weight <= _PROJECTION_CACHE_MAX_BYTES:

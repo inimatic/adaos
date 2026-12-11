@@ -32,6 +32,7 @@ const activityLayoutExperiment = process.env.ADAOS_CW_ACTIVITY_LAYOUT_EXPERIMENT
 const activityLayoutInstalled = process.env.ADAOS_CW_ACTIVITY_LAYOUT_INSTALLED === '1'
 const decisionWitness = process.env.ADAOS_CW_DECISION_WITNESS === '1'
 const nativeOptionReview = process.env.ADAOS_CW_NATIVE_OPTION_REVIEW === '1'
+const reviewEvidenceWitness = process.env.ADAOS_CW_OPTION_REVIEW_EVIDENCE === '1'
 const decisionOnly = process.env.ADAOS_CW_DECISION_ONLY === '1'
 const boundDecision = process.env.ADAOS_CW_BOUND_DECISION === '1'
 const boundPreview = process.env.ADAOS_CW_BOUND_PREVIEW === '1'
@@ -46,6 +47,7 @@ assert.ok(!activityLayoutInstalled||(activityLayoutExperiment&&installed&&!activ
 assert.ok(!installedNative||(!installed&&['builder','pm'].includes(nativeCase)))
 assert.ok(!activityWorkerWitness||automationRetry)
 assert.ok(!nativeOptionReview||(decisionWitness&&nativeCase==='pm'&&!installed&&!boundDecision))
+assert.ok(!reviewEvidenceWitness||nativeOptionReview)
 assert.ok(!activityAdoption||(installed&&!nativeCase&&!installedNative&&!automationRetry&&!decisionWitness))
 assert.ok(!activityCopyAdoption || activityAdoption)
 assert.ok(!geometryAdoption || activityCopyAdoption)
@@ -663,8 +665,37 @@ async function reviewNativeEvolution(){
   const en={lang:'en',theme:'light'},ru={lang:'ru',theme:'dark'}
   const view=await openPage(1440,960,en)
   const {page,context}=view
-  const address=kind=>page.locator(`[data-webui-widget-id="host-decision-${kind}"]`)
-  const openReview=kind=>address(kind).getByRole('button',{name:'Review decision',exact:true}).click({timeout:15000})
+  const openReview=(browserPage,kind)=>browserPage.locator(`[data-webui-widget-id="host-decision-${kind}"]`)
+    .getByRole('button',{name:/Review decision|Рассмотреть решение|Проверить решение/i}).click({timeout:15000})
+  async function facts(panel,locale,expectedChoice){
+    const review=panel.locator('ada-pending-action-review')
+    const headline=locale==='ru'?'Что изменится в каждом варианте':'What each choice changes'
+    await review.getByRole('region',{name:headline,exact:true}).waitFor({timeout:15000})
+    const beforeLabel=locale==='ru'?'До':'Before',afterLabel=locale==='ru'?'После':'After'
+    assert.match(await review.innerText(),/001/)
+    assert.equal(await review.locator('[data-review-choice]').count(),2)
+    const chosen=review.locator(`[data-review-choice="${expectedChoice}"]`)
+    for(const [property,previous,updated] of [
+      ['fixture.initial_selection_ref','builder','site-studio'],
+      ['title.en','Conference interpretation service','Conference interpreting · first-user demo'],
+      ['title.ru','Сервис устного перевода конференций','Синхронный перевод · демонстрация для первого пользователя'],
+    ]){
+      const fact=chosen.locator(`[data-review-property="${property}"]`)
+      assert.equal(await fact.locator('.before dt').innerText(),beforeLabel)
+      assert.equal(await fact.locator('.after dt').innerText(),afterLabel)
+      assert.equal(await fact.locator('.before dd').innerText(),previous)
+      assert.equal(await fact.locator('.after dd').innerText(),updated)
+    }
+    const smaller=review.locator(`[data-review-choice]:not([data-review-choice="${expectedChoice}"])`)
+    assert.equal(await smaller.locator('[data-review-property]').count(),2)
+    assert.equal(await smaller.locator('[data-review-property="fixture.initial_selection_ref"]').count(),0)
+    const metrics=await review.locator('dd').evaluateAll(nodes=>nodes.map(el=>({
+      width:el.clientWidth,scrollWidth:el.scrollWidth,display:getComputedStyle(el).display,
+    })))
+    assert.ok(metrics.length===10&&metrics.every(el=>el.width>0&&el.scrollWidth<=el.width+1&&el.display!=='none'))
+    assert.equal((await read()).revision,'001','Reviewing facts does not apply the proposed effect')
+    return {locale,choice:expectedChoice,completeFacts:metrics.length,compact:locale==='ru',appliedBeforeConfirmation:false}
+  }
   async function inspected(witness,receipt,fromRevision,lang,selected){
     const preview=witness.page.locator('[data-webui-widget-id="host-preview"]')
     await preview.locator('[data-preview-status="ready"]').waitFor({timeout:75000})
@@ -693,7 +724,7 @@ async function reviewNativeEvolution(){
   assert.equal(initial.provider_calls,0);assert.ok(initial.retained_model_job)
   const original=await inspected(view,initial,'001','en',proof.initial)
   await page.screenshot({path:path.join(output,'native-review-original.png'),animations:'disabled'})
-  await openReview('stale')
+  await openReview(page,'stale')
   await page.getByText(/This exact decision is no longer available|Это точное решение больше недоступно/i).first().waitFor({timeout:15000})
   assert.equal((await read()).projections.stale.response_id,null)
 
@@ -706,8 +737,13 @@ async function reviewNativeEvolution(){
     }
     return assert.fail(`Canonical native proposal decision ${kind} did not settle as ${status}`)
   }
-  await openReview('refine')
+  await openReview(page,'refine')
   await panel.getByText('Which option should be applied?',{exact:true}).first().waitFor({timeout:20000})
+  const evidence=[]
+  if(reviewEvidenceWitness){
+    evidence.push(await facts(panel,'en',initial.options.refine[0].option_id))
+    await page.screenshot({path:path.join(output,'native-review-exact-delta-en.png'),animations:'disabled'})
+  }
   await panel.getByRole('button',{name:/Refine the options/i}).click({timeout:15000})
   const refined=await waitFor('refine','cancelled')
   assert.equal(refined.revision,'001');assert.equal(refined.semantic_now,initial.semantic_before)
@@ -719,11 +755,23 @@ async function reviewNativeEvolution(){
     exactProposal:initial.proposal_digest,priorBuilderModelJob:initial.retained_model_job,staleDeclined:true,
     refine:refined.projections.refine})
 
-  await openReview('current')
-  await panel.getByText('Which option should be applied?',{exact:true}).first().waitFor({timeout:20000})
-  await panel.getByRole('button',{name:/2\. Update only the translated context/}).waitFor({timeout:15000})
-  await page.screenshot({path:path.join(output,'native-review-choices.png'),animations:'disabled'})
-  await panel.getByRole('button',{name:/1\. Propose only the initial local inspection/}).press('Enter',{timeout:15000})
+  let chooser=view
+  if(reviewEvidenceWitness){
+    await context.close();active=undefined
+    chooser=await openPage(390,844,ru)
+  }
+  await openReview(chooser.page,'current')
+  const currentPanel=chooser.page.locator('.pending-actions-panel:visible').last()
+  await currentPanel.getByText('Which option should be applied?',{exact:true}).first().waitFor({timeout:20000})
+  await currentPanel.getByRole('button',{name:/2\. Update only the translated context/}).waitFor({timeout:15000})
+  if(reviewEvidenceWitness){
+    evidence.push(await facts(currentPanel,'ru',initial.options.current[0].option_id))
+    await chooser.page.screenshot({path:path.join(output,'native-review-exact-delta-ru.png'),animations:'disabled'})
+  }
+  await chooser.page.screenshot({path:path.join(output,'native-review-choices.png'),animations:'disabled'})
+  const choose=currentPanel.getByRole('button',{name:/1\. Propose only the initial local inspection/})
+  await choose.scrollIntoViewIfNeeded({timeout:15000})
+  await choose.press('Enter',{timeout:15000})
   const adopted=await waitFor('current','succeeded')
   assert.equal(adopted.projections.current.actor_id,'user:cw-preview-owner')
   assert.equal(adopted.projections.current.attempt_count,1)
@@ -733,7 +781,7 @@ async function reviewNativeEvolution(){
   assert.equal(adopted.projections.stale.response_id,null);assert.equal(adopted.dispatches.length,2)
   assert.equal(adopted.automation_started,false);assert.equal(adopted.prototype_accepted,false)
   assert.equal(adopted.release_changed,false);assert.equal(adopted.provider_calls,0)
-  await context.close();active=undefined
+  await chooser.context.close();active=undefined
 
   // The actual owner materializes the newly retained revision. The test only
   // requests inspection; the source and decision were committed by the owner.
@@ -753,6 +801,7 @@ async function reviewNativeEvolution(){
     revision:durable.revision,semanticDigest:durable.semantic_now,artifactDigest:durable.artifact_digest,
     priorBuilderModelJob:durable.retained_model_job,acceptedEffect:durable.projections.current,noSubsequentModelCalls:true,
     noAutomationOrPublication:true,realUserAcceptance:false})
+  if(reviewEvidenceWitness)checks.push({check:'shared_decision_evidence_shows_exact_before_after_without_effect',evidence})
 }
 async function chooseProfile(page,option){
   const header=page.locator('[data-webui-widget-id="design-workbench-header"]')

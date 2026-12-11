@@ -45,6 +45,16 @@
     },
     "prompt": { "type": "string", "minLength": 1, "maxLength": 12000 },
     "locale_context": { "type": ["object", "null"], "maxProperties": 20 },
+    "review_evidence": {
+      "description": "Optional display-only adaos.pending_action.review_delta.v1; validated by the owner review contract.",
+      "type": "object", "maxProperties": 3,
+      "required": ["schema", "source", "alternatives"],
+      "properties": {
+        "schema": {"const": "adaos.pending_action.review_delta.v1"},
+        "source": {"type": "object"},
+        "alternatives": {"type": "array", "minItems": 1, "maxItems": 4}
+      }
+    },
     "choices": {
       "type": "array",
       "minItems": 1,

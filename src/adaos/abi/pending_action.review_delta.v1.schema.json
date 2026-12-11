@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "adaos.pending_action.review_delta.v1",
+  "title": "Display-only review of exact pending decision effects",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "source", "alternatives"],
+  "properties": {
+    "schema": {"const": "adaos.pending_action.review_delta.v1"},
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["revision", "semantic_digest"],
+      "properties": {
+        "revision": {"type": "string", "minLength": 1, "maxLength": 80},
+        "semantic_digest": {"$ref": "#/$defs/digest"}
+      }
+    },
+    "alternatives": {
+      "type": "array", "minItems": 1, "maxItems": 4,
+      "items": {"$ref": "#/$defs/alternative"}
+    }
+  },
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "alternative": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["choice_id", "candidate_digest", "effect_digest", "facts"],
+      "properties": {
+        "choice_id": {"type": "string", "minLength": 1, "maxLength": 180},
+        "candidate_digest": {"$ref": "#/$defs/digest"},
+        "effect_digest": {"$ref": "#/$defs/digest"},
+        "facts": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/$defs/fact"}}
+      }
+    },
+    "fact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "subject_ref", "property", "before", "after"],
+      "properties": {
+        "kind": {"enum": ["localized_text", "initial_selection", "column_order", "filter_value", "guard_value"]},
+        "subject_ref": {"type": "string", "minLength": 1, "maxLength": 250},
+        "property": {"type": "string", "minLength": 1, "maxLength": 250},
+        "language": {"enum": ["en", "ru"]},
+        "before": {"$ref": "#/$defs/value"},
+        "after": {"$ref": "#/$defs/value"}
+      },
+      "allOf": [
+        {"if": {"properties": {"kind": {"const": "localized_text"}}},
+         "then": {"required": ["language"], "properties": {"before": {"type": "string"}, "after": {"type": "string"}}},
+         "else": {"not": {"required": ["language"]}}},
+        {"if": {"properties": {"kind": {"const": "column_order"}}},
+         "then": {"properties": {"before": {"type": "array"}, "after": {"type": "array"}}},
+         "else": {"properties": {"before": {"not": {"type": "array"}}, "after": {"not": {"type": "array"}}}}},
+        {"if": {"properties": {"kind": {"const": "initial_selection"}}},
+         "then": {"properties": {"before": {"type": ["string", "null"]}, "after": {"type": ["string", "null"]}}}}
+      ]
+    },
+    "value": {
+      "type": ["string", "number", "boolean", "null", "array"],
+      "maxLength": 512,
+      "maxItems": 24,
+      "items": {"type": "string", "minLength": 1, "maxLength": 160}
+    }
+  }
+}

@@ -21,6 +21,7 @@ def render() -> str:
         "adaos.image_annotations.v1": "image.annotations.v1.schema.json",
         "adaos.ui.task_progress.v1": "ui.task_progress.v1.schema.json",
         "adaos.ui.task_next_action.v1": "ui.task_next_action.v1.schema.json",
+        "adaos.pending_action.review_delta.v1": "pending_action.review_delta.v1.schema.json",
         "adaos.ui.workspace_preview.v1": "ui.workspace_preview.v1.schema.json",
         "adaos.ui.activity_observation.v1": "ui.activity_observation.v1.schema.json",
     }.items()}
