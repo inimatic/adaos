@@ -942,18 +942,27 @@ def _ensure_schema(con: sqlite3.Connection) -> None:
             )
 
 
-def _bump_workspace_catalog_version(con) -> int:
+def _bump_workspace_catalog_version(con, *, observed_version: int | None = None) -> int:
     import time as _time
 
     updated_at = int(_time.time() * 1000)
-    con.execute(
-        """
+    # A confirmed selector already observes the catalog witness in its
+    # addressed manifest read under the same writer transaction. Do not
+    # read the singleton a second time or silently repair a missing cut.
+    predicate = "singleton=1" if observed_version is None else "singleton=1 AND version=?"
+    args = (updated_at,) if observed_version is None else (updated_at, observed_version)
+    cursor = con.execute(
+        f"""
         UPDATE workspace_catalog_state
         SET version=version + 1, updated_at=?
-        WHERE singleton=1
+        WHERE {predicate}
         """,
-        (updated_at,),
+        args,
     )
+    if observed_version is not None:
+        if cursor.rowcount != 1:
+            raise sqlite3.OperationalError("workspace_catalog_state_changed")
+        return observed_version + 1
     row = con.execute(
         "SELECT version FROM workspace_catalog_state WHERE singleton=1"
     ).fetchone()
@@ -1705,7 +1714,11 @@ def _set_workspace_current_scenario_overlay(
                     set_gate_timeout(bounded_timeout_ms / 1000.0)
             observe("connection_config", started)
             started = time.perf_counter()
-            _ensure_schema(con)
+            # A confirmed navigation receipt addresses an already admitted
+            # Workspace. It is not a schema/default initialization command.
+            # The current native row and catalog singleton below must exist.
+            if not require_existing:
+                _ensure_schema(con)
             observe("schema", started)
             # Merge into the current row at the actual writer boundary. A
             # concurrent pin/overlay edit must not disappear behind an older
@@ -1716,12 +1729,21 @@ def _set_workspace_current_scenario_overlay(
             finally:
                 observe("writer_admission", started)
             started = time.perf_counter()
+            selected_columns = _ROW_SELECT
+            if require_existing:
+                selected_columns += ", (SELECT version FROM workspace_catalog_state WHERE singleton=1)"
             row = con.execute(
-                f"SELECT {_ROW_SELECT} FROM y_workspaces WHERE workspace_id=?", (workspace_id,),
+                f"SELECT {selected_columns} FROM y_workspaces WHERE workspace_id=?", (workspace_id,),
             ).fetchone()
             observe("manifest_row_read", started)
             if row is None:
                 raise WorkspaceDeletedError(f"workspace_deleted:{workspace_id}")
+            catalog_version_before = None
+            if require_existing:
+                catalog_version_before = row[-1]
+                if type(catalog_version_before) is not int or catalog_version_before < 0:
+                    raise sqlite3.OperationalError("workspace_catalog_state_unavailable")
+                row = row[:-1]
             started = time.perf_counter()
             current = _row_from_db(row)
             overlay = current.ui_overlay
@@ -1752,7 +1774,7 @@ def _set_workspace_current_scenario_overlay(
             )
             observe("manifest_update", started)
             started = time.perf_counter()
-            catalog_version = _bump_workspace_catalog_version(con)
+            catalog_version = _bump_workspace_catalog_version(con, observed_version=catalog_version_before)
             observe("catalog_version", started)
             started = time.perf_counter()
             con.commit()

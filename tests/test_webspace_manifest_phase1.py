@@ -344,6 +344,7 @@ def test_workspace_selector_observation_separates_writer_and_event_phases(monkey
     webspace_id = "selector-phase-observation"
     ensure_workspace(webspace_id)
     workspace_index_module.set_workspace_pinned_applications_overlay(webspace_id, ["preserved"])
+    before_version = workspace_index_module.workspace_catalog_version()
     messages = []
     log = lambda message, *args: messages.append(message % args)
     monkeypatch.setattr(workspace_index_module._log, "info", log)
@@ -353,10 +354,14 @@ def test_workspace_selector_observation_separates_writer_and_event_phases(monkey
     request_id = "nav:selector-phase-observation"
     assert convergence.claim_navigation(webspace_id, request_id, target=convergence.NavigationTarget("editor"))
     receipt = convergence.confirm_navigation_selection(webspace_id, request_id, "editor")
-    result = workspace_index_module.apply_navigation_selector_receipt(receipt)
+    with monkeypatch.context() as prepared:
+        prepared.setattr(workspace_index_module, "_ensure_schema",
+                         lambda *_: pytest.fail("a confirmed selector must not initialize schema"))
+        result = workspace_index_module.apply_navigation_selector_receipt(receipt)
     assert result["state"] == "ready"
     assert get_workspace_current_scenario_overlay(webspace_id) == "editor"
     assert get_workspace(webspace_id).pinned_applications_overlay == ["preserved"]
+    assert workspace_index_module.workspace_catalog_version() == before_version + 1
     observation = next(item for item in messages if "workspace navigation selector observation" in item)
     assert request_id in observation and "failed=False" in observation
     for phase in ("navigation_fence", "sqlite_connect", "schema", "writer_admission",
@@ -364,6 +369,72 @@ def test_workspace_selector_observation_separates_writer_and_event_phases(monkey
                   "commit", "connection_exit", "event_emit", "receipt_mark"):
         assert phase in observation
     assert "preserved" not in observation
+
+    same_request = "nav:selector-phase-observation-same-target"
+    assert convergence.claim_navigation(webspace_id, same_request, target=convergence.NavigationTarget("editor"))
+    same = convergence.confirm_navigation_selection(webspace_id, same_request, "editor")
+    with monkeypatch.context() as prepared:
+        prepared.setattr(workspace_index_module, "_ensure_schema",
+                         lambda *_: pytest.fail("an exact no-op selector must not initialize schema"))
+        assert workspace_index_module.apply_navigation_selector_receipt(same)["state"] == "ready"
+    assert workspace_index_module.workspace_catalog_version() == before_version + 1
+
+
+@pytest.mark.parametrize("missing", ["row", "table"])
+@pytest.mark.parametrize("changed", [False, True])
+def test_confirmed_selector_refuses_unavailable_catalog_cut_without_repair(monkeypatch, missing, changed) -> None:
+    from adaos.services.yjs import projection_convergence as convergence
+
+    webspace_id = f"selector-missing-{missing}-{changed}"
+    ensure_workspace(webspace_id)
+    set_workspace_current_scenario_overlay(webspace_id, "editor")
+    before = workspace_index_module.observe_workspace_manifest(webspace_id)
+    sql = get_ctx().sql
+    with sql.connect() as con:
+        con.execute("DELETE FROM workspace_catalog_state" if missing == "row" else "DROP TABLE workspace_catalog_state")
+        con.commit()
+    target = "other_editor" if changed else "editor"
+    request = "nav:" + webspace_id
+    assert convergence.claim_navigation(webspace_id, request, target=convergence.NavigationTarget(target))
+    receipt = convergence.confirm_navigation_selection(webspace_id, request, target)
+    monkeypatch.setattr(workspace_index_module, "_ensure_schema",
+                        lambda *_: pytest.fail("a confirmed receipt cannot recover missing catalog state"))
+    result = workspace_index_module.apply_navigation_selector_receipt(receipt)
+    assert result["state"] == "failed" and result["reason"] == "selector_storage_error"
+    assert workspace_index_module.observe_workspace_manifest(webspace_id) == before
+    with sql.connect(read_only=True) as con:
+        if missing == "row":
+            assert con.execute("SELECT version FROM workspace_catalog_state").fetchall() == []
+        else:
+            assert not con.execute("SELECT 1 FROM sqlite_master WHERE name='workspace_catalog_state'").fetchone()
+
+
+def test_confirmed_selector_rolls_back_if_catalog_version_changes_inside_owner_transaction(monkeypatch) -> None:
+    from adaos.services.yjs import projection_convergence as convergence
+
+    webspace_id = "selector-owner-version-conflict"
+    ensure_workspace(webspace_id)
+    before = workspace_index_module.observe_workspace_manifest(webspace_id)
+    before_version = workspace_index_module.workspace_catalog_version()
+    sql = get_ctx().sql
+    # Test-only anomalous second update inside the same SQLite transaction.
+    # The exact current witness must refuse both writes, not publish a
+    # guessed revision or a successful navigation selector.
+    with sql.connect() as con:
+        con.execute("""CREATE TRIGGER fixture_catalog_version_change
+            AFTER UPDATE OF ui_overlay_json ON y_workspaces
+            BEGIN UPDATE workspace_catalog_state SET version=version+1 WHERE singleton=1; END""")
+        con.commit()
+    request = "nav:selector-owner-version-conflict"
+    assert convergence.claim_navigation(webspace_id, request, target=convergence.NavigationTarget("editor"))
+    receipt = convergence.confirm_navigation_selection(webspace_id, request, "editor")
+    monkeypatch.setattr(workspace_index_module, "_ensure_schema",
+                        lambda *_: pytest.fail("a confirmed receipt cannot initialize schema"))
+    result = workspace_index_module.apply_navigation_selector_receipt(receipt)
+    assert result["state"] == "failed" and result["reason"] == "selector_storage_error"
+    assert workspace_index_module.observe_workspace_manifest(webspace_id) == before
+    with sql.connect(read_only=True) as con:
+        assert con.execute("SELECT version FROM workspace_catalog_state WHERE singleton=1").fetchone()[0] == before_version
 
 
 def test_workspace_schema_is_applied_once_per_database_under_concurrency(tmp_path, monkeypatch) -> None:
