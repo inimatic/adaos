@@ -220,8 +220,8 @@ def addressed_runtime_authority_fingerprint(
             if observation.authority != authority:
                 raise TrialRuntimeUnavailable("Materialized runtime authority observation changed")
             # A native semantic witness is stronger than file timestamps.
-            # Keep the placement-set revision until a per-room incarnation
-            # can independently fence a detach/reattach ABA.
+            # For a placed room it includes its own incarnation; logical
+            # first attachment still depends on the complete native cut.
             facts["native_authority_digest"] = observation.digest
         else:
             channel = ApplicationRuntimeChannel(state, app_id).path
@@ -287,12 +287,15 @@ class RuntimeAuthorityObservation:
                 or after_channel.placements_revision != before_channel.placements_revision + 1
                 or before_channel.placement(self.webspace_id) is not None
                 or after_channel.placement(self.webspace_id) != after.authority
+                or after_channel.placement_generation(self.webspace_id) != after_channel.placements_revision
                 or not self.authority.matches(after.authority)
                 or self.channel.transition_pending or after.channel.transition_pending
                 or self.installation != after.installation
                 or replace(self.release, runtime_entrypoint=None) != replace(after.release, runtime_entrypoint=None)):
             return False
-        return (tuple(sorted(before_channel.placements, key=lambda value: value.webspace_id)) ==
+        return (before_channel.placement_generations ==
+                tuple((room, stamp) for room, stamp in after_channel.placement_generations if room != self.webspace_id)
+                and tuple(sorted(before_channel.placements, key=lambda value: value.webspace_id)) ==
                 tuple(sorted((value for value in after_channel.placements if value.webspace_id != self.webspace_id),
                              key=lambda value: value.webspace_id)))
 
@@ -301,8 +304,19 @@ class RuntimeAuthorityObservation:
         snapshot = self.channel.snapshot
         authority = self.authority
         installation = self.installation
+        room_generation = (
+            snapshot.placement_generation(self.webspace_id)
+            if (snapshot is not None and not snapshot.legacy and isinstance(authority, RuntimeSelection)
+                and authority.webspace_id == self.webspace_id
+                and snapshot.placement(self.webspace_id) == authority)
+            else None
+        )
+        # Only the exact currently placed native room gets the narrow
+        # identity. The logical, implicit, legacy and whole-cut lifecycle
+        # profiles retain their conservative placement-set witness.
         return canonical_payload_digest({
-            "schema": "adaos.application.runtime_authority_observation.v1",
+            "schema": ("adaos.application.runtime_authority_observation.v2" if room_generation is not None
+                       else "adaos.application.runtime_authority_observation.v1"),
             "webspace_id": self.webspace_id,
             "component_ref": self.release.component_ref,
             "source_bytes_digest": self.release.source_bytes_digest,
@@ -310,7 +324,8 @@ class RuntimeAuthorityObservation:
                           else {"source": "implicit_installation", "application_id": authority.application_id,
                                 "release_digest": authority.release_digest, "runtime_root_ref": authority.runtime_root_ref}),
             "channel": ({"edition_revision": snapshot.edition_revision,
-                         "placements_revision": snapshot.placements_revision,
+                         **({"placement_generation": room_generation} if room_generation is not None
+                            else {"placements_revision": snapshot.placements_revision}),
                          "selected_edition": snapshot.selected_edition.to_dict() if snapshot.selected_edition else None}
                         if snapshot is not None else None),
             "installation": ({"installation_id": installation.installation_id,

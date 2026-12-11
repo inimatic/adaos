@@ -64,18 +64,37 @@ class RuntimeChannelSnapshot:
     placements: tuple[RuntimeSelection, ...]
     placements_revision: int
     legacy: bool = False
+    # Active room incarnations in the existing owner document. The complete
+    # placement-set revision remains the lifecycle/first-attachment fence.
+    # None denotes an older document (or a reconstructed whole-cut review).
+    placement_generations: tuple[tuple[str, int], ...] | None = None
 
     def __post_init__(self) -> None:
         edition = self.selected_edition
+        rooms = {item.webspace_id for item in self.placements}
         if (type(self.edition_revision) is not int or self.edition_revision < 0
                 or type(self.placements_revision) is not int or self.placements_revision < 0
                 or (self.placements and self.placements_revision < 1)
                 or (edition is not None and (edition.application_id != self.application_id
                                              or edition.revision != self.edition_revision))
                 or (edition is None and self.placements)
-                or len({item.webspace_id for item in self.placements}) != len(self.placements)
+                or len(rooms) != len(self.placements)
                 or any(edition is None or not edition.matches(item) for item in self.placements)):
             raise RuntimeChannelConflict("Conflicting Application channels require explicit reconciliation")
+        generations = self.placement_generations
+        if generations is None:
+            # Observe the migration cut, not invented earlier room history.
+            # A read of an older native document does not write it back.
+            generations = tuple((room, self.placements_revision) for room in rooms)
+        try:
+            stamps = dict(generations)
+            if (len(stamps) != len(generations) or set(stamps) != rooms
+                    or any(type(stamp) is not int or not 1 <= stamp <= self.placements_revision
+                           for stamp in stamps.values())):
+                raise ValueError("Invalid active room generations")
+        except (TypeError, ValueError) as exc:
+            raise RuntimeChannelConflict("Application placement generations are inconsistent") from exc
+        object.__setattr__(self, "placement_generations", tuple(sorted(stamps.items())))
 
     @classmethod
     def from_legacy(cls, application_id: str, placements: Sequence[RuntimeSelection]) -> RuntimeChannelSnapshot:
@@ -91,6 +110,9 @@ class RuntimeChannelSnapshot:
 
     def placement(self, webspace_id: str) -> RuntimeSelection | None:
         return next((item for item in self.placements if item.webspace_id == webspace_id), None)
+
+    def placement_generation(self, webspace_id: str) -> int | None:
+        return next((stamp for room, stamp in self.placement_generations if room == webspace_id), None)
 
     def observation_digest(self) -> str:
         """Retain the edition and placement cuts, including an empty set."""
@@ -158,15 +180,26 @@ class RuntimeChannelSnapshot:
         values = tuple(placements)
         edition = self.selected_edition
         placements_revision = self.placements_revision + int(not same_runtime_selections(values, self.placements))
+        previous = {item.webspace_id: item for item in self.placements}
+        previous_generations = dict(self.placement_generations)
+        # Preserve only an identical still-attached room. A removed room
+        # has no stamp; an identical revision-1 reattachment receives the
+        # new native set revision even within the same clock second.
+        generations = tuple((item.webspace_id,
+            previous_generations[item.webspace_id] if previous.get(item.webspace_id) == item
+            else placements_revision) for item in values)
         if target is not None and edition is not None and edition.matches(target):
-            return RuntimeChannelSnapshot(self.application_id, self.edition_revision, edition, values, placements_revision)
+            return RuntimeChannelSnapshot(self.application_id, self.edition_revision, edition, values,
+                                          placements_revision, placement_generations=generations)
         if target is None and edition is None:
-            return RuntimeChannelSnapshot(self.application_id, self.edition_revision, None, values, placements_revision)
+            return RuntimeChannelSnapshot(self.application_id, self.edition_revision, None, values,
+                                          placements_revision, placement_generations=generations)
         revision = self.edition_revision + 1
         edition = (SelectedRuntimeEdition(target.application_id, target.source, target.release_digest,
                                           target.runtime_root_ref, revision, utc_now())
                    if target is not None else None)
-        return RuntimeChannelSnapshot(self.application_id, revision, edition, values, placements_revision)
+        return RuntimeChannelSnapshot(self.application_id, revision, edition, values, placements_revision,
+                                      placement_generations=generations)
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,15 +234,21 @@ class ApplicationRuntimeChannel:
             if not isinstance(placements, list):
                 raise RuntimeChannelConflict("Application channel placements must be an array")
             values = tuple(RuntimeSelection.from_mapping(item) for item in placements)
-            header_fields = {"selected_edition", "edition_revision", "placements_revision"}
+            header_fields = {"selected_edition", "edition_revision", "placements_revision", "placement_generations"}
             if document["schema"] == RUNTIME_CHANNEL_SCHEMA and not header_fields.intersection(document):
                 return RuntimeChannelSnapshot.from_legacy(self.application_id, values)
             raw_edition = document["selected_edition"]
             edition = SelectedRuntimeEdition.from_mapping(raw_edition) if raw_edition is not None else None
             if (edition is not None and not values) != (document["schema"] == UNPLACED_RUNTIME_CHANNEL_SCHEMA):
                 raise RuntimeChannelConflict("Application channel format does not describe its placement state")
+            generations = None
+            if "placement_generations" in document:
+                raw_generations = document["placement_generations"]
+                if not isinstance(raw_generations, dict):
+                    raise RuntimeChannelConflict("Application placement generations must be an object")
+                generations = tuple(raw_generations.items())
             return RuntimeChannelSnapshot(self.application_id, document["edition_revision"], edition, values,
-                                          document["placements_revision"])
+                                          document["placements_revision"], placement_generations=generations)
         except (ValueError, KeyError, TypeError) as exc:
             raise RuntimeChannelConflict("Application channel document is invalid") from exc
 
@@ -230,6 +269,7 @@ class ApplicationRuntimeChannel:
         return json.dumps({"schema": schema, "application_id": self.application_id,
                            "edition_revision": snapshot.edition_revision,
                            "placements_revision": snapshot.placements_revision,
+                           "placement_generations": dict(snapshot.placement_generations),
                            "selected_edition": edition.to_dict() if edition is not None else None,
                            "selections": [item.to_dict() for item in snapshot.placements]}, ensure_ascii=False)
 

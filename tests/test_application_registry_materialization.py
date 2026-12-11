@@ -602,6 +602,12 @@ def test_release_bound_materialization_fences_exact_edition_placement_and_source
     assert observation.admission_fact["admission"] == "admitted"
     assert webspace_runtime._verify_expected_scenario_release("desktop", "editor", expectation, observation.digest)
     assert not webspace_runtime._verify_expected_scenario_release("desktop", "editor", expectation, None)
+    # The former opaque whole-channel profile has no room incarnation.
+    # A retained old precondition cannot silently become a current v2 one.
+    old_cut = replace(observation.channel.snapshot, legacy=True)
+    old_digest = replace(observation, channel=replace(observation.channel, snapshot=old_cut)).digest
+    assert old_digest != observation.digest
+    assert not webspace_runtime._verify_expected_scenario_release("desktop", "editor", expectation, old_digest)
 
     # The asynchronous publication boundary consumes resolver evidence, not
     # only the digest asserted by the Open request.
@@ -614,6 +620,25 @@ def test_release_bound_materialization_fences_exact_edition_placement_and_source
     monkeypatch.setattr(webspace_runtime, "describe_webspace_rebuild_state", lambda *_: {"request_id": request})
     assert convergence.claim_navigation("desktop", request,
         target=convergence.NavigationTarget("editor", release_expectation=expectation))
+    asyncio.run(webspace_runtime.require_current_navigation_release("desktop", request, "editor", identity))
+
+    # Independent actual placement changes the complete discovery/lifecycle
+    # cut, but not the already-placed room's release and incarnation. The
+    # ordinary addressed fallback is still required if the discovery changed.
+    before_other = channel.read_snapshot()
+    other = store.save_runtime_selection(selection(value, room="other", trial=False), expected_revision=0)
+    with_other = channel.read_snapshot()
+    assert with_other.observation_digest() != before_other.observation_digest()
+    assert with_other.placement_generation("desktop") == before_other.placement_generation("desktop")
+    unchanged = runtime_selection.addressed_scenario_release_observation(ctx, "desktop", "editor")
+    assert unchanged.digest == observation.digest
+    assert webspace_runtime._verify_expected_scenario_release("desktop", "editor", expectation, observation.digest)
+    if observation.component_cut is not None and observation.component_cut != unchanged.component_cut:
+        assert runtime_selection.recheck_bound_placed_scenario_release(ctx, "desktop", "editor",
+            app.application_id, value.release_digest, observation.digest, observation.component_cut) is None
+    asyncio.run(webspace_runtime.require_current_navigation_release("desktop", request, "editor", identity))
+    assert channel.detach_placement(other, expected_channel=with_other.review_payload()) == "detached"
+    assert webspace_runtime._verify_expected_scenario_release("desktop", "editor", expectation, observation.digest)
     asyncio.run(webspace_runtime.require_current_navigation_release("desktop", request, "editor", identity))
 
     snapshot = channel.read_snapshot()
@@ -906,7 +931,9 @@ def test_exact_logical_open_can_bind_only_the_single_actual_attachment(tmp_path,
     assert after.digest != before.digest and before.matches_attachment(after)
     assert not after.matches_attachment(before)
     store.save_runtime_selection(selection(value, room="third", trial=False), expected_revision=0)
-    assert not before.matches_attachment(observe())
+    later = observe()
+    assert not before.matches_attachment(later)
+    assert later.digest == after.digest  # current placed authority, not logical first-attachment proof
 
 
 @pytest.mark.asyncio
@@ -992,7 +1019,16 @@ async def test_switch_admission_binds_native_witness_before_any_rebuild(tmp_path
     assert duplicate["accepted"] and duplicate["runtime_authority_digest"] == after.digest
     assert len(planned) == 1
     store.save_runtime_selection(selection(value, room="later-room", trial=False), expected_revision=0)
+    independent = observation()
+    assert independent.digest == after.digest
+    convergence.require_navigation_release_identity(room, request_id, "editor", identity(independent.digest))
+    # The same actual placement payload in this room is no longer the same
+    # admitted incarnation once its owner removed and reattached it.
+    assert store.detach_runtime_placement(independent.authority) == "detached"
+    store.save_runtime_selection(independent.authority, expected_revision=0, join_existing=True,
+        expected_edition_revision=independent.channel.snapshot.edition_revision)
     changed = observation()
+    assert changed.authority == after.authority
     assert changed.digest != after.digest
     with pytest.raises(ApplicationReleaseChanged):
         convergence.require_navigation_release_identity(room, request_id, "editor", identity(changed.digest))

@@ -130,9 +130,25 @@ async def test_completed_exact_open_retries_observe_current_owner_without_reexec
     operations.set_rebuild_status_if_current.assert_not_called()
     assert convergence.snapshot(webspace) == before
 
-    # A same-release owner change after the original effect refuses the
+    # A new unrelated room is not a new identity for the already projected
+    # room; the current owner observation still must run, without execution.
+    cut = actual.channel.snapshot
+    other = cut.selected_edition.place("isolated-other")
+    joined = cut.with_edition(cut.selected_edition, (*cut.placements, other))
+    assert joined.placements_revision > cut.placements_revision
+    operations.verify_scenario_release.return_value = replace(actual, channel=replace(actual.channel, snapshot=joined))
+    observed = await service.switch(operations, webspace, "chat", **options)
+    assert observed["accepted"] and observed["committed_request_observed"]
+    assert observed["runtime_authority_digest"] == actual.digest
+    assert convergence.snapshot(webspace) == before
+    operations.prepare_scenario_runtime.assert_not_called()
+    operations.schedule_scenario_switch_rebuild.assert_not_called()
+
+    # A same-release same-room incarnation change after the original effect refuses the
     # observation without rewriting the committed navigation or trying again.
-    changed_cut = replace(actual.channel.snapshot, placements_revision=2)
+    detached = joined.with_edition(joined.selected_edition, (other,))
+    changed_cut = detached.with_edition(detached.selected_edition, (*detached.placements, actual.authority))
+    assert changed_cut.placement(webspace) == cut.placement(webspace)
     operations.verify_scenario_release.return_value = replace(actual, channel=replace(actual.channel, snapshot=changed_cut))
     stale = await service.switch(operations, webspace, "chat", **options)
     assert stale["accepted"] is False and stale["error"] == "application_release_changed"

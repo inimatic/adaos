@@ -417,6 +417,20 @@ def test_addressed_launcher_observes_logical_and_placed_owner_without_effect(nat
     assert placed["state"] == "ready" and placed["placement_state"] == "placed"
     assert placed["runtime_authority_digest"] == native_after.digest != result["runtime_authority_digest"]
     assert addressed.placement(r.room) == placement and r.store.read_application_runtime_channel(r.beta.application_id) == addressed
+    # Actual room membership elsewhere cannot make this prepared tile stale.
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    other = r.store.save_runtime_selection(addressed.selected_edition.place("independent-room"),
+        expected_revision=0, join_existing=True, expected_edition_revision=addressed.edition_revision)
+    joined = r.store.read_application_runtime_channel(r.beta.application_id)
+    assert joined.placements_revision == addressed.placements_revision + 1
+    assert joined.placement_generation(r.room) == addressed.placement_generation(r.room)
+    unchanged = observe_application_launcher(r.room, "family_tasks", r.expectation, r.owner)
+    assert unchanged["state"] == "ready" and unchanged["runtime_authority_digest"] == placed["runtime_authority_digest"]
+    owner_channel = ApplicationRuntimeChannel(r.store.state_dir, r.beta.application_id)
+    owner_channel.detach_placement(other, expected_channel=joined.review_payload())
+    current = observe_application_launcher(r.room, "family_tasks", r.expectation, r.owner)
+    assert current["runtime_authority_digest"] == placed["runtime_authority_digest"]
+    assert convergence.current_navigation_fence(r.room) == before_fence
 
 
 def test_addressed_launcher_does_not_substitute_release_or_fabricate_installed_placement(native_launcher):
