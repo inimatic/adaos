@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict'
+import path from 'node:path'
+
+const scenario='cw_native_pm'
+const focal='activity-independent_result_review-review-focal'
+const oldOrder=['group:executor_inspection','group:parallel_observations']
+const newOrder=oldOrder.toReversed()
+const request='Перемести панель «Независимые наблюдения» перед «Обзор исполнителей» в «Обзор независимых результатов» на русском'
+const unknown=request.replace('Независимые наблюдения','Неизвестная панель')
+const names={
+  en:['Executor review','Independent observations'],
+  ru:['Обзор исполнителей','Независимые наблюдения'],
+}
+
+export async function installedNativeActivityOrder({api,openPage,snapshot,output,checks}) {
+  const read=()=>api('/fixture/installed-native-evolution')
+  const original=await read()
+  assert.equal(original.revision,'001');assert.equal(original.decisions.length,0)
+  assert.deepEqual(original.ordered_panels,oldOrder)
+  const en={lang:'en',theme:'light'},ru={lang:'ru',theme:'dark'}
+  const toolbar='[data-webui-widget-id="design-preview-commands"]'
+  const chat='[data-webui-widget-id="design-conversation-side-task"]'
+  const initial=await openPage(1440,960,ru)
+  const composer=initial.page.locator(`${chat} textarea`)
+  await initial.page.locator('[data-webui-widget-id="design-preview-inline"] [data-preview-status="ready"]').waitFor({timeout:75000})
+  const observe=async(predicate,message)=>{
+    for(let i=0;i<120;i++){
+      const state=await read()
+      assert.equal(state.model_requests,0)
+      const matched=predicate(state)
+      if(matched)return {state,matched}
+      await new Promise(resolve=>setTimeout(resolve,500))
+    }
+    assert.fail(message)
+  }
+  await composer.fill(unknown,{timeout:20000});await composer.press('Enter')
+  await initial.page.locator(chat).getByText(/Укажите две панели из одной части экрана/i).waitFor({timeout:40000})
+  assert.deepEqual(await read(),original)
+  await composer.fill(request,{timeout:20000});await composer.press('Enter')
+  const proposed=await observe(state=>state.decisions.find(row=>row.source.text===request&&!row.dispatch),
+    'The ordinary chat must produce one exact same-role order proposal')
+  assert.equal(proposed.state.publication_ref,original.publication_ref)
+  assert.equal(proposed.state.brief_digest,original.brief_digest)
+  assert.equal(proposed.matched.source.thread_id,'prompt-project:scenario:'+scenario)
+  const [option]=proposed.matched.review.alternatives
+  assert.deepEqual(option.facts,[{kind:'presentation_order',subject_ref:'moment:review',property:'focal_refs',
+    before:oldOrder,after:newOrder,captions:Object.fromEntries(['en','ru'].map(lang=>
+      [lang,Object.fromEntries(oldOrder.map((ref,i)=>[ref,names[lang][i]]))]))}])
+  await initial.context.close()
+  async function reviewAt(width,height,prefs){
+    const witness=await openPage(width,height,prefs)
+    const trigger=witness.page.locator('ion-button.pending-actions-trigger')
+    await trigger.waitFor({timeout:20000})
+    if(await trigger.getAttribute('aria-expanded')!=='true')await trigger.click({timeout:15000})
+    const panel=witness.page.locator('.pending-actions-panel:visible').last()
+    // The fallback remains readable on a renderer that has not learned this
+    // additive fact. The new shared renderer additionally shows the exact typed order.
+    await panel.getByText(/Изменится только порядок панелей/i).first().waitFor({timeout:15000})
+    const difference=panel.locator(`[data-review-choice="${option.choice_id}"] [data-review-property="focal_refs"]`)
+    await difference.waitFor({timeout:20000})
+    const expected=names[prefs.lang]
+    assert.equal(await difference.locator('.before dd').innerText(),expected.join(' → '))
+    assert.equal(await difference.locator('.after dd').innerText(),expected.toReversed().join(' → '))
+    assert.equal(await difference.locator('.fact-label').innerText(),prefs.lang==='ru'?'Порядок панелей':'Panel order')
+    assert.equal((await read()).publication_ref,original.publication_ref)
+    await witness.page.screenshot({path:path.join(output,`presentation-order-review-${prefs.lang}.png`),animations:'disabled'})
+    return {...witness,panel}
+  }
+  const wide=await reviewAt(1440,960,en);await wide.context.close()
+  const compact=await reviewAt(390,844,ru)
+  checks.push({check:'ordinary_named_panel_order_is_exact_reviewed_copy_not_owner_precedence',effect:option.facts[0],
+    languageAndWidth:[['en',1440],['ru',390]],modelRequests:0,unknownNameNoEffect:true})
+  await compact.panel.getByRole('button',{name:'Применить изменение'}).press('Enter',{timeout:15000})
+  const applied=await observe(state=>state.decisions.find(row=>row.interaction_id===proposed.matched.interaction_id&&row.dispatch?.status==='succeeded'),
+    'The browser decision must commit the selected authored arrangement')
+  const current=applied.state
+  assert.equal(current.revision,'002');assert.equal(current.generation,original.generation+1)
+  assert.deepEqual(current.lineage,[current.publication_ref,original.publication_ref])
+  assert.deepEqual(current.ordered_panels,newOrder)
+  assert.notEqual(current.brief_ref,original.brief_ref)
+  assert.equal(current.original_brief_ref,original.brief_ref)
+  for(const key of ['same_business_brief','same_change_requirements','same_source_scope','same_runtime_records',
+    'same_source_tree','unchanged_outside_order','same_delivery'])assert.equal(current[key],true,key)
+  assert.equal(current.inspection.status,'verified');assert.equal(current.inspection.write_count,1)
+  assert.equal(current.inspection.design_revision.previous_brief_ref,original.brief_ref)
+  assert.equal(current.inspection.design_revision.brief_ref,current.brief_ref)
+  assert.equal(current.inspection.design_revision.decision.option_id,option.choice_id)
+  assert.equal(applied.matched.dispatch.actor_id,'user:cw-preview-owner')
+  assert.equal(applied.matched.dispatch.attempt_count,1)
+  await compact.context.close()
+  checks.push({check:'named_panel_order_derives_one_exact_brief_without_business_or_delivery_mutation',
+    effect:applied.matched.dispatch.outcome,design:current.inspection.design_revision,modelRequests:0})
+  const rendered=[]
+  const widgets=newOrder.map(ref=>'workspace-group-'+ref.slice('group:'.length))
+  for(const [width,height,prefs] of [[1440,960,en],[390,844,ru]]){
+    const witness=await openPage(width,height,prefs)
+    const launch=witness.page.locator(`${toolbar} [data-command-id="open"]`)
+    await launch.waitFor({timeout:60000})
+    const [page]=await Promise.all([witness.context.waitForEvent('page',{timeout:65000}),launch.click({timeout:15000})])
+    const result=page.locator(`[data-webui-widget-id="${focal}"]`)
+    for(const [i,id] of widgets.entries()){
+      await result.locator(`[data-webui-widget-id="${id}"]`).getByText(names[prefs.lang].toReversed()[i],{exact:true}).first().waitFor({timeout:50000})
+    }
+    const order=await result.evaluate((node,ids)=>[...node.querySelectorAll('[data-webui-widget-id]')]
+      .map(child=>child.getAttribute('data-webui-widget-id')).filter(id=>ids.includes(id)),widgets)
+    assert.deepEqual(order,widgets)
+    const effective=await snapshot(page)
+    assert.equal(effective.scenario,scenario);assert.equal(effective.revision,current.revision)
+    rendered.push({width,language:prefs.lang,order,fingerprint:effective.fingerprint})
+    await page.screenshot({path:path.join(output,`presentation-order-preview-${prefs.lang}.png`),animations:'disabled'})
+    await witness.context.close()
+  }
+  assert.equal(rendered[0].fingerprint,rendered[1].fingerprint)
+  checks.push({check:'ordinary_localized_preview_uses_the_same_approved_order_and_identical_owner_state',rendered})
+}

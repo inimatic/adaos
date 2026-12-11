@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .semantic_graph import INSPECTION_SELECTION, digest, operation_write_set
+from .semantic_graph import INSPECTION_SELECTION, MOMENT_MEMBER_ORDER, digest, operation_write_set
 from .workflow import BuilderWorkflowError
 
 
@@ -19,10 +19,11 @@ _KINDS = {
     "view.fields.reorder": "column_order",
     "view.scope.value.set": "filter_value",
     "command.guard.value.set": "guard_value",
+    MOMENT_MEMBER_ORDER: "presentation_order",
 }
 
 
-def review_facts(operations: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def review_facts(operations: Sequence[Mapping[str, Any]], *, order_source=None) -> list[dict[str, Any]]:
     """One visible net delta per admitted property; never echo proposal prose."""
     facts: dict[tuple[str, str], dict[str, Any]] = {}
     for write, op in zip(operation_write_set(operations), operations, strict=True):
@@ -36,6 +37,11 @@ def review_facts(operations: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]
                     "before": write["before"], "after": write["after"]}
             if kind == "localized_text":
                 fact["language"] = op["locale"]
+            if kind == "presentation_order":
+                from .activity_order_revision import exact_order_captions
+                if order_source is None:
+                    raise BuilderWorkflowError("order review needs the retained immutable captions")
+                fact["captions"] = exact_order_captions(order_source, write["before"])
             facts[key] = fact
         else:
             if current["kind"] != kind or digest(current["after"]) != digest(write["before"]):
@@ -44,7 +50,8 @@ def review_facts(operations: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]
     return [fact for fact in facts.values() if digest(fact["before"]) != digest(fact["after"])]
 
 
-def project_frozen_review(descriptor: Mapping[str, Any], requests: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+def project_frozen_review(descriptor: Mapping[str, Any], requests: Mapping[str, Mapping[str, Any]], *,
+                          order_source: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Expose known facts only when each bound request has the descriptor's identity."""
     source = {"revision": descriptor["source_revision"], "semantic_digest": descriptor["base_hash"]}
     alternatives = []
@@ -54,5 +61,6 @@ def project_frozen_review(descriptor: Mapping[str, Any], requests: Mapping[str, 
                 or request["base_hash"] != source["semantic_digest"]):
             raise BuilderWorkflowError("review must be derived from the exact frozen option")
         alternatives.append({"choice_id": item["option_id"], "candidate_digest": item["semantic_digest"],
-                             "effect_digest": item["operation_digest"], "facts": review_facts(request["ops"])})
+                             "effect_digest": item["operation_digest"],
+                             "facts": review_facts(request["ops"], order_source=order_source)})
     return {"schema": SCHEMA, "source": source, "alternatives": alternatives}

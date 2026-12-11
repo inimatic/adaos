@@ -28,6 +28,16 @@ def validate_review(value: Mapping[str, Any]) -> None:
     ids = [row["choice_id"] for row in value["alternatives"]]
     if len(set(ids)) != len(ids):
         raise ValidationError("review alternatives must have unique choice identities")
+    for row in value["alternatives"]:
+        for fact in row["facts"]:
+            if fact["kind"] != "presentation_order":
+                continue
+            old, new = fact["before"], fact["after"]
+            exact = set(old)
+            if (not 2 <= len(old) == len(new) == len(exact) <= 12 or old == new or exact != set(new)
+                    or any(set(copy) != exact or len(set(copy.values())) != len(exact)
+                           or any(not item.strip() for item in copy.values()) for copy in fact["captions"].values())):
+                raise ValidationError("presentation order needs the same named members in each locale")
 
 
 def bound_review(value: Mapping[str, Any], action_rows: Sequence[Mapping[str, Any]],

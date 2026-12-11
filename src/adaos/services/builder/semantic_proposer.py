@@ -214,6 +214,8 @@ class SemanticProposer:
         reasoning = reasoning_for_model(model, reasoning_effort)
         _root, path = self.admission._location(project_ref, admission_id)
         record = _read(path)
+        if record.get('verbatim_order_digest') is not None:
+            raise BuilderWorkflowError('verbatim presentation order does not admit a model proposal')
         model_path = path.with_suffix('.model.json')
         observed_request = _read(model_path) if model_path.is_file() else {}
         submit, wait = self.submit, self.wait

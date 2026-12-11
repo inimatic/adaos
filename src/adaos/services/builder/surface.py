@@ -176,6 +176,14 @@ _TURN_DECISIONS = {
                                         "ru": "Вы уже предложили новый текст. Проверьте его в ожидающих действиях или снова выберите «Уточнить»."},
     "copy_refinement_answer_too_early": {"en": "This reply arrived before Refine was ready. Send the same replacement again now.",
                                            "ru": "Ответ пришёл до завершения действия «Уточнить». Отправьте тот же текст ещё раз."},
+    "activity_order_needs_prototype": {"en": "Open the current Prototype before changing the order of its panels.",
+                                        "ru": "Сначала откройте текущую редакцию прототипа, чтобы изменить порядок её панелей."},
+    "activity_order_exact_names": {"en": 'Name two existing panels in the same part of one activity. Example: Move panel "Results" before "Notes" in "Review". Nothing has been changed.',
+                                    "ru": "Укажите две панели из одной части экрана и его название. Например: Перемести панель «Результаты» перед «Заметки» в «Проверка». Порядок не изменён."},
+    "activity_order_names_unavailable": {"en": "This group has unnamed or identical panels in a review language. I could not show an unambiguous change, so the order is unchanged.",
+                                          "ru": "На одном из языков у панелей нет названий или они совпадают. Нельзя однозначно показать изменение, поэтому порядок не изменён."},
+    "activity_order_exact_review": {"en": "Only the panel order changes. Now: {before}. After: {after}.",
+                                     "ru": "Изменится только порядок панелей. Сейчас: {before}. После: {after}."},
 }
 
 

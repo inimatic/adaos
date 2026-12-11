@@ -52,10 +52,10 @@ class PublicationEditBasis:
         return cls(value["publication_ref"], seed["project_ref"], seed["revision"], document,
                    compiled["webui"], locales, value.get("brief"), source_scope)
 
-    def preview_compile(self, candidate: dict[str, Any]) -> dict[str, Any]:
-        """Check the same Brief in the current namespace, without staging a successor."""
+    def preview_compile(self, candidate: dict[str, Any], *, derived_brief: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Check the effective Brief in the current namespace, without staging a successor."""
         return compile_semantic_prototype(
-            candidate, brief=self.brief, project_ref=PrototypePublications._runtime_project_ref(
+            candidate, brief=self.brief if derived_brief is None else derived_brief, project_ref=PrototypePublications._runtime_project_ref(
                 {"project_ref": self.workflow_ref, "source_scope": self.source_scope}),
             runtime_scope_ref=self.publication_ref,
         )

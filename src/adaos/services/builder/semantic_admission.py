@@ -16,7 +16,7 @@ from jsonschema import Draft202012Validator
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from .publication_edit_basis import PublicationEditBasis
 from .semantic_graph import (
-    INSPECTION_PROPERTY, INSPECTION_SELECTION, SemanticGraphService, _read, _label, _view,
+    INSPECTION_PROPERTY, INSPECTION_SELECTION, MOMENT_MEMBER_ORDER, SemanticGraphService, _read, _label, _view,
     digest, reduce_graph, verify_baseline, scope_filter, scope_property, scope_values,
     guard_condition, guard_values, inspection_surface, inspection_values, operation_property,
 )
@@ -28,7 +28,7 @@ ADMISSION_SCHEMA = 'adaos.builder.semantic_admission.v1'
 PROPOSAL_SCHEMA = 'adaos.builder.semantic_op_proposal.v1'
 OPTION_SET_SCHEMA = 'adaos.builder.semantic_option_set.v1'
 DEFAULT_SUPPORTED = ('label.set', 'view.fields.reorder', 'view.scope.value.set', 'command.guard.value.set')
-SUPPORTED = (*DEFAULT_SUPPORTED, INSPECTION_SELECTION)
+SUPPORTED = (*DEFAULT_SUPPORTED, INSPECTION_SELECTION, MOMENT_MEMBER_ORDER)
 
 
 def compiler_digest():
@@ -45,7 +45,7 @@ def compiler_digest():
         'source_literals.py', 'source_operators.py', 'source_relations.py', 'source_obligations.py', 'timestamp_labels.py',
         'source_field_bindings.py', 'deterministic_task.py', 'operation_contract.py', 'interpretation_boundary.py',
         'prototype_additive_evolution.py'))
-    paths.extend(source / name for name in ('publication_edit_basis.py', 'publication_semantic_edits.py'))
+    paths.extend(source / name for name in ('publication_edit_basis.py', 'publication_semantic_edits.py', 'activity_order_revision.py'))
     paths.extend(abi / name for name in ('builder.prototype_brief.v1.schema.json', 'builder.task_interpretation.v1.schema.json',
         'builder.semantic_prototype_candidate.v1.schema.json', 'builder.semantic_prototype_candidate.v2.schema.json'))
     paths.extend([abi / 'ui.collection_editor.contract.v1.json', abi / 'ui.collection_editor.contract.v1.5.0.json',
@@ -115,7 +115,8 @@ class SemanticAdmissionService:
               operation_kinds: Sequence[str] = DEFAULT_SUPPORTED,
               max_ops: int = 1, expected_publication_ref: str | None = None,
               expected_revision: str | None = None, require_human_decision: bool = False,
-              _refines: Mapping[str, Any] | None = None) -> dict[str, Any]:
+              _refines: Mapping[str, Any] | None = None,
+              _verbatim_order: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if (not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 1000
                 or not isinstance(source_message_id, str) or not source_message_id.strip() or len(source_message_id) > 240):
             raise BuilderWorkflowError('admission requires bounded verbatim user evidence')
@@ -127,6 +128,13 @@ class SemanticAdmissionService:
         kinds = sorted(set(operation_kinds))
         if not kinds or any(kind not in SUPPORTED for kind in kinds):
             raise BuilderWorkflowError('unsupported admission operation family')
+        if (MOMENT_MEMBER_ORDER in kinds or _verbatim_order is not None) and not (
+                kinds == [MOMENT_MEMBER_ORDER] and require_human_decision and max_ops == 1
+                and _verbatim_order and _verbatim_order.get('kind') == MOMENT_MEMBER_ORDER
+                and write_refs == [_verbatim_order['ref']]
+                and write_properties == {_verbatim_order['ref']: [operation_property(_verbatim_order)]}):
+            raise BuilderWorkflowError('moment order requires one exact, human-reviewed arrangement')
+        order_digest = digest(_verbatim_order) if _verbatim_order is not None else None
         origin = {'instruction': instruction.strip(), 'source_message_id': source_message_id}
         admission_id = 'admission-' + digest([project_ref, source_message_id])[7:55]
         root, path = self._location(project_ref, admission_id)
@@ -151,6 +159,7 @@ class SemanticAdmissionService:
                         or retained.get('requested_write_properties') != requested_properties
                         or retained['operation_kinds'] != kinds or retained['max_ops'] != max_ops
                         or retained.get('refines') != _refines
+                        or retained.get('verbatim_order_digest') != order_digest
                         or retained.get('require_human_decision', False) != require_human_decision):
                     raise BuilderWorkflowError('source message identity conflicts with retained semantic admission')
                 if retained['change_id'] != gate['change']['change_id']:
@@ -160,6 +169,12 @@ class SemanticAdmissionService:
                     raise BuilderWorkflowError('source message was already admitted against a different Prototype')
                 return self._packet(retained)
             nodes = semantic_refs(document)
+            if _verbatim_order is not None:
+                from .activity_order_revision import derive_order_revision, order_descriptor
+                if publication is None:
+                    raise BuilderWorkflowError('moment order requires a selected immutable Prototype')
+                derive_order_revision(document, publication.brief, _verbatim_order)
+                nodes.append(order_descriptor(document, _verbatim_order, visible_refs=[node['ref'] for node in nodes]))
             masks = []
             descriptors = []
             for node in nodes:
@@ -174,6 +189,7 @@ class SemanticAdmissionService:
                               or (value.startswith('scope_filters.') and 'view.scope.value.set' in kinds)
                               or (value == 'guard.when.value' and 'command.guard.value.set' in kinds)
                               or (value == INSPECTION_PROPERTY and INSPECTION_SELECTION in kinds)
+                              or (value in {'focal_refs', 'supporting_refs'} and MOMENT_MEMBER_ORDER in kinds)
                               or (value.startswith(('title.', 'label.')) and 'label.set' in kinds)]
                 if not properties:
                     continue
@@ -192,6 +208,9 @@ class SemanticAdmissionService:
                         values[prop] = copy.deepcopy(_view(document, node['ref'])['field_refs'])
                     elif prop == INSPECTION_PROPERTY:
                         values[prop] = inspection_surface(document, node['ref'])['fixture']['initial_selection_ref']
+                    elif prop in {'focal_refs', 'supporting_refs'}:
+                        from .activity_order_revision import current_order
+                        values[prop] = current_order(document, node['ref'], prop.removesuffix('_refs'))
                     else:
                         values[prop] = _label(document, node['ref'])[prop.partition('.')[2]]
                 masks.append({'ref': node['ref'], 'properties': properties})
@@ -226,9 +245,11 @@ class SemanticAdmissionService:
                 record['require_human_decision'] = True
             if _refines is not None:
                 record['refines'] = copy.deepcopy(dict(_refines))
+            if order_digest is not None:
+                record['verbatim_order_digest'] = order_digest
             record['admission_digest'] = digest(record)
             from adaos.services.ui_component_contracts import component_family_snapshot, project_component_contract
-            surface_edit = any(mask['ref'].startswith('surface:') for mask in masks)
+            surface_edit = any(mask['ref'].startswith('surface:') for mask in masks) or order_digest is not None
             if surface_edit:
                 record['context']['read_scope'] = 'descriptors_for_admitted_fixture_surface_and_existing_properties'
             from .semantic_surfaces import document_workspace_contract
@@ -308,6 +329,10 @@ class SemanticAdmissionService:
                 op.update(expected=copy.deepcopy(guard_condition(working, ref)['value']), value=copy.deepcopy(proposed['value']))
             elif kind == INSPECTION_SELECTION:
                 op.update(expected=inspection_surface(working, ref)['fixture']['initial_selection_ref'], value=proposed['value'])
+            elif kind == MOMENT_MEMBER_ORDER:
+                from .activity_order_revision import current_order
+                op.update(role=proposed['role'], expected=current_order(working, ref, proposed['role']),
+                          member_refs=copy.deepcopy(proposed['member_refs']))
             else:
                 op.update(expected=copy.deepcopy(_view(working, ref)['field_refs']), field_refs=copy.deepcopy(proposed['field_refs']))
             working = reduce_graph(working, [dict(op, seq=1)], write_refs=[ref])['semantic_document']
@@ -380,13 +405,16 @@ class SemanticAdmissionService:
         if not exact.get('base_publication_ref') or source.get('replayed'):
             raise BuilderWorkflowError('verbatim review requires the current immutable Prototype')
         ops = exact['ops']
+        from .activity_order_revision import is_order_revision
+        layout = ops[0] if is_order_revision(ops) else None
         properties: dict[str, list[str]] = {}
         for op in ops:
             properties.setdefault(op['ref'], []).append(operation_property(op))
         packet = self.begin(project_ref=project_ref, instruction=instruction, source_message_id=source_message_id,
             write_refs=exact['write_refs'], write_properties=properties,
             operation_kinds=[op['kind'] for op in ops], max_ops=len(ops),
-            expected_publication_ref=exact['base_publication_ref'], expected_revision=exact['source_revision'])
+            expected_publication_ref=exact['base_publication_ref'], expected_revision=exact['source_revision'],
+            require_human_decision=layout is not None, _verbatim_order=layout)
         proposal = {'schema': PROPOSAL_SCHEMA, 'status': 'proposed', 'message': '',
                     'ops': [{key: value for key, value in op.items() if key not in ('seq', 'expected')} for op in ops]}
         review = self._frozen_options(project_ref, packet['admission_id'], [proposal], verbatim=exact)
@@ -481,6 +509,11 @@ class SemanticAdmissionService:
         with _LOCK, mutation_lock(path.parent / '.mutation.lock'):
             retained = _read(path)
             self._verify_admission_digest(retained)
+            if retained.get('verbatim_order_digest') is not None:
+                from .activity_order_revision import is_order_revision
+                if (verbatim is None or not is_order_revision(verbatim['ops'])
+                        or digest(verbatim['ops'][0]) != retained['verbatim_order_digest']):
+                    raise BuilderWorkflowError('arrangement review is bound to the exact verbatim operation')
             if model_review and not retained.get('require_human_decision'):
                 raise BuilderWorkflowError('model review was not selected at admission')
             existing = retained.get('option_set')
@@ -513,6 +546,11 @@ class SemanticAdmissionService:
                     'expected_generation', 'ops', 'write_refs',
                 )):
                     raise BuilderWorkflowError('verbatim review must match the admitted deterministic edit')
+                review_brief = published.brief if published is not None else None
+                if retained.get('verbatim_order_digest') is not None:
+                    from .activity_order_revision import derive_order_revision
+                    layout = derive_order_revision(document, published.brief, request['ops'][0])
+                    candidate, review_brief = layout.document, layout.brief
                 candidate_digest = digest(candidate)
                 if candidate_digest == retained['base_hash']:
                     continue
@@ -520,7 +558,7 @@ class SemanticAdmissionService:
                 if option_id in requests:
                     continue
                 if published is not None:
-                    compiled = published.preview_compile(candidate)
+                    compiled = published.preview_compile(candidate, derived_brief=review_brief if retained.get('verbatim_order_digest') else None)
                 else:
                     from adaos.services.ui_component_contracts import component_contract_for_webui
                     with component_contract_for_webui(runtime):
@@ -585,6 +623,17 @@ class SemanticAdmissionService:
                 raise BuilderWorkflowError('author response does not bind the retained operation')
             selection = {'option_id': option_id, 'response_id': response_id}
             existing = retained.get('option_selection')
+            if retained.get('verbatim_order_digest') is not None:
+                # Keep the canonical decision address with the selection.
+                # Reconciliation can prove the settled effect even after the
+                # original dispatch or its UI is no longer available.
+                if existing is None:
+                    from .semantic_options import order_decision_evidence
+                    selection['verified_order_decision'] = order_decision_evidence(
+                        project_ref=project_ref, admission_id=admission_id, option_set_id=option_set_id,
+                        option_id=option_id, response_id=response_id, operation_digest=operation_digest)
+                else:
+                    selection['verified_order_decision'] = existing.get('verified_order_decision')
             if retained.get('copy_refinement_reply'):
                 raise BuilderWorkflowError('this semantic option set was closed for refinement')
             if existing is not None and existing != selection:
@@ -638,7 +687,17 @@ class SemanticAdmissionService:
                 or descriptor.get('base_hash') != retained.get('base_hash')):
             raise BuilderWorkflowError('review does not identify this frozen semantic option set')
         requests = {row['option_id']: self._option_request(frozen, row['option_id']) for row in descriptor['options']}
-        return project_frozen_review(descriptor, requests)
+        order_source = None
+        if retained.get('verbatim_order_digest') is not None:
+            from .publication_edit_basis import canonical_document
+            from .prototype_publications import PrototypePublications
+
+            prior = PrototypePublications(self.graph.workflow.state_dir).load(retained['base_publication_ref'])
+            order_source = canonical_document(prior)
+            if (prior['seed']['project_ref'] != project_ref or prior['seed']['revision'] != retained['source_revision']
+                    or digest(order_source) != retained['base_hash']):
+                raise BuilderWorkflowError('order review cannot read captions from a different source')
+        return project_frozen_review(descriptor, requests, order_source=order_source)
 
     @staticmethod
     def _option_request(frozen, option_id):
@@ -742,3 +801,20 @@ class SemanticAdmissionService:
             raise BuilderWorkflowError('semantic request does not match its Core-issued admission')
         if require_current_compiler and compiler_digest() != retained['compiler_digest']:
             raise BuilderWorkflowError('compiler contracts changed since semantic admission; explicit new scope is required')
+
+    def selected_order_decision(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Returned only for the exact frozen arrangement selected by its trusted review."""
+        self.verify_request(request, require_current_compiler=False)
+        _, path = self._location(request['project_ref'], request['admission']['id'])
+        retained = _read(path)
+        selection = retained.get('option_selection') or {}
+        proof = selection.get('verified_order_decision') or {}
+        descriptor = (retained.get('option_set') or {}).get('descriptor') or {}
+        if (not retained.get('require_human_decision') or not descriptor.get('review_mode') == 'verbatim_edit'
+                or retained.get('verbatim_order_digest') != digest(request['ops'][0])
+                or proof.get('interaction_id') != 'interaction.' + str(descriptor.get('option_set_id'))
+                or proof.get('response_id') != selection.get('response_id')
+                or proof.get('operation_digest') != digest(request) or not proof.get('presentation_id')):
+            raise BuilderWorkflowError('presentation order is not bound to a verified canonical review')
+        return {**proof, 'option_set_id': descriptor['option_set_id'], 'option_id': selection['option_id'],
+                'admission_id': retained['admission_id']}

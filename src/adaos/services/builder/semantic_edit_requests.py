@@ -22,6 +22,10 @@ def parse_request(instruction: str) -> dict[str, Any] | None:
     existing = labels.parse_request(text)
     if existing is not None:
         return {**existing, **({'undo_family': 'labels'} if existing['kind'] == 'undo' else {})}
+    from .activity_order_revision import parse_order_request
+    order = parse_order_request(text)
+    if order is not None:
+        return order
     undo = _UNDO.fullmatch(text)
     if undo:
         family = next(value for value in undo.groups() if value)
@@ -40,6 +44,9 @@ def parse_request(instruction: str) -> dict[str, Any] | None:
 
 
 def plan(document: Mapping[str, Any], parsed: Mapping[str, Any]) -> dict[str, Any]:
+    if parsed['kind'] == 'moment_order':
+        from .activity_order_revision import plan_order_request
+        return plan_order_request(document, parsed)
     if parsed['kind'] != 'reorder':
         return labels.plan(document, parsed)
     matches = [(view, locale) for view in document['views'] for locale in ('en', 'ru')

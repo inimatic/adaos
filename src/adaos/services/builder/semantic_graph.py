@@ -690,6 +690,11 @@ class SemanticGraphService:
                     verified = {"request": request, "result": receipt, "status": journal["status"]}
                 if verified:
                     request, receipt = verified["request"], verified["result"]
+                    if all(op["kind"] == MOMENT_MEMBER_ORDER for op in request["ops"]):
+                        from .activity_order_revision import order_descriptor
+                        descriptor = order_descriptor(document, request["ops"][0], visible_refs=packet["read_refs"])
+                        refs.append(descriptor)
+                        packet.update(ref_count=len(refs), read_refs=sorted([*packet["read_refs"], descriptor["ref"]]))
                     stage = "dependency_closure"
                     transaction = {"transaction_id": request["transaction_id"], "change_id": request["change_id"],
                                    "source_revision": request["source_revision"], "revision": revision,
@@ -697,6 +702,8 @@ class SemanticGraphService:
                                    "reducer": receipt["reducer"], "status": verified["status"]}
                     if published is not None:
                         transaction.update(base_publication_ref=request["base_publication_ref"], publication_ref=published.publication_ref)
+                    if "design_revision" in receipt:
+                        transaction["design_revision"] = receipt["design_revision"]
                     packet.update(transaction=transaction,
                                   write_set=write_rows(request["ops"]),
                                   admitted_write_refs=list(request["write_refs"]),
@@ -828,7 +835,9 @@ class SemanticGraphService:
         except ValidationError as exc:
             raise BuilderWorkflowError(f"invalid semantic transaction: {exc.message}") from exc
         if any(op["kind"] in WORKSPACE_LAYOUT_OPERATIONS for op in value["ops"]):
-            raise BuilderWorkflowError("workspace composition changes require a reviewed accepted design through the full candidate path")
+            from .activity_order_revision import is_order_revision
+            if not (is_order_revision(value["ops"]) and "admission" in value and "base_publication_ref" in value):
+                raise BuilderWorkflowError("workspace composition changes require a reviewed accepted design")
         if any(op["ref"].startswith("surface:") for op in value["ops"]) and "admission" not in value:
             raise BuilderWorkflowError("fixture surface edits require an explicit Core-issued property admission")
         object_id = value["project_ref"].partition(":")[2]

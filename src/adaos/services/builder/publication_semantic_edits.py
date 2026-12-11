@@ -57,6 +57,52 @@ def validate_prepared_result(workflow: BuilderWorkflowService, journal: Mapping[
             or prepared["webui_digest"] != result["artifact_digest"]
             or prepared["preparation_ref"] != result["preparation_ref"]):
         raise BuilderWorkflowError("Immutable semantic transaction differs from its prepared publication")
+    from .activity_order_revision import derive_order_revision, is_order_revision
+    if is_order_revision(request["ops"]):
+        prior = owner.load(request["base_publication_ref"])
+        successor = owner.load(result["publication_ref"])
+        before, after = canonical_document(prior), canonical_document(successor)
+        # A committed effect can outlive the compiler that admitted it. Verify
+        # the small derivation directly from immutable bytes, without replay,
+        # normalizing a document under today's rules, or recompiling.
+        unsealed_order = {**after, "brief_ref": before["brief_ref"], "brief_digest": before["brief_digest"]}
+        derived = derive_order_revision(before, prior["brief"], request["ops"][0],
+                                        reduced={"semantic_document": unsealed_order})
+        design_revision = _order_decision_proof(workflow, request, derived.layout_receipt)
+        if (result.get("design_revision") != design_revision
+                or prior["seed"]["project_ref"] != request["project_ref"]
+                or digest(before) != request["base_hash"] or before["brief_ref"] != design_revision["previous_brief_ref"]
+                or result.get("semantic_digest") != design_revision["semantic_digest"]
+                or successor["document"] != derived.document or successor["brief"] != derived.brief
+                or after != derived.document):
+            raise BuilderWorkflowError("Prepared presentation order differs from its reviewed design/source")
+
+
+def _order_decision_proof(workflow, request, receipt):
+    from .semantic_admission import SemanticAdmissionService
+    from .semantic_graph import SemanticGraphService
+
+    selected = SemanticAdmissionService(SemanticGraphService(workflow)).selected_order_decision(request)
+    return {**{key: value for key, value in receipt.items() if key != "captions"}, "decision": selected}
+
+
+def _replay_source(workflow, request, document, brief):
+    """Keep the one write and its mechanically derived source identity distinct."""
+    from .activity_order_revision import derive_order_revision, is_order_revision
+
+    reduced = reduce_graph(document, request["ops"], write_refs=request["write_refs"])
+    if not is_order_revision(request["ops"]):
+        return reduced, brief, None
+    from .semantic_graph_model import semantic_document_to_graph, semantic_graph_diff, semantic_graph_receipt
+
+    derived = derive_order_revision(document, brief, request["ops"][0], reduced=reduced)
+    graph = semantic_document_to_graph(derived.document)
+    # The canonical graph explains both the authored property and the two
+    # derived Brief refs. The admitted property write set remains singular.
+    actual_diff = semantic_graph_diff(semantic_document_to_graph(document), graph)
+    design_revision = _order_decision_proof(workflow, request, derived.layout_receipt)
+    return {**reduced, "semantic_document": derived.document, "semantic_digest": design_revision["semantic_digest"],
+            "semantic_graph_receipt": semantic_graph_receipt(graph), "graph_diff": actual_diff}, derived.brief, design_revision
 
 
 def _address_path(operation_root: Path, publication_ref: str) -> Path:
@@ -107,14 +153,15 @@ def read_current_edit(workflow: BuilderWorkflowService, published: PublicationEd
     prior = PrototypePublications(workflow.state_dir).load(request["base_publication_ref"])
     before = canonical_document(prior)
     if (prior["seed"]["project_ref"] != published.workflow_ref or prior["seed"]["revision"] != request["source_revision"]
-            or prior["seed"].get("source_scope") != published.source_scope or prior["brief"] != published.brief
+            or prior["seed"].get("source_scope") != published.source_scope
             or published.revision != result["revision"] or digest(before) != request["base_hash"]):
         raise BuilderWorkflowError("Immutable publication edit receipt does not match its canonical predecessor")
-    replayed = reduce_graph(before, request["ops"], write_refs=request["write_refs"])
+    replayed, brief, design_revision = _replay_source(workflow, request, before, prior["brief"])
     if (replayed["semantic_document"] != published.document or replayed["semantic_digest"] != result["semantic_digest"]
             or replayed["inverse_ops"] != result["inverse_ops"] or replayed["write_set"] != result["write_set"]
             or replayed["semantic_graph_receipt"]["graph_digest"] != result["semantic_graph_digest"]
-            or replayed["graph_diff"] != result["semantic_graph_diff"] or request["write_refs"] != result["write_refs"]):
+            or replayed["graph_diff"] != result["semantic_graph_diff"] or request["write_refs"] != result["write_refs"]
+            or published.brief != brief or result.get("design_revision") != design_revision):
         raise BuilderWorkflowError("Immutable publication edit receipt does not replay to the committed head")
     # Authority is observed in the published head, even if an interrupted
     # caller has not recorded the final journal status yet.
@@ -186,14 +233,14 @@ def apply_publication_edit(
         validate_prepared_result(workflow, journal)
         result = journal["result"]
     else:
-        reduced = reduce_graph(base.document, request["ops"], write_refs=request["write_refs"])
+        reduced, brief, design_revision = _replay_source(workflow, request, base.document, base.brief)
         if reduced["semantic_digest"] == request["base_hash"]:
             raise BuilderWorkflowError("An immutable semantic transaction must change the admitted source")
         successor = f"{int(base.revision) + 1:03d}"
         publications = PrototypePublications(workflow.state_dir)
         prepared = publications.prepare(reduced["semantic_document"], project_ref=base.workflow_ref,
             change_id=request["change_id"], revision=successor, base_revision=base.revision,
-            previous_publication_ref=base.publication_ref, brief=base.brief, source_scope=base.source_scope)
+            previous_publication_ref=base.publication_ref, brief=brief, source_scope=base.source_scope)
         if prepared["compiled"]["semantic_digest"] != reduced["semantic_digest"]:
             raise BuilderWorkflowError("Immutable publication would change semantics outside the admitted write set")
         publications.materialize(prepared["publication_ref"])
@@ -207,6 +254,8 @@ def apply_publication_edit(
                   "write_refs": request["write_refs"], "transaction_id": request["transaction_id"],
                   "reducer": reduced["reducer"], "model_calls": (metrics or {}).get("llm_calls", 0),
                   "write_set": reduced["write_set"], "source_request": copy.deepcopy(request["source_request"])}
+        if design_revision is not None:
+            result["design_revision"] = design_revision
         journal = {"schema": JOURNAL_SCHEMA, "authority": NATIVE_JOURNAL, "status": "prepared",
                    "request": dict(request), "request_digest": digest(request),
                    "result": result, "result_digest": digest(result)}

@@ -48,8 +48,12 @@ def present_verbatim_review(admission: SemanticAdmissionService, *, project_ref:
     if result['status'] != 'review_ready':
         return result
     copy_origin = _refinement_origin(admission, result['option_set'], scopes, allow_chat_refinement)
+    order_prompt = _order_review_prompt(admission, result['option_set'], locale)
+    if order_prompt and (len(scopes) != 1 or not scopes[0].startswith("user:")
+                         or thread_id != "prompt-project:" + project_ref or not webspace_id):
+        raise BuilderWorkflowError("presentation order requires one authenticated Web project topic")
     return {**result, **_present_frozen(result['option_set'], conversation_id, scopes, locale, webspace_id, thread_id,
-                                       copy_origin=copy_origin)}
+                                       copy_origin=copy_origin, extra_prompt=order_prompt)}
 
 
 def present_model_decision(admission: SemanticAdmissionService, *, project_ref: str, admission_id: str,
@@ -67,6 +71,28 @@ def _refinement_origin(admission, option_set, scopes, enabled):
         return None
     target = admission.copy_refinement_target(**{key: option_set[key] for key in ("project_ref", "admission_id", "option_set_id")})
     return target["source_message_id"] if target else None
+
+
+def _order_review_prompt(admission, option_set, locale):
+    """Keep the exact localized evidence readable even by a legacy action renderer."""
+    if not any(ref.startswith("moment:") for option in option_set["options"] for ref in option["write_refs"]):
+        return None
+    address = {key: option_set[key] for key in ("project_ref", "admission_id", "option_set_id")}
+    review = admission.read_option_review(**address)
+    from adaos.services.pending_action_review import validate_review
+    from .surface import builder_turn_decision, normalize_builder_locale
+
+    validate_review(review)
+    [alternative] = review["alternatives"]
+    [effect] = alternative["facts"]
+    if effect["kind"] != "presentation_order":
+        raise BuilderWorkflowError("arrangement action requires complete presentation order evidence")
+    language = normalize_builder_locale(locale)
+    captions = effect["captions"][language]
+    return builder_turn_decision("activity_order_exact_review", language).format(
+        before=" → ".join(captions[ref] for ref in effect["before"]),
+        after=" → ".join(captions[ref] for ref in effect["after"]),
+    )
 
 
 def present_copy_refinement(admission: SemanticAdmissionService, turn: Mapping[str, Any], expected_revision: str) -> dict[str, Any]:
@@ -123,7 +149,7 @@ def _review_principals(conversation_id: str, principal_scope: Sequence[str]) -> 
     return scopes
 
 
-def _present_frozen(option_set, conversation_id, scopes, locale, webspace_id, thread_id, *, copy_origin=None):
+def _present_frozen(option_set, conversation_id, scopes, locale, webspace_id, thread_id, *, copy_origin=None, extra_prompt=None):
     identifier = "interaction." + option_set["option_set_id"]
     metadata = {
         "domain": "builder",
@@ -180,6 +206,8 @@ def _present_frozen(option_set, conversation_id, scopes, locale, webspace_id, th
 
         metadata["copy_origin_message_id"] = copy_origin
         prompt += " " + builder_turn_decision("copy_refinement_hint", locale)
+    if extra_prompt:
+        prompt += " " + extra_prompt
     interaction = conversation_interactions.create_interaction(
         interaction_id=identifier, conversation_id=conversation_id, thread_id=thread_id, owner=OWNER,
         prompt=prompt,
@@ -189,6 +217,36 @@ def _present_frozen(option_set, conversation_id, scopes, locale, webspace_id, th
         metadata=metadata,
     )
     return {"option_set": option_set, "interaction": interaction}
+
+
+def order_decision_evidence(*, project_ref, admission_id, option_set_id, option_id, response_id, operation_digest):
+    """Presentation order changes the Brief; it requires the actual trusted UI gesture."""
+    identifier = "interaction." + option_set_id
+    interaction = conversation_store.get_interaction(identifier) or {}
+    metadata = interaction.get("metadata") or {}
+    response = conversation_store.get_interaction_response(response_id) or {}
+    dispatch = conversation_store.get_interaction_dispatch(response_id=response_id) or {}
+    command = response.get("consumed_command") or {}
+    effect = (command.get("semantics") or {}).get("effect_ref")
+    actor = response.get("actor_id") or ""
+    action = next((item for item in interaction.get("actions", []) if item["action_id"] == option_id), {})
+    assurance = response.get("assurance_receipt") or {}
+    if (interaction.get("owner") != OWNER or interaction.get("status") not in {"accepted", "completed"}
+            or metadata.get("pending_action_kind") != KIND or metadata.get("project_ref") != project_ref
+            or metadata.get("admission_id") != admission_id or metadata.get("option_set_id") != option_set_id
+            or metadata.get("accepted_response_id") != response_id or metadata.get("latest_response_id") != response_id
+            or response.get("interaction_id") != identifier or response.get("source") != "action"
+            or not actor.startswith("user:") or action.get("principal_scope") != [actor]
+            or not assurance.get("admitted") or not (assurance.get("capabilities") or {}).get("trusted_interface")
+            or not assurance.get("presentation_id") or response.get("presentation_id") != assurance["presentation_id"]
+            or (command.get("command"), command.get("value"), command.get("action_id")) != (COMMAND, option_id, option_id)
+            or command.get("confirmation_required") is not True
+            or effect != {"kind": "semantic_option", "id": option_id, "digest": operation_digest}
+            or dispatch.get("response_id") != response_id or dispatch.get("command") != command
+            or dispatch.get("status") not in {"dispatching", "succeeded"}):
+        raise BuilderWorkflowError("presentation order requires its exact trusted human decision")
+    return {"interaction_id": identifier, "presentation_id": response["presentation_id"],
+            "response_id": response_id, "operation_digest": operation_digest}
 
 
 def execute_response(admission: SemanticAdmissionService, interaction_id: str, response_id: str) -> dict[str, Any]:

@@ -67,6 +67,8 @@ def component_authoring_discovery(document, masks, snapshot, *, editable: bool) 
             mapping = next(item for item in declaration["mappings"] if item["id"] == selected)
             known = {unit["id"] for unit in snapshot["retrieval_units"]}
             required.update(ref for ref in mapping["required"] if ref in known)
+        elif mask['ref'].startswith('moment:'):
+            required.add('layout.group')
         else:
             # Field labels can project into every referencing editor/collection.
             resource, _, field = mask['ref'].partition(':')[2].partition('.')
