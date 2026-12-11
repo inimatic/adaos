@@ -116,7 +116,8 @@ class SemanticAdmissionService:
               max_ops: int = 1, expected_publication_ref: str | None = None,
               expected_revision: str | None = None, require_human_decision: bool = False,
               _refines: Mapping[str, Any] | None = None,
-              _verbatim_order: Mapping[str, Any] | None = None) -> dict[str, Any]:
+              _verbatim_order: Mapping[str, Any] | None = None,
+              _model_order_scope: Mapping[str, str] | None = None) -> dict[str, Any]:
         if (not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 1000
                 or not isinstance(source_message_id, str) or not source_message_id.strip() or len(source_message_id) > 240):
             raise BuilderWorkflowError('admission requires bounded verbatim user evidence')
@@ -128,11 +129,17 @@ class SemanticAdmissionService:
         kinds = sorted(set(operation_kinds))
         if not kinds or any(kind not in SUPPORTED for kind in kinds):
             raise BuilderWorkflowError('unsupported admission operation family')
-        if (MOMENT_MEMBER_ORDER in kinds or _verbatim_order is not None) and not (
+        if _model_order_scope is not None and (
+                _verbatim_order is not None or not isinstance(_model_order_scope, Mapping)
+                or set(_model_order_scope) != {'ref', 'role'}):
+            raise BuilderWorkflowError('model presentation order requires an exclusive exact moment scope')
+        order_intake = _verbatim_order if _verbatim_order is not None else _model_order_scope
+        if (MOMENT_MEMBER_ORDER in kinds or order_intake is not None) and not (
                 kinds == [MOMENT_MEMBER_ORDER] and require_human_decision and max_ops == 1
-                and _verbatim_order and _verbatim_order.get('kind') == MOMENT_MEMBER_ORDER
-                and write_refs == [_verbatim_order['ref']]
-                and write_properties == {_verbatim_order['ref']: [operation_property(_verbatim_order)]}):
+                and order_intake and order_intake.get('role') in {'focal', 'supporting'}
+                and (_verbatim_order is None or _verbatim_order.get('kind') == MOMENT_MEMBER_ORDER)
+                and write_refs == [order_intake['ref']]
+                and write_properties == {order_intake['ref']: [order_intake['role'] + '_refs']}):
             raise BuilderWorkflowError('moment order requires one exact, human-reviewed arrangement')
         order_digest = digest(_verbatim_order) if _verbatim_order is not None else None
         origin = {'instruction': instruction.strip(), 'source_message_id': source_message_id}
@@ -160,6 +167,7 @@ class SemanticAdmissionService:
                         or retained['operation_kinds'] != kinds or retained['max_ops'] != max_ops
                         or retained.get('refines') != _refines
                         or retained.get('verbatim_order_digest') != order_digest
+                        or retained.get('model_order_scope') != _model_order_scope
                         or retained.get('require_human_decision', False) != require_human_decision):
                     raise BuilderWorkflowError('source message identity conflicts with retained semantic admission')
                 if retained['change_id'] != gate['change']['change_id']:
@@ -169,12 +177,16 @@ class SemanticAdmissionService:
                     raise BuilderWorkflowError('source message was already admitted against a different Prototype')
                 return self._packet(retained)
             nodes = semantic_refs(document)
-            if _verbatim_order is not None:
-                from .activity_order_revision import derive_order_revision, order_descriptor
+            order_captions = None
+            if order_intake is not None:
+                from .activity_order_revision import derive_order_revision, order_descriptor, reviewable_order
                 if publication is None:
                     raise BuilderWorkflowError('moment order requires a selected immutable Prototype')
-                derive_order_revision(document, publication.brief, _verbatim_order)
-                nodes.append(order_descriptor(document, _verbatim_order, visible_refs=[node['ref'] for node in nodes]))
+                if _verbatim_order is not None:
+                    derive_order_revision(document, publication.brief, _verbatim_order)
+                else:
+                    _, order_captions = reviewable_order(document, publication.brief, order_intake['ref'], order_intake['role'])
+                nodes.append(order_descriptor(document, order_intake, visible_refs=[node['ref'] for node in nodes]))
             masks = []
             descriptors = []
             for node in nodes:
@@ -220,7 +232,8 @@ class SemanticAdmissionService:
                     allowed_values['guard.when.value'] = guard_values(document, node['ref'])
                 if INSPECTION_PROPERTY in properties:
                     allowed_values[INSPECTION_PROPERTY] = inspection_values(document, node['ref'])
-                descriptors.append({**node, 'values': values, **({'allowed_values': allowed_values} if allowed_values else {})})
+                descriptors.append({**node, 'values': values, **({'allowed_values': allowed_values} if allowed_values else {}),
+                                    **({'captions': order_captions} if order_captions is not None else {})})
             if not masks or (requested_refs is not None and {row['ref'] for row in masks} != set(requested_refs)):
                 raise BuilderWorkflowError('requested write scope includes unsupported or unknown semantic refs')
             refs = [row['ref'] for row in masks]
@@ -247,11 +260,15 @@ class SemanticAdmissionService:
                 record['refines'] = copy.deepcopy(dict(_refines))
             if order_digest is not None:
                 record['verbatim_order_digest'] = order_digest
+            if _model_order_scope is not None:
+                record['model_order_scope'] = copy.deepcopy(dict(_model_order_scope))
             record['admission_digest'] = digest(record)
             from adaos.services.ui_component_contracts import component_family_snapshot, project_component_contract
-            surface_edit = any(mask['ref'].startswith('surface:') for mask in masks) or order_digest is not None
+            surface_edit = any(mask['ref'].startswith('surface:') for mask in masks) or order_intake is not None
             if surface_edit:
                 record['context']['read_scope'] = 'descriptors_for_admitted_fixture_surface_and_existing_properties'
+            if order_intake is not None:
+                record['context']['read_scope'] = 'one_existing_presentation_role_order_and_visible_captions'
             from .semantic_surfaces import document_workspace_contract
             record['component_snapshot'] = component_family_snapshot(document_workspace_contract(document)['version']) if surface_edit else project_component_contract()
             from .authoring_discovery import component_authoring_discovery
@@ -514,6 +531,9 @@ class SemanticAdmissionService:
                 if (verbatim is None or not is_order_revision(verbatim['ops'])
                         or digest(verbatim['ops'][0]) != retained['verbatim_order_digest']):
                     raise BuilderWorkflowError('arrangement review is bound to the exact verbatim operation')
+            model_order = retained.get('model_order_scope')
+            if model_order is not None and (not model_review or verbatim is not None or len(proposals) != 1):
+                raise BuilderWorkflowError('model order may prepare only a single exact human review')
             if model_review and not retained.get('require_human_decision'):
                 raise BuilderWorkflowError('model review was not selected at admission')
             existing = retained.get('option_set')
@@ -546,9 +566,11 @@ class SemanticAdmissionService:
                     'expected_generation', 'ops', 'write_refs',
                 )):
                     raise BuilderWorkflowError('verbatim review must match the admitted deterministic edit')
-                review_brief = published.brief if published is not None else None
-                if retained.get('verbatim_order_digest') is not None:
+                review_brief = None
+                if retained.get('verbatim_order_digest') is not None or model_order is not None:
                     from .activity_order_revision import derive_order_revision
+                    if candidate == document:
+                        continue
                     layout = derive_order_revision(document, published.brief, request['ops'][0])
                     candidate, review_brief = layout.document, layout.brief
                 candidate_digest = digest(candidate)
@@ -558,7 +580,7 @@ class SemanticAdmissionService:
                 if option_id in requests:
                     continue
                 if published is not None:
-                    compiled = published.preview_compile(candidate, derived_brief=review_brief if retained.get('verbatim_order_digest') else None)
+                    compiled = published.preview_compile(candidate, derived_brief=review_brief)
                 else:
                     from adaos.services.ui_component_contracts import component_contract_for_webui
                     with component_contract_for_webui(runtime):
@@ -623,11 +645,13 @@ class SemanticAdmissionService:
                 raise BuilderWorkflowError('author response does not bind the retained operation')
             selection = {'option_id': option_id, 'response_id': response_id}
             existing = retained.get('option_selection')
-            if retained.get('verbatim_order_digest') is not None:
+            if retained.get('verbatim_order_digest') is not None or retained.get('model_order_scope') is not None:
                 # Keep the canonical decision address with the selection.
                 # Reconciliation can prove the settled effect even after the
                 # original dispatch or its UI is no longer available.
                 if existing is None:
+                    if retained.get('model_order_scope') is not None:
+                        self.read_model_decision(project_ref=project_ref, admission_id=admission_id)
                     from .semantic_options import order_decision_evidence
                     selection['verified_order_decision'] = order_decision_evidence(
                         project_ref=project_ref, admission_id=admission_id, option_set_id=option_set_id,
@@ -688,7 +712,7 @@ class SemanticAdmissionService:
             raise BuilderWorkflowError('review does not identify this frozen semantic option set')
         requests = {row['option_id']: self._option_request(frozen, row['option_id']) for row in descriptor['options']}
         order_source = None
-        if retained.get('verbatim_order_digest') is not None:
+        if retained.get('verbatim_order_digest') is not None or retained.get('model_order_scope') is not None:
             from .publication_edit_basis import canonical_document
             from .prototype_publications import PrototypePublications
 
@@ -810,8 +834,11 @@ class SemanticAdmissionService:
         selection = retained.get('option_selection') or {}
         proof = selection.get('verified_order_decision') or {}
         descriptor = (retained.get('option_set') or {}).get('descriptor') or {}
-        if (not retained.get('require_human_decision') or not descriptor.get('review_mode') == 'verbatim_edit'
-                or retained.get('verbatim_order_digest') != digest(request['ops'][0])
+        op = request['ops'][0]
+        verbatim = (descriptor.get('review_mode') == 'verbatim_edit' and retained.get('verbatim_order_digest') == digest(op))
+        proposed = (descriptor.get('review_mode') == 'model_proposal'
+                    and retained.get('model_order_scope') == {'ref': op['ref'], 'role': op.get('role')})
+        if (not retained.get('require_human_decision') or not (verbatim or proposed)
                 or proof.get('interaction_id') != 'interaction.' + str(descriptor.get('option_set_id'))
                 or proof.get('response_id') != selection.get('response_id')
                 or proof.get('operation_digest') != digest(request) or not proof.get('presentation_id')):

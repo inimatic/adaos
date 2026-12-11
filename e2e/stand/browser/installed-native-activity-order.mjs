@@ -1,18 +1,22 @@
 import assert from 'node:assert/strict'
+import {readFile} from 'node:fs/promises'
 import path from 'node:path'
 
 const scenario='cw_native_pm'
 const focal='activity-independent_result_review-review-focal'
 const oldOrder=['group:executor_inspection','group:parallel_observations']
 const newOrder=oldOrder.toReversed()
-const request='Перемести панель «Независимые наблюдения» перед «Обзор исполнителей» в «Обзор независимых результатов» на русском'
-const unknown=request.replace('Независимые наблюдения','Неизвестная панель')
+const direction='Перемести панель «Независимые наблюдения» перед «Обзор исполнителей» в «Обзор независимых результатов» на русском'
+const suggestion='Предложи порядок основных панелей в «Обзор независимых результатов»: сначала покажи независимые наблюдения.'
 const names={
   en:['Executor review','Independent observations'],
   ru:['Обзор исполнителей','Независимые наблюдения'],
 }
 
-export async function installedNativeActivityOrder({api,openPage,snapshot,output,checks}) {
+export async function installedNativeActivityOrder({api,openPage,snapshot,output,checks,checkSuggestion=false}) {
+  const request=checkSuggestion?suggestion:direction
+  const unknown=checkSuggestion?suggestion.replace('Обзор независимых результатов','Несуществующий экран'):
+    direction.replace('Независимые наблюдения','Неизвестная панель')
   const read=()=>api('/fixture/installed-native-evolution')
   const original=await read()
   assert.equal(original.revision,'001');assert.equal(original.decisions.length,0)
@@ -27,6 +31,7 @@ export async function installedNativeActivityOrder({api,openPage,snapshot,output
     for(let i=0;i<120;i++){
       const state=await read()
       assert.equal(state.model_requests,0)
+      if(checkSuggestion)assert.equal(state.real_model_requests,0)
       const matched=predicate(state)
       if(matched)return {state,matched}
       await new Promise(resolve=>setTimeout(resolve,500))
@@ -34,7 +39,8 @@ export async function installedNativeActivityOrder({api,openPage,snapshot,output
     assert.fail(message)
   }
   await composer.fill(unknown,{timeout:20000});await composer.press('Enter')
-  await initial.page.locator(chat).getByText(/Укажите две панели из одной части экрана/i).waitFor({timeout:40000})
+  const unknownGuidance=checkSuggestion?/Укажите название экрана и группу/i:/Укажите две панели из одной части экрана/i
+  await initial.page.locator(chat).getByText(unknownGuidance).waitFor({timeout:40000})
   assert.deepEqual(await read(),original)
   await composer.fill(request,{timeout:20000});await composer.press('Enter')
   const proposed=await observe(state=>state.decisions.find(row=>row.source.text===request&&!row.dispatch),
@@ -42,6 +48,11 @@ export async function installedNativeActivityOrder({api,openPage,snapshot,output
   assert.equal(proposed.state.publication_ref,original.publication_ref)
   assert.equal(proposed.state.brief_digest,original.brief_digest)
   assert.equal(proposed.matched.source.thread_id,'prompt-project:scenario:'+scenario)
+  if(checkSuggestion){
+    assert.equal(proposed.state.synthetic_provider_attempts,1)
+    assert.deepEqual(proposed.state.admitted_model_requests,[{write_masks:[{ref:'moment:review',properties:['focal_refs']}],
+      max_ops:1,operation_kinds:['activity.moment.members.reorder']}])
+  }
   const [option]=proposed.matched.review.alternatives
   assert.deepEqual(option.facts,[{kind:'presentation_order',subject_ref:'moment:review',property:'focal_refs',
     before:oldOrder,after:newOrder,captions:Object.fromEntries(['en','ru'].map(lang=>
@@ -68,8 +79,10 @@ export async function installedNativeActivityOrder({api,openPage,snapshot,output
   }
   const wide=await reviewAt(1440,960,en);await wide.context.close()
   const compact=await reviewAt(390,844,ru)
-  checks.push({check:'ordinary_named_panel_order_is_exact_reviewed_copy_not_owner_precedence',effect:option.facts[0],
-    languageAndWidth:[['en',1440],['ru',390]],modelRequests:0,unknownNameNoEffect:true})
+  checks.push({check:checkSuggestion?'ordinary_model_proposes_only_one_existing_panel_role_before_human_review':
+    'ordinary_named_panel_order_is_exact_reviewed_copy_not_owner_precedence',effect:option.facts[0],
+    languageAndWidth:[['en',1440],['ru',390]],realModelRequests:0,
+    admittedSyntheticRequests:checkSuggestion?1:0,unknownNameNoEffect:true})
   await compact.panel.getByRole('button',{name:'Применить изменение'}).press('Enter',{timeout:15000})
   const applied=await observe(state=>state.decisions.find(row=>row.interaction_id===proposed.matched.interaction_id&&row.dispatch?.status==='succeeded'),
     'The browser decision must commit the selected authored arrangement')
@@ -88,8 +101,21 @@ export async function installedNativeActivityOrder({api,openPage,snapshot,output
   assert.equal(applied.matched.dispatch.actor_id,'user:cw-preview-owner')
   assert.equal(applied.matched.dispatch.attempt_count,1)
   await compact.context.close()
+  let exactIndependentEffect
+  if(checkSuggestion){
+    assert.equal(current.synthetic_provider_attempts,1)
+    const retained=process.env.ADAOS_CW_ACTIVITY_ORDER_REFERENCE_RECEIPT
+    assert.ok(retained,'Use the receipt from the separately qualified direct human order')
+    const direct=JSON.parse(await readFile(retained,'utf-8')).checks.find(row=>
+      row.check==='named_panel_order_derives_one_exact_brief_without_business_or_delivery_mutation')
+    assert.equal(applied.matched.dispatch.outcome.publication_ref,direct.effect.publication_ref)
+    assert.equal(applied.matched.dispatch.outcome.artifact_digest,direct.effect.artifact_digest)
+    assert.equal(applied.matched.dispatch.outcome.semantic_digest,direct.effect.semantic_digest)
+    assert.equal(current.inspection.design_revision.brief_digest,direct.design.brief_digest)
+    exactIndependentEffect=true
+  }
   checks.push({check:'named_panel_order_derives_one_exact_brief_without_business_or_delivery_mutation',
-    effect:applied.matched.dispatch.outcome,design:current.inspection.design_revision,modelRequests:0})
+    effect:applied.matched.dispatch.outcome,design:current.inspection.design_revision,modelRequests:0,exactIndependentEffect})
   const rendered=[]
   const widgets=newOrder.map(ref=>'workspace-group-'+ref.slice('group:'.length))
   for(const [width,height,prefs] of [[1440,960,en],[390,844,ru]]){

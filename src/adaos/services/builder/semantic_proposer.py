@@ -8,7 +8,7 @@ from typing import Any
 
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from .semantic_admission import SemanticAdmissionService, PROPOSAL_SCHEMA, proposal_contract, compiler_digest
-from .semantic_graph import INSPECTION_PROPERTY, INSPECTION_SELECTION, _read, digest
+from .semantic_graph import INSPECTION_PROPERTY, INSPECTION_SELECTION, MOMENT_MEMBER_ORDER, _read, digest
 from .run_observability import execution_metrics_from_llm
 from .workflow import BuilderWorkflowError
 
@@ -45,6 +45,21 @@ def provider_contract(admission: Mapping[str, Any]) -> dict[str, Any]:
         if kind not in admission['operation_kinds']:
             continue
         props['kind'].update(type='string', enum=[kind])
+        if kind == MOMENT_MEMBER_ORDER:
+            for mask in admission['write_masks']:
+                for prop in mask['properties']:
+                    if prop not in {'focal_refs', 'supporting_refs'}:
+                        continue
+                    selected = copy.deepcopy(variant)
+                    fields = selected['properties']
+                    fields['ref'] = {'type': 'string', 'enum': [mask['ref']]}
+                    fields['role'] = {'type': 'string', 'enum': [prop.removesuffix('_refs')]}
+                    target = next(item for item in admission['context']['targets'] if item['ref'] == mask['ref'])
+                    members = target['values'][prop]
+                    fields['member_refs'] = {'type': 'array', 'minItems': len(members), 'maxItems': len(members),
+                                             'items': {'type': 'string', 'enum': members}}
+                    admitted.append(selected)
+            continue
         if kind == INSPECTION_SELECTION:
             for mask in admission['write_masks']:
                 if INSPECTION_PROPERTY not in mask['properties']:
@@ -216,6 +231,9 @@ class SemanticProposer:
         record = _read(path)
         if record.get('verbatim_order_digest') is not None:
             raise BuilderWorkflowError('verbatim presentation order does not admit a model proposal')
+        model_order = record.get('model_order_scope') is not None
+        if model_order and output_mode != 'bounded_ops':
+            raise BuilderWorkflowError('one existing role admits only a bounded presentation order suggestion')
         model_path = path.with_suffix('.model.json')
         observed_request = _read(model_path) if model_path.is_file() else {}
         submit, wait = self.submit, self.wait
@@ -242,6 +260,14 @@ class SemanticProposer:
                                'operation_kinds': packet['operation_kinds']}}
         contract = provider_contract(packet)
         instructions = RULES
+        if model_order:
+            instructions += (
+                '\nThe only writable value is the display order inside one existing moment role. '
+                'Use captions as read-only context; output a permutation of all listed members in the same role. '
+                'Never move a member across roles, rename a panel, or change executor sequence, data, requirements '
+                'or authority. If a change needs any of those, return unsupported with no operations. '
+                'Return one useful proposal or none; separate human review is required.'
+            )
         if output_mode == 'full_document':
             frozen = observed_request.get('request')
             if frozen:

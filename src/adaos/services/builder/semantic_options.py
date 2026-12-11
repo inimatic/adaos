@@ -49,9 +49,7 @@ def present_verbatim_review(admission: SemanticAdmissionService, *, project_ref:
         return result
     copy_origin = _refinement_origin(admission, result['option_set'], scopes, allow_chat_refinement)
     order_prompt = _order_review_prompt(admission, result['option_set'], locale)
-    if order_prompt and (len(scopes) != 1 or not scopes[0].startswith("user:")
-                         or thread_id != "prompt-project:" + project_ref or not webspace_id):
-        raise BuilderWorkflowError("presentation order requires one authenticated Web project topic")
+    _require_order_topic(order_prompt, scopes, project_ref, thread_id, webspace_id)
     return {**result, **_present_frozen(result['option_set'], conversation_id, scopes, locale, webspace_id, thread_id,
                                        copy_origin=copy_origin, extra_prompt=order_prompt)}
 
@@ -63,7 +61,10 @@ def present_model_decision(admission: SemanticAdmissionService, *, project_ref: 
     scopes = _review_principals(conversation_id, principal_scope)
     option_set = admission.read_model_decision(project_ref=project_ref, admission_id=admission_id)
     copy_origin = _refinement_origin(admission, option_set, scopes, allow_chat_refinement)
-    return _present_frozen(option_set, conversation_id, scopes, locale, webspace_id, thread_id, copy_origin=copy_origin)
+    order_prompt = _order_review_prompt(admission, option_set, locale)
+    _require_order_topic(order_prompt, scopes, project_ref, thread_id, webspace_id)
+    return _present_frozen(option_set, conversation_id, scopes, locale, webspace_id, thread_id,
+                           copy_origin=copy_origin, extra_prompt=order_prompt)
 
 
 def _refinement_origin(admission, option_set, scopes, enabled):
@@ -93,6 +94,12 @@ def _order_review_prompt(admission, option_set, locale):
         before=" → ".join(captions[ref] for ref in effect["before"]),
         after=" → ".join(captions[ref] for ref in effect["after"]),
     )
+
+
+def _require_order_topic(prompt, scopes, project_ref, thread_id, webspace_id):
+    if prompt and (len(scopes) != 1 or not scopes[0].startswith("user:")
+                   or thread_id != "prompt-project:" + project_ref or not webspace_id):
+        raise BuilderWorkflowError("presentation order requires one authenticated Web project topic")
 
 
 def present_copy_refinement(admission: SemanticAdmissionService, turn: Mapping[str, Any], expected_revision: str) -> dict[str, Any]:

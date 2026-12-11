@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from . import semantic_edit_requests, semantic_options
+from .attended_activity_order_scope import discover_order_suggestion_scope, parse_order_suggestion
 from .attended_copy_refinement import parse_copy_refinement
 from .attended_model_scope import discover_copy_scope, parse_copy_suggestion
 from .dialogue_ingress import router_topic_context
@@ -25,12 +26,14 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
             or not actor or actor != turn.get("user_ref") or not actor.startswith("user:")):
         return None
     refinement = parse_copy_refinement(turn["text"])
-    if turn.get("addressed_projects") and refinement is None:
-        return None
     literal = semantic_edit_requests.parse_request(turn["text"]) if refinement is None else None
     order_request = literal is not None and (literal["kind"] == "moment_order"
         or literal.get("reason") == "exact_panel_and_activity_names_required")
     suggestion = parse_copy_suggestion(turn["text"]) if literal is None and refinement is None else None
+    suggestion = suggestion or (parse_order_suggestion(turn["text"]) if literal is None and refinement is None else None)
+    order_suggestion = suggestion is not None and suggestion.get("kind") == "order_suggestion"
+    if turn.get("addressed_projects") and refinement is None and not (order_suggestion or order_request):
+        return None
     if literal is None and suggestion is None and refinement is None:
         return None
 
@@ -58,13 +61,15 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
             return hint("copy_refinement_unavailable")
         if refinement["status"] != "exact_text":
             return hint("copy_refinement_expected")
+    if turn.get("addressed_projects") and (order_suggestion or order_request):
+        return hint("activity_order_suggestion_scope")
     service = SemanticAdmissionService.from_context()
     try:
         head = service.graph.workflow._committed_prototype_publication("scenario", identity, include_snapshot=False)
         if head is None:
             if refinement is not None:
                 return hint("copy_refinement_unavailable")
-            if order_request:
+            if order_request or order_suggestion:
                 return hint("activity_order_needs_prototype")
             return hint("copy_suggestion_needs_prototype") if suggestion is not None else None
         if cancelled is not None and cancelled.is_set():
@@ -77,7 +82,7 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
         if suggestion is not None:
             # Keep inference inside the admitted skill execution. Only the
             # subsequent interaction uses the Router's ledger context.
-            proposal = _propose_copy(service, turn, head, suggestion, cancelled=cancelled)
+            proposal = _propose_scoped_review(service, turn, head, suggestion, cancelled=cancelled)
             reply["model_calls"] = proposal.get("model_calls", 0)
             if proposal["status"] == "cancelled":
                 return cancelled_reply()
@@ -134,8 +139,8 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
     return {**reply, "disposition": "semantic_review_ready", "message": message, "response_envelope": envelope}
 
 
-def _propose_copy(service, turn, head, parsed, *, cancelled):
-    """Use the already selected personal provider for one admitted existing copy property."""
+def _propose_scoped_review(service, turn, head, parsed, *, cancelled):
+    """Use the already selected personal provider without widening one reviewed property."""
     from adaos.sdk import ai
     from adaos.sdk.builder.conversation import _dialog_model
     from adaos.sdk.llm.llm_client import LlmJobWaitTimeout
@@ -143,30 +148,35 @@ def _propose_copy(service, turn, head, parsed, *, cancelled):
     from adaos.services.root.client import RootHttpError
 
     from .publication_edit_basis import PublicationEditBasis
+    from .semantic_graph import MOMENT_MEMBER_ORDER
     from .semantic_proposer import SemanticProposer
 
     if parsed["status"] != "parsed":
         return parsed
+    authored_order = parsed.get("kind") == "order_suggestion"
+    reason_prefix = "activity_order_suggestion_" if authored_order else "copy_suggestion_"
     project = turn["project_ref"]
     identity = project.removeprefix("scenario:")
     base = PublicationEditBasis.current(service.graph.workflow, identity)
     if not base or base.publication_ref != head["publication_ref"]:
-        return {"status": "unavailable", "reason": "copy_suggestion_not_ready"}
-    scope = discover_copy_scope(base.document, parsed)
+        return {"status": "unavailable", "reason": reason_prefix + "not_ready"}
+    scope = (discover_order_suggestion_scope if authored_order else discover_copy_scope)(base.document, parsed)
     if scope["status"] != "scoped":
         return scope
     try:
         model, profile, _selection_source = _dialog_model(("scenario", identity))
     except ValueError:
-        return {"status": "unavailable", "reason": "copy_suggestion_select_chatgpt"}
+        return {"status": "unavailable", "reason": reason_prefix + "select_chatgpt"}
     if (not model or profile.get("resource_ref") != ai.RESOURCE_REF or not profile.get("binding_ref")
             or profile.get("subscription_output_policy") != "provider_default"):
-        return {"status": "unavailable", "reason": "copy_suggestion_select_chatgpt"}
+        return {"status": "unavailable", "reason": reason_prefix + "select_chatgpt"}
     if cancelled is not None and cancelled.is_set():
         return {"status": "cancelled"}
     admission = service.begin(project_ref=project, instruction=turn["text"], source_message_id=turn["source_message_id"],
-        write_refs=scope["write_refs"], write_properties=scope["write_properties"], operation_kinds=["label.set"],
-        expected_publication_ref=base.publication_ref, expected_revision=base.revision, require_human_decision=True)
+        write_refs=scope["write_refs"], write_properties=scope["write_properties"],
+        operation_kinds=[MOMENT_MEMBER_ORDER] if authored_order else ["label.set"],
+        expected_publication_ref=base.publication_ref, expected_revision=base.revision,
+        require_human_decision=True, _model_order_scope=scope.get("order_scope"))
     try:
         prepared = SemanticProposer(service).propose(project_ref=project, admission_id=admission["admission_id"], model=model,
             max_tokens=1024, timeout_s=150, reasoning_effort="low", output_mode=parsed["output_mode"],
@@ -175,11 +185,11 @@ def _propose_copy(service, turn, head, parsed, *, cancelled):
         from adaos.sdk.builder.semantic_ui import proposal_observation
 
         observed = proposal_observation(project_ref=project, admission_id=admission["admission_id"])
-        return {"status": "unavailable", "reason": "copy_suggestion_not_ready", "model_calls": observed["model_calls"]}
+        return {"status": "unavailable", "reason": reason_prefix + "not_ready", "model_calls": observed["model_calls"]}
     calls = prepared["model_calls"]
     if cancelled is not None and cancelled.is_set():
         return {"status": "cancelled", "model_calls": calls}
     if prepared["status"] not in {"review_ready", "options_ready"}:
-        reason = "copy_suggestion_not_ready" if prepared["status"] == "stale_contract" else "copy_suggestion_no_effect"
+        reason = reason_prefix + ("not_ready" if prepared["status"] == "stale_contract" else "no_effect")
         return {"status": "unavailable", "reason": reason, "model_calls": calls}
     return {"status": "review_ready", "model_calls": calls, "admission_id": admission["admission_id"]}

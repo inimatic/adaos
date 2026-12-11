@@ -184,6 +184,16 @@ _TURN_DECISIONS = {
                                           "ru": "На одном из языков у панелей нет названий или они совпадают. Нельзя однозначно показать изменение, поэтому порядок не изменён."},
     "activity_order_exact_review": {"en": "Only the panel order changes. Now: {before}. After: {after}.",
                                      "ru": "Изменится только порядок панелей. Сейчас: {before}. После: {after}."},
+    "activity_order_suggestion_scope": {"en": 'Name the current activity and choose its primary or supporting panels. Example: Suggest an order for the primary panels in "Review".',
+                                          "ru": "Укажите название экрана и группу: основные или дополнительные панели. Например: Предложи порядок основных панелей в «Проверка»."},
+    "activity_order_suggestion_too_few": {"en": "There are fewer than two panels in that part. There is no order to propose.",
+                                            "ru": "В этой части экрана меньше двух панелей. Предлагать новый порядок не нужно."},
+    "activity_order_suggestion_select_chatgpt": {"en": "Select your connected ChatGPT model in Development before asking for a suggested panel order. Nothing changed.",
+                                                   "ru": "Чтобы запросить вариант порядка панелей, выберите подключённую модель ChatGPT в настройках разработки. Порядок не изменён."},
+    "activity_order_suggestion_not_ready": {"en": "The suggested order is not ready to review. The Prototype has not changed.",
+                                              "ru": "Вариант порядка пока не готов к проверке. Прототип не изменён."},
+    "activity_order_suggestion_no_effect": {"en": "No applicable order was proposed for those panels. You can describe which panel should come first.",
+                                               "ru": "Подходящего нового порядка нет. Можно указать, какую панель вы хотите видеть первой."},
 }
 
 

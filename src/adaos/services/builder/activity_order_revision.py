@@ -129,9 +129,9 @@ class ActivityOrderDerivation:
     layout_receipt: dict[str, Any]
 
 
-def derive_order_revision(document, brief, operation, *, reduced=None) -> ActivityOrderDerivation:
-    """Dry derive under the old Brief. This function confers no adoption authority."""
-    if not isinstance(brief, Mapping) or operation.get("kind") != MOMENT_MEMBER_ORDER:
+def reviewable_order(document, brief, ref, role):
+    """Read one order from the exact published interface and its accepted Brief."""
+    if not isinstance(brief, Mapping):
         raise BuilderWorkflowError("presentation order needs the exact accepted interface Brief")
     try:
         verify_identity(brief, id_key="brief_id", prefix="brief:")
@@ -141,11 +141,20 @@ def derive_order_revision(document, brief, operation, *, reduced=None) -> Activi
     if (expected_layout != document.get("layout") or brief["brief_id"] != document.get("brief_ref")
             or brief["digest"] != document.get("brief_digest")):
         raise BuilderWorkflowError("presentation order cannot replace a different or unapproved interface")
-    before = current_order(document, operation["ref"], operation["role"])
+    before = current_order(document, ref, role)
+    if not 2 <= len(before) <= 12:
+        raise BuilderWorkflowError("presentation order requires two to twelve existing members")
+    return before, exact_order_captions(document, before)
+
+
+def derive_order_revision(document, brief, operation, *, reduced=None) -> ActivityOrderDerivation:
+    """Dry derive under the old Brief. This function confers no adoption authority."""
+    if operation.get("kind") != MOMENT_MEMBER_ORDER:
+        raise BuilderWorkflowError("presentation order needs its exact same-role operation")
+    before, captions = reviewable_order(document, brief, operation["ref"], operation["role"])
     after = operation["member_refs"]
     if before == after or before != operation["expected"]:
         raise BuilderWorkflowError("presentation order requires a changed, exact prior order")
-    captions = exact_order_captions(document, before)
     result = reduced if reduced is not None else reduce_graph(document, [operation], write_refs=[operation["ref"]])
     altered = result["semantic_document"]
     allowed = copy.deepcopy(document)
