@@ -363,8 +363,39 @@
               "type": "null"
             }
           ]
+        },
+        "geometry": {
+          "$ref": "#/$defs/activityGeometry"
         }
       }
+    },
+    "activityGeometry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "region_refs",
+        "viewport_refs"
+      ],
+      "properties": {
+        "region_refs": {
+          "type": "array",
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/activityId"
+          }
+        },
+        "viewport_refs": {
+          "type": "array",
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^surface:[a-z][a-z0-9_-]{0,63}$"
+          }
+        }
+      },
+      "description": "User-adjustable personal presentation geometry of existing bounded secondary regions and exact Preview surfaces; never a functional resource, operation or authored breakpoint."
     },
     "activityMoment": {
       "type": "object",

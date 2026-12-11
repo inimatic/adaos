@@ -25,13 +25,16 @@ _RETAINED_WORKSPACE_CONTRACTS = {
     # 1.4 is opt-in for reviewed typed-copy activity designs. The default
     # 1.3 declaration remains exactly the already qualified family.
     "1.4.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.4.0.json"),
+    "1.5.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.5.0.json"),
 }
 
 
 def workspace_profile_version(surface_refs, *, activity: bool | Mapping[str, Any] = False) -> str:
     """Use the original exact qualified profile unless a reviewed new port needs more."""
     if activity:
-        from .builder.semantic_activity import activity_uses_messages
+        from .builder.semantic_activity import activity_uses_geometry, activity_uses_messages
+        if isinstance(activity, Mapping) and activity_uses_geometry(activity):
+            return "1.5.0"
         if isinstance(activity, Mapping) and activity_uses_messages(activity):
             return "1.4.0"
         return "1.3.0"
@@ -198,7 +201,7 @@ def validate_component_contract(value: Mapping[str, Any]) -> dict[str, Any]:
 
 @lru_cache(maxsize=8)
 def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str | None = None,
-                        typed_copy: bool = False) -> str:
+                        typed_copy: bool = False, geometry: bool = False) -> str:
     # Retain all three typed forms of the accepted composition contract.
     shapes = {}
     for name, text in (("semantic", canonical), ("candidate", candidate), ("brief", brief)):
@@ -206,8 +209,8 @@ def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str
         from .builder.semantic_workspace import WORKSPACE_DEFINITIONS
         shapes[name] = {key: definitions[key] for key in WORKSPACE_DEFINITIONS}
         if runtime is not None:
-            from .builder.semantic_activity import ACTIVITY_DEFINITIONS, legacy_activity_text_shape
-            shapes[name].update({key: definitions[key] for key in ACTIVITY_DEFINITIONS})
+            from .builder.semantic_activity import activity_definition_shapes, legacy_activity_text_shape
+            shapes[name].update(activity_definition_shapes(definitions, geometry=geometry))
             if not typed_copy:
                 shapes[name]["activityText"] = legacy_activity_text_shape(definitions["activityText"])
     if not shapes["semantic"] or not shapes["candidate"] or not shapes["brief"]:
@@ -221,14 +224,16 @@ def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str
             shapes["runtime"]["i18nTextSpec"] = copy.deepcopy(definitions["i18nTextSpec"])
             shapes["runtime"]["i18nTextSpec"]["oneOf"][1]["properties"].pop("dataParams", None)
         shapes["runtime"]["layoutRegion.placement"] = definitions["layoutRegion"]["properties"]["placement"]
+        if geometry:
+            shapes["runtime"].update({name: definitions[name] for name in ("layoutRegionSize", "workspacePreviewInputs", "workspaceViewportSize")})
     return canonical_payload_digest(shapes)
 
 
-def _workspace_composition_grammar_digest(*, activity: bool = False, typed_copy: bool = False) -> str:
+def _workspace_composition_grammar_digest(*, activity: bool = False, typed_copy: bool = False, geometry: bool = False) -> str:
     return _composition_digest(*(CONTRACT_PATH.with_name(name).read_text(encoding="utf-8") for name in (
         "webui.semantic.v2.schema.json", "builder.semantic_prototype_candidate.v2.schema.json",
         "builder.prototype_brief.v1.schema.json")), runtime=CONTRACT_PATH.with_name("webui.v1.schema.json").read_text(encoding="utf-8") if activity else None,
-        typed_copy=typed_copy)
+        typed_copy=typed_copy, geometry=geometry)
 
 
 def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -243,7 +248,8 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
         provenance["semantic_surface_grammar_digest"] = canonical_payload_digest(surface_contracts)
         if contract["contract_id"] == "ui.workspace_observation":
             provenance["workspace_composition_grammar_digest"] = _workspace_composition_grammar_digest(
-                activity=contract["version"] in {"1.3.0", "1.4.0"}, typed_copy=contract["version"] == "1.4.0")
+                activity=contract["version"] in {"1.3.0", "1.4.0", "1.5.0"},
+                typed_copy=contract["version"] in {"1.4.0", "1.5.0"}, geometry=contract["version"] == "1.5.0")
     units = []
     for component in contract["components"]:
         identity = component["id"]
@@ -267,9 +273,9 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
                 content["composition_authoring_bounds"] = provider_schema_bounds({
                     "$defs": {name: definitions[name] for name in WORKSPACE_DEFINITIONS}
                 })
-                if contract["version"] in {"1.3.0", "1.4.0"}:
-                    from .builder.semantic_activity import ACTIVITY_DEFINITIONS, legacy_activity_text_shape
-                    shapes = {name: definitions[name] for name in ACTIVITY_DEFINITIONS}
+                if contract["version"] in {"1.3.0", "1.4.0", "1.5.0"}:
+                    from .builder.semantic_activity import activity_definition_shapes, legacy_activity_text_shape
+                    shapes = activity_definition_shapes(definitions, geometry=contract["version"] == "1.5.0")
                     if contract["version"] == "1.3.0":
                         shapes["activityText"] = legacy_activity_text_shape(definitions["activityText"])
                     content["activity_authoring_bounds"] = provider_schema_bounds({
@@ -529,13 +535,16 @@ def component_registration_types(value: Mapping[str, Any] | None = None) -> str:
         # rather than creating duplicate registry entries or eager imports.
         workspace = project_workspace_component_contract()
         entries = list(workspace["validation_index"].values())
+        # The runtime consumes the union of compatible optional presentation
+        # inputs. Keep the default 1.3 provenance/registration pinned.
+        geometry_inputs = project_workspace_component_contract("1.5.0")["validation_index"]
         lines.extend(["", "export const WORKSPACE_COMPONENT_CONTRACT_PROVENANCE = " + json.dumps(workspace["provenance"], separators=(",", ":")) + " as const",
                       "export const WORKSPACE_CONTRACT_REGISTRATION = " + json.dumps({item["id"]: {
                           key: item[key] for key in ("implementation", "module", "loading", "registration")
                       } for item in entries}, separators=(",", ":")) + " as const",
                       "export type WorkspaceContractWidgetInputs = {"])
         for item in entries:
-            props = "; ".join(f"{name}?: {types[kind]}" for name, kind in item["properties"].items())
+            props = "; ".join(f"{name}?: {types[kind]}" for name, kind in {**item["properties"], **geometry_inputs[item["id"]]["properties"]}.items())
             lines.append(f"  '{item['id']}': {{ {props} }}")
         lines.append("}")
     return "\n".join([*lines, ""])
@@ -899,6 +908,31 @@ def _workspace_lowering_receipt(document: Mapping[str, Any], webui: Mapping[str,
                     raise ValueError("component.activity_member_projection_changed:" + identity)
         record("workspace.activity_" + activity["kind"],
             ["activity:" + activity["id"], *["moment:" + row["id"] for row in activity["moments"]]], members)
+        if activity.get("geometry"):
+            geometry = activity["geometry"]
+            declared_regions = {row["id"]: row for row in document["layout"]["regions"]}
+            geometry_members = [{"ref": "client.workspace_layout"}]
+            for ref in geometry["region_refs"]:
+                for config in [page["layout"], *page["layout"].get("variants", [])]:
+                    region = next((row for row in config["regions"] if row["id"] == ref), None)
+                    if region is None:
+                        continue
+                    expected = {"minPx": declared_regions[ref]["min_px"], "preferredPx": declared_regions[ref]["preferred_px"],
+                                "maxPx": declared_regions[ref]["max_px"], "resizable": True, "remember": True, "preferenceMode": "scoped"}
+                    if any(region.get("size", {}).get(key) != value for key,value in expected.items()):
+                        raise ValueError("component.activity_geometry_region_changed:" + ref)
+            surface_by_ref = {"surface:" + row["id"]: row for row in surfaces}
+            for ref in geometry["viewport_refs"]:
+                source = surface_by_ref[ref]
+                minimum = source["min_height_px"]
+                member = widget_member(source["id"], "visual.workspacePreview")
+                widget = by_id[source["id"]]
+                expected = {"minPx": minimum, "preferredPx": max(420, minimum), "maxPx": 960, "remember": True, "preferenceMode": "scoped"}
+                if widget.get("inputs") != {"viewportSize": expected} or widget.get("actions"):
+                    raise ValueError("component.activity_geometry_viewport_changed:" + ref)
+                geometry_members.append(member)
+            record("workspace.activity_geometry", ["activity:" + activity["id"],
+                *["region:" + ref for ref in geometry["region_refs"]], *geometry["viewport_refs"]], geometry_members)
     return {"source": projection["provenance"], "relations": relations}
 
 

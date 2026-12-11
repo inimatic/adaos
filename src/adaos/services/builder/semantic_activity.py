@@ -20,7 +20,7 @@ from .workflow import BuilderWorkflowError
 ACTIVITY_DEFINITIONS = (
     "activityId", "activityText", "activityMemberRef", "activityExperience",
     "activityMoment", "activityDecision", "activityFixtureObservation",
-    "activityFixtureMoment",
+    "activityFixtureMoment", "activityGeometry",
 )
 
 def activity_text_slots(activity: Mapping[str, Any]):
@@ -42,6 +42,19 @@ def activity_text_slots(activity: Mapping[str, Any]):
 
 def activity_uses_messages(activity: Mapping[str, Any]) -> bool:
     return any(value.get("kind") == "message" for _, _, value in activity_text_slots(activity))
+
+
+def activity_uses_geometry(activity: Mapping[str, Any]) -> bool:
+    return isinstance(activity.get("geometry"), Mapping)
+
+
+def activity_definition_shapes(definitions: Mapping[str, Any], *, geometry: bool = False) -> dict[str, Any]:
+    """The new optional projection may not change the retained 1.3/1.4 pins."""
+    shapes = {name: copy.deepcopy(definitions[name]) for name in ACTIVITY_DEFINITIONS}
+    if not geometry:
+        shapes.pop("activityGeometry")
+        shapes["activityExperience"]["properties"].pop("geometry", None)
+    return shapes
 
 
 def legacy_activity_text_shape(definition: Mapping[str, Any]) -> dict[str, Any]:
@@ -176,6 +189,11 @@ def activity_provider_profile(
         return
     contract["$defs"]["layout"]["required"].append("activity")
     contract["properties"]["layout"] = {"$ref": "#/$defs/layout"}
+    if activity_uses_geometry(activity):
+        contract["$defs"]["activityExperience"]["required"].append("geometry")
+    else:
+        contract["$defs"]["activityExperience"]["properties"].pop("geometry", None)
+        contract["$defs"].pop("activityGeometry", None)
     # Reviewed localized slots must survive strict wire admission unchanged.
     def text_signatures(value: Any) -> Iterator[tuple[str, ...]]:
         if isinstance(value, Mapping):
@@ -291,6 +309,8 @@ def normalize_activity_members(layout: Any, view_ids: Mapping[str, str], surface
 
     if activity["companion_ref"] is not None:
         activity["companion_ref"] = normalize(activity["companion_ref"])
+    if activity.get("geometry"):
+        activity["geometry"]["viewport_refs"] = [normalize(ref) for ref in activity["geometry"]["viewport_refs"]]
     for moment in activity["moments"]:
         for _, members in moment_members(moment):
             members[:] = [normalize(ref) for ref in members]
@@ -331,6 +351,26 @@ def activity_layout_findings(
     for mode in mode_switcher.get("modes") or []:
         if not {header, focus} <= set(mode["region_refs"]):
             report("mode_unreachable", "", "Every experience mode must retain its goal header and focus", f"mode:{mode['id']}")
+    if activity_uses_geometry(activity):
+        geometry = activity["geometry"]
+        region_refs, viewport_refs = geometry["region_refs"], geometry["viewport_refs"]
+        if not region_refs and not viewport_refs or len(set(region_refs)) != len(region_refs) or len(set(viewport_refs)) != len(viewport_refs):
+            report("geometry_invalid", ".geometry", "Adjustable geometry must name distinct existing presentation targets")
+        for index, ref in enumerate(region_refs):
+            region = regions.get(ref) or {}
+            sizes = [region.get(key) for key in ("min_px", "preferred_px", "max_px")]
+            if (region.get("role") not in {"detail", "inspector", "utility", "navigation"}
+                    or region.get("wide") != "pane" or region.get("compact") == "hidden"
+                    or not all(type(value) is int for value in sizes) or not 160 <= sizes[0] < sizes[2] <= 2400
+                    or not sizes[0] <= sizes[1] <= min(sizes[2], 1600)
+                    or (mode_switcher.get("modes") and not any(ref in mode["region_refs"] for mode in mode_switcher["modes"]))):
+                report("geometry_region_invalid", f".geometry.region_refs[{index}]", "Adjustable width needs a reachable bounded secondary pane with ordered min/preferred/max sizes", f"region:{ref}")
+        if owners is not None:
+            for index, ref in enumerate(viewport_refs):
+                surface = owners.get(ref) or {}
+                if (surface.get("capability_ref") != "visual.workspacePreview" or type(surface.get("min_height_px")) is not int
+                        or not 280 <= surface["min_height_px"] < 960):
+                    report("geometry_viewport_invalid", f".geometry.viewport_refs[{index}]", "Only an existing exact Preview with a non-fixed admitted height can be adjusted", ref)
     group_owners = {f"group:{row['id']}": {"region_role": row["region_ref"]} for row in workspace.get("groups") or []}
     groups_by_ref = {f"group:{row['id']}": row for row in workspace.get("groups") or []}
     grouped = {member["ref"] for row in workspace.get("groups") or [] for member in row["members"]}
@@ -586,6 +626,22 @@ def compile_activity_experience(
                 region["placement"] = {"band": "body", "order": 0}
             elif region["id"] == focus:
                 region["placement"] = {"band": "body", "order": 10}
+    if activity_uses_geometry(activity):
+        geometry = activity["geometry"]
+        adjustable = set(geometry["region_refs"])
+        for projection in [layout, *layout.get("variants", [])]:
+            for region in projection["regions"]:
+                if region["id"] in adjustable:
+                    region["size"].update(resizable=True, remember=True, preferenceMode="scoped")
+        from adaos.services.ui_widget_inputs import flatten_widgets
+        realized = {"surface:" + row["id"]: row for row in flatten_widgets(widgets)}
+        for ref in geometry["viewport_refs"]:
+            preview = realized.get(ref)
+            if not preview or preview.get("type") != "visual.workspacePreview" or "minHeight" not in (preview.get("inputs") or {}):
+                raise BuilderWorkflowError("Exact adjustable viewport realization missing: " + ref)
+            minimum = preview["inputs"].pop("minHeight")
+            preview["inputs"]["viewportSize"] = {"minPx": minimum, "preferredPx": max(420, minimum), "maxPx": 960,
+                                                "remember": True, "preferenceMode": "scoped"}
     source_map["activity:" + activity["id"]] = activity_paths + [prefix + ".layout"]
     page["meta"]["builder"]["activity_experience"] = {
         "id": activity["id"], "kind": activity["kind"],

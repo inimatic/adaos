@@ -382,6 +382,11 @@ def semantic_document_to_graph(document: Mapping[str, Any], *, brief: Mapping[st
             add_known_dependency(activity_ref, "activity.region", f"region:{activity[field]}", f"$.{field}")
         if activity["companion_ref"] is not None:
             add_known_dependency(activity_ref, "activity.companion", activity["companion_ref"], "$.companion_ref")
+        if activity.get("geometry"):
+            for ordinal, ref in enumerate(activity["geometry"]["region_refs"]):
+                add_known_dependency(activity_ref, "activity.geometry_region", f"region:{ref}", f"$.geometry.region_refs[{ordinal}]", ordinal)
+            for ordinal, ref in enumerate(activity["geometry"]["viewport_refs"]):
+                add_known_dependency(activity_ref, "activity.geometry_viewport", ref, f"$.geometry.viewport_refs[{ordinal}]", ordinal)
         observation = activity["observation"]
         if observation is not None:
             for field in ("current_ref", "initial_inspected_ref"):

@@ -57,6 +57,65 @@ def test_activity_schema_and_provenance_are_opt_in():
     assert "activity" in provider["$defs"]["layout"]["required"]
     assert "activity" in provider["$defs"]["semanticRef"]["properties"]["kind"]["enum"]
     assert component_context_for_workspace(brief)["pin"]["family_sources"][1]["version"] == "1.3.0"
+    assert "geometry" not in provider["$defs"]["activityExperience"]["properties"]
+    assert "activityGeometry" not in provider["$defs"]
+
+
+def adjustable_activity():
+    from adaos.services.builder_intent import capture_intent, compile_prototype_brief
+    candidate, previous = parameterized_activity_reference(ROOT, "builder")
+    candidate["layout"]["activity"]["geometry"] = {"region_refs": ["dialogue"], "viewport_refs": ["surface:preview-slot"]}
+    interface = copy.deepcopy(previous["interface_context"])
+    interface["layout"] = copy.deepcopy(candidate["layout"])
+    return candidate, compile_prototype_brief(capture_intent(previous["problem"]["value"]), interface_context=interface)
+
+
+def test_adjustable_activity_profile_lowers_bounded_stable_presentation_without_owner_effects(tmp_path):
+    candidate, brief = adjustable_activity()
+    provider = semantic_prototype_provider_contract(version="v2", brief=brief)
+    assert "activityGeometry" in provider["$defs"]
+    assert "geometry" in provider["$defs"]["activityExperience"]["required"]
+    assert component_context_for_workspace(brief)["pin"]["family_sources"][1]["version"] == "1.5.0"
+    prepared, _, wire, _ = native_workspace_generation_inputs(brief, journal_dir=tmp_path)
+    strict = native_reference_candidate(candidate, prepared)
+    Draft202012Validator(wire["format"]["schema"]).validate(strict)
+    result = compile_semantic_prototype_candidate(strict, brief=prepared["prototype_brief"])
+    doc, page = result["semantic_document"], page_of(result)
+    assert result["validation"]["ok"] and not component_contract_findings(result["webui"])
+    for config in [page["layout"], *page["layout"]["variants"]]:
+        for region in config["regions"]:
+            if region["id"] == "dialogue":
+                assert region["size"] == {"minPx": 280, "preferredPx": 360, "maxPx": 440, "grow": 0,
+                                          "resizable": True, "remember": True, "preferenceMode": "scoped"}
+    preview = next(row for row in flatten_widgets(page["widgets"]) if row["id"] == "preview-slot")
+    assert preview["inputs"] == {"viewportSize": {"minPx": 280, "preferredPx": 420, "maxPx": 960,
+                                                    "remember": True, "preferenceMode": "scoped"}}
+    assert preview["dataSource"]["value"]["status"] == "not_selected" and not preview.get("actions")
+    assert not result["automation_requirements"]
+    family = result["contract_lowering"]["workspace_family"]
+    assert family["source"]["version"] == "1.5.0"
+    relation = next(row for row in family["relations"] if row["mapping_id"] == "workspace.activity_geometry")
+    assert "geometry.preference_only" in relation["observable_obligations"]
+    graph = semantic_document_to_graph(doc, brief=prepared["prototype_brief"])
+    assert semantic_graph_to_document(graph, brief=prepared["prototype_brief"]) == doc
+    edges = {(row["source"], row["relation"], row["target"]) for row in graph["edges"]}
+    assert ("activity:create-app", "activity.geometry_region", "region:dialogue") in edges
+    assert ("activity:create-app", "activity.geometry_viewport", "surface:preview-slot") in edges
+
+
+@pytest.mark.parametrize("geometry", [
+    {"region_refs": [], "viewport_refs": []},
+    {"region_refs": ["toolbar"], "viewport_refs": []},
+    {"region_refs": ["nonexistent"], "viewport_refs": []},
+    {"region_refs": [], "viewport_refs": ["surface:sample-menu"]},
+])
+def test_geometry_cannot_invent_authority_or_resize_non_body_content(geometry):
+    candidate, brief = adjustable_activity()
+    doc = compile_semantic_prototype_candidate(candidate, brief=brief)["semantic_document"]
+    doc["layout"]["activity"]["geometry"] = geometry
+    with pytest.raises(SemanticPrototypeValidationError) as exc:
+        validate_semantic_prototype(doc)
+    assert any(row["code"].startswith("semantic.activity_geometry") for row in exc.value.findings)
 
 
 def test_activity_graph_is_lossless_and_maps_purpose_not_duplicate_owners(compiled):
