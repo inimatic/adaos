@@ -39,7 +39,7 @@ def _helper():
     return module
 
 
-def qualify(primary: Path, followup: Path, out: Path) -> dict:
+def qualify(primary: Path, followup: Path, out: Path, *, stage_review: bool = False) -> dict:
     for path in (primary, followup, out):
         if not {".tmp", "tmp"}.intersection(path.parts):
             raise ValueError("Use only the managed synthetic qualification paths")
@@ -100,6 +100,24 @@ def qualify(primary: Path, followup: Path, out: Path) -> dict:
     assert planned["status"] == "planned" and request["ops"] == model_result["request"]["ops"]
     assert workflow.lifecycle_state("scenario", SCENARIO) == before and files() == before_bytes
 
+    provenance = {"primary_job": primary_job["job_id"], "followup_job": wire["job_id"],
+                  "wire_request_digest": retained["request_digest"], "proposal_digest": digest(model_result["proposal"])}
+    if stage_review:
+        from adaos.services.builder.generation_authoring import generation_publication_projection
+
+        # A distinct immutable predecessor for the real attended witness.
+        # Staging verifies the retained proposal and exact scope, but does not
+        # record a response, move the source, or materialize a successor.
+        helper = _helper()
+        for name, value in (("authority-projection.json", generation_publication_projection(workflow, publication_ref=initial_ref)),
+                            ("prepared.json", prepared), ("actual-candidate.json", raw), ("compiled.json", compiled),
+                            ("primary-oracle.json", read(primary / "primary-oracle.json"))):
+            helper.write(out / name, value)
+        assert not (source / "semantic.webui.json").exists()
+        return {"schema": "adaos.e2e.native_semantic_review_source.v1", "native_base_ref": initial_ref,
+                "native_base_digest": packet["base_hash"], "provenance": provenance, "admitted_properties": masks,
+                "new_inference_calls": 0, "semantic_effect_applied": False, "revision": "001"}
+
     runtime = PrototypeResourceService(state_dir=workflow.state_dir)
 
     def records(value):
@@ -122,8 +140,7 @@ def qualify(primary: Path, followup: Path, out: Path) -> dict:
     return {
         "schema": "adaos.e2e.native_semantic_evolution_replay.v1",
         "scope": "explicitly bounded synthetic Core effect; not a new inference or production/user adoption",
-        "provenance": {"primary_job": primary_job["job_id"], "followup_job": wire["job_id"],
-                        "wire_request_digest": retained["request_digest"], "proposal_digest": digest(model_result["proposal"])},
+        "provenance": provenance,
         "before": {"publication_ref": initial_ref, "semantic_digest": packet["base_hash"], "revision": "001"},
         "after": {"publication_ref": effect["publication_ref"], "semantic_digest": effect["semantic_digest"],
                   "renderer_digest": effect["artifact_digest"], "revision": effect["revision"]},
@@ -138,9 +155,12 @@ if __name__ == "__main__":
     parser.add_argument("--retained-primary", required=True, type=Path)
     parser.add_argument("--retained-followup", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--stage-reviewed-source", action="store_true", help="Retain only the exact immutable review base")
     args = parser.parse_args()
     out = args.output.resolve()
-    result = qualify(args.retained_primary.resolve(), args.retained_followup.resolve(), out)
+    result = qualify(args.retained_primary.resolve(), args.retained_followup.resolve(), out,
+                     stage_review=args.stage_reviewed_source)
     report = out / "receipt.json"
     report.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({"ok": True, "receipt": str(report), "revision": result["after"]["revision"], "new_inference_calls": 0}))
+    revision = result["revision"] if args.stage_reviewed_source else result["after"]["revision"]
+    print(json.dumps({"ok": True, "receipt": str(report), "revision": revision, "new_inference_calls": 0}))

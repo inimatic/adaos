@@ -33,6 +33,7 @@ const activityLayoutInstalled = process.env.ADAOS_CW_ACTIVITY_LAYOUT_INSTALLED =
 const decisionWitness = process.env.ADAOS_CW_DECISION_WITNESS === '1'
 const nativeOptionReview = process.env.ADAOS_CW_NATIVE_OPTION_REVIEW === '1'
 const installedEvolution = process.env.ADAOS_CW_INSTALLED_NATIVE_EVOLUTION === '1'
+const installedReversal = process.env.ADAOS_CW_INSTALLED_NATIVE_REVERSAL === '1'
 const reviewEvidenceWitness = process.env.ADAOS_CW_OPTION_REVIEW_EVIDENCE === '1'
 const decisionOnly = process.env.ADAOS_CW_DECISION_ONLY === '1'
 const boundDecision = process.env.ADAOS_CW_BOUND_DECISION === '1'
@@ -49,6 +50,7 @@ assert.ok(!installedNative||(!installed&&['builder','pm'].includes(nativeCase)))
 assert.ok(!activityWorkerWitness||automationRetry)
 assert.ok(!nativeOptionReview||(decisionWitness&&nativeCase==='pm'&&!installed&&!boundDecision))
 assert.ok(!installedEvolution||(installed&&nativeCase==='independent_directories'&&authorityNative&&!installedNative&&!decisionWitness))
+assert.ok(!installedReversal||installedEvolution)
 assert.ok(!reviewEvidenceWitness||nativeOptionReview)
 assert.ok(!activityAdoption||(installed&&!nativeCase&&!installedNative&&!automationRetry&&!decisionWitness))
 assert.ok(!activityCopyAdoption || activityAdoption)
@@ -724,6 +726,10 @@ async function reviewNativeEvolution(){
   }
   assert.equal(initial.revision,'001');assert.equal(initial.semantic_now,initial.semantic_before)
   assert.equal(initial.provider_calls,0);assert.ok(initial.retained_model_job)
+  if(authorityNative){
+    assert.equal(initial.native_authority.current,initial.native_authority.prior)
+    assert.equal(initial.native_authority.same_source_tree,true)
+  }
   const original=await inspected(view,initial,'001','en',proof.initial)
   await page.screenshot({path:path.join(output,'native-review-original.png'),animations:'disabled'})
   await openReview(page,'stale')
@@ -750,6 +756,7 @@ async function reviewNativeEvolution(){
   const refined=await waitFor('refine','cancelled')
   assert.equal(refined.revision,'001');assert.equal(refined.semantic_now,initial.semantic_before)
   assert.equal(refined.generation,initial.generation);assert.equal(refined.projections.current.response_id,null)
+  if(authorityNative)assert.deepEqual(refined.native_authority,initial.native_authority)
   const close=panel.locator('.pending-actions-panel__header button[aria-label]')
   if(await close.isVisible())await close.click()
   await page.screenshot({path:path.join(output,'native-review-refined-without-change.png'),animations:'disabled'})
@@ -783,6 +790,13 @@ async function reviewNativeEvolution(){
   assert.equal(adopted.projections.stale.response_id,null);assert.equal(adopted.dispatches.length,2)
   assert.equal(adopted.automation_started,false);assert.equal(adopted.prototype_accepted,false)
   assert.equal(adopted.release_changed,false);assert.equal(adopted.provider_calls,0)
+  if(authorityNative){
+    assert.notEqual(adopted.native_authority.current,adopted.native_authority.prior)
+    assert.equal(adopted.native_authority.current,adopted.native_authority.expected)
+    assert.equal(adopted.native_authority.predecessor,initial.native_authority.current)
+    assert.equal(adopted.native_authority.same_source_tree,true)
+    assert.equal(adopted.native_authority.same_runtime_records,true)
+  }
   await chooser.context.close();active=undefined
 
   // The actual owner materializes the newly retained revision. The test only
@@ -802,7 +816,7 @@ async function reviewNativeEvolution(){
   checks.push({check:'human_ui_selects_exact_retained_builder_proposal_and_real_successor_renders',renders,
     revision:durable.revision,semanticDigest:durable.semantic_now,artifactDigest:durable.artifact_digest,
     priorBuilderModelJob:durable.retained_model_job,acceptedEffect:durable.projections.current,noSubsequentModelCalls:true,
-    noAutomationOrPublication:true,realUserAcceptance:false})
+    noAutomationOrPublication:true,realUserAcceptance:false,...(authorityNative?{nativeAuthority:durable.native_authority}:{})})
   if(reviewEvidenceWitness)checks.push({check:'shared_decision_evidence_shows_exact_before_after_without_effect',evidence})
 }
 async function chooseProfile(page,option){
@@ -2224,7 +2238,7 @@ async function nativeResourceActivityDelivery(){
 try{
   if(installedEvolution){
     const {installedNativeEvolution}=await import('./installed-native-evolution.mjs')
-    await installedNativeEvolution({api,openPage,snapshot,output,checks})
+    await installedNativeEvolution({api,openPage,snapshot,output,checks,checkReversal:installedReversal})
   }else if(nativeOptionReview){
     await reviewNativeEvolution()
   }else if(activityLayoutInstalled){

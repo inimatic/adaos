@@ -37,6 +37,8 @@ parser.add_argument("--decision-witness", action="store_true",
                     help="Expose an actual local semantic-option owner decision and a stale address")
 parser.add_argument("--native-option-review-case", type=Path,
                     help="Review the exact retained native PM follow-up through canonical human decisions")
+parser.add_argument("--native-model-replay-proof", type=Path,
+                    help="Independently witnessed native renderer digest for the exact retained PM result")
 parser.add_argument("--installed-native-evolution", action="store_true",
                     help="Review an ordinary Builder chat edit of a retained native app without inference")
 parser.add_argument("--bound-decision-witness", action="store_true",
@@ -107,7 +109,11 @@ if (bool(args.native_case_dir or args.native_authority_case_dir or args.native_a
         or (args.builder_packages_dir and (args.native_case or args.decision_witness)
             and not (args.activity_layout_installed or args.installed_native_evolution))):
     parser.error("Native/decision witness options belong to the separate ordinary host")
-if args.native_option_review_case and not (args.native_case == "pm" and args.native_activity_case_dir
+if args.native_model_replay_proof and not (args.native_option_review_case and args.native_authority_case_dir
+        and not args.native_authoring_series and not args.authorized_subscription and not args.builder_packages_dir):
+    parser.error("Paired immutable review needs a staged review source and prior isolated replay proof, not inference")
+if args.native_option_review_case and not (args.native_case == "pm"
+        and (args.native_activity_case_dir or (args.native_authority_case_dir and args.native_model_replay_proof))
         and args.decision_witness and not args.bound_decision_witness and not args.studio_witness):
     parser.error("Native option review requires the ordinary PM source and canonical decision witness")
 if args.native_activity_case_dir and (args.native_case not in {"builder", "pm", "workshop", "builder_content", "builder_fields"}
@@ -183,7 +189,7 @@ os.environ.update(ADAOS_BASE_DIR=str(base), ADAOS_TOKEN=TOKEN, ADAOS_CREDENTIAL_
                   ADAOS_CONTROL_URL=local_api, ADAOS_CONTROL_BASE=local_api,
                   ADAOS_API_BASE=local_api, ADAOS_ROOT_LLM_BASE_URL=local_api, ADAOS_LLM_ROOT_BASE_URL=local_api,
                   PIP_NO_INDEX="1", UV_OFFLINE="1", NO_PROXY="127.0.0.1,localhost")
-if args.automation_retry_witness or args.installed_native_evolution:
+if args.automation_retry_witness or args.installed_native_evolution or args.native_model_replay_proof:
     # A detached worker must fail closed rather than accidentally acquire a
     # real model if the deterministic adapter injection is lost.
     no_model=base/"qualification-model-execution-forbidden.exe"
@@ -499,6 +505,20 @@ if args.native_authority_case_dir:
     write_json(base / "authority-source-proof.json", authority_source_proofs[authority_projection["revision"]])
     if len(authority_source_proofs)>1:
         write_json(base / "authority-lineage-proof.json",authority_source_proofs)
+    if args.native_model_replay_proof:
+        from adaos.e2e.activity_design_conformance import proposed_activity_oracle, retained_compiler_payload
+        from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
+
+        staged=json.loads((authority_case_dir / "receipt.json").read_text("utf-8"))
+        assert staged["schema"]=="adaos.e2e.native_semantic_review_source.v1" and not staged["semantic_effect_applied"]
+        assert staged["native_base_ref"]==authority_projection["publication_ref"]
+        prepared=json.loads((authority_case_dir / "prepared.json").read_text("utf-8"))
+        candidate=json.loads((authority_case_dir / "actual-candidate.json").read_text("utf-8"))
+        authored=compile_semantic_prototype_candidate(candidate,brief=prepared["prototype_brief"],project_ref="project:"+SCENARIO)
+        retained_compiler_payload(json.loads((authority_case_dir / "compiled.json").read_text("utf-8")),authored)
+        assert authority_projection["semantic_document"]==authored["semantic_document"]
+        native_activity_verdict=proposed_activity_oracle("pm",authored,prepared["prototype_brief"])
+        assert native_activity_verdict==json.loads((authority_case_dir / "primary-oracle.json").read_text("utf-8"))
     if args.native_case in {"builder_fields", "loan_returns", "loan_returns_context", "independent_directories"}:
         # Unlike a fixture-authored inspection revision, this witness starts
         # with the retained Core-owned generation publication, including the
@@ -730,9 +750,12 @@ class DecisionWitness:
                 current = conversation_store.get_interaction(identity)
                 interactions.transition_interaction(identity,"cancel",expected_generation=current["generation"],reason="new reviewed option set")
         assert self.workflow.current_prototype_revision("scenario",self.identity)=="001"
-        assert json.loads((self.root / "semantic.webui.json").read_text(encoding="utf-8"))==self.before
+        assert self._semantic_source()==self.before
         ctx.bus.subscribe("conversation.interaction.responded",self.responded)
         write_json(base / "decision-initial.json",self.receipt())
+
+    def _semantic_source(self):
+        return json.loads((self.root / "semantic.webui.json").read_text(encoding="utf-8"))
 
     def materialize_bound_host(self, preview_address=None):
         from types import SimpleNamespace
@@ -897,20 +920,40 @@ class NativeOptionReviewWitness(DecisionWitness):
         self.original_job = actual["root_job_id"]
         self.before_digest = digest(self.before)
         self.expected_artifact = read("followup-transaction.json")["artifact_digest"]
+        self.native = bool(args.native_model_replay_proof)
         assert actual["model_calls"] == 1 and replay["retained_actual_proposal"] and replay["job_id"] == self.original_job
         assert actual["request"]["project_ref"] == self.project_ref and actual["request"]["source_revision"] == "001"
         assert retained["base_hash"] == self.before_digest == actual["request"]["base_hash"] == baseline["semantic_digest"]
-        assert reference == baseline["webui"] and replay["verdict"]["semantic_digest"] == digest(self.expected)
+        assert replay["verdict"]["semantic_digest"] == digest(self.expected)
         assert read("followup-transaction.json")["semantic_digest"] == digest(self.expected)
-        self.workflow = BuilderWorkflowService(Path(ctx.paths.dev_skills_dir()), Path(ctx.paths.dev_scenarios_dir()),
-            state_dir=Path(ctx.paths.state_dir()))
-        write_json(self.root / "semantic.webui.json", self.before)
-        write_json(self.root / "scenario.json", {"id":self.identity,"version":"0.1.0","ui":{"manifest":"webui.json"}})
-        planned = self.workflow.transition("scenario", self.identity, "plan_change_set", metadata={
-            "change_set_id":"cw-native-proposal-review", "request":self.instruction,
-            "issues":[{"issue_id":"presentation","title":"Local inspection and translated context", "lane":"prototype",
-                "acceptance_criteria":["Keep parallel operations, records, accepted meaning, and the message template unchanged."]}],
-            "prototype_acceptance_required": True})["workflow"]
+        if self.native:
+            proof_path=args.native_model_replay_proof.resolve()
+            assert ".tmp" in proof_path.parts or "tmp" in proof_path.parts
+            independent=json.loads(proof_path.read_text("utf-8"))
+            assert independent["schema"]=="adaos.e2e.native_semantic_evolution_replay.v1" and independent["new_inference_calls"]==0
+            assert independent["provenance"]["followup_job"]==self.original_job and independent["provenance"]["proposal_digest"]==digest(self.proposal)
+            assert independent["before"]["publication_ref"]==authority_projection["publication_ref"]
+            assert independent["before"]["semantic_digest"]==self.before_digest and independent["after"]["semantic_digest"]==digest(self.expected)
+            assert authority_projection["semantic_document"]==self.before and not (self.root/"semantic.webui.json").exists()
+            self.expected_artifact=independent["after"]["renderer_digest"]
+            self.expected_publication=independent["after"]["publication_ref"]
+            self.initial_publication=authority_projection["publication_ref"]
+            self.workflow=authority_workflow
+            planned=self.workflow.lifecycle_state("scenario",self.identity)
+            self.before_delivery=planned["delivery"]
+            self.before_files=self._files()
+            self.before_records=self._records(self.initial_publication)
+        else:
+            assert reference == baseline["webui"]
+            self.workflow = BuilderWorkflowService(Path(ctx.paths.dev_skills_dir()), Path(ctx.paths.dev_scenarios_dir()),
+                state_dir=Path(ctx.paths.state_dir()))
+            write_json(self.root / "semantic.webui.json", self.before)
+            write_json(self.root / "scenario.json", {"id":self.identity,"version":"0.1.0","ui":{"manifest":"webui.json"}})
+            planned = self.workflow.transition("scenario", self.identity, "plan_change_set", metadata={
+                "change_set_id":"cw-native-proposal-review", "request":self.instruction,
+                "issues":[{"issue_id":"presentation","title":"Local inspection and translated context", "lane":"prototype",
+                    "acceptance_criteria":["Keep parallel operations, records, accepted meaning, and the message template unchanged."]}],
+                "prototype_acceptance_required": True})["workflow"]
         self.before_generation = planned["generation"]
         self.admission = SemanticAdmissionService(SemanticGraphService(self.workflow))
         # The compared alternative is only a smaller projection of the retained
@@ -925,12 +968,40 @@ class NativeOptionReviewWitness(DecisionWitness):
             kinds=("stale", "refine", "current"))
         assert next(row for row in self.options["current"]["options"] if row["ordinal"]==1)["semantic_digest"] == digest(self.expected)
 
+    def _files(self):
+        return {file.relative_to(self.root).as_posix():file.read_bytes() for file in self.root.rglob("*") if file.is_file()}
+
+    def _semantic_source(self):
+        if not self.native:
+            return super()._semantic_source()
+        head=self.workflow._committed_prototype_publication("scenario",self.identity)
+        return head["compiled"]["semantic_document"]
+
+    def _records(self, publication_ref):
+        from adaos.services.builder.prototype_publications import PrototypePublications
+        from adaos.services.resources.prototype import PrototypeResourceService
+
+        publication=PrototypePublications(self.workflow.state_dir).load(publication_ref)
+        resource=PrototypeResourceService(state_dir=self.workflow.state_dir)
+        return {row["resource_ref"]:resource.snapshot(row["resource_type"])["records"]
+                for row in publication["compiled"]["prototype_resources"]}
+
     def _after_response(self, result):
         if result["status"] == "succeeded":
             outcome = result["outcome"]
             assert outcome["revision"] == "002" and outcome["semantic_digest"] == self.digest(self.expected)
             assert outcome["artifact_digest"] == self.expected_artifact
-            revision_sources["002"] = json.loads((self.root / "ui_revisions/002.json").read_text("utf-8"))["after_webui"]
+            if self.native:
+                projection = generation_publication_projection(self.workflow,publication_ref=outcome["publication_ref"])
+                assert projection["is_current"] and projection["publication_ref"]==self.expected_publication
+                assert projection["source_scope"]==authority_projection["source_scope"]
+                assert projection["prototype_brief"]==authority_projection["prototype_brief"]
+                revision_sources["002"]=projection["webui"]
+                proof = {key:projection[key] for key in ("publication_ref","project_ref","revision","is_current","semantic_digest","webui_digest")}
+                proof["materialized_ui_digest"]=expected_presentation_digest(projection["webui"],projection["locale_dictionaries"],"002")
+                authority_source_proofs["002"]=proof
+            else:
+                revision_sources["002"] = json.loads((self.root / "ui_revisions/002.json").read_text("utf-8"))["after_webui"]
 
     def receipt(self):
         # Observe the completed owner dispatch first. Sampling mutable source
@@ -939,7 +1010,12 @@ class NativeOptionReviewWitness(DecisionWitness):
         decisions = self._decisions()
         state = self.workflow.describe("scenario", self.identity)
         revision = self.workflow.current_prototype_revision("scenario", self.identity)
-        document = json.loads((self.root / "semantic.webui.json").read_text("utf-8"))
+        native = None
+        if self.native:
+            native = self.workflow._committed_prototype_publication("scenario", self.identity)
+            document=native["compiled"]["semantic_document"]
+        else:
+            document = json.loads((self.root / "semantic.webui.json").read_text("utf-8"))
         context = lambda source: next(surface for surface in source["capability_surfaces"] if surface["id"]=="project_context")["title"]
         result = {"scenario":self.identity, "revision":revision, "generation":state["generation"],
             "initial_generation":self.before_generation, "semantic_before":self.before_digest,
@@ -952,8 +1028,15 @@ class NativeOptionReviewWitness(DecisionWitness):
             "release_changed":bool((state.get("publication") or {}).get("release_record")),
             "provider_calls":0, **decisions}
         if revision != "001":
-            result["artifact_digest"] = self.digest(json.loads((self.root / "webui.json").read_text("utf-8")))
+            result["artifact_digest"] = native["webui_digest"] if native else self.digest(json.loads((self.root / "webui.json").read_text("utf-8")))
             result["matches_retained_artifact"] = result["artifact_digest"] == self.expected_artifact
+        if native:
+            publication_ref=native["publication_ref"]
+            assert self.workflow.lifecycle_state("scenario", self.identity)["delivery"]==self.before_delivery
+            result["native_authority"]={"current":publication_ref,"prior":self.initial_publication,
+                "predecessor":native["seed"]["previous_publication_ref"],"expected":self.expected_publication,
+                "same_source_tree":self._files()==self.before_files and not (self.root/"semantic.webui.json").exists(),
+                "same_runtime_records":self._records(publication_ref)==self.before_records and self._records(self.initial_publication)==self.before_records}
         return result
 
 
