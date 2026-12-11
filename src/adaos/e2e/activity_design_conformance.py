@@ -11,7 +11,7 @@ from typing import Any
 
 from adaos.services.builder_intent import capture_intent, compile_prototype_brief
 
-from adaos.services.builder.activity_design_proposal import PROFILE, PROFILE_V1, PROFILE_V3, core_owns_candidate_layout
+from adaos.services.builder.activity_design_proposal import PROFILE, PROFILE_V1, PROFILE_V3, PROFILE_RESOURCE, core_owns_candidate_layout
 from adaos.services.builder.semantic_activity import activity_text_slots, moment_members
 
 
@@ -55,6 +55,18 @@ TASK_STATEMENTS["builder_fields"] = TASK_STATEMENTS["builder_content"] + "\n" + 
     "from those labelled read-only facts, not repeat that value in the card heading or the instruction template. "
     "Use the stable identity of the displayed application-name value; no additional record or data source is needed."
 )
+TASK_STATEMENTS["loan_returns"] = "\n".join((
+    "Create an English and Russian local Prototype for equipment returns. Volunteers need to review one loan and record its return.",
+    "Show a collection of loans with title, borrower and status.",
+    "Selecting a loan shows its details. Initially select L1. Selecting another loan is not a return.",
+    "Loan L1: title Tripod, borrower Maya, status out.",
+    "Loan L2: title Projector, borrower Leo, status out.",
+    "Loan L3: title Microphone, borrower Alex, status returned.",
+    'Provide a "Mark returned" command that changes status from out to returned for the selected loan only; preserve its title and borrower and every field of the other loans.',
+    "A returned loan cannot be marked again. Verify that the changed status appears in the collection and the selected details.",
+    "Keep an inline companion with two illustrative messages: a volunteer asks about a loan return and the assistant explains reviewing the loan before recording its return. An unsent draft is local presentation state, not a business record.",
+    "This is an executable local Prototype on test records only. No external calls or destructive effects; no deletion.",
+))
 
 
 def raw_activity_task(name: str, project_ref: str):
@@ -95,7 +107,89 @@ def english(text):
     return text["en"] if "en" in text else text["translations"]["en"]
 
 
+def resource_activity_oracle(result, brief):
+    """Independent task oracle; identities/layout choices come from the model.
+
+    This verifies source-owned record tuples and the one local transition,
+    not just the existence of an editor or claimed requirement bindings.
+    Browser execution of the transition is a separate gate.
+    """
+    document = result["semantic_document"]
+    context = brief["interface_context"]
+    candidate = context["design_candidate"]
+    require(context["authority"] == "admitted_prototype_design" and candidate["review_state"] == "proposal"
+            and candidate["source_digest"] == brief["intent_digest"] and "view_plan" in candidate,
+            "No exact source-bound resource proposal")
+    require(document["layout"] == context["layout"] and not context.get("functional_only"), "Resource activity lost the planned layout")
+    activity = document["layout"]["activity"]
+    require(activity["kind"] == "focus" and len(activity["moments"]) == 1 and activity["observation"] is None,
+            "The return desk gained an invented process/history")
+    require(len(document["resources"]) == 1 and len(document["commands"]) == 1
+            and not any(document.get(key) for key in ("relationships", "capability_gaps", "automation_requirements")),
+            "Unrequested owner/effect/Automation added to the return task")
+    [resource] = document["resources"]
+    [command] = document["commands"]
+    expected = {"L1": {"title":"Tripod", "borrower":"Maya", "status":"out"},
+                "L2": {"title":"Projector", "borrower":"Leo", "status":"out"},
+                "L3": {"title":"Microphone", "borrower":"Alex", "status":"returned"}}
+    require(len(resource["records"]) == len(expected), "Wrong exact record set")
+    field_refs = {}
+    for field in ("title", "borrower", "status"):
+        values = sorted(row[field] for row in expected.values())
+        matches = [item["id"] for item in resource["fields"] if
+                   sorted(str(row.get(item["id"])) for row in resource["records"]) == values]
+        require(len(matches) == 1, "Source record field missing/ambiguous: " + field)
+        field_refs[field] = matches[0]
+    records = {}
+    for identity, values in expected.items():
+        matches = [row for row in resource["records"] if all(row.get(field_refs[field]) == value for field, value in values.items())]
+        require(len(matches) == 1, "Fixture subject association changed: " + identity)
+        records[identity] = matches[0]
+    require(command["kind"] == "transition" and any(english(command["label"]) == label for label in ("Mark returned",))
+            and command["fixed_values"] == {field_refs["status"]: "returned"} and command["input_field_refs"] == [],
+            "Command does not preserve exact requested local transition")
+    require(resource.get("read_only_when") == {"field_ref": field_refs["status"], "operator": "not_equals", "value": "out"},
+            "Repeat return is not enforced on the stored record")
+    views = {row["id"]: row for row in document["views"]}
+    collection = [row for row in views.values() if row["role"] == "collection" and row["resource_ref"] == resource["id"]]
+    details = [row for row in views.values() if row["role"] == "details" and row["resource_ref"] == resource["id"]]
+    require(len(collection) == len(details) == 1 and command["view_ref"] in views, "Exact collection/details/editor realization missing")
+    collection, details, editor = collection[0], details[0], views[command["view_ref"]]
+    require(editor["role"] == "editor" and editor["resource_ref"] == resource["id"] and editor.get("surface") in {"inline", "modal"},
+            "Transition uses a different semantic owner")
+    require(all(set(field_refs.values()) <= set(view["field_refs"]) for view in (collection, details)), "Requested source facts are not visible")
+    require((collection.get("selection") or {}).get("mode") == "single" and
+            (collection.get("selection") or {}).get("row_activation") in {"select", "open_details"}
+            and collection.get("initial_selection_id") == records["L1"]["id"], "Initial/selected loan inspection changed")
+    groups = {"group:" + row["id"]: [item["ref"] for item in row["members"]]
+              for row in (document["layout"].get("workspace") or {}).get("groups", [])}
+    focus = set(ref for _, refs in moment_members(activity["moments"][0]) for ref in refs)
+    focus |= {ref for group in focus & groups.keys() for ref in groups[group]}
+    require({"view:"+collection["id"], "view:"+details["id"]} <= focus, "The real collection/details are not focal work")
+    if editor["surface"] == "inline":
+        require("view:"+editor["id"] in focus, "Inline decision is outside the current work")
+    owners = {"surface:"+row["id"]: row for row in document["capability_surfaces"]}
+    chat = owners[activity["companion_ref"]]
+    require(chat["capability_ref"] == "ui.chat" and chat["binding_mode"] == "fixture" and chat["region_role"] == "dialogue"
+            and [row["sender"] for row in chat["fixture"]["messages"]] == ["user", "assistant"], "Companion is not the requested independent history")
+    require(activity.get("geometry", {}).get("region_refs") == ["dialogue"], "Missing adjustable companion")
+    require(result["task_acceptance"]["static_status"] == "passed" and len(result["prototype_resources"]) == 1,
+            "Ordinary resource/TaskSpec acceptance missing")
+    # The provider resource type and command ID are retained for the browser
+    # to observe real local records, not to call a synthetic mutation route.
+    return {"status":"passed", "authoring_profile":PROFILE_RESOURCE, "source_digest":candidate["source_digest"],
+            "proposal_digest":candidate["proposal_digest"], "activity_id":activity["id"], "activity_kind":"focus",
+            "current_moment":activity["moments"][0]["id"], "companion":chat["id"],
+            "collection":collection["id"], "details":details["id"], "editor":editor["id"], "editor_surface":editor["surface"],
+            "resource_ref":resource["id"], "resource_type":result["prototype_resources"][0]["resource_type"],
+            "command": command["id"], "command_label":command["label"], "exposure":command["exposure"],
+            "fields":field_refs, "records":records, "no_external_effects":True, "human_acceptance":False,
+            "actual_local_transition_observed":False}
+
+
 def proposed_activity_oracle(name: str, result: dict[str, Any], brief: dict[str, Any]):
+    if name == "loan_returns":
+        return resource_activity_oracle(result, brief)
     expected = EXPECTATIONS[name]
     document = result["semantic_document"]
     context = brief["interface_context"]

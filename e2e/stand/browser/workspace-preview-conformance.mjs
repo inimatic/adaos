@@ -28,7 +28,7 @@ const decisionWitness = process.env.ADAOS_CW_DECISION_WITNESS === '1'
 const decisionOnly = process.env.ADAOS_CW_DECISION_ONLY === '1'
 const boundDecision = process.env.ADAOS_CW_BOUND_DECISION === '1'
 const boundPreview = process.env.ADAOS_CW_BOUND_PREVIEW === '1'
-assert.ok(['','builder','pm','museum','workshop','builder_content','builder_fields'].includes(nativeCase))
+assert.ok(['','builder','pm','museum','workshop','builder_content','builder_fields','loan_returns'].includes(nativeCase))
 assert.ok(!structuralNative||(authorityNative&&nativeCase==='pm'))
 assert.ok(!studioNative||(authorityNative&&['builder','pm'].includes(nativeCase)&&!structuralNative))
 assert.ok(!installedNative||(!installed&&['builder','pm'].includes(nativeCase)))
@@ -37,10 +37,12 @@ assert.ok(!activityCopyAdoption || activityAdoption)
 assert.ok(!geometryAdoption || activityCopyAdoption)
 assert.ok(!contentAdoption || geometryAdoption)
 assert.ok(!decisionAdoption || contentAdoption)
-assert.ok(!activityNative||(!installed&&!installedNative&&!authorityNative&&!decisionWitness&&['builder','pm','workshop','builder_content','builder_fields'].includes(nativeCase)))
+assert.ok(!activityNative||(!installed&&!installedNative&&!decisionWitness&&['builder','pm','workshop','builder_content','builder_fields','loan_returns'].includes(nativeCase)
+  &&(!authorityNative||activityNativeProposed&&['builder_fields','loan_returns'].includes(nativeCase))))
 assert.ok(!activityNativeCopy||(activityNative&&nativeCase==='builder'))
-assert.ok(!activityNativeProposed||(activityNative&&!activityNativeCopy&&['builder','pm','workshop','builder_content','builder_fields'].includes(nativeCase)))
-assert.ok(!['workshop','builder_content','builder_fields'].includes(nativeCase)||activityNativeProposed)
+assert.ok(!activityNativeProposed||(activityNative&&!activityNativeCopy&&['builder','pm','workshop','builder_content','builder_fields','loan_returns'].includes(nativeCase)))
+assert.ok(!['workshop','builder_content','builder_fields','loan_returns'].includes(nativeCase)||activityNativeProposed)
+assert.ok(nativeCase!=='loan_returns'||authorityNative)
 const hostScenario = installed||installedNative||automationRetry?'builder':boundDecision?'pm_reference':'cw_preview_host'
 const previewWidget = installed||installedNative?'design-preview-inline':'host-preview'
 const targetScenario = nativeCase?'cw_native_'+nativeCase:'builder_reference'
@@ -1267,6 +1269,11 @@ async function proposedNativeActivityDelivery(){
     const peer=id=>child.locator(`[data-region-peer="${id}"]`)
     const mode=id=>widget('workspace-mode-switcher').locator(`[data-command-id="${id}"]`)
     const receipt=await api('/fixture/receipts'),exact=receipt.receipts.at(-1).observed.destination
+    if(authorityNative){
+      assert.deepEqual(receipt.authority_publication,proof.authority_publication)
+      assert.equal(proof.authority_publication.materialized_ui_digest,exact.expected_ui_digest)
+      assert.equal(proof.authority_publication.revision,exact.expected_revision)
+    }
     await widget(root+'-goal').waitFor({timeout:30000})
     const before=await snapshot(child)
     assert.equal(before.scenario,targetScenario)
@@ -1405,7 +1412,157 @@ async function proposedNativeActivityDelivery(){
     assert.equal((await snapshot(child)).fingerprint,before.fingerprint)
     checks.push({check:'raw_source_native_activity_proposal_exact_browser',case:nativeCase,width,lang,geometry,
       proposalDigest:proof.proposal_digest,typedCopy:contextual,owner:exact,localInspectionPreserved:true,
+      ...(authorityNative?{authorityPublication:proof.authority_publication}:{}),
       independentOperations:true,unsentDraft:true,humanAcceptance:false})
+    await context.close();active=undefined
+  }
+}
+
+async function nativeResourceActivityDelivery(){
+  const proof=await api('/fixture/native-activity-proof')
+  assert.equal(proof.authoring_profile,'activity-resource-focus-v1')
+  assert.equal(proof.human_acceptance,false)
+  const runtimeResource=proof.runtime_resource
+  assert.ok(runtimeResource.resource_type.startsWith('prototype.scenario.cw_native_loan_returns.publication.'))
+  assert.equal(runtimeResource.publication_ref,proof.authority_publication.publication_ref)
+  const resourceState=()=>api('/fixture/native-resource-records')
+  const initial=await resourceState()
+  assert.equal(initial.generation,0)
+  assert.deepEqual(initial.records.map(({revision,...row})=>row),Object.values(proof.records))
+  assert.ok(initial.records.every(row=>row.revision===1))
+  const ordered=rows=>[...rows].sort((a,b)=>a.id.localeCompare(b.id))
+  const root='activity-'+proof.activity_id, draftText='Unsent return note — isolated local draft'
+  // A single committed Prototype owner and resource bundle survive both
+  // contexts. Each context performs a different source-admitted local
+  // transition; there is no fixture mutation/reset endpoint.
+  for(const width of [1440,390]){
+    const compact=width===390,lang=compact?'ru':'en'
+    const {context,page}=await openPage(width,compact?844:960,{lang,theme:compact?'dark':'light'})
+    const requests=[]
+    page.on('request',r=>{if(new URL(r.url()).pathname==='/api/resources/operate')requests.push(r.postDataJSON())})
+    const panel=page.locator('[data-webui-widget-id="host-preview"]'),iframe=panel.locator('iframe')
+    await panel.locator('[data-preview-status="ready"]').waitFor({timeout:75000})
+    const child=await (await iframe.elementHandle()).contentFrame()
+    const widget=id=>child.locator(`[data-webui-widget-id=${JSON.stringify(id)}]`)
+    const peer=id=>child.locator(`[data-region-peer=${JSON.stringify(id)}]`)
+    await widget(root+'-goal').waitFor({timeout:30000})
+    const before=await snapshot(child),receipt=await api('/fixture/receipts'),exact=receipt.receipts.at(-1).observed.destination
+    assert.equal(before.scenario,targetScenario)
+    assert.equal(before.fingerprint,'prototype_sha256_'+exact.expected_ui_digest.slice(7))
+    assert.equal(exact.expected_ui_digest,proof.authority_publication.materialized_ui_digest)
+    assert.deepEqual(receipt.authority_publication,proof.authority_publication)
+    assert.equal(await widget(root+'-steps').count(),0)
+    if(await peer('result').isVisible())await peer('result').click()
+    const collection=widget(proof.collection),details=widget(proof.details)
+    const rowFor=subject=>collection.locator(`[data-record-id=${JSON.stringify(proof.records[subject].id)}]`)
+    const statusText=value=>runtimeResource.status_labels[value][lang]
+    const checkDetails=async(subject,status)=>{
+      const row=proof.records[subject]
+      await details.getByText(row[proof.fields.title],{exact:true}).waitFor({timeout:20000})
+      await details.getByText(row[proof.fields.borrower],{exact:true}).waitFor({timeout:15000})
+      await details.getByText(statusText(status),{exact:true}).waitFor({timeout:15000})
+      await rowFor(subject).getByText(statusText(status),{exact:true}).waitFor({timeout:15000})
+    }
+    const select=async(subject,status)=>{
+      await rowFor(subject).click({timeout:20000})
+      await checkDetails(subject,status)
+      assert.equal(await rowFor(subject).getAttribute('aria-selected'),'true')
+    }
+    // This actual raw model chose an explicit inline editor. No hidden owner
+    // command, alternate form or mock response may satisfy the witness.
+    assert.equal(proof.editor_surface,'inline')
+    const btn=widget(proof.editor).locator(`[data-command-id=${JSON.stringify(proof.command)}]`)
+    const waitDisabled=async(disabled)=>{
+      await btn.waitFor({timeout:15000})
+      await child.waitForFunction(({view,command,disabled})=>{
+        const host=document.querySelector(`[data-webui-widget-id=${JSON.stringify(view)}] [data-command-id=${JSON.stringify(command)}]`)
+        if(!host)return false
+        const native=host.shadowRoot?.querySelector('button')
+        return Boolean(host.disabled||native?.disabled||host.getAttribute('aria-disabled')==='true')===disabled
+      },{view:proof.editor,command:proof.command,disabled},{timeout:15000})
+    }
+    const baseline=await resourceState()
+    assert.equal(baseline.generation,compact?1:0)
+    if(!compact)await checkDetails('L1','out')
+    await select('L3','returned');await waitDisabled(true)
+    assert.deepEqual(await resourceState(),baseline)
+    const subject=compact?'L1':'L2'
+    await select(subject,'out');await waitDisabled(false)
+    assert.deepEqual(await resourceState(),baseline)
+    assert.equal(requests.length,0)
+    if(await peer('dialogue').isVisible())await peer('dialogue').click()
+    const chat=widget(proof.companion).locator('textarea')
+    await chat.fill(draftText,{timeout:15000})
+    let geometry=null
+    if(!compact){
+      const dialogue=child.locator('ada-workspace-layout [data-region-id="dialogue"]').first()
+      const separator=child.locator('ada-workspace-layout .workspace-separator:enabled').first()
+      const grip=panel.locator('.preview-resize')
+      await separator.waitFor({timeout:15000});await grip.waitFor({timeout:15000})
+      const initialWidth=Math.round((await dialogue.boundingBox()).width),initialHeight=Math.round((await iframe.boundingBox()).height)
+      await separator.press('Shift+ArrowRight')
+      const newWidth=Math.round((await dialogue.boundingBox()).width)
+      await grip.press('Shift+ArrowUp');await grip.press('Shift+ArrowUp')
+      const newHeight=Math.round((await iframe.boundingBox()).height)
+      assert.ok(newWidth>=initialWidth+30&&newHeight<=initialHeight-80)
+      assert.equal(await (await iframe.elementHandle()).contentFrame(),child)
+      await checkDetails(subject,'out');assert.equal(await chat.inputValue(),draftText)
+      assert.deepEqual(await resourceState(),baseline)
+      await page.screenshot({path:path.join(output,'native-loans-resized.png'),animations:'disabled'})
+      await separator.press('Home');await grip.press('Home')
+      assert.ok(Math.abs((await dialogue.boundingBox()).width-initialWidth)<3&&Math.abs((await iframe.boundingBox()).height-initialHeight)<3)
+      geometry={initialWidth,newWidth,initialHeight,newHeight,exactFramePreserved:true,localAndResourceStatePreserved:true}
+    }else{
+      await peer('result').click();await checkDetails(subject,'out')
+      await peer('dialogue').click();assert.equal(await chat.inputValue(),draftText)
+      await peer('result').click()
+    }
+    await page.screenshot({path:path.join(output,`native-loans-before-${width}.png`),animations:'disabled'})
+    // The authored real command includes an ordinary confirmation. Cancel
+    // the first decision, then accept exactly one local transition.
+    const alert=child.locator('ion-alert').last()
+    await btn.click({timeout:15000});await alert.waitFor({timeout:15000})
+    assert.deepEqual(await resourceState(),baseline)
+    assert.equal(requests.length,0)
+    await alert.locator('button').first().click()
+    await alert.waitFor({state:'hidden',timeout:15000})
+    assert.deepEqual(await resourceState(),baseline)
+    await btn.click({timeout:15000});await alert.waitFor({timeout:15000})
+    const response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/resources/operate',{timeout:20000})
+    void response.catch(()=>{})
+    await alert.locator('button').last().click()
+    const result=await response,body=await result.json()
+    assert.ok(result.ok()&&body.ok!==false,JSON.stringify(body))
+    assert.equal(requests.length,1)
+    const request=requests[0]
+    assert.equal(request.resource_type,runtimeResource.resource_type)
+    assert.equal(request.record_id,proof.records[subject].id)
+    assert.equal(request.operation_id,'update')
+    assert.equal(request.context.prototype_command_id,proof.command)
+    assert.deepEqual(request.payload,{[proof.fields.status]:'returned'})
+    const expected=structuredClone(baseline.records)
+    const chosen=expected.find(row=>row.id===proof.records[subject].id)
+    chosen[proof.fields.status]='returned';chosen.revision+=1
+    const after=await resourceState()
+    assert.equal(after.generation,baseline.generation+1)
+    assert.deepEqual(ordered(after.records),ordered(expected))
+    await checkDetails(subject,'returned');await waitDisabled(true)
+    assert.equal(await rowFor(subject).getAttribute('aria-selected'),'true')
+    assert.deepEqual(await resourceState(),after)
+    await page.screenshot({path:path.join(output,`native-loans-after-${width}.png`),animations:'disabled'})
+    if(await peer('dialogue').isVisible())await peer('dialogue').click()
+    assert.equal(await chat.inputValue(),draftText)
+    assert.equal(await (await iframe.elementHandle()).contentFrame(),child)
+    assert.equal((await snapshot(child)).fingerprint,before.fingerprint)
+    const final=await api('/fixture/receipts')
+    assert.deepEqual(final.preview_target,receipt.preview_target)
+    assert.deepEqual(final.authority_publication,receipt.authority_publication)
+    assert.deepEqual(await resourceState(),after)
+    checks.push({check:'raw_resource_activity_exact_owner_and_local_transition',case:nativeCase,width,lang,geometry,
+      authorityPublication:proof.authority_publication,resourceType:runtimeResource.resource_type,
+      selectedRecord:subject,request,recordsBefore:baseline.records,recordsAfter:after.records,
+      conditionAndPreservation:true,cancelNoMutation:true,lockedRepeat:true,selectionNoMutation:true,
+      localDraftPreserved:true,exactFramePreserved:true,humanAcceptance:false,externalEffects:false})
     await context.close();active=undefined
   }
 }
@@ -1421,7 +1578,8 @@ try{
   }else if(boundDecision){
     await boundDecisions()
   }else if(activityNative){
-    if(activityNativeProposed)await proposedNativeActivityDelivery()
+    if(activityNativeProposed&&nativeCase==='loan_returns')await nativeResourceActivityDelivery()
+    else if(activityNativeProposed)await proposedNativeActivityDelivery()
     else await nativeActivityDelivery()
   }else if(nativeCase){
     await nativeDelivery()

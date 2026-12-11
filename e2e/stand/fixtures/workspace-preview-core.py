@@ -45,7 +45,7 @@ parser.add_argument("--native-activity-case-dir", type=Path,
                     help="Retained actual native activity primary; materialize it as an isolated inspection fixture")
 parser.add_argument("--native-authority-case-dir", type=Path,
                     help="Retained actual native v1 Core-owned publication and source")
-parser.add_argument("--native-case", choices=("builder", "pm", "museum", "workshop", "builder_content", "builder_fields"))
+parser.add_argument("--native-case", choices=("builder", "pm", "museum", "workshop", "builder_content", "builder_fields", "loan_returns"))
 parser.add_argument("--studio-witness", action="store_true",
                     help="Explore the native workbench's exact owner-held WebUI in ordinary UI Studio")
 parser.add_argument("--native-authoring-series", type=Path,
@@ -83,8 +83,12 @@ if (bool(args.native_case_dir or args.native_authority_case_dir or args.native_a
     parser.error("Native/decision witness options belong to the separate ordinary host")
 if args.native_activity_case_dir and (args.native_case not in {"builder", "pm", "workshop", "builder_content", "builder_fields"} or args.decision_witness or args.studio_witness):
     parser.error("Native activity inspection requires its own ordinary Builder or PM fixture")
-if args.native_case in {"workshop","builder_content","builder_fields"} and not args.native_activity_case_dir:
+if args.native_case in {"workshop","builder_content"} and not args.native_activity_case_dir:
     parser.error("These cases require the raw-source activity inspection fixture")
+if args.native_case == "builder_fields" and not (args.native_activity_case_dir or args.native_authority_case_dir):
+    parser.error("Exact raw field-value activity source or committed owner publication is required")
+if args.native_case == "loan_returns" and (not args.native_authority_case_dir or args.decision_witness or args.studio_witness):
+    parser.error("Local resource activity requires the exact committed native owner publication")
 if args.studio_witness and (not args.native_authority_case_dir or args.native_case not in {"builder","pm"}):
     parser.error("UI Studio qualification needs a retained native workbench")
 if args.native_authoring_series and not (args.builder_packages_dir and args.native_authoring_run_id
@@ -292,6 +296,7 @@ native_primary = None
 native_assets = None
 native_activity_locales = None
 native_activity_verdict = None
+native_resource_binding = None
 authority_projection = None
 authority_source_proofs = {}
 studio_source_proofs = {}
@@ -377,6 +382,30 @@ if args.native_authority_case_dir:
         localize_display(enriched,locales)
         application = enriched["ui"]["application"]
         page = application["desktop"]["pageSchema"]
+        # Independently resolve the existing choice token + exact owner locale
+        # key to display specs. Do not use the renderer's active dictionary or
+        # call the product projection helper as its own oracle.
+        from adaos.services.ui_widget_inputs import flatten_widgets
+        choice_inputs={"ui.table":"columns","ui.list":"meta","item.details":"fields","collection.board":"cardFields"}
+        pages=[page]+[modal.get("schema",modal) for modal in (application.get("modals") or {}).values()]
+        for screen in pages:
+            for widget in flatten_widgets(screen.get("widgets") or []):
+                field_name=choice_inputs.get(widget["type"])
+                for field in (widget.get("inputs") or {}).get(field_name,[]) if field_name else []:
+                    prefix=field.get("valueI18nPrefix")
+                    labels=field.get("valueLabels")
+                    if not prefix or not isinstance(labels,dict) or field.get("optionsDataSource") or len(labels)>128:continue
+                    specs=copy.deepcopy(field.get("valueLabelI18n") or {})
+                    if len(set(specs)|set(labels))>128:continue
+                    for value,fallback in labels.items():
+                        if value in {"__proto__","constructor","prototype"}:continue
+                        explicit=specs.get(value,{})
+                        key=explicit.get("key",prefix+value)
+                        translated={locale:locale_dict[key] for locale,locale_dict in locales.items()
+                            if locale in {"en","ru"} and isinstance(locale_dict.get(key),str) and locale_dict[key].strip()}
+                        translated.update(explicit.get("translations") or {})
+                        if translated:specs[value]={"key":key,"fallback":fallback,**explicit,"translations":translated}
+                    if specs:field["valueLabelI18n"]=specs
         experience = (page.get("meta") or {}).get("builder", {}).get("activity_experience")
         if isinstance(experience, dict) and experience.get("observation") in {"fixture","none"}:
             from adaos.services.ui_widget_inputs import flatten_widgets
@@ -407,6 +436,48 @@ if args.native_authority_case_dir:
     write_json(base / "authority-source-proof.json", authority_source_proofs[authority_projection["revision"]])
     if len(authority_source_proofs)>1:
         write_json(base / "authority-lineage-proof.json",authority_source_proofs)
+    if args.native_case in {"builder_fields", "loan_returns"}:
+        # Unlike a fixture-authored inspection revision, this witness starts
+        # with the retained Core-owned generation publication, including the
+        # real local resource bundles. Independently readmit the exact raw
+        # result, then prove the already committed source matches it.
+        from adaos.e2e.activity_design_conformance import proposed_activity_oracle
+        from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
+        from adaos.services.builder.prototype_publications import PrototypePublications
+        prepared = json.loads((authority_case_dir / "prepared.json").read_text(encoding="utf-8"))
+        candidate = json.loads((authority_case_dir / "actual-candidate.json").read_text(encoding="utf-8"))
+        independently_compiled = compile_semantic_prototype_candidate(candidate,
+            brief=prepared["prototype_brief"],project_ref="project:" + SCENARIO)
+        retained_compiled = json.loads((authority_case_dir / "compiled.json").read_text(encoding="utf-8"))
+        assert independently_compiled == retained_compiled
+        assert authority_projection["semantic_document"] == retained_compiled["semantic_document"]
+        assert authority_projection["prototype_brief"] == prepared["prototype_brief"]
+        verdict = proposed_activity_oracle(args.native_case, independently_compiled, prepared["prototype_brief"])
+        assert verdict == json.loads((authority_case_dir / "primary-oracle.json").read_text(encoding="utf-8"))
+        native_activity_verdict = {**verdict,"authority_publication":authority_source_proofs[authority_projection["revision"]]}
+        materialized = PrototypePublications(authority_workflow.state_dir).ready(authority_projection["publication_ref"])["preparation"]
+        assert materialized["compiled"]["webui"] == reference
+        if args.native_case == "loan_returns":
+            from adaos.services.resources.prototype import PrototypeResourceService
+            [resource] = materialized["compiled"]["prototype_resources"]
+            assert resource["resource_ref"] == verdict["resource_ref"]
+            resource_type = resource["resource_type"]
+            snapshot = PrototypeResourceService(state_dir=authority_workflow.state_dir).snapshot(resource_type)
+            # Ordinary materialization adds its independent record revision
+            # envelope. The seed values and associations must otherwise match.
+            assert snapshot and snapshot["generation"] == 0
+            assert snapshot["records"] == [{**row,"revision":1} for row in resource["records"]]
+            status_field = next(row for row in authority_projection["semantic_document"]["resources"][0]["fields"]
+                                if row["id"] == verdict["fields"]["status"])
+            status_labels = {value:{locale:value for locale in ("en","ru")} for value in ("out","returned")}
+            for option in status_field.get("options", []):
+                if option["value"] in status_labels:
+                    status_labels[option["value"]] = {locale:option["label"][locale] for locale in ("en","ru")}
+            native_resource_binding = {"resource_type":resource_type,"bundle_digest":snapshot["bundle_digest"],
+                "publication_ref":authority_projection["publication_ref"],"revision":authority_projection["revision"],
+                "status_labels":status_labels}
+            native_activity_verdict["runtime_resource"] = native_resource_binding
+        write_json(base / "native-activity-owner-source-proof.json",native_activity_verdict)
     if args.studio_witness:
         from adaos.services.builder.ui_studio import BuilderUIStudioService
         studio=BuilderUIStudioService.from_context()
@@ -1141,6 +1212,11 @@ app.include_router(gateway.router)
 app.include_router(node_api.router,prefix='/api/node')
 app.include_router(personalization.router,prefix='/api')
 app.include_router(builder.router,prefix='/api/builder')
+if native_resource_binding is not None:
+    # Real production resource ingress, not a fixture-specific read or write
+    # response. The copied immutable publication owns these local records.
+    from adaos.apps.api import resources
+    app.include_router(resources.router,prefix='/api/resources')
 if installed:
     from adaos.apps.api import tool_bridge
     app.include_router(tool_bridge.router,prefix='/api')
@@ -1328,6 +1404,19 @@ def observation(): return copy.deepcopy(advertised)
 def native_activity_proof():
     if native_activity_verdict is None: raise HTTPException(404)
     return copy.deepcopy(native_activity_verdict)
+
+@app.get('/fixture/native-resource-records', dependencies=[Depends(require_token)])
+def native_resource_records():
+    # Read only, for the independent browser oracle. Only the ordinary
+    # rendered resource command can change the isolated records.
+    if native_resource_binding is None: raise HTTPException(404)
+    from adaos.services.resources.prototype import PrototypeResourceService
+    from adaos.services.builder.generation_authoring import generation_publication_projection
+    projection = generation_publication_projection(authority_workflow,publication_ref=native_resource_binding["publication_ref"])
+    assert projection["is_current"] and projection["revision"] == native_resource_binding["revision"]
+    snapshot = PrototypeResourceService(state_dir=authority_workflow.state_dir).snapshot(native_resource_binding["resource_type"])
+    assert snapshot and snapshot["bundle_digest"] == native_resource_binding["bundle_digest"]
+    return {**native_resource_binding,"generation":snapshot["generation"],"records":copy.deepcopy(snapshot["records"])}
 
 @app.get('/fixture/decision-observation/{kind}', dependencies=[Depends(require_token)])
 def decision_observation(kind:str):
