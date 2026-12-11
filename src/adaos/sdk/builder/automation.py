@@ -396,6 +396,13 @@ def get_state(
     return result
 
 
+def project_activity_recovery(observation: Mapping[str, Any]) -> dict[str, Any]:
+    """Project localized help from the current status without obtaining a retry offer."""
+    from adaos.services.builder.activity_experience import project_automation_recovery_copy
+
+    return project_automation_recovery_copy(observation)
+
+
 def get_diagnostics(
     *,
     object_type: str,

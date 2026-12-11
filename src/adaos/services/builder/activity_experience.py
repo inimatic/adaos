@@ -37,6 +37,27 @@ def _copy(target: dict[str, Any], key: str, en: str, ru: str, *, paths=None, **p
     target[key + "_i18n"] = spec
 
 
+def project_automation_recovery_copy(observation: Mapping[str, Any]) -> dict[str, Any]:
+    """Explain an observed failure without claiming any particular retry is available.
+
+    Do not copy raw errors or infer a cause from their text. The attended
+    Automation dialog still obtains and verifies any exact retry offer.
+    """
+    if observation.get("status") != "failed":
+        return {}
+    stage = _text(observation.get("failure_stage"))
+    summary = {
+        "deterministic_validation": ("Builder stopped at the checks for the new version.",
+                                     "Builder остановился на проверках новой версии."),
+        "model_execution": ("Builder could not finish generating the new version.",
+                            "Builder не смог завершить генерацию новой версии."),
+    }.get(stage, ("Builder could not finish preparing the new version.",
+                   "Builder не смог завершить подготовку новой версии."))
+    result: dict[str, Any] = {}
+    _copy(result, "recovery_summary", *summary)
+    return result
+
+
 _ISSUE_STATUS = {
     "open": ("In the plan", "В плане"),
     "in_progress": ("In progress", "В работе"),

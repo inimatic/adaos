@@ -7,7 +7,7 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator
 
-from adaos.services.builder.activity_experience import project_builder_experience
+from adaos.services.builder.activity_experience import project_automation_recovery_copy, project_builder_experience
 from adaos.services.builder.task_spec import seal
 
 
@@ -125,3 +125,24 @@ def test_accepted_prototype_criteria_do_not_appear_as_implementation_success():
     assert rows['lend']['status_label_i18n']['translations']['ru']=='Закрыто в прототипе'
     assert rows['storage']['status_label']=='Issue closed'
     assert all('status_label' not in row for row in result['review_items'])
+
+
+def test_basic_recovery_uses_observed_stage_without_projecting_technical_failures_or_offers():
+    failure = {"status": "failed", "failure_stage": "deterministic_validation",
+               "error": "private trace: model failed; run hidden command", "retryable": True}
+    before = copy.deepcopy(failure)
+    summary = project_automation_recovery_copy(failure)
+    assert failure == before
+    assert summary == {
+        "recovery_summary": "Builder stopped at the checks for the new version.",
+        "recovery_summary_i18n": {"translations": {
+            "en": "Builder stopped at the checks for the new version.",
+            "ru": "Builder остановился на проверках новой версии.",
+        }},
+    }
+    assert "generating" in project_automation_recovery_copy({**failure, "failure_stage": "model_execution"})["recovery_summary"]
+    for stage in (None, {}, "candidate_materialization", "packaged pytest timed out"):
+        fallback = project_automation_recovery_copy({**failure, "failure_stage": stage})
+        assert "preparing" in fallback["recovery_summary"]
+    assert project_automation_recovery_copy({**failure, "status": "completed"}) == {}
+    assert project_automation_recovery_copy({"status": "queued"}) == {}
