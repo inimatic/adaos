@@ -186,6 +186,26 @@
             "additionalProperties": { "type": "string", "minLength": 1 } } } }
       ]
     },
+    "choiceValueLabelTexts": {
+      "type": "object",
+      "maxProperties": 128,
+      "description": "Exact localized captions keyed by canonical stored choice token. These are display-only text specs, independent of record values, queries and operations.",
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false, "required": ["translations"],
+        "properties": {
+          "key": {"type": "string", "minLength": 1},
+          "fallback": {"type": "string"},
+          "translations": {"type": "object", "minProperties": 1,
+            "additionalProperties": {"type": "string", "minLength": 1}}
+        }
+      }
+    },
+    "tableDisplayInputs": {
+      "type": "object", "additionalProperties": true,
+      "properties": {"columns": {"if": {"type": "array"}, "then": {"items": {
+        "if": {"type": "object"}, "then": {"properties": {"valueLabelI18n": {"$ref": "#/$defs/choiceValueLabelTexts"}}}
+      }}}}
+    },
     "i18nDataParameter": {
       "oneOf": [
         { "type": "object", "additionalProperties": false, "required": ["source", "value"],
@@ -983,6 +1003,10 @@
           }
         },
         {
+          "if": { "properties": { "type": { "const": "ui.table" } } },
+          "then": { "properties": { "inputs": { "$ref": "#/$defs/tableDisplayInputs" } } }
+        },
+        {
           "if": { "properties": { "type": { "const": "ui.list" } } },
           "then": {
             "properties": {
@@ -1537,6 +1561,10 @@
               "inputs": { "$ref": "#/$defs/formInputs" }
             }
           }
+        },
+        {
+          "if": { "properties": { "type": { "const": "ui.table" } } },
+          "then": { "properties": { "inputs": { "$ref": "#/$defs/tableDisplayInputs" } } }
         },
         {
           "if": { "properties": { "type": { "const": "ui.list" } } },
@@ -2436,6 +2464,35 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "valueLabelI18n": {
+                "type": "object",
+                "maxProperties": 128,
+                "description": "Exact localized captions keyed by canonical stored choice token. These are display-only text specs, independent of record values, queries and operations.",
+                "additionalProperties": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "translations"
+                  ],
+                  "properties": {
+                    "key": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "fallback": {
+                      "type": "string"
+                    },
+                    "translations": {
+                      "type": "object",
+                      "minProperties": 1,
+                      "additionalProperties": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -2552,6 +2609,7 @@
               "presentation": { "enum": ["text", "badge", "tags", "date", "number", "person"] },
               "hideWhenEmpty": { "type": "boolean" },
               "valueLabels": {"type": "object", "additionalProperties": {"type": "string"}},
+              "valueLabelI18n": {"$ref": "#/$defs/choiceValueLabelTexts"},
               "valueI18nPrefix": {"type": "string"},
               "optionsDataSource": {"allOf": [{"$ref": "#/$defs/dataSource"}, {"properties": {"kind": {"enum": ["resourceQuery", "skill", "mcp"]}}}]},
               "optionValuePath": {"$ref": "#/$defs/fieldPath"},
@@ -3008,7 +3066,8 @@
         "itemIdKey": { "$ref": "#/$defs/fieldPath" },
         "stateKey": { "type": "string", "minLength": 1 },
         "fields": { "type": "array", "items": { "type": "object", "additionalProperties": true,
-          "properties": {"unobservedText": {"type": "string"}, "unobservedText_i18n": {"$ref": "#/$defs/i18nTextSpec"}} } },
+          "properties": {"unobservedText": {"type": "string"}, "unobservedText_i18n": {"$ref": "#/$defs/i18nTextSpec"},
+            "valueLabelI18n": {"$ref": "#/$defs/choiceValueLabelTexts"}} } },
         "imageKey": { "$ref": "#/$defs/fieldPath" },
         "initialsKey": { "$ref": "#/$defs/fieldPath" },
         "imageAltKey": { "$ref": "#/$defs/fieldPath" },

@@ -32,6 +32,51 @@ def test_parameterized_display_localization_preserves_data_dependency_and_identi
     assert value["title_i18n"]["dataParams"] == retained
 
 
+def test_choice_values_use_exact_owner_locale_texts_in_existing_renderer_fields():
+    from jsonschema import Draft202012Validator
+    from pathlib import Path
+    # One exact value appears in four ordinary field projections. Its label
+    # must neither change the canonical token nor depend on a global dictionary.
+    field = {"valueI18nPrefix":"value.status.","valueLabels":{"out":"Out","returned":"Returned","unknown":"Unknown"},
+             "valueLabelI18n":{"out":{"translations":{"ru":"Выдано сейчас"}}}}
+    types = {"ui.table":"columns","ui.list":"meta","item.details":"fields","collection.board":"cardFields"}
+    widgets = [{"id":name,"type":name,"inputs":{key:[{"key":"status",**copy.deepcopy(field)}]},
+                "dataSource":{"kind":"static","literal":True,"value":[{"id":"1","status":"out",**copy.deepcopy(field)}]},
+                "actions":[{"id":"update","params":{"payload":{"status":"returned"}}}]}
+               for name,key in types.items()]
+    live={"id":"live","type":"item.details","inputs":{"fields":[{"id":"status",**copy.deepcopy(field),
+                "optionsDataSource":{"kind":"resourceQuery","resourceType":"related"}}]}}
+    authored={"ui":{"application":{"desktop":{"pageSchema":{"widgets":[{"id":"group","type":"layout.group","children":[*widgets,live]}]}},
+            "modals":{"review":{"schema":{"widgets":[copy.deepcopy(widgets[2])]}}}}}}
+    original=copy.deepcopy(authored)
+    result=copy.deepcopy(authored)
+    dictionaries={"en":{"value.status.out":"Out","value.status.returned":"Returned"},
+                  "ru":{"value.status.out":"Выдано","value.status.returned":"Возвращено"}}
+    apply_display_localizations(result,dictionaries)
+    app=result["ui"]["application"]
+    children=app["desktop"]["pageSchema"]["widgets"][0]["children"]
+    expected={"out":{"key":"value.status.out","fallback":"Out","translations":{"en":"Out","ru":"Выдано сейчас"}},
+              "returned":{"key":"value.status.returned","fallback":"Returned","translations":{"en":"Returned","ru":"Возвращено"}}}
+    for index,(kind,key) in enumerate(types.items()):
+        actual=children[index]["inputs"][key][0]
+        assert actual["valueLabelI18n"]==expected
+        assert actual["valueLabels"]==field["valueLabels"] and actual["valueI18nPrefix"]==field["valueI18nPrefix"]
+        assert children[index]["dataSource"]==widgets[index]["dataSource"]
+        assert children[index]["actions"]==widgets[index]["actions"]
+    assert children[-1]==live
+    assert app["modals"]["review"]["schema"]["widgets"][0]["inputs"]["fields"][0]["valueLabelI18n"]==expected
+    assert authored==original
+    assert "unknown" not in expected
+    # Runtime descriptor is typed; data parameters in a stored choice caption
+    # are not a second, implicit dependency on an observed record.
+    schema=json.loads((Path(__file__).resolve().parents[1]/"src/adaos/abi/webui.v1.schema.json").read_text("utf-8"))
+    validator=Draft202012Validator({"$defs":schema["$defs"],"$ref":"#/$defs/choiceValueLabelTexts"})
+    validator.validate(expected)
+    invalid=copy.deepcopy(expected);invalid["out"]["dataParams"]={"field":{"source":"record","path":"title","fallback":"Unknown"}}
+    assert not validator.is_valid(invalid)
+    again=copy.deepcopy(result);apply_display_localizations(again,dictionaries);assert again==result
+
+
 def test_activity_fixture_projects_only_literal_display_annotations_not_owner_data():
     row = {"id": "exact", "title": "Menu", "title_i18n": {"key": "menu"}, "current": True,
            "reference": "sample:menu"}

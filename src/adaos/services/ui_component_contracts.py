@@ -85,6 +85,25 @@ def load_workspace_component_contract(version: str | None = None) -> dict[str, A
     ))
 
 
+def choice_value_label_texts_shape() -> dict[str, Any]:
+    """Owned runtime display overlay, not another model semantic data port."""
+    declaration = json.loads(CONTRACT_PATH.with_name("ui.choice_value_label_texts.v1.schema.json").read_text(encoding="utf-8"))
+    return {key: value for key, value in declaration.items() if key not in {"$schema", "$id"}}
+
+
+def runtime_list_metadata_shape(shape: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Retain the semantic family pin; enrich its exact runtime item shape.
+
+    The model continues to author choice values and locale sidecars through
+    the existing semantic declaration. The materializer can attach exact
+    display-only translations to those already owned tokens. Keep the two
+    contracts distinct instead of silently rebasing an accepted source.
+    """
+    result = copy.deepcopy(dict(shape if shape is not None else load_component_contract()["input_shapes"]["ContractListMetadata"]))
+    result["properties"]["valueLabelI18n"] = choice_value_label_texts_shape()
+    return result
+
+
 def _surface_grammar(contract: Mapping[str, Any]) -> dict[str, Any]:
     mappings = contract.get("surface_mappings") or {}
     if not mappings:
@@ -235,6 +254,10 @@ def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str
         shapes["runtime"] = {name: definitions[name] for name in ("groupInputs", "stepsListInputs", "fieldPath", "i18nTextSpec")}
         if information:
             shapes["runtime"].update({name:definitions[name] for name in ("summaryListInputs","detailsInputs")})
+            # Exact owner-local choice captions are an additive runtime
+            # display overlay, not a new semantic information surface or an
+            # authorable port of the retained workspace profiles.
+            shapes["runtime"]["detailsInputs"]["properties"]["fields"]["items"]["properties"].pop("valueLabelI18n", None)
         if typed_copy:
             shapes["runtime"].update({name: definitions[name] for name in ("i18nDataParameter", "i18nDataValue")})
         else:
@@ -535,6 +558,8 @@ def component_registration_types(value: Mapping[str, Any] | None = None) -> str:
             return kind
         raise ValueError("component_contract.input_type_not_supported")
     for name, shape in contract["input_shapes"].items():
+        if name == "ContractListMetadata":
+            shape = runtime_list_metadata_shape(shape)
         lines.append("export type " + name + " = " + ts_type(shape))
     lines.extend(["", "export const COMPONENT_CONTRACT_PROVENANCE = " + json.dumps(projection["provenance"], separators=(",", ":")) + " as const", "",
                   "export type ContractWidgetType = " + " | ".join(repr(item["id"]) for item in components),
@@ -628,6 +653,8 @@ def component_contract_findings(webui: Mapping[str, Any]) -> list[dict[str, Any]
                     if name in inputs and not Draft202012Validator({"type": kind}).is_valid(inputs[name]):
                         findings.append({"code": "component.input_shape_incompatible", "severity": "error", "path": path + ".inputs." + name, "message": "Input disagrees with the owned component declaration."})
                 for name, schema in component["input_shapes"].items():
+                    if value.get("type") == "ui.list" and name == "meta":
+                        schema = runtime_list_metadata_shape(schema)
                     if name in inputs and not Draft202012Validator({"type": "array", "items": schema}).is_valid(inputs[name]):
                         findings.append({"code": "component.item_shape_incompatible", "severity": "error", "path": path + ".inputs." + name, "message": "Item disagrees with the owned component declaration."})
             for key, child in value.items():

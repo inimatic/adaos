@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "adaos.ui.choice_value_label_texts.v1",
+  "type": "object",
+  "maxProperties": 128,
+  "description": "Exact localized captions keyed by canonical stored choice token. These are display-only text specs, independent of record values, queries and operations.",
+  "additionalProperties": {
+    "type": "object", "additionalProperties": false, "required": ["translations"],
+    "properties": {
+      "key": {"type": "string", "minLength": 1},
+      "fallback": {"type": "string"},
+      "translations": {"type": "object", "minProperties": 1,
+        "additionalProperties": {"type": "string", "minLength": 1}}
+    }
+  }
+}

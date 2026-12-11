@@ -25,9 +25,16 @@ def test_generated_client_registration_types_have_one_source():
 
 def test_list_metadata_abi_and_renderer_types_are_derived_from_the_owned_contract():
     from adaos.services.root_mcp.descriptor_search import get_descriptor_item
+    from adaos.services.ui_component_contracts import runtime_list_metadata_shape, choice_value_label_texts_shape
     declaration=load_component_contract()
     schema=json.loads((ROOT/'src/adaos/abi/webui.v1.schema.json').read_text(encoding='utf8'))
-    assert schema['$defs']['listInputs']['properties']['meta']['items']==declaration['input_shapes']['ContractListMetadata']
+    runtime=runtime_list_metadata_shape()
+    assert schema['$defs']['listInputs']['properties']['meta']['items']==runtime
+    assert schema['$defs']['choiceValueLabelTexts']==choice_value_label_texts_shape()
+    # Runtime-only caption specs are typed, but cannot rebase the already
+    # qualified model-facing component family or add a semantic data port.
+    assert runtime['properties'].pop('valueLabelI18n')==choice_value_label_texts_shape()
+    assert runtime==declaration['input_shapes']['ContractListMetadata']
     projection=project_component_contract()
     assert projection['validation_index']['ui.list']['input_shapes']['meta']==declaration['input_shapes']['ContractListMetadata']
     assert 'ContractListMetadata' in component_registration_types()

@@ -14,6 +14,8 @@ _MAX_DICTIONARY_BYTES = 1024 * 1024
 _LOCALES = ("en", "ru")
 _DISPLAY_SPEC_FIELDS = {"key", "fallback", "params", "translations", "dataParams"}
 _INERT_BRANCHES = {"dataSource", "actions", "initialState", "params", "dataParams", "dictionary"}
+_CHOICE_FIELDS = {"ui.table": "columns", "ui.list": "meta", "item.details": "fields", "collection.board": "cardFields"}
+_MAX_CHOICE_LABELS = 128
 
 
 def read_semantic_locale_dictionaries(root: Path) -> dict[str, dict[str, str]]:
@@ -46,6 +48,7 @@ def apply_display_localizations(value: Any, dictionaries: Mapping[str, Mapping[s
     if not isinstance(dictionaries, Mapping):
         return
     _apply_display_refs(value, dictionaries)
+    _project_choice_value_texts(value, dictionaries)
     # In an admitted activity fixture, the compiler deliberately attaches
     # display-only i18n refs to literal sample rows/messages. Retain the raw
     # row identity and value; enrich only those exact presentation refs from
@@ -62,6 +65,73 @@ def apply_display_localizations(value: Any, dictionaries: Mapping[str, Mapping[s
             source = widget.get("dataSource")
             if isinstance(source, dict) and source.get("kind") == "static" and source.get("literal") is True:
                 _apply_display_refs(source, dictionaries)
+
+
+def _project_choice_value_texts(value: Any, dictionaries: Mapping[str, Mapping[str, str]]) -> None:
+    """A field's exact locale captions must not depend on a global dictionary.
+
+    The existing compiler's choice token/fallback/prefix remain authored
+    verbatim. Admit only their exact retained display texts, never a record,
+    action, live relation label source or new data binding. The runtime
+    overlay is independent of the immutable authored source.
+    """
+    if not isinstance(value, Mapping):
+        return
+    ui = value.get("ui")
+    application = ui.get("application") if isinstance(ui, Mapping) else value
+    if not isinstance(application, Mapping):
+        return
+    desktop = application.get("desktop") or {}
+    pages = [desktop.get("pageSchema")] if isinstance(desktop, Mapping) else []
+    modals = application.get("modals") or {}
+    if isinstance(modals, Mapping):
+        pages.extend(modal.get("schema", modal) for modal in modals.values() if isinstance(modal, Mapping))
+    from adaos.services.ui_widget_inputs import flatten_widgets
+    for page in pages:
+        if not isinstance(page, Mapping):
+            continue
+        for widget in flatten_widgets(page.get("widgets") or []):
+            name = _CHOICE_FIELDS.get(widget.get("type"))
+            inputs = widget.get("inputs") or {}
+            fields = inputs.get(name) if name and isinstance(inputs, Mapping) else None
+            if not isinstance(fields, list):
+                continue
+            for field in fields:
+                if not isinstance(field, dict) or field.get("optionsDataSource"):
+                    continue
+                prefix, labels = field.get("valueI18nPrefix"), field.get("valueLabels")
+                if (not isinstance(prefix, str) or not prefix or not isinstance(labels, Mapping)
+                        or len(labels) > _MAX_CHOICE_LABELS):
+                    continue
+                existing = field.get("valueLabelI18n", {})
+                if not isinstance(existing, Mapping) or len(set(existing) | set(labels)) > _MAX_CHOICE_LABELS:
+                    continue
+                projected = dict(existing)
+                for token, fallback in labels.items():
+                    if (not isinstance(token, str) or not isinstance(fallback, str)
+                            or token in {"__proto__", "constructor", "prototype"}):
+                        continue
+                    explicit = existing.get(token, {})
+                    if not isinstance(explicit, Mapping):
+                        continue
+                    spec = dict(explicit)
+                    key = spec.get("key", prefix + token)
+                    if not isinstance(key, str) or not key:
+                        continue
+                    locales = spec.get("translations", {})
+                    translations = dict(locales) if isinstance(locales, Mapping) else {}
+                    for locale in _LOCALES:
+                        dictionary = dictionaries.get(locale)
+                        text = dictionary.get(key) if isinstance(dictionary, Mapping) else None
+                        if isinstance(text, str) and text.strip():
+                            translations.setdefault(locale, text)
+                    if translations:
+                        spec.setdefault("key", key)
+                        spec.setdefault("fallback", fallback)
+                        spec["translations"] = translations
+                        projected[token] = spec
+                if projected and projected != existing:
+                    field["valueLabelI18n"] = projected
 
 
 def _apply_display_refs(value: Any, dictionaries: Mapping[str, Mapping[str, str]]) -> None:
