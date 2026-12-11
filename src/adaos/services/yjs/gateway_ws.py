@@ -60,7 +60,7 @@ from adaos.services.workspaces import ensure_workspace, get_workspace, workspace
 from adaos.services.yjs.bootstrap import ensure_webspace_seeded_from_scenario, write_runtime_bootstrap_state
 from adaos.services.yjs.doc import invalidate_live_map_value_cache
 from adaos.services.yjs.observers import attach_room_observers, forget_room_observers
-from adaos.services.yjs.projection_convergence import NavigationSuperseded, navigation_commit
+from adaos.services.yjs.projection_convergence import NavigationSuperseded, navigation_commit_async
 from adaos.services.yjs.scenario_projection import active_projection, effective_branch, has_effective_branch
 from adaos.services.yjs.store import (
     current_ystore_write_metadata,
@@ -8270,7 +8270,7 @@ async def _republish_committed_navigation(
         await require_current_navigation_release(webspace_id, navigation_id, scenario_id, receipt["identity"])
         phases["current_release_check"] = _elapsed_ms_since(stage)
         stage = time.perf_counter()
-        with navigation_commit(webspace_id, navigation_id):
+        async with navigation_commit_async(webspace_id, navigation_id):
             if current_receipt() != receipt:
                 return failure("navigation_superseded")
             raw_contract = ydoc.get_map("runtime").get("materialization")
@@ -8425,30 +8425,31 @@ async def _apply_room_materialized_payload(
         try:
             stage_started = time.perf_counter()
             try:
-                with navigation_commit(webspace_id, navigation_id or None), ystore_write_metadata_sync(
-                    root_names=["ui", "data", "registry", "runtime"],
-                    source=f"yjs.gateway_ws.{reason}.materialized_payload",
-                    owner="core:yjs_gateway",
-                    channel="core.yjs.gateway.materialized_payload",
-                    governed=True,
-                ):
-                    if payload_scenario:
-                        note_authoritative_current_scenario(
-                            webspace_id, payload_scenario, reason=f"{reason}:materialized_prepare",
+                async with navigation_commit_async(webspace_id, navigation_id or None):
+                    with ystore_write_metadata_sync(
+                        root_names=["ui", "data", "registry", "runtime"],
+                        source=f"yjs.gateway_ws.{reason}.materialized_payload",
+                        owner="core:yjs_gateway",
+                        channel="core.yjs.gateway.materialized_payload",
+                        governed=True,
+                    ):
+                        if payload_scenario:
+                            note_authoritative_current_scenario(
+                                webspace_id, payload_scenario, reason=f"{reason}:materialized_prepare",
+                            )
+                            owned_lease = _AUTHORITATIVE_SCENARIO_LEASES.get(lease_key)
+                        apply_kwargs: dict[str, Any] = {
+                            "materialization_identity": materialization_identity,
+                        }
+                        if navigation_id:
+                            apply_kwargs["expected_request_id"] = navigation_id
+                            apply_kwargs["defer_publication"] = True
+                        runtime.apply_materialized_payload_to_doc(
+                            ydoc,
+                            webspace_id,
+                            payload,
+                            **apply_kwargs,
                         )
-                        owned_lease = _AUTHORITATIVE_SCENARIO_LEASES.get(lease_key)
-                    apply_kwargs: dict[str, Any] = {
-                        "materialization_identity": materialization_identity,
-                    }
-                    if navigation_id:
-                        apply_kwargs["expected_request_id"] = navigation_id
-                        apply_kwargs["defer_publication"] = True
-                    runtime.apply_materialized_payload_to_doc(
-                        ydoc,
-                        webspace_id,
-                        payload,
-                        **apply_kwargs,
-                    )
             finally:
                 phase_timings_ms["branch_apply"] = _elapsed_ms_since(stage_started)
             try:
@@ -8961,7 +8962,7 @@ async def _commit_detached_navigation_update(
         phase_timings_ms["selector_persistence"] = _elapsed_ms_since(selector_started)
         if overlay_persistence is not None:
             result["overlay_persistence"] = overlay_persistence
-        with navigation_commit(webspace_id, navigation_id):
+        async with navigation_commit_async(webspace_id, navigation_id):
             note_authoritative_current_scenario(
                 webspace_id, scenario_id, reason=f"{reason}:detached_commit",
             )

@@ -1051,7 +1051,7 @@ class AdaosMemoryYStore(BaseYStore):
         from adaos.services.yjs.sidecar_authority import (
             assert_python_yjs_write_authority,
         )
-        from adaos.services.yjs.projection_convergence import navigation_commit
+        from adaos.services.yjs.projection_convergence import navigation_commit_async
 
         await assert_python_yjs_write_authority(self.path)
         payload = bytes(data or b"")
@@ -1090,107 +1090,108 @@ class AdaosMemoryYStore(BaseYStore):
         # A detached navigation stages an independent document. Its update
         # must acquire the latest-intent fence at the actual store mutation,
         # after any metadata/authority awaits, not only before dispatch.
-        with navigation_commit(self.path, expected_navigation_id), self._lock:
-            if expected_navigation_id and self._evicted:
-                return False
-            was_empty = not self._updates
-            self._write_total += 1
-            if update_kind == "diff":
-                self._diff_write_total += 1
-            elif update_kind == "snapshot":
-                self._snapshot_write_total += 1
-                if not self._updates:
-                    self._base_snapshot_present = True
-                    self._base_state_vector = bytes(state_vector or b"") or None
-            self._last_write_at = now
-            self._last_update_bytes = len(payload)
-            if update_kind != "snapshot" or not was_empty:
-                self._base_state_vector = None
-            compaction_failed = False
-            if self.document_ttl is not None and self._updates:
-                last_ts = self._updates[-1][2]
-                if now - last_ts > self.document_ttl:
-                    if self._snapshot_compaction_backoff_remaining_locked(now) > 0.0:
+        async with navigation_commit_async(self.path, expected_navigation_id):
+            with self._lock:
+                if expected_navigation_id and self._evicted:
+                    return False
+                was_empty = not self._updates
+                self._write_total += 1
+                if update_kind == "diff":
+                    self._diff_write_total += 1
+                elif update_kind == "snapshot":
+                    self._snapshot_write_total += 1
+                    if not self._updates:
+                        self._base_snapshot_present = True
+                        self._base_state_vector = bytes(state_vector or b"") or None
+                self._last_write_at = now
+                self._last_update_bytes = len(payload)
+                if update_kind != "snapshot" or not was_empty:
+                    self._base_state_vector = None
+                compaction_failed = False
+                if self.document_ttl is not None and self._updates:
+                    last_ts = self._updates[-1][2]
+                    if now - last_ts > self.document_ttl:
+                        if self._snapshot_compaction_backoff_remaining_locked(now) > 0.0:
+                            self._snapshot_compaction_suppressed_total += 1
+                        else:
+                            try:
+                                self._compact_updates_locked(now=now, keep_tail=0, reason="document_ttl")
+                            except BaseException as exc:
+                                if _is_fatal_base_exception(exc):
+                                    raise
+                                compaction_failed = True
+                                self._record_snapshot_compaction_failure_locked(exc, now=now)
+                                _log.warning(
+                                    "YStore TTL compaction failed; retaining replay log webspace=%s error=%s",
+                                    self.path,
+                                    self._last_snapshot_compaction_error,
+                                    exc_info=True,
+                                )
+
+                self._updates.append((payload, metadata, now))
+                compact_reason = self._replay_compaction_reason_locked()
+                if compact_reason:
+                    if compaction_failed or self._snapshot_compaction_backoff_remaining_locked(now) > 0.0:
                         self._snapshot_compaction_suppressed_total += 1
                     else:
                         try:
-                            self._compact_updates_locked(now=now, keep_tail=0, reason="document_ttl")
+                            self._compact_updates_locked(now=now, keep_tail=self.replay_window, reason=compact_reason)
                         except BaseException as exc:
                             if _is_fatal_base_exception(exc):
                                 raise
                             compaction_failed = True
                             self._record_snapshot_compaction_failure_locked(exc, now=now)
                             _log.warning(
-                                "YStore TTL compaction failed; retaining replay log webspace=%s error=%s",
+                                "YStore replay compaction failed; retaining replay log webspace=%s reason=%s error=%s",
                                 self.path,
+                                compact_reason,
                                 self._last_snapshot_compaction_error,
                                 exc_info=True,
                             )
-
-            self._updates.append((payload, metadata, now))
-            compact_reason = self._replay_compaction_reason_locked()
-            if compact_reason:
-                if compaction_failed or self._snapshot_compaction_backoff_remaining_locked(now) > 0.0:
-                    self._snapshot_compaction_suppressed_total += 1
-                else:
-                    try:
-                        self._compact_updates_locked(now=now, keep_tail=self.replay_window, reason=compact_reason)
-                    except BaseException as exc:
-                        if _is_fatal_base_exception(exc):
-                            raise
-                        compaction_failed = True
-                        self._record_snapshot_compaction_failure_locked(exc, now=now)
-                        _log.warning(
-                            "YStore replay compaction failed; retaining replay log webspace=%s reason=%s error=%s",
-                            self.path,
-                            compact_reason,
-                            self._last_snapshot_compaction_error,
-                            exc_info=True,
-                        )
+                    if (
+                        not compaction_failed
+                        and self.auto_backup_after_compact
+                        and not self._auto_backup_inflight
+                        and self._snapshot_compaction_backoff_remaining_locked(now) <= 0.0
+                        and (self._last_auto_backup_at <= 0.0 or now - self._last_auto_backup_at >= self.auto_backup_cooldown_sec)
+                    ):
+                        self._auto_backup_inflight = True
+                        auto_backup_reason = compact_reason
                 if (
-                    not compaction_failed
+                    auto_backup_reason is None
+                    and not compaction_failed
                     and self.auto_backup_after_compact
+                    and self.auto_backup_large_update_bytes > 0
+                    and len(payload) >= int(self.auto_backup_large_update_bytes)
                     and not self._auto_backup_inflight
                     and self._snapshot_compaction_backoff_remaining_locked(now) <= 0.0
-                    and (self._last_auto_backup_at <= 0.0 or now - self._last_auto_backup_at >= self.auto_backup_cooldown_sec)
                 ):
-                    self._auto_backup_inflight = True
-                    auto_backup_reason = compact_reason
-            if (
-                auto_backup_reason is None
-                and not compaction_failed
-                and self.auto_backup_after_compact
-                and self.auto_backup_large_update_bytes > 0
-                and len(payload) >= int(self.auto_backup_large_update_bytes)
-                and not self._auto_backup_inflight
-                and self._snapshot_compaction_backoff_remaining_locked(now) <= 0.0
-            ):
-                cooldown_remaining = (
-                    0.0
-                    if self._last_auto_backup_at <= 0.0
-                    else max(0.0, float(self.auto_backup_cooldown_sec) - (now - self._last_auto_backup_at))
-                )
-                self._auto_backup_inflight = True
-                auto_backup_reason = "large_update"
-                auto_backup_debounce_override = float(self.auto_backup_large_update_debounce_sec) + cooldown_remaining
-            if (
-                auto_backup_reason is None
-                and not compaction_failed
-                and self.auto_backup_after_compact
-                and not self._auto_backup_inflight
-                and self._snapshot_compaction_backoff_remaining_locked(now) <= 0.0
-            ):
-                pressure_reason = self._replay_pressure_reason_locked()
-                if pressure_reason:
                     cooldown_remaining = (
                         0.0
                         if self._last_auto_backup_at <= 0.0
                         else max(0.0, float(self.auto_backup_cooldown_sec) - (now - self._last_auto_backup_at))
                     )
                     self._auto_backup_inflight = True
-                    auto_backup_reason = pressure_reason
-                    auto_backup_debounce_override = float(self.auto_backup_replay_pressure_debounce_sec) + cooldown_remaining
-            self._generation += 1
+                    auto_backup_reason = "large_update"
+                    auto_backup_debounce_override = float(self.auto_backup_large_update_debounce_sec) + cooldown_remaining
+                if (
+                    auto_backup_reason is None
+                    and not compaction_failed
+                    and self.auto_backup_after_compact
+                    and not self._auto_backup_inflight
+                    and self._snapshot_compaction_backoff_remaining_locked(now) <= 0.0
+                ):
+                    pressure_reason = self._replay_pressure_reason_locked()
+                    if pressure_reason:
+                        cooldown_remaining = (
+                            0.0
+                            if self._last_auto_backup_at <= 0.0
+                            else max(0.0, float(self.auto_backup_cooldown_sec) - (now - self._last_auto_backup_at))
+                        )
+                        self._auto_backup_inflight = True
+                        auto_backup_reason = pressure_reason
+                        auto_backup_debounce_override = float(self.auto_backup_replay_pressure_debounce_sec) + cooldown_remaining
+                self._generation += 1
         _observe_ystore_write(self.path, payload)
         if notify:
             try:

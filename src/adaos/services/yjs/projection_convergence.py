@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
+import logging
 import re
 import threading
 import time
 import weakref
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from typing import Any, Mapping
@@ -31,6 +33,7 @@ _MAX_WEBSPACES = 256
 _MAX_CLIENTS = 32
 _navigation_gates: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _UNOBSERVED = object()
+_log = logging.getLogger(__name__)
 
 
 class NavigationSuperseded(RuntimeError):
@@ -108,6 +111,46 @@ def navigation_commit(webspace: str, request_id: str | None):
         if not navigation_can_commit(webspace, request_id):
             raise NavigationSuperseded()
         yield
+
+
+@asynccontextmanager
+async def navigation_gate_async(webspace: str, *, required: bool = True):
+    """Acquire the existing native-owner fence without parking the room loop.
+
+    The critical section must remain synchronous: the same thread owns the
+    reentrant gate for both the sync owner and its loop callers. Only waiting
+    for another thread (e.g. a confirmed selector's SQLite writer) may yield.
+    No new lock, admission, grant, or timeout is implied by this adapter.
+    """
+    if not required:
+        yield
+        return
+    gate = _navigation_gate(webspace)
+    started = time.perf_counter()
+    while not gate.acquire(blocking=False):
+        await asyncio.sleep(0.01)
+    waited = (time.perf_counter() - started) * 1000
+    try:
+        yield
+    finally:
+        gate.release()
+        if waited >= 100:
+            _log.info("navigation owner fence wait webspace=%s elapsed_ms=%.3f", webspace, waited)
+
+
+@asynccontextmanager
+async def navigation_commit_async(webspace: str, request_id: str | None):
+    """The same commit check after cooperative acquisition on an async owner."""
+    async with navigation_gate_async(webspace, required=bool(request_id)):
+        if request_id and not navigation_can_commit(webspace, request_id):
+            raise NavigationSuperseded()
+        yield
+
+
+async def navigation_fenced_call(webspace: str, operation, /, *args, **kwargs):
+    """Execute an existing synchronous, fence-aware receipt/status operation."""
+    async with navigation_gate_async(webspace):
+        return operation(*args, **kwargs)
 
 
 def _identity_snapshot(value: Any) -> dict[str, Any]:
@@ -440,6 +483,13 @@ def runtime_refresh_basis(webspace: str) -> dict[str, Any]:
 def runtime_refresh_status_write(webspace: str, expected_fence: str | None):
     """Serialize refresh status/apply with a newer navigation claim."""
     with _navigation_gate(webspace):
+        yield current_navigation_fence(webspace) == expected_fence
+
+
+@asynccontextmanager
+async def runtime_refresh_status_write_async(webspace: str, expected_fence: str | None):
+    """Cooperative acquisition, then the same exact refresh fence observation."""
+    async with navigation_gate_async(webspace):
         yield current_navigation_fence(webspace) == expected_fence
 
 

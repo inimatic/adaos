@@ -269,7 +269,7 @@ class WebspaceScenarioSwitchingService:
 
         async def admitted() -> dict[str, Any]:
             from adaos.services.yjs.projection_convergence import (
-                NavigationIntentConflict, NavigationSuperseded, fail_navigation_commit,
+                NavigationIntentConflict, NavigationSuperseded, fail_navigation_commit, navigation_fenced_call,
             )
             try:
                 return await self._switch_impl(operations, webspace_id, scenario_id, **options)
@@ -279,7 +279,9 @@ class WebspaceScenarioSwitchingService:
                 raise
             except (asyncio.CancelledError, Exception):
                 if request.request_id:
-                    fail_navigation_commit(request.webspace_id, request.request_id)
+                    await navigation_fenced_call(
+                        request.webspace_id, fail_navigation_commit, request.webspace_id, request.request_id,
+                    )
                 raise
 
         if not request.request_id or wait_for_rebuild:
@@ -343,12 +345,12 @@ class WebspaceScenarioSwitchingService:
             NavigationSuperseded, NavigationTarget, claim_navigation, complete_retained_navigation,
             bind_navigation_runtime_authority, navigation_runtime_authority_digest,
             confirm_navigation_selection, mark_navigation_selector_persistence,
-            navigation_can_commit, navigation_commit, navigation_selector_persistence,
+            navigation_can_commit, navigation_commit_async, navigation_fenced_call, navigation_selector_persistence,
             reject_navigation_before_materialization,
         )
 
         home_navigation = bool(getattr(operations, "home_navigation", False))
-        if request_id and not claim_navigation(webspace_id, request_id, target=NavigationTarget(
+        if request_id and not await navigation_fenced_call(webspace_id, claim_navigation, webspace_id, request_id, target=NavigationTarget(
             scenario_id, home_navigation=home_navigation,
             set_home=request.set_home,
             release_expectation=request.release_expectation,
@@ -390,7 +392,7 @@ class WebspaceScenarioSwitchingService:
         placement_error = None
         switch_mode = operations.scenario_switch_mode()
 
-        def reject_preflight(error: str, detail: str | None = None) -> dict[str, Any]:
+        async def reject_preflight(error: str, detail: str | None = None) -> dict[str, Any]:
             finalized = operations.finalize_timing_map(timings_ms, started_at=switch_started)
             previous_scenario = str(state_before.current_scenario or "").strip() or None
             if (previous_scenario == scenario_id or placement_changed
@@ -399,7 +401,7 @@ class WebspaceScenarioSwitchingService:
                 # not certify the previous publication as current.
                 previous_scenario = None
             phases = operations.derive_phase_timings(switch_timings_ms=finalized, switch_mode=switch_mode)
-            with navigation_commit(webspace_id, request_id):
+            async with navigation_commit_async(webspace_id, request_id):
                 if request_id:
                     reject_navigation_before_materialization(webspace_id, request_id, previous_scenario=previous_scenario)
                 operations.set_rebuild_status(
@@ -421,7 +423,7 @@ class WebspaceScenarioSwitchingService:
             # A startup/repair in progress is not a missing scenario or a
             # changed release. Reject before placement/discovery, with no
             # compatibility inventory scan or target selector side effect.
-            return reject_preflight("application_registry_" + registry_readiness)
+            return await reject_preflight("application_registry_" + registry_readiness)
 
         expectation = request.release_expectation
         open_observation: RuntimeAuthorityObservation | None = None
@@ -443,7 +445,7 @@ class WebspaceScenarioSwitchingService:
             assert_current_navigation()
             operations.record_timing(timings_ms, "verify_application_release", stage_started)
             if not matches:
-                return reject_preflight(ApplicationReleaseChanged.code)
+                return await reject_preflight(ApplicationReleaseChanged.code)
 
         prepare_runtime = getattr(operations, "prepare_scenario_runtime", None)
         if prepare_runtime is not None and self.loader_space(row) != "dev":
@@ -459,7 +461,7 @@ class WebspaceScenarioSwitchingService:
             except ApplicationReleaseChanged:
                 assert_current_navigation()
                 operations.record_timing(timings_ms, "prepare_scenario_runtime", stage_started)
-                return reject_preflight(ApplicationReleaseChanged.code)
+                return await reject_preflight(ApplicationReleaseChanged.code)
             except (TrialRuntimeUnavailable, RuntimeChannelConflict) as exc:
                 placement_error = exc
             assert_current_navigation()
@@ -474,20 +476,21 @@ class WebspaceScenarioSwitchingService:
                 assert_current_navigation()
                 operations.record_timing(timings_ms, "verify_attached_runtime_authority", stage_started)
                 if not isinstance(post, RuntimeAuthorityObservation) or not open_observation.matches_attachment(post):
-                    return reject_preflight(ApplicationReleaseChanged.code)
+                    return await reject_preflight(ApplicationReleaseChanged.code)
                 admitted = post
                 admitted_digest = post.digest
             from adaos.domain.application import SelectedRuntimeEdition
             if isinstance(admitted.authority, SelectedRuntimeEdition):
                 # A logical edition is not the actual materialized placement.
-                return reject_preflight(ApplicationReleaseChanged.code)
+                return await reject_preflight(ApplicationReleaseChanged.code)
             if request_id:
                 try:
-                    bound_runtime_authority = bind_navigation_runtime_authority(
+                    bound_runtime_authority = await navigation_fenced_call(
+                        webspace_id, bind_navigation_runtime_authority,
                         webspace_id, request_id, scenario_id, admitted_digest,
                     )
                 except ApplicationReleaseChanged:
-                    return reject_preflight(ApplicationReleaseChanged.code)
+                    return await reject_preflight(ApplicationReleaseChanged.code)
         stage_started = time.perf_counter()
         rebuild_state_before = operations.describe_rebuild_state(webspace_id)
         operations.record_timing(timings_ms, "describe_rebuild_before", stage_started)
@@ -584,10 +587,14 @@ class WebspaceScenarioSwitchingService:
             # payload reuse) rather than marking an old release ready.
             switch_decision = ScenarioSwitchDecision(action="switch")
         if switch_decision.action == "skip":
-            if request_id and not complete_retained_navigation(webspace_id, request_id, scenario_id):
+            if request_id and not await navigation_fenced_call(
+                webspace_id, complete_retained_navigation, webspace_id, request_id, scenario_id,
+            ):
                 raise NavigationSuperseded()
             if request_id:
-                receipt = confirm_navigation_selection(webspace_id, request_id, scenario_id)
+                receipt = await navigation_fenced_call(
+                    webspace_id, confirm_navigation_selection, webspace_id, request_id, scenario_id,
+                )
                 if receipt is not None:
                     home_changed = resolved_set_home and row.effective_home_scenario != scenario_id
                     needs_write = home_navigation or home_changed or (
@@ -604,7 +611,7 @@ class WebspaceScenarioSwitchingService:
                         # This addressed manifest already contains the exact
                         # unchanged selection. A no-op need not enter SQLite's
                         # writer queue merely to reassert it.
-                        mark_navigation_selector_persistence(receipt, "ready")
+                        await navigation_fenced_call(webspace_id, mark_navigation_selector_persistence, receipt, "ready")
                         overlay_persistence = navigation_selector_persistence(webspace_id, request_id) or overlay_persistence
                     if overlay_persistence.get("state") == "failed":
                         return {
@@ -686,7 +693,7 @@ class WebspaceScenarioSwitchingService:
         operations.record_timing(timings_ms, "validate_scenario", stage_started)
         assert_current_navigation()
         if not scenario_exists:
-            return reject_preflight(validation_error, validation_detail)
+            return await reject_preflight(validation_error, validation_detail)
 
         # The selector and optional Home change are durable consequences of
         # the confirmed materialization, not preconditions for admission.
@@ -697,7 +704,7 @@ class WebspaceScenarioSwitchingService:
         if not wait_for_rebuild:
             scheduled_switch_timings = operations.finalize_timing_map(dict(timings_ms), started_at=switch_started)
             stage_started = time.perf_counter()
-            with navigation_commit(webspace_id, request_id):
+            async with navigation_commit_async(webspace_id, request_id):
                 operations.schedule_scenario_switch_rebuild(
                     webspace_id,
                     scenario_id=scenario_id,
@@ -712,7 +719,8 @@ class WebspaceScenarioSwitchingService:
             operations.record_timing(timings_ms, "schedule_background_rebuild", stage_started)
             finalized_timings = operations.finalize_timing_map(timings_ms, started_at=switch_started)
             current_status = operations.describe_rebuild_state(webspace_id)
-            operations.set_rebuild_status_if_current(
+            await navigation_fenced_call(
+                webspace_id, operations.set_rebuild_status_if_current,
                 webspace_id,
                 request_id,
                 switch_timings_ms=finalized_timings,

@@ -1,3 +1,6 @@
+import asyncio
+import threading
+
 import pytest
 
 from adaos.services.yjs import projection_convergence as convergence
@@ -17,6 +20,98 @@ def isolated_receipts(monkeypatch):
 
 def contract(generation="g1"):
     return {"generation": generation, "scenario_id": "applications", "payload_hash": "hash", "complete": True}
+
+
+@pytest.mark.asyncio
+async def test_selector_writer_does_not_park_room_loop_or_release_its_fence(monkeypatch):
+    from adaos.services.workspaces import index
+
+    desk, old, new = "contested-room", "nav:old", "nav:new"
+    assert convergence.claim_navigation(desk, old, target=convergence.NavigationTarget("applications"))
+    receipt = convergence.confirm_navigation_selection(desk, old, "applications")
+    entered, release = threading.Event(), threading.Event()
+    writes = []
+
+    def held_writer(webspace, scenario, **_):
+        entered.set()
+        assert release.wait(5), "room loop did not make progress while the selector writer was held"
+        writes.append((webspace, scenario))
+
+    monkeypatch.setattr(index, "_set_workspace_current_scenario_overlay", held_writer)
+    writer = asyncio.create_task(asyncio.to_thread(index.apply_navigation_selector_receipt, receipt))
+    contender = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        contender = asyncio.create_task(convergence.navigation_fenced_call(
+            desk, convergence.claim_navigation, desk, new,
+            target=convergence.NavigationTarget("context_chat"),
+        ))
+        # This barrier is on the room loop itself. It must run while the
+        # actual synchronous selector owner still has its original gate.
+        await asyncio.sleep(0.03)
+        assert not contender.done()
+        assert not writes
+        assert convergence.navigation_is_current(desk, old)
+        assert await convergence.navigation_fenced_call(
+            "other-room", convergence.claim_navigation, "other-room", "nav:other",
+        )
+    finally:
+        release.set()
+        observation = await writer
+        if contender is not None:
+            assert await contender
+    assert observation["state"] == "ready"
+    assert writes == [(desk, "applications")]
+    with pytest.raises(convergence.NavigationSuperseded):
+        async with convergence.navigation_commit_async(desk, old):
+            pytest.fail("stale asynchronous commit acquired permission")
+    async with convergence.navigation_commit_async(desk, new):
+        assert convergence.navigation_can_commit(desk, new)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_async_waiter_never_owns_gate_and_refresh_rechecks_after_wait():
+    desk, old, new = "refresh-room", "nav:old", "nav:new"
+    assert convergence.claim_navigation(desk, old)
+    entered, release = threading.Event(), threading.Event()
+
+    def held_owner():
+        with convergence.navigation_commit(desk, old):
+            entered.set()
+            assert release.wait(5)
+            assert convergence.claim_navigation(desk, new)
+
+    writer = asyncio.create_task(asyncio.to_thread(held_owner))
+    cancelled = None
+    refresh = None
+
+    async def observe_refresh():
+        async with convergence.runtime_refresh_status_write_async(desk, old) as current:
+            return current
+
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        cancelled = asyncio.create_task(convergence.navigation_fenced_call(
+            desk, convergence.claim_navigation, desk, "nav:cancelled",
+        ))
+        refresh = asyncio.create_task(observe_refresh())
+        await asyncio.sleep(0.03)
+        assert not cancelled.done() and not refresh.done()
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        assert convergence.navigation_is_current(desk, old)
+    finally:
+        release.set()
+        await writer
+        if cancelled is not None and not cancelled.done():
+            cancelled.cancel()
+            await asyncio.gather(cancelled, return_exceptions=True)
+    assert refresh is not None and await refresh is False
+    assert convergence.navigation_is_current(desk, new)
+    assert not convergence.navigation_request_known(desk, "nav:cancelled")
+    async with convergence.navigation_commit_async(desk, new):
+        assert convergence.navigation_can_commit(desk, new)
 
 
 def test_delayed_durable_navigation_cannot_restore_the_older_scenario(monkeypatch):

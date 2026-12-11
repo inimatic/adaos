@@ -5613,6 +5613,16 @@ def _set_webspace_rebuild_status_if_current(webspace_id: str, request_id: str | 
     return _set_webspace_rebuild_status(target, **fields)
 
 
+async def _set_webspace_rebuild_status_if_current_async(
+    webspace_id: str, request_id: str | None, **fields: Any,
+) -> dict[str, Any]:
+    from adaos.services.yjs.projection_convergence import navigation_fenced_call
+
+    return await navigation_fenced_call(
+        webspace_id, _set_webspace_rebuild_status_if_current, webspace_id, request_id, **fields,
+    )
+
+
 class _StaleRebuildRequestError(RuntimeError):
     def __init__(self, webspace_id: str, expected_request_id: str, current_request_id: str | None) -> None:
         self.webspace_id = str(webspace_id or "").strip()
@@ -5728,9 +5738,11 @@ async def require_current_navigation_release(
 async def persist_confirmed_navigation_selector(
     webspace_id: str, request_id: str, scenario_id: str,
 ) -> dict[str, Any] | None:
-    from adaos.services.yjs.projection_convergence import confirm_navigation_selection
+    from adaos.services.yjs.projection_convergence import confirm_navigation_selection, navigation_fenced_call
 
-    receipt = confirm_navigation_selection(webspace_id, request_id, scenario_id)
+    receipt = await navigation_fenced_call(
+        webspace_id, confirm_navigation_selection, webspace_id, request_id, scenario_id,
+    )
     if receipt is None:
         return None
     # The writer owns both the fast transaction and its deferred retry. A
@@ -5766,11 +5778,11 @@ async def commit_materialization_publication(
         observed("navigation_selector_receipt", started)
     if overlay is not None and overlay.get("state") == "failed":
         raise RuntimeError("navigation_selector_persistence_failed")
-    from adaos.services.yjs.projection_convergence import navigation_commit
+    from adaos.services.yjs.projection_convergence import navigation_commit_async
 
     started = time.perf_counter()
     try:
-        with navigation_commit(webspace_id, request_id):
+        async with navigation_commit_async(webspace_id, request_id):
             publish_materialization_observation(_resolution_operations(), webspace_id, publication)
     finally:
         observed("publication_observation", started)
@@ -5983,7 +5995,7 @@ async def commit_cached_startup_materializations_after_promotion() -> dict[str, 
                 }
             )
             committed = bool(refresh_result.get("materialized_payload_applied"))
-            _set_webspace_rebuild_status_if_current(
+            await _set_webspace_rebuild_status_if_current_async(
                 webspace_id,
                 request_id,
                 live_room_refresh=refresh_result,
@@ -6001,7 +6013,7 @@ async def commit_cached_startup_materializations_after_promotion() -> dict[str, 
             if _is_control_flow_base_exception(exc):
                 raise
             failure = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-            _set_webspace_rebuild_status_if_current(
+            await _set_webspace_rebuild_status_if_current_async(
                 webspace_id,
                 request_id,
                 live_room_refresh=failure,
@@ -7089,13 +7101,18 @@ class WebspaceScenarioRuntime:
         _check_background_projection_basis()
         _raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
         stage_started = time.perf_counter()
-        self._apply_resolved_state_in_doc(
-            ydoc,
-            webspace_id,
-            resolved,
-            inputs=inputs,
-            expected_request_id=expected_request_id,
-        )
+        from adaos.services.yjs.projection_convergence import navigation_gate_async
+
+        async with navigation_gate_async(
+            webspace_id, required=str(expected_request_id or "").startswith(("nav:", "refresh:")),
+        ):
+            self._apply_resolved_state_in_doc(
+                ydoc,
+                webspace_id,
+                resolved,
+                inputs=inputs,
+                expected_request_id=expected_request_id,
+            )
         _record_timing(timings, "apply", stage_started)
         timings.update(_copy_timing_map(self._last_apply_phase_timings_ms) or {})
 
@@ -9528,7 +9545,7 @@ async def rebuild_webspace_from_sources(
             current = describe_webspace_rebuild_state(webspace_id)
             if current.get("request_id") == request_id and current.get("pending"):
                 cancelled = isinstance(exc, asyncio.CancelledError)
-                _set_webspace_rebuild_status_if_current(
+                await _set_webspace_rebuild_status_if_current_async(
                     webspace_id, request_id, status="cancelled" if cancelled else "failed",
                     pending=False, finished_at=time.time(),
                     error="runtime_refresh_cancelled" if cancelled else "runtime_refresh_failed",
@@ -9541,7 +9558,7 @@ async def rebuild_webspace_from_sources(
         ):
             result = {**result, "ok": False, "accepted": False, "error": "runtime_refresh_superseded"}
         if not result.get("ok") and current.get("request_id") == request_id and current.get("pending"):
-            _set_webspace_rebuild_status_if_current(
+            await _set_webspace_rebuild_status_if_current_async(
                 webspace_id, request_id, status="failed", pending=False, finished_at=time.time(),
                 error=str(result.get("error") or "runtime_refresh_failed")[:120],
             )
@@ -9558,7 +9575,7 @@ async def _complete_scenario_switch_rebuild(
     switch_mode: str | None = None,
     switch_timings_ms: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    from adaos.services.yjs.projection_convergence import fail_navigation_commit
+    from adaos.services.yjs.projection_convergence import fail_navigation_commit, navigation_fenced_call
 
     try:
         result = await rebuild_webspace_from_sources(
@@ -9575,10 +9592,10 @@ async def _complete_scenario_switch_rebuild(
         )
     except (asyncio.CancelledError, Exception):
         if request_id:
-            fail_navigation_commit(webspace_id, request_id)
+            await navigation_fenced_call(webspace_id, fail_navigation_commit, webspace_id, request_id)
         raise
     if request_id and (result.get("ok") is False or result.get("accepted") is not True):
-        fail_navigation_commit(webspace_id, request_id)
+        await navigation_fenced_call(webspace_id, fail_navigation_commit, webspace_id, request_id)
     return result
 
 
@@ -9938,7 +9955,8 @@ async def go_home_webspace(
     from uuid import uuid4
 
     from adaos.services.yjs.projection_convergence import (
-        NavigationSuperseded, claim_navigation, fail_navigation_commit, navigation_can_commit, navigation_commit,
+        NavigationSuperseded, claim_navigation, fail_navigation_commit, navigation_can_commit, navigation_commit_async,
+        navigation_fenced_call,
         reject_navigation_before_materialization,
     )
 
@@ -9946,7 +9964,7 @@ async def go_home_webspace(
     if not webspace_id:
         raise ValueError("webspace_id is required")
     request_id = str(request_id or "").strip() or f"nav:core:{uuid4().hex}"
-    if not claim_navigation(webspace_id, request_id):
+    if not await navigation_fenced_call(webspace_id, claim_navigation, webspace_id, request_id):
         raise NavigationSuperseded()
     try:
         state = await _describe_webspace_switch_state(webspace_id)
@@ -9957,7 +9975,7 @@ async def go_home_webspace(
             resolution="manifest_home",
         )
     except (asyncio.CancelledError, Exception):
-        fail_navigation_commit(webspace_id, request_id)
+        await navigation_fenced_call(webspace_id, fail_navigation_commit, webspace_id, request_id)
         raise
     if not navigation_can_commit(webspace_id, request_id):
         raise NavigationSuperseded()
@@ -9966,7 +9984,7 @@ async def go_home_webspace(
         if (previous_scenario == state.effective_home_scenario
                 or describe_webspace_rebuild_state(webspace_id).get("pending")):
             previous_scenario = None
-        with navigation_commit(webspace_id, request_id):
+        async with navigation_commit_async(webspace_id, request_id):
             reject_navigation_before_materialization(
                 webspace_id, request_id, previous_scenario=previous_scenario,
             )

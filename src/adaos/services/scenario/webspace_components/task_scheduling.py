@@ -414,7 +414,7 @@ class WebspaceTaskSchedulingService:
     ) -> None:
         from adaos.services.yjs.projection_convergence import (
             NavigationSuperseded, NavigationTarget, claim_navigation, fail_navigation_commit,
-            navigation_can_commit, navigation_commit,
+            navigation_can_commit, navigation_commit, navigation_fenced_call,
         )
 
         switch_mode = "pointer_only"
@@ -469,7 +469,8 @@ class WebspaceTaskSchedulingService:
                 await asyncio.sleep(route_yield_s)
             if not navigation_can_commit(webspace_id, request_id):
                 return
-            operations.set_webspace_rebuild_status_if_current(
+            await navigation_fenced_call(
+                webspace_id, operations.set_webspace_rebuild_status_if_current,
                 webspace_id,
                 request_id,
                 status="running",
@@ -506,10 +507,11 @@ class WebspaceTaskSchedulingService:
             )
             if bool(result.get("accepted")) and result.get("ok") is not False:
                 return
-            fail_navigation_commit(webspace_id, request_id)
+            await navigation_fenced_call(webspace_id, fail_navigation_commit, webspace_id, request_id)
             if str(result.get("error") or "").strip() == "stale_rebuild_superseded":
                 return
-            operations.set_webspace_rebuild_status_if_current(
+            await navigation_fenced_call(
+                webspace_id, operations.set_webspace_rebuild_status_if_current,
                 webspace_id,
                 request_id,
                 status="failed",
@@ -537,9 +539,10 @@ class WebspaceTaskSchedulingService:
                 result.get("error"),
             )
 
-        def _on_cancel() -> None:
-            fail_navigation_commit(webspace_id, request_id)
-            operations.set_webspace_rebuild_status_if_current(
+        async def _on_cancel() -> None:
+            await navigation_fenced_call(webspace_id, fail_navigation_commit, webspace_id, request_id)
+            await navigation_fenced_call(
+                webspace_id, operations.set_webspace_rebuild_status_if_current,
                 webspace_id,
                 request_id,
                 status="cancelled",
@@ -553,10 +556,11 @@ class WebspaceTaskSchedulingService:
                 ),
             )
 
-        def _on_error(exc: Exception) -> None:
+        async def _on_error(exc: Exception) -> None:
             timeout = isinstance(exc, asyncio.TimeoutError)
-            fail_navigation_commit(webspace_id, request_id)
-            operations.set_webspace_rebuild_status_if_current(
+            await navigation_fenced_call(webspace_id, fail_navigation_commit, webspace_id, request_id)
+            await navigation_fenced_call(
+                webspace_id, operations.set_webspace_rebuild_status_if_current,
                 webspace_id,
                 request_id,
                 status="failed",
