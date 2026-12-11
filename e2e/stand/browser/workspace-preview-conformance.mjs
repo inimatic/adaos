@@ -29,7 +29,8 @@ const decisionOnly = process.env.ADAOS_CW_DECISION_ONLY === '1'
 const boundDecision = process.env.ADAOS_CW_BOUND_DECISION === '1'
 const boundPreview = process.env.ADAOS_CW_BOUND_PREVIEW === '1'
 const nativeResourceCase=['loan_returns','loan_returns_context'].includes(nativeCase)
-assert.ok(['','builder','pm','museum','workshop','builder_content','builder_fields','loan_returns','loan_returns_context'].includes(nativeCase))
+const nativeOrdinaryCase=nativeCase==='independent_directories'
+assert.ok(['','builder','pm','museum','workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase))
 assert.ok(!structuralNative||(authorityNative&&nativeCase==='pm'))
 assert.ok(!studioNative||(authorityNative&&['builder','pm'].includes(nativeCase)&&!structuralNative))
 assert.ok(!installedNative||(!installed&&['builder','pm'].includes(nativeCase)))
@@ -38,12 +39,12 @@ assert.ok(!activityCopyAdoption || activityAdoption)
 assert.ok(!geometryAdoption || activityCopyAdoption)
 assert.ok(!contentAdoption || geometryAdoption)
 assert.ok(!decisionAdoption || contentAdoption)
-assert.ok(!activityNative||(!installed&&!installedNative&&!decisionWitness&&['builder','pm','workshop','builder_content','builder_fields','loan_returns','loan_returns_context'].includes(nativeCase)
-  &&(!authorityNative||activityNativeProposed&&(nativeCase==='builder_fields'||nativeResourceCase))))
+assert.ok(!activityNative||(!installed&&!installedNative&&!decisionWitness&&['builder','pm','workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase)
+  &&(!authorityNative||activityNativeProposed&&(nativeCase==='builder_fields'||nativeResourceCase||nativeOrdinaryCase))))
 assert.ok(!activityNativeCopy||(activityNative&&nativeCase==='builder'))
-assert.ok(!activityNativeProposed||(activityNative&&!activityNativeCopy&&['builder','pm','workshop','builder_content','builder_fields','loan_returns','loan_returns_context'].includes(nativeCase)))
-assert.ok(!['workshop','builder_content','builder_fields','loan_returns','loan_returns_context'].includes(nativeCase)||activityNativeProposed)
-assert.ok(!nativeResourceCase||authorityNative)
+assert.ok(!activityNativeProposed||(activityNative&&!activityNativeCopy&&['builder','pm','workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase)))
+assert.ok(!['workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase)||activityNativeProposed)
+assert.ok(!(nativeResourceCase||nativeOrdinaryCase)||authorityNative)
 const hostScenario = installed||installedNative||automationRetry?'builder':boundDecision?'pm_reference':'cw_preview_host'
 const previewWidget = installed||installedNative?'design-preview-inline':'host-preview'
 const targetScenario = nativeCase?'cw_native_'+nativeCase:'builder_reference'
@@ -1419,6 +1420,73 @@ async function proposedNativeActivityDelivery(){
   }
 }
 
+async function nativeOrdinaryDelivery(){
+  const proof=await api('/fixture/native-activity-proof')
+  assert.equal(proof.automatic_selection.kind,'ordinary')
+  assert.equal(proof.automatic_selection.selected_profile,null)
+  assert.equal(proof.authoring_profile,'ordinary')
+  const readRecords=()=>api('/fixture/native-directory-records')
+  const initial=await readRecords()
+  assert.deepEqual(Object.keys(initial).sort(),Object.keys(proof.collections).sort())
+  for(const [identity,entry] of Object.entries(initial)){
+    assert.equal(entry.generation,0)
+    assert.equal(entry.bundle_digest,proof.runtime_directories[identity].bundle_digest)
+    for(const row of entry.records){
+      const {id,revision,...fields}=row
+      assert.equal(revision,1);assert.deepEqual(fields,proof.records[id])
+    }
+  }
+  for(const width of [1440,390]){
+    const compact=width===390,lang=compact?'ru':'en'
+    const {context,page}=await openPage(width,compact?844:960,{lang,theme:compact?'dark':'light'})
+    const writes=[]
+    page.on('request',r=>{if(new URL(r.url()).pathname==='/api/resources/operate')writes.push(r.postDataJSON())})
+    const panel=page.locator('[data-webui-widget-id="host-preview"]'),iframe=panel.locator('iframe')
+    await panel.locator('[data-preview-status="ready"]').waitFor({timeout:75000})
+    const child=await (await iframe.elementHandle()).contentFrame()
+    const widget=id=>child.locator(`[data-webui-widget-id=${JSON.stringify(id)}]`)
+    const tabs=widget('prototype-sections')
+    await tabs.waitFor({timeout:30000})
+    const before=await snapshot(child),receipt=await api('/fixture/receipts'),exact=receipt.receipts.at(-1).observed.destination
+    assert.equal(before.scenario,targetScenario)
+    assert.equal(before.fingerprint,'prototype_sha256_'+exact.expected_ui_digest.slice(7))
+    assert.equal(exact.expected_ui_digest,proof.authority_publication.materialized_ui_digest)
+    assert.deepEqual(receipt.authority_publication,proof.authority_publication)
+    assert.equal(await child.locator('[data-webui-widget-id^="activity-"]').count(),0)
+    const entries=Object.entries(proof.collections)
+    for(const [identity,expected] of [...entries,...entries.slice(0,1)]){
+      const tab=tabs.getByRole('tab',{name:expected.section.title[lang],exact:true})
+      await tab.click({timeout:20000})
+      const collection=widget(expected.view_id)
+      await collection.waitFor({timeout:15000})
+      assert.equal(await tab.getAttribute('aria-selected'),'true')
+      for(const [other,entry] of entries)if(other!==identity)assert.equal(await widget(entry.view_id).isVisible(),false)
+      const runtime=proof.runtime_directories[identity]
+      for(const id of expected.records){
+        const row=collection.locator(`[data-record-id=${JSON.stringify(id)}]`)
+        await row.waitFor({timeout:20000})
+        for(const [field,value] of Object.entries(proof.records[id])){
+          const caption=runtime.choice_captions[field]?.[String(value)]?.[lang]??String(value)
+          await row.getByText(caption,{exact:true}).waitFor({timeout:15000})
+        }
+      }
+      assert.deepEqual(await readRecords(),initial)
+      assert.equal(writes.length,0)
+      assert.equal(await (await iframe.elementHandle()).contentFrame(),child)
+      assert.equal((await snapshot(child)).fingerprint,before.fingerprint)
+      await page.screenshot({path:path.join(output,`native-directory-${identity}-${width}.png`),animations:'disabled'})
+    }
+    const after=await api('/fixture/receipts')
+    assert.deepEqual(after.preview_target,receipt.preview_target)
+    assert.deepEqual(after.authority_publication,proof.authority_publication)
+    checks.push({check:'native_automatic_ordinary_exact_independent_catalogs',case:nativeCase,width,lang,
+      selection:proof.automatic_selection,authorityPublication:proof.authority_publication,
+      independentCollectionNavigation:true,localizedReadOnlyValues:true,noActivityOverride:true,
+      exactFramePreserved:true,noResourceWrites:true,recordsPreserved:initial,humanAcceptance:false,externalEffects:false})
+    await context.close();active=undefined
+  }
+}
+
 async function nativeResourceActivityDelivery(){
   const proof=await api('/fixture/native-activity-proof')
   const contextual=nativeCase==='loan_returns_context'
@@ -1543,6 +1611,13 @@ async function nativeResourceActivityDelivery(){
     // The authored real command includes an ordinary confirmation. Cancel
     // the first decision, then accept exactly one local transition.
     const alert=child.locator('ion-alert').last()
+    if(compact){
+      // A longer generated result may require scrolling both the host and
+      // its exact child. Bring the actual iframe into view first; then the
+      // ordinary child scroll can reach the command without force-clicking.
+      await iframe.scrollIntoViewIfNeeded({timeout:15000})
+      await btn.scrollIntoViewIfNeeded({timeout:15000})
+    }
     await btn.click({timeout:15000});await alert.waitFor({timeout:15000})
     if(contextual)await alert.getByRole('button',{name:proof.command_label[lang],exact:true}).waitFor({timeout:15000})
     assert.deepEqual(await resourceState(),baseline)
@@ -1602,7 +1677,8 @@ try{
   }else if(boundDecision){
     await boundDecisions()
   }else if(activityNative){
-    if(activityNativeProposed&&nativeResourceCase)await nativeResourceActivityDelivery()
+    if(activityNativeProposed&&nativeOrdinaryCase)await nativeOrdinaryDelivery()
+    else if(activityNativeProposed&&nativeResourceCase)await nativeResourceActivityDelivery()
     else if(activityNativeProposed)await proposedNativeActivityDelivery()
     else await nativeActivityDelivery()
   }else if(nativeCase){

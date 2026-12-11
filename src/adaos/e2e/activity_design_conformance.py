@@ -232,23 +232,42 @@ def _ordinary_directories_oracle(result, brief):
     require(len(doc["resources"]) == 2 and len(doc["views"]) == 2 and not any(doc.get(key) for key in
         ("commands", "relationships", "automation_requirements", "capability_gaps", "capability_surfaces")),
         "The ordinary catalogs changed owners or gained unrequested authority")
-    expected = {"I1":{"Piano","Keyboard"},"I2":{"Cello","Strings"},
-                "R1":{"Cedar",12},"R2":{"Willow",8}}
+    expected = {"I1":{"name":"Piano","family":"Keyboard"},"I2":{"name":"Cello","family":"Strings"},
+                "R1":{"label":"Cedar","seats":12},"R2":{"label":"Willow","seats":8}}
     collections = {}
     actual = {}
+    sections = set()
     for resource in doc["resources"]:
         views = [view for view in doc["views"] if view["resource_ref"] == resource["id"]]
         require(len(views)==1 and views[0]["role"]=="collection" and views[0].get("selection_filter") is None,
                 "An independent catalog gained a shared selection or non-collection owner")
         view=views[0]
-        records = {row["id"]: row["values"] for row in resource["records"]}
+        # Canonical records are flat (the earlier provider candidate has a
+        # different wire shape). Preserve the exact admitted field/value pairs.
+        records = {row["id"]: {key:value for key,value in row.items() if key!="id"} for row in resource["records"]}
         ids = frozenset(records)
         require(ids in {frozenset({"I1","I2"}),frozenset({"R1","R2"})}, "Exact independent record identities changed")
+        source_fields=next(iter(expected[identity] for identity in ids))
+        field_refs={row["id"] for row in resource["fields"]}
+        require(len(field_refs)==len(source_fields) and all(not row["editable"] for row in resource["fields"]),
+                "A read-only catalog gained record editability or extra fields")
+        mapping={}
+        for field in source_fields:
+            matches=[ref for ref in field_refs if all(type(records[identity].get(ref)) is type(expected[identity][field]) and
+                records[identity][ref]==expected[identity][field] for identity in ids)]
+            require(len(matches)==1,"Source field value pairs changed: "+field)
+            mapping[field]=matches[0]
+        require(len(set(mapping.values()))==len(source_fields),"Distinct source fields were merged")
         for identity, values in records.items():
-            require(isinstance(values,dict) and set(values.values()) == expected[identity], "Record facts changed: " + identity)
-            require(set(values) <= set(view["field_refs"]), "Collection omits an admitted record field")
+            require(set(values)==field_refs and field_refs <= set(view["field_refs"]), "Collection omits or adds an admitted record field")
             actual[identity] = values
-        collections[resource["id"]] = {"view_id":view["id"],"records":sorted(ids),"title":view["title"]}
+        title="Instruments" if "I1" in ids else "Rooms"
+        section=view.get("section") or {}
+        require(english(view["title"])==title and section.get("id") and english(section["title"])==title
+                and section["id"] not in sections,"Independent catalog sections changed")
+        sections.add(section["id"])
+        collections[resource["id"]] = {"view_id":view["id"],"records":sorted(ids),"title":view["title"],
+            "section":section,"field_refs":mapping}
     require(set(actual)==set(expected) and len(brief["task_contract"]["facts"]) == 8
             and not brief["task_contract"]["transitions"], "Ordinary TaskSpec did not preserve its exact facts")
     return {"status":"passed","authoring_profile":"ordinary","collections":collections,"records":actual,

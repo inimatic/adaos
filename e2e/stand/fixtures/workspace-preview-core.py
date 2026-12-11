@@ -45,7 +45,7 @@ parser.add_argument("--native-activity-case-dir", type=Path,
                     help="Retained actual native activity primary; materialize it as an isolated inspection fixture")
 parser.add_argument("--native-authority-case-dir", type=Path,
                     help="Retained actual native v1 Core-owned publication and source")
-parser.add_argument("--native-case", choices=("builder", "pm", "museum", "workshop", "builder_content", "builder_fields", "loan_returns", "loan_returns_context"))
+parser.add_argument("--native-case", choices=("builder", "pm", "museum", "workshop", "builder_content", "builder_fields", "loan_returns", "loan_returns_context", "independent_directories"))
 parser.add_argument("--studio-witness", action="store_true",
                     help="Explore the native workbench's exact owner-held WebUI in ordinary UI Studio")
 parser.add_argument("--native-authoring-series", type=Path,
@@ -89,6 +89,8 @@ if args.native_case == "builder_fields" and not (args.native_activity_case_dir o
     parser.error("Exact raw field-value activity source or committed owner publication is required")
 if args.native_case in {"loan_returns", "loan_returns_context"} and (not args.native_authority_case_dir or args.decision_witness or args.studio_witness):
     parser.error("Local resource activity requires the exact committed native owner publication")
+if args.native_case == "independent_directories" and (not args.native_authority_case_dir or args.decision_witness or args.studio_witness):
+    parser.error("Independent directories require their exact ordinary committed native owner publication")
 if args.studio_witness and (not args.native_authority_case_dir or args.native_case not in {"builder","pm"}):
     parser.error("UI Studio qualification needs a retained native workbench")
 if args.native_authoring_series and not (args.builder_packages_dir and args.native_authoring_run_id
@@ -297,6 +299,7 @@ native_assets = None
 native_activity_locales = None
 native_activity_verdict = None
 native_resource_binding = None
+native_directory_bindings = None
 authority_projection = None
 authority_source_proofs = {}
 studio_source_proofs = {}
@@ -445,7 +448,7 @@ if args.native_authority_case_dir:
     write_json(base / "authority-source-proof.json", authority_source_proofs[authority_projection["revision"]])
     if len(authority_source_proofs)>1:
         write_json(base / "authority-lineage-proof.json",authority_source_proofs)
-    if args.native_case in {"builder_fields", "loan_returns", "loan_returns_context"}:
+    if args.native_case in {"builder_fields", "loan_returns", "loan_returns_context", "independent_directories"}:
         # Unlike a fixture-authored inspection revision, this witness starts
         # with the retained Core-owned generation publication, including the
         # real local resource bundles. Independently readmit the exact raw
@@ -486,6 +489,24 @@ if args.native_authority_case_dir:
                 "publication_ref":authority_projection["publication_ref"],"revision":authority_projection["revision"],
                 "status_labels":status_labels}
             native_activity_verdict["runtime_resource"] = native_resource_binding
+        elif args.native_case == "independent_directories":
+            from adaos.services.resources.prototype import PrototypeResourceService
+            service=PrototypeResourceService(state_dir=authority_workflow.state_dir)
+            native_directory_bindings={}
+            resources=materialized["compiled"]["prototype_resources"]
+            assert {row["resource_ref"] for row in resources}==set(verdict["collections"])
+            for resource in resources:
+                identity=resource["resource_ref"];resource_type=resource["resource_type"]
+                snapshot=service.snapshot(resource_type)
+                assert snapshot and snapshot["generation"]==0
+                assert snapshot["records"]==[{**row,"revision":1} for row in resource["records"]]
+                assert sorted(row["id"] for row in snapshot["records"])==verdict["collections"][identity]["records"]
+                fields=next(row["fields"] for row in authority_projection["semantic_document"]["resources"] if row["id"]==identity)
+                captions={field["id"]:{option["value"]:{locale:option["label"][locale] for locale in ("en","ru")}
+                            for option in field["options"]} for field in fields if field.get("options")}
+                native_directory_bindings[identity]={"resource_type":resource_type,"bundle_digest":snapshot["bundle_digest"],
+                    "choice_captions":captions}
+            native_activity_verdict["runtime_directories"]=native_directory_bindings
         write_json(base / "native-activity-owner-source-proof.json",native_activity_verdict)
     if args.studio_witness:
         from adaos.services.builder.ui_studio import BuilderUIStudioService
@@ -1221,7 +1242,7 @@ app.include_router(gateway.router)
 app.include_router(node_api.router,prefix='/api/node')
 app.include_router(personalization.router,prefix='/api')
 app.include_router(builder.router,prefix='/api/builder')
-if native_resource_binding is not None:
+if native_resource_binding is not None or native_directory_bindings is not None:
     # Real production resource ingress, not a fixture-specific read or write
     # response. The copied immutable publication owns these local records.
     from adaos.apps.api import resources
@@ -1426,6 +1447,21 @@ def native_resource_records():
     snapshot = PrototypeResourceService(state_dir=authority_workflow.state_dir).snapshot(native_resource_binding["resource_type"])
     assert snapshot and snapshot["bundle_digest"] == native_resource_binding["bundle_digest"]
     return {**native_resource_binding,"generation":snapshot["generation"],"records":copy.deepcopy(snapshot["records"])}
+
+@app.get('/fixture/native-directory-records', dependencies=[Depends(require_token)])
+def native_directory_records():
+    if native_directory_bindings is None: raise HTTPException(404)
+    from adaos.services.resources.prototype import PrototypeResourceService
+    from adaos.services.builder.generation_authoring import generation_publication_projection
+    projection=generation_publication_projection(authority_workflow,publication_ref=authority_projection["publication_ref"])
+    assert projection==authority_projection and projection["is_current"]
+    resources=PrototypeResourceService(state_dir=authority_workflow.state_dir)
+    result={}
+    for identity,binding in native_directory_bindings.items():
+        snapshot=resources.snapshot(binding["resource_type"])
+        assert snapshot and snapshot["bundle_digest"]==binding["bundle_digest"]
+        result[identity]={**binding,"generation":snapshot["generation"],"records":copy.deepcopy(snapshot["records"])}
+    return result
 
 @app.get('/fixture/decision-observation/{kind}', dependencies=[Depends(require_token)])
 def decision_observation(kind:str):

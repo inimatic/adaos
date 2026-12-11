@@ -813,6 +813,18 @@ def main():
         require(prior_receipt.get("activity_proposal_profile") is True and prior_receipt["model"]==args.model,
                 "Retained primary has a different authoring profile or model")
         receipt["activity_proposal_version"]=prior_receipt.get("activity_proposal_version") or "v1"
+        if args.authority_run:
+            # Recheck/recover the exact prior Core output on a private copy of
+            # its own synthetic authority. No provider adapter or new request.
+            ctx=isolate_runtime(run/"runtime")
+            from adaos.services.personalization_runtime import current_user_id
+            from adaos.services.policy.caller import verified_caller, SubjectRef, ScopeRef
+            from adaos.services.policy.invocation import verified_invocation
+            from adaos.services.builder.workflow import BuilderWorkflowService
+            from adaos.services.builder.generation_journals import GenerationJournals
+            from adaos.services.builder.generation_authoring import (prepare_generation_publication,
+                commit_generation_publication,generation_publication_projection)
+            owner=current_user_id(ctx)
         for name in args.case:
             directory=prior/name
             target=run/name
@@ -823,7 +835,18 @@ def main():
             prepared=read(directory/"prepared.json")
             brief=prepared["prototype_brief"]
             verify_identity(brief,id_key="brief_id",prefix="brief:")
-            records=[read(p) for p in (directory/"generation").glob("builder-interpretation-*.json")]
+            journal=directory/"generation"
+            if args.authority_run:
+                for part in ("authority-scenarios","authority-skills","authority-state"):
+                    shutil.copytree(directory/part,target/part)
+                workflow=BuilderWorkflowService(target/"authority-skills",target/"authority-scenarios",state_dir=target/"authority-state")
+                journal_owner=read(directory/"generation-journal-owner.json")
+                require(journal_owner["source_scope"]["project_ref"]==project_ref,"Wrong retained journal owner")
+                journals=GenerationJournals(workflow)
+                journal=journals.resolve(journal_owner["journal_ref"])
+                require(journals.owner_for_directory(journal)==journal_owner,"Retained journal owner changed")
+                write(target/"generation-journal-owner.json",journal_owner)
+            records=[read(p) for p in journal.glob("builder-interpretation-*.json")]
             matching=[row for row in records if (row.get("admission") or {}).get("status")=="admitted"
                       and (row.get("brief") or {}).get("digest")==brief["digest"]]
             require(len(matching)==1, "No unique exact admitted native interpretation")
@@ -848,6 +871,38 @@ def main():
                 "prior_status":previous["status"],"prior_failure":previous.get("error"),
                 "original_provider_result_sha256":sha((directory/"generation-job.json").read_bytes()),
                 "source_recompiled_exact":True,"interpretation_readmitted_exact":True}
+            if args.authority_run:
+                wires=[read(p) for p in journal.glob("wire-*.json")]
+                exact=[row for row in wires if row.get("job_id")==job["job_id"]]
+                require(len(exact)==1,"Expected one retained exact provider wire")
+                wire=exact[0];request_id=wire["request_id"]
+                output_ref=(job.get("generation_output") or {}).get("output_ref")
+                require(output_ref and request_id.startswith("cw-native-candidate:"), "No completed exact native generation output")
+                request=prior_receipt["run_id"]+":"+name
+                binding=prepared["execution_run_binding"]
+                require(hashlib.sha256(request.encode()).hexdigest()==binding["invocation_scope"],"Prior invocation scope changed")
+                write(target/"generation-job.json",job)
+                write(target/"generation-submitted.json",read(directory/"generation-submitted.json"))
+                with verified_caller(SubjectRef("user",owner),ScopeRef("webspace","desktop")),verified_invocation(
+                        request_id=request,idempotency_key=request,webspace_id="desktop"):
+                    publication=prepare_generation_publication(workflow,journal_dir=journal,request_id=request_id,output_ref=output_ref)
+                    ref=publication["publication_ref"]
+                    commit_args={"journal_dir":journal,"request_id":request_id,"output_ref":output_ref,"publication_ref":ref}
+                    committed=commit_generation_publication(workflow,**commit_args)
+                    projection=generation_publication_projection(workflow,publication_ref=ref)
+                    require(projection["is_current"] and projection["semantic_document"]==compiled["semantic_document"],
+                            "Retained exact source changed during owner recovery")
+                    require(commit_generation_publication(workflow,**commit_args).get("duplicate") is True,"Exact owner replay did not preserve publication")
+                previously_committed=(directory/"authority-projection.json").is_file()
+                if previously_committed:
+                    require(projection==read(directory/"authority-projection.json"),"Original committed owner changed")
+                for filename,value in (("authority-preparation.json",publication),("authority-commit.json",committed),
+                                       ("authority-projection.json",projection)):
+                    write(target/filename,value)
+                evidence["authority"]={"output_ref":output_ref,"publication_ref":ref,"revision":projection["revision"],
+                    "webui_digest":projection["webui_digest"],"exact_semantic_digest":projection["semantic_digest"],
+                    "generation_run":binding,"duplicate_replay":True,"previously_committed":previously_committed,
+                    "recovered_without_inference":True,"human_acceptance":False,"production_publication":False}
             receipt["cases"].append({"case":name,"status":"primary_passed","project_ref":project_ref,"primary":evidence})
         receipt["provider_calls"]=0
         receipt["rechecked_from"]=prior.name
