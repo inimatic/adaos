@@ -20,6 +20,38 @@ from adaos.services.yjs.gateway_ws import _room_effective_top_level_ready
 from adaos.services.yjs.scenario_projection import active_projection, effective_branch, effective_map_snapshot, migrate_effective_branches
 
 
+def test_exact_resident_compressed_branch_is_not_recompressed_or_rewritten(monkeypatch):
+    from adaos.services.yjs import scenario_projection as projection
+
+    doc = Y.YDoc()
+    node = doc.get_map("projection")
+    path = "ui.application"
+    value = {"title": "same branch", "body": "abc" * 4000}
+    with doc.begin_transaction() as txn:
+        assert projection.write_projection_branch(node, txn, path, value)
+    before = Y.encode_state_vector(doc)
+    encoded = node.get(path)
+    assert isinstance(encoded, str) and encoded.startswith("gzip:")
+    with monkeypatch.context() as mp:
+        mp.setattr(projection.gzip, "compress", lambda *a, **k: pytest.fail("unchanged branch recompressed"))
+        with doc.begin_transaction() as txn:
+            assert not projection.write_projection_branch(node, txn, path, dict(reversed(list(value.items()))))
+    assert Y.encode_state_vector(doc) == before
+    assert node.get(path) == encoded
+    assert projection.decode_projection_branch(encoded) == value
+
+    changed = {"title": "changed branch", "body": "abc" * 4000}
+    with doc.begin_transaction() as txn:
+        assert projection.write_projection_branch(node, txn, path, changed)
+    assert projection.decode_projection_branch(node.get(path)) == changed
+    # A forged/truncated compression marker is not an equality witness.
+    with doc.begin_transaction() as txn:
+        node.set(txn, path, "gzip:invalid")
+    with doc.begin_transaction() as txn:
+        assert projection.write_projection_branch(node, txn, path, changed)
+    assert projection.decode_projection_branch(node.get(path)) == changed
+
+
 def _publish(doc, scenario, *, version="original", dependencies="desktop-catalog", user_id=None,
              shared_context=None, state=None, stage="stable", room="desktop", stale_context=False,
              defer_publish=False):

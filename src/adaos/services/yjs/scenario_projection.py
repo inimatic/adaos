@@ -166,11 +166,20 @@ def _encode_branch(value: Any) -> bytes:
 
 def write_projection_branch(node: Y.YMap, txn: Any, path: str, value: Any) -> bool:
     plain = _encode_branch(value)
+    existing = node.get(path)
+    # Retaining exact canonical content does not require recompressing it on
+    # the YDoc owner loop. Qualify the actual stored bytes, not a payload hash
+    # or an unverified compression marker; malformed/changed content is
+    # still replaced by the ordinary encoder below.
+    if (1024 < len(plain) <= _MAX_DECODED_BYTES
+            and isinstance(existing, str) and len(existing) < len(plain) and existing.startswith(_COMPRESSED_PREFIX)
+            and _projection_branch_bytes(existing) == plain):
+        return False
     if 1024 < len(plain) <= _MAX_DECODED_BYTES:
         packed = base64.b64encode(gzip.compress(plain, compresslevel=1, mtime=0)).decode("ascii")
         if len(packed) + len(_COMPRESSED_PREFIX) < len(plain):
             value = _COMPRESSED_PREFIX + packed
-    if node.get(path) == value:
+    if existing == value:
         return False
     node.set(txn, path, value)
     return True
