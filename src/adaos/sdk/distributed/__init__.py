@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Iterable, Literal, Mapping, TypedDict
+from typing import Annotated, Any, Iterable, Literal, Mapping, NotRequired, TypedDict
 
 from adaos.domain.distributed_operations import TopologyPlan, TopologyPlanStep
 from adaos.domain.distributed_runtime import (
@@ -363,6 +363,32 @@ class LogicalBlockedObservation(TypedDict):
     reason: str
 
 
+class LogicalOperationPolicyObservation(TypedDict):
+    side_effects: str
+    approval_scope: dict[str, Any]
+    permissions: list[str]
+    application_access: dict[str, str]
+    permissions_source: Literal["resolved_manifest", "undeclared"]
+
+
+class LogicalOperationContractObservation(TypedDict):
+    schema: Literal["adaos.distributed.logical_operation_contract.v1"]
+    state: Literal["prepared", "unprepared", "unavailable"]
+    operation_id: str
+    entry_point: str | None
+    component_ref: str
+    package_digest: str
+    package_version: str
+    package_manifest_digest: str
+    execution_authority: Literal[False]
+    reason_code: NotRequired[str]
+    contract_digest: NotRequired[str]
+    policy_contract: NotRequired[LogicalOperationPolicyObservation]
+    input_schema: NotRequired[dict[str, Any]]
+    output_schema: NotRequired[dict[str, Any]]
+    errors: NotRequired[list[str]]
+
+
 class LogicalServiceObservation(TypedDict):
     schema: Literal["adaos.distributed.logical_service_observation.v1"]
     state: Literal["ready", "unavailable"]
@@ -378,6 +404,7 @@ class LogicalServiceObservation(TypedDict):
     blocked: Annotated[list[LogicalBlockedObservation], {"maxItems": 1000}]
     selected_instance_id: str | None
     execution_authority: Literal[False]
+    execution_contract: NotRequired[LogicalOperationContractObservation]
 
 
 @public_contract(
@@ -392,13 +419,15 @@ class LogicalServiceObservation(TypedDict):
             "logical_binding_or_group_changed", "logical_activation_observation_incomplete",
             "logical_activation_observation_changed", "logical_route_owner_changed",
             "logical_group_capacity_inconsistent", "addressed_node_inventory_unavailable"),
-    boundedness={"kind": "addressed_current_stateless_group", "maximum_items": 1000, "group_resolution_maximum": 2},
+    boundedness={"kind": "addressed_current_stateless_group", "maximum_items": 1000, "group_resolution_maximum": 2,
+                 "operation_contract_max_bytes": 262144},
     stability="experimental",
     runtime_support={"authority": "existing_internal_skill_topology_inspection",
                      "required_capability": "distributed.topology.inspect",
                      "application_delegation": "unsupported",
                      "read_modes": ["current"], "state_space": "unsupported",
                      "group_selection": "explicit_group_or_unique_current_binding",
+                     "operation_contract": "optional_exact_prepared_package_declaration",
                      "route_grant": False, "execution_or_mutation_authority": False,
                      "remote_placement_observation": True, "remote_invocation": False},
 )
@@ -409,6 +438,7 @@ def observe_logical_service(
     capability_ref: Annotated[str, {"pattern": "^capability:", "maxLength": 300}],
     operation_id: Annotated[str, {"minLength": 1, "maxLength": 200}],
     requirement_ref: Annotated[str, {"pattern": "^requirement:", "maxLength": 300}] | None = None,
+    include_operation_contract: bool = False,
 ) -> LogicalServiceObservation:
     """Observe one exact logical stateless service with current topology inspection.
 
@@ -418,18 +448,22 @@ def observe_logical_service(
     existing internal skill capability admits inspection only. No delegated
     Application caller may borrow that operator profile, and the result is
     never a route token or permission to invoke the selected member.
+    Optional operation detail uses the existing immutable admitted package
+    declaration, not the selected node's slot or an execution decision.
     """
     from adaos.services.policy.caller import current_caller
     from adaos.services.policy.invocation import current_envelope
 
     if current_caller() is not None or current_envelope() is not None:
         raise PermissionError("logical_service_observation_operator_only")
+    if type(include_operation_contract) is not bool:
+        raise ValueError("invalid_logical_service_address")
     principal = _principal(("distributed.topology.inspect",))
     return get_distributed_runtime().observe_logical_service(
         group_id=group_id, application_ref=application_ref,
         project_release_digest=project_release_digest, capability_ref=capability_ref,
         operation_id=operation_id, principal=principal, requirement_ref=requirement_ref,
-    ).to_dict()
+    ).to_dict(include_operation_contract=include_operation_contract)
 
 
 OPERATOR_PROJECTION_SCHEMA = "adaos.distributed.operator_projection.v2"

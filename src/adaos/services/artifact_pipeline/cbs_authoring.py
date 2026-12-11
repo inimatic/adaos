@@ -17,6 +17,7 @@ from typing import Any, Mapping
 import yaml
 from jsonschema import Draft202012Validator
 from adaos.services.yaml_documents import load_safe_yaml
+from adaos.services.skill.tool_contract import PreparedSkillToolPolicy, prepare_authored_tool_policy
 
 from adaos.domain.artifact_release import (
     ArtifactPackageRef,
@@ -99,6 +100,7 @@ class CBSProviderCompilation:
     # Not generated package metadata: existing immutable archives, portable
     # capability definitions and BindingDelivery identities must not change.
     operation_bindings: tuple[tuple[str, str], ...] = ()
+    operation_policies: tuple[tuple[str, PreparedSkillToolPolicy], ...] = ()
 
 
 def compile_cbs_provider_files(
@@ -159,6 +161,7 @@ def compile_cbs_provider_files(
     capability_source = _mapping(descriptor["capability"], field="capability")
     operations: list[dict[str, Any]] = []
     operation_bindings: list[tuple[str, str]] = []
+    operation_policies: list[tuple[str, PreparedSkillToolPolicy]] = []
     operation_ids: set[str] = set()
     referenced_tools: set[str] = set()
     for raw_operation in capability_source["operations"]:
@@ -189,6 +192,9 @@ def compile_cbs_provider_files(
         operation_ids.add(operation_id)
         referenced_tools.add(tool_name)
         operation_bindings.append((operation_id, tool_name))
+        policy = prepare_authored_tool_policy(manifest, tool)
+        if policy is not None:
+            operation_policies.append((operation_id, policy))
         operations.append(
             {
                 "operation_id": operation_id,
@@ -336,6 +342,7 @@ def compile_cbs_provider_files(
         generated_files=generated_files,
         package_metadata=metadata,
         operation_bindings=tuple(sorted(operation_bindings)),
+        operation_policies=tuple(sorted(operation_policies, key=lambda item: item[0])),
     )
 
 

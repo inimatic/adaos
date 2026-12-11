@@ -217,6 +217,8 @@ def test_actual_logical_alias_executes_same_local_iia_and_durable_outcome(logica
     envelope = envelopes[1]
     assert envelope.logical_target.instance_id == LOCAL
     assert envelope.binding.entry_point == "worker.read"
+    assert f.active.operation_policy is not None
+    assert envelope.binding.contract_digest == f.active.operation_policy.digest
     assert InvocationEnvelope.from_mapping(envelope.to_dict()) == envelope
     for name, record in (("envelope", envelope.to_dict()), ("context_projection", envelope.projection())):
         Draft202012Validator(json.loads((ABI / f"invocation.{name}.v1.schema.json").read_text())).validate(record)
@@ -235,6 +237,68 @@ def test_actual_logical_alias_executes_same_local_iia_and_durable_outcome(logica
     conflict = call(f, ref, tool="write", args={"value": "fixture"}, request_id="logical-write")
     assert conflict.status_code == 409 and conflict.json()["detail"]["code"] == "idempotency_conflict"
     assert count_path(f).read_text() == "1"
+
+
+def test_prepared_operation_contract_observation_does_not_require_a_local_executor(logical_executor, monkeypatch, tmp_path):
+    from adaos.sdk import distributed as sdk
+    from adaos.sdk.core.exporter import _public_facade_symbols
+    from adaos.services.skill.tool_contract import tool_contract_from_manifest
+
+    f = logical_executor
+    status = f.manager.runtime_status("worker")
+    manifest = json.loads(Path(status["resolved_manifest"]).read_text("utf-8"))
+    expected_policy = tool_contract_from_manifest(manifest, "read")
+    assert f.active.operation_policy.runtime_contract() == expected_policy
+    assert canonical_payload_digest(expected_policy) == f.active.operation_policy.digest
+    operator = tmp_path / "logical-operator"
+    operator.mkdir()
+    (operator / "skill.yaml").write_text("name: operator\ncapabilities: [distributed.topology.inspect]\n", "utf-8")
+    operator_context = SimpleNamespace(skill_ctx=SimpleNamespace(get=lambda: SimpleNamespace(name="operator", path=operator)),
+                                       paths=SimpleNamespace(state_dir=lambda: f.runtime.store.state_dir))
+    monkeypatch.setattr(sdk, "require_ctx", lambda *_: operator_context)
+    monkeypatch.setattr(sdk, "get_distributed_runtime", lambda: f.runtime)
+    address = dict(application_ref=f.active.application_ref, project_release_digest=f.active.project_release_digest,
+                   capability_ref=CAP, operation_id="value.read", requirement_ref=REQ)
+    first = sdk.observe_logical_service(**address, include_operation_contract=True)
+    assert first["selected_instance_id"] == LOCAL
+    contract = first["execution_contract"]
+    assert contract["state"] == "prepared" and contract["execution_authority"] is False
+    assert contract["entry_point"] == "worker.read" and contract["contract_digest"] == f.active.operation_policy.digest
+    assert contract["input_schema"] == f.active.operation_contract["input_schema"]
+    assert contract["output_schema"] == f.active.operation_contract["output_schema"]
+    assert not {"runtime_slot_ref", "resolved_manifest_digest", "node_id", "grant_ref"} & set(contract)
+    assert "execution_contract" not in sdk.observe_logical_service(**address)
+    # Only the member remains eligible. The same package-semantic witness
+    # is observable without any local worker, package bytes or source read.
+    drain(f)
+    monkeypatch.setattr(f.manager, "runtime_status", lambda *_: pytest.fail("observation required local slot"))
+    monkeypatch.setattr(ContentAddressedPackageStore, "read_verified", lambda *_: pytest.fail("observation reopened package"))
+    monkeypatch.setattr(ContentAddressedPackageStore, "read", lambda *_: pytest.fail("observation reopened archive"))
+    member = sdk.observe_logical_service(**address, include_operation_contract=True)
+    assert member["selected_instance_id"] != LOCAL and member["execution_contract"] == contract
+    symbol = next(item for item in _public_facade_symbols("compact")
+                  if item["name"] == "adaos.sdk.distributed.observe_logical_service")
+    Draft202012Validator(symbol["output_schema"]).validate(first)
+    Draft202012Validator(symbol["output_schema"]).validate(member)
+    Draft202012Validator(symbol["input_schema"]).validate({**address, "include_operation_contract": True})
+    assert not count_path(f).exists()
+
+
+def test_prepared_and_actual_executor_policy_must_match_before_logical_effect(logical_executor, monkeypatch):
+    from adaos.services.applications import invocation_execution
+
+    f = logical_executor
+    actual = invocation_execution.tool_contract_from_manifest
+    def changed_contract(manifest, tool):
+        value = actual(manifest, tool)
+        if tool == "write":
+            value["approval_scope"] = {"kind": "updated-fixture-scope"}
+        return value
+    monkeypatch.setattr(invocation_execution, "tool_contract_from_manifest", changed_contract)
+    response = logical_call(f, issue_modal(f.world).ref, operation="value.write", key="conflicting-operation-policy")
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["reason"] == "logical_operation_policy_changed"
+    assert not count_path(f).exists()
 
 
 def _duplicate_desired_group(fixture):

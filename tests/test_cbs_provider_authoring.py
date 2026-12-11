@@ -196,6 +196,13 @@ def test_compact_provider_compiles_canonical_contracts_and_exact_delivery(
     assert verified.cbs_operation_bindings == (
         ("list_messages", "list_messages"), ("send_message", "send_message"),
     )
+    policies = dict(verified.cbs_operation_policies)
+    assert set(policies) == {"list_messages", "send_message"}
+    assert policies["list_messages"].to_dict() == {
+        "side_effects": "", "approval_scope": {}, "permissions": ["providers.google.gmail"],
+        "application_access": {}, "permissions_source": "resolved_manifest",
+    }
+    assert policies["list_messages"].digest == sha256_digest(policies["list_messages"].encoded)
     assert len(built.binding_deliveries) == 1
     delivery = built.binding_deliveries[0]
     assert delivery.package_digest == built.ref.digest

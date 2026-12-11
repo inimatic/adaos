@@ -37,6 +37,7 @@ from adaos.services.artifact_pipeline.cbs_authoring import (
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.releases import ReleasePlan
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from adaos.services.skill.tool_contract import PreparedSkillToolPolicy
 from adaos.services.capability_binding_state import (
     PortableContractCatalog,
     ResolutionFailure,
@@ -59,7 +60,8 @@ class AdmittedSkillOperationDelivery:
 
     The selected resolution already identifies its exact primary contract,
     binding and package closure. This adds only the missing authored tool
-    mapping, not another contract, package store or invocation permission.
+    mapping and optional exact compiled policy declaration, not a second
+    package store, caller decision or invocation permission.
     """
 
     resolution_ref: str
@@ -68,6 +70,7 @@ class AdmittedSkillOperationDelivery:
     package_digest: str
     component_ref: str
     operations: tuple[tuple[str, str], ...]
+    policy_contracts: tuple[tuple[str, PreparedSkillToolPolicy], ...] = ()
 
     def __post_init__(self) -> None:
         if (
@@ -86,13 +89,22 @@ class AdmittedSkillOperationDelivery:
             or self.operations != tuple(sorted(self.operations))
         ):
             raise NativeApplicationCBSAdmissionError("CBS skill operation delivery is malformed")
+        if (
+            any(not isinstance(operation, str) or not isinstance(policy, PreparedSkillToolPolicy)
+                for operation, policy in self.policy_contracts)
+            or len({operation for operation, _ in self.policy_contracts}) != len(self.policy_contracts)
+            or not {operation for operation, _ in self.policy_contracts} <= {operation for operation, _ in self.operations}
+            or self.policy_contracts != tuple(sorted(self.policy_contracts, key=lambda item: item[0]))
+        ):
+            raise NativeApplicationCBSAdmissionError("CBS skill operation policy contracts are malformed")
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "AdmittedSkillOperationDelivery":
-        if not isinstance(value, Mapping) or set(value) != {
+        base = {
             "resolution_ref", "resolution_digest", "delivery_digest", "package_digest",
             "component_ref", "operations",
-        }:
+        }
+        if not isinstance(value, Mapping) or set(value) not in (base, base | {"policy_contracts"}):
             raise NativeApplicationCBSAdmissionError("CBS skill operation delivery is malformed")
         operations = value["operations"]
         if not isinstance(operations, list) or any(
@@ -100,14 +112,30 @@ class AdmittedSkillOperationDelivery:
             for item in operations
         ):
             raise NativeApplicationCBSAdmissionError("CBS skill operation map is malformed")
+        prepared = value.get("policy_contracts", [])
+        if not isinstance(prepared, list) or any(
+            not isinstance(item, Mapping) or set(item) != {"operation_id", "contract_digest", "contract"}
+            or not isinstance(item["contract"], Mapping) for item in prepared
+        ):
+            raise NativeApplicationCBSAdmissionError("CBS skill operation policy contracts are malformed")
+        policies = []
+        try:
+            for item in prepared:
+                policy = PreparedSkillToolPolicy.from_mapping(item["contract"])
+                if policy.digest != item["contract_digest"]:
+                    raise ValueError("prepared policy digest mismatch")
+                policies.append((item["operation_id"], policy))
+        except (TypeError, ValueError) as exc:
+            raise NativeApplicationCBSAdmissionError("CBS skill operation policy contracts are malformed") from exc
         return cls(
             value["resolution_ref"], value["resolution_digest"], value["delivery_digest"],
             value["package_digest"], value["component_ref"],
             tuple((item["operation_id"], item["tool"]) for item in operations),
+            tuple(policies),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        value = {
             "resolution_ref": self.resolution_ref,
             "resolution_digest": self.resolution_digest,
             "delivery_digest": self.delivery_digest,
@@ -118,6 +146,12 @@ class AdmittedSkillOperationDelivery:
                 for operation, tool in self.operations
             ],
         }
+        if self.policy_contracts:
+            value["policy_contracts"] = [
+                {"operation_id": operation, "contract_digest": policy.digest, "contract": policy.to_dict()}
+                for operation, policy in self.policy_contracts
+            ]
+        return value
 
     def verify_resolution(self, resolution: ApplicationResolution) -> None:
         value = resolution.to_dict()
@@ -464,7 +498,9 @@ class NativeApplicationCBSAdmissionService:
         contracts: list[CapabilityContract] = []
         bindings: list[BindingDefinition] = []
         deliveries: list[BindingDelivery] = []
-        verified_operation_maps: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {}
+        verified_operation_maps: dict[str, tuple[
+            str, str, tuple[tuple[str, str], ...], tuple[tuple[str, PreparedSkillToolPolicy], ...]
+        ]] = {}
         scenario_packages = []
         logical_ui_packages = []
         presentation_ref = str(compilation.get("presentation_ref") or "").strip()
@@ -494,6 +530,7 @@ class NativeApplicationCBSAdmissionService:
                 for delivery in verified.binding_deliveries:
                     verified_operation_maps[delivery.digest] = (
                         package.key, capability.digest, verified.cbs_operation_bindings,
+                        verified.cbs_operation_policies,
                     )
 
         ui_requirements = [
@@ -764,12 +801,12 @@ class NativeApplicationCBSAdmissionService:
             delivery = resolved["delivery"]
             operation_map = verified_operation_maps.get(delivery["delivery_digest"])
             if operation_map is not None:
-                component_ref, capability_digest, operations = operation_map
+                component_ref, capability_digest, operations, policy_contracts = operation_map
                 if resolved["selected_contracts"][0]["digest"] != capability_digest:
                     raise NativeApplicationCBSAdmissionError("CBS skill operation contract mismatch")
                 operation_delivery = AdmittedSkillOperationDelivery(
                     resolution.resolution_ref, resolution.digest, delivery["delivery_digest"],
-                    delivery["package_digest"], component_ref, operations,
+                    delivery["package_digest"], component_ref, operations, policy_contracts,
                 )
                 operation_delivery.verify_resolution(resolution)
                 operation_deliveries.append(operation_delivery)

@@ -37,6 +37,7 @@ from adaos.services.artifact_pipeline.cbs_authoring import (
     compile_cbs_provider_files,
 )
 from adaos.services.artifact_pipeline.storage import replace_with_retry
+from adaos.services.skill.tool_contract import PreparedSkillToolPolicy
 from adaos.services.conversational_pipeline import compile_conversational_package
 from adaos.services.release_secret_scan import (
     ReleaseSecretScanError,
@@ -235,6 +236,7 @@ class VerifiedArtifactPackage:
     uncompressed_bytes: int
     binding_deliveries: tuple[BindingDelivery, ...] = ()
     cbs_operation_bindings: tuple[tuple[str, str], ...] = ()
+    cbs_operation_policies: tuple[tuple[str, PreparedSkillToolPolicy], ...] = ()
 
 
 def _normalized_member_name(value: str, *, error_type: type[RuntimeError]) -> str:
@@ -1177,6 +1179,9 @@ def _verify_artifact_package(
             ),
             cbs_operation_bindings=(
                 expected_cbs.operation_bindings if expected_cbs is not None else ()
+            ),
+            cbs_operation_policies=(
+                expected_cbs.operation_policies if expected_cbs is not None else ()
             ),
         )
 

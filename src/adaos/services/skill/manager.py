@@ -6418,6 +6418,8 @@ class SkillManager:
         policy_overrides: Mapping[str, Any],
         skill_dir: Path,
     ) -> Dict[str, Any]:
+        from adaos.services.skill.tool_contract import authored_tool_policy_fields
+
         runtime_manifest = manifest.get("runtime") if isinstance(manifest.get("runtime"), Mapping) else {}
         service_manifest = manifest.get("service") if isinstance(manifest.get("service"), Mapping) else None
         tools: Dict[str, Dict[str, Any]] = {}
@@ -6428,6 +6430,7 @@ class SkillManager:
             if not tool_name:
                 continue
             module_path, attr = self._resolve_tool_entry(tool_name, item, manifest)
+            policy_fields = authored_tool_policy_fields(manifest, item)
             tools[tool_name] = {
                 "name": tool_name,
                 "module": module_path,
@@ -6438,24 +6441,10 @@ class SkillManager:
                     "input": item.get("input_schema"),
                     "output": item.get("output_schema"),
                 },
-                "permissions": (
-                    item.get("permissions")
-                    or manifest.get("permissions")
-                    or manifest.get("capabilities")
-                ),
+                "permissions": policy_fields.pop("permissions"),
                 "secrets": self._preserve_secret_placeholders(item.get("secrets", [])),
             }
-            for meta_key in (
-                "side_effects",
-                "durable_replay",
-                "continuation_max_ttl_seconds",
-                "read_only",
-                "yjs_governance",
-                "approval_scope",
-                "application_access",
-            ):
-                if meta_key in item:
-                    tools[tool_name][meta_key] = item.get(meta_key)
+            tools[tool_name].update(policy_fields)
 
         if not default_tool and len(tools) == 1:
             default_tool = next(iter(tools))

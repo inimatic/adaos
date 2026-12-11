@@ -38,6 +38,7 @@ from adaos.services.artifact_pipeline.releases import ReleasePlan
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.capability_binding_state import ResolutionPlanner
 from adaos.services.capability_binding_state.local_state import LocalIdentityStore
+from adaos.services.skill.tool_contract import PreparedSkillToolPolicy
 
 
 CBS_RESOLUTION_SET_SCHEMA = "adaos.application.cbs_resolution_set.v1"
@@ -75,6 +76,7 @@ class ActiveApplicationBindingObservation:
     package: ArtifactPackageRef
     requirement: ApplicationRequirement | None = None
     operation_tool: str | None = None
+    operation_policy: PreparedSkillToolPolicy | None = None
 
     @property
     def operation_entry_point(self) -> str | None:
@@ -571,6 +573,7 @@ class NativeApplicationCBSActivationService:
                 if item["resolution_digest"] == resolution.digest
             ]
             operation_tool = None
+            operation_policy = None
             if selected_maps:
                 operation_map = selected_maps[0]
                 if (
@@ -585,6 +588,7 @@ class NativeApplicationCBSActivationService:
                 ):
                     raise CurrentCBSBindingUnavailable("binding_operation_delivery_mismatch")
                 operation_tool = dict(operation_map.operations)[operation_id]
+                operation_policy = dict(operation_map.policy_contracts).get(operation_id)
             if len(value["binding_instances"]) != 1:
                 raise CurrentCBSBindingUnavailable("logical_binding_instance_ambiguous")
             selected = value["binding_instances"][0]
@@ -613,7 +617,7 @@ class NativeApplicationCBSActivationService:
                 application_ref, project_release_digest, lock_digest, lock.lock_revision,
                 str(cbs["application_resolution_digest"]), admission["admission_digest"],
                 resolution, capability, operation_id, definition, delivery, instance, packages[0],
-                requirement, operation_tool,
+                requirement, operation_tool, operation_policy,
             )
         except CurrentCBSBindingUnavailable:
             raise

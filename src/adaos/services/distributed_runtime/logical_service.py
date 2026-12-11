@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, TYPE_CHECKING
 
-from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.domain.artifact_release import canonical_json_bytes, canonical_payload_digest
 from adaos.domain.distributed_runtime import LogicalServiceBinding, ServiceDefinition, ServiceGroup, ServiceInstance, TopologyLease
 from adaos.domain.project_deployment import ComponentActivation, NodeInventoryRecord
 from adaos.services.applications.cbs_activation import ActiveApplicationBindingObservation, CurrentCBSBindingUnavailable
@@ -99,8 +99,8 @@ class LogicalServiceRouteObservation:
     def selected(self) -> LogicalRouteCandidate | None:
         return self.candidates[0] if self.candidates else None
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
+    def to_dict(self, *, include_operation_contract: bool = False) -> dict[str, Any]:
+        result = {
             "schema": "adaos.distributed.logical_service_observation.v1",
             "state": "ready" if self.candidates else "unavailable",
             "binding": self.binding.to_dict(),
@@ -116,6 +116,37 @@ class LogicalServiceRouteObservation:
             "selected_instance_id": self.selected.instance_id if self.selected else None,
             "execution_authority": False,
         }
+        if include_operation_contract:
+            result["execution_contract"] = self._operation_contract_projection()
+        return result
+
+    def _operation_contract_projection(self) -> dict[str, Any]:
+        # Progressive detail from the same exact current admitted operation
+        # owner. No local slot/package fetch, execution grant or route token.
+        active = self.active_binding
+        common = {
+            "schema": "adaos.distributed.logical_operation_contract.v1",
+            "operation_id": self.operation_id,
+            "entry_point": active.operation_entry_point,
+            "component_ref": active.package.key,
+            "package_digest": active.package.digest,
+            "package_version": active.package.version,
+            "package_manifest_digest": active.package.manifest_digest,
+            "execution_authority": False,
+        }
+        policy = active.operation_policy
+        if policy is None or active.operation_entry_point is None:
+            return {**common, "state": "unprepared", "reason_code": "prepared_operation_policy_unavailable"}
+        policy_value = policy.to_dict()
+        if not policy_value["side_effects"]:
+            return {**common, "state": "unavailable", "reason_code": "operation_effect_undeclared"}
+        operation = active.operation_contract
+        detail = {**common, "state": "prepared", "contract_digest": policy.digest,
+                  "policy_contract": policy_value, "input_schema": operation["input_schema"],
+                  "output_schema": operation["output_schema"], "errors": operation["errors"]}
+        if len(canonical_json_bytes(detail)) > 256 * 1024:
+            return {**common, "state": "unavailable", "reason_code": "operation_contract_too_large"}
+        return detail
 
 
 def _node_facts(node: NodeInventoryRecord) -> str:

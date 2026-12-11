@@ -718,6 +718,15 @@ def test_current_operation_delivery_uses_exact_verified_authored_alias(tmp_path,
     assert len(maps) == 1
     assert maps[0]["operations"] == [{"operation_id": "messages.list", "tool": "list_messages"}]
     assert maps[0]["component_ref"] == "skill:mail_provider"
+    policy_record = maps[0]["policy_contracts"][0]
+    assert policy_record["operation_id"] == "messages.list"
+    assert policy_record["contract_digest"] == canonical_payload_digest(policy_record["contract"])
+    assert policy_record["contract"]["permissions"] == ["providers.google.gmail"]
+    assert policy_record["contract"]["side_effects"] == ""
+    from adaos.services.applications.cbs_admission import AdmittedSkillOperationDelivery
+    older_map = {key: value for key, value in maps[0].items() if key != "policy_contracts"}
+    older_delivery = AdmittedSkillOperationDelivery.from_mapping(older_map)
+    assert not older_delivery.policy_contracts and older_delivery.to_dict() == older_map
     assert any(
         resolution["resolution_digest"] == maps[0]["resolution_digest"]
         and resolution["delivery"]["delivery_digest"] == maps[0]["delivery_digest"]
@@ -735,7 +744,10 @@ def test_current_operation_delivery_uses_exact_verified_authored_alias(tmp_path,
     assert admissions.admit(**common) == admitted
     address = dict(application_ref="application:mail_client", project_release_digest=plan.release.release_digest,
         capability_ref="capability:mail.messages.manage", operation_id="messages.list")
-    assert owner.observe_current_binding(**address).operation_entry_point == "mail_provider.list_messages"
+    observed = owner.observe_current_binding(**address)
+    assert observed.operation_entry_point == "mail_provider.list_messages"
+    assert observed.operation_policy.digest == policy_record["contract_digest"]
+    assert observed.operation_policy.to_dict() == policy_record["contract"]
     with pytest.raises(CurrentCBSBindingUnavailable, match="capability_operation_absent"):
         owner.observe_current_binding(**(address | {"operation_id": "list_messages"}))
 
@@ -744,6 +756,9 @@ def test_current_operation_delivery_uses_exact_verified_authored_alias(tmp_path,
         {"delivery_digest": "sha256:" + "a" * 64},
         {"component_ref": "skill:another"},
         {"operations": [{"operation_id": "messages.list", "tool": "list_messages"}] * 2},
+        {"policy_contracts": [{**policy_record, "contract_digest": "sha256:" + "c" * 64}]},
+        {"policy_contracts": [{**policy_record, "operation_id": "another.operation"}]},
+        {"policy_contracts": [policy_record, policy_record]},
     ):
         altered = copy.deepcopy(admitted)
         altered["skill_operation_deliveries"][0].update(change)

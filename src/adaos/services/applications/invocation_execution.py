@@ -249,6 +249,13 @@ def prepare_component_binding(
             or schema.get("output") != operation["output_schema"]
         ):
             raise InvocationAdmissionError("binding_mismatch", "logical_operation_contract_changed")
+        # A prepared semantic declaration can be resolved without a local
+        # active runtime. The actual executor still must match it exactly.
+        prepared_policy = logical_binding.operation_policy
+        if prepared_policy is not None:
+            if canonical_payload_digest(contract) != prepared_policy.digest:
+                raise InvocationAdmissionError("binding_mismatch", "logical_operation_policy_changed")
+            contract = prepared_policy.runtime_contract()
         try:
             # The authored mapping is immutable, but its executable schema
             # must also be valid before any durable acceptance.
