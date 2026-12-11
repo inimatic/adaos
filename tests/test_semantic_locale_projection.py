@@ -32,6 +32,37 @@ def test_parameterized_display_localization_preserves_data_dependency_and_identi
     assert value["title_i18n"]["dataParams"] == retained
 
 
+def test_exact_confirmation_display_only_for_real_widget_actions():
+    label = {"key":"command.label","fallback":"Return","translations":{"en":"Return"}}
+    message = {"key":"command.confirmation","fallback":"Confirm?"}
+    action = {"id":"return","type":"resourceOperation","on":"submit","target":"loan",
+              "enabledIf":"$state.selection !== ''",
+              "params":{"operation_id":"update","payload":{"status":"returned","message_i18n":copy.deepcopy(message)}},
+              "confirmation":{"message":"Confirm?","message_i18n":copy.deepcopy(message),
+                  "confirmLabel":"Return","confirmLabel_i18n":copy.deepcopy(label),
+                  "other_i18n":copy.deepcopy(message)}}
+    widget = {"id":"editor","type":"item.editor","actions":[action],
+              "dataSource":{"kind":"static","literal":True,"value":{"actions":[copy.deepcopy(action)]}}}
+    authored = {"ui":{"application":{"desktop":{"pageSchema":{"widgets":[
+        {"id":"group","type":"layout.group","children":[widget]}]}},
+        "modals":{"edit":{"schema":{"widgets":[copy.deepcopy(widget)]}}}}}}
+    result = copy.deepcopy(authored)
+    dictionaries = {"en":{"command.label":"Return equipment","command.confirmation":"Confirm return?"},
+                    "ru":{"command.label":"Вернуть","command.confirmation":"Подтвердить возврат?"}}
+    apply_display_localizations(result,dictionaries)
+    expected = copy.deepcopy(widget)
+    expected["actions"][0]["confirmation"]["message_i18n"]["translations"] = {
+        "en":"Confirm return?","ru":"Подтвердить возврат?"}
+    expected["actions"][0]["confirmation"]["confirmLabel_i18n"]["translations"] = {"en":"Return","ru":"Вернуть"}
+    app = result["ui"]["application"]
+    assert app["desktop"]["pageSchema"]["widgets"][0]["children"][0] == expected
+    assert app["modals"]["edit"]["schema"]["widgets"][0] == expected
+    assert widget["actions"][0]["confirmation"]["message_i18n"] == message
+    first = copy.deepcopy(result)
+    apply_display_localizations(result,dictionaries)
+    assert result == first
+
+
 def test_choice_values_use_exact_owner_locale_texts_in_existing_renderer_fields():
     from jsonschema import Draft202012Validator
     from pathlib import Path
