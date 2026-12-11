@@ -325,7 +325,7 @@ async def _native_navigation_publication(r, request_id):
     payload = runtime._resolved_outputs_to_materialized_payload(runtime.WebspaceResolverOutputs(
         webspace_id=r.room, scenario_id="family_tasks", source_mode="workspace",
         application={"desktop": desktop}, desktop=desktop,
-        scenario_ydoc_defaults={"data/family_fixture_value": 7},
+        scenario_ydoc_defaults={"data/family_fixture_value": 7}, launch_surfaces=[],
     ), inputs=runtime.WebspaceResolverInputs(webspace_id=r.room, scenario_id="family_tasks", source_mode="workspace",
         metadata={"application": {"id": r.beta.application_id, "release_digest": r.beta.release_digest},
                   "materialization": {"identity": identity}}))
@@ -335,6 +335,30 @@ async def _native_navigation_publication(r, request_id):
         materialization_identity=identity, defer_publication=True)
     assert doc.get_map("data").get("family_fixture_value") == 7
     return doc, owner._last_projection_publication
+
+
+@pytest.mark.asyncio
+async def test_actual_resolver_generation_waits_for_confirmed_owner_publication(native_launcher):
+    import uuid
+    from adaos.domain.invocation import InvocationAdmissionError
+
+    r = native_launcher
+    request_id = "nav:" + uuid.uuid4().hex
+    doc, publication = await _native_navigation_publication(r, request_id)
+    del doc  # y_py doc lifetime must stay with this test's owner thread.
+    generation = publication.contract["generation"]
+    assert not convergence.current_navigation_projection(r.room)["ready"]
+    with pytest.raises(InvocationAdmissionError, match="materialization_rebuilding"):
+        runtime.observe_invocation_materialization(r.room, generation, "family_tasks")
+    convergence.publish(r.room, publication.contract)
+    assert not convergence.current_navigation_projection(r.room)["ready"]
+    with pytest.raises(InvocationAdmissionError, match="materialization_rebuilding"):
+        runtime.observe_invocation_materialization(r.room, generation, "family_tasks")
+    await runtime.commit_materialization_publication(
+        r.room, publication, request_id=request_id, scenario_id="family_tasks",
+    )
+    observed = runtime.observe_invocation_materialization(r.room, generation, "family_tasks")
+    assert observed.generation == generation and observed.application_release_digest == r.beta.release_digest
 
 
 @pytest.mark.asyncio

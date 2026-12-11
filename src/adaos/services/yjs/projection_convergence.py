@@ -79,6 +79,10 @@ class _NavigationRequest:
     # The immutable request may retain its successful discovery cut. It is
     # useful only for a fresh native recheck under that same registry epoch.
     runtime_authority_component_cut: tuple[int, str] | None = None
+    # Exact resolver generation already applied to the live/private document
+    # before the owner append and post-append checks. A retry explanation,
+    # never a projection publication, selector, or launch authority.
+    staged_generation: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,6 +291,31 @@ def navigation_runtime_authority_component_cut(
         return record.runtime_authority_component_cut if record is not None else None
 
 
+def stage_navigation_generation(webspace: str, request_id: str, contract: Mapping[str, Any]) -> bool:
+    """Remember the exact resolver target only while its bound Open is pending."""
+    generation, scenario_id = contract.get("generation"), contract.get("scenario_id")
+    if (not isinstance(generation, str) or not 1 <= len(generation) <= 200
+            or contract.get("navigation_id") != request_id or contract.get("complete") is not True
+            or not contract.get("payload_hash")):
+        return False
+    with _lock:
+        key = (webspace, request_id)
+        record = _navigation_requests.get(key)
+        if (_navigations.get(webspace) != request_id or record is None or record.projected
+                or record.settlement is not None or record.target is None
+                or record.target.release_expectation is None or record.target.scenario_id != scenario_id):
+            return False
+        try:
+            require_navigation_release_identity(webspace, request_id, scenario_id, contract.get("identity"))
+        except ApplicationReleaseChanged:
+            # The normal owner barriers still reject the changed release.
+            # It must not be described as this request's exact pending cut.
+            return False
+        if record.staged_generation != generation:
+            _navigation_requests[key] = replace(record, staged_generation=generation)
+        return True
+
+
 def bind_navigation_runtime_authority(webspace: str, request_id: str, scenario_id: str,
                                       digest: str, *, component_cut: tuple[int, str] | None = None) -> str:
     """Bind the verified post-effect owner cut once, under current admission."""
@@ -482,7 +511,9 @@ def reject_navigation_before_materialization(
             and published.get("complete") is True
             and published.get("scenario_id") == previous_scenario else None
         )
-        _navigation_requests[key] = replace(record, settlement=_NavigationFailure("navigation_rejected", retained))
+        _navigation_requests[key] = replace(
+            record, settlement=_NavigationFailure("navigation_rejected", retained), staged_generation=None,
+        )
         return True
 
 
@@ -495,7 +526,9 @@ def fail_navigation_commit(webspace: str, request_id: str) -> bool:
         record = _navigation_requests.get(key)
         if record is None:
             return False
-        _navigation_requests[key] = replace(record, settlement=_NavigationFailure("navigation_commit_failed", None))
+        _navigation_requests[key] = replace(
+            record, settlement=_NavigationFailure("navigation_commit_failed", None), staged_generation=None,
+        )
         return True
 
 
@@ -667,6 +700,13 @@ def publish(
     with _lock:
         navigation_id = contract.get("navigation_id")
         bound = _navigation_requests.get((webspace, navigation_id)) if navigation_id else None
+        if (launch_surfaces is _UNOBSERVED and bound is not None and not bound.projected
+                and bound.staged_generation is not None and bound.settlement is None
+                and _navigations.get(webspace) == navigation_id):
+            # A room observer may already see the exact staged YDoc while
+            # the owner append/check is still running. Its bootstrap report
+            # cannot retire the pending resolver receipt.
+            return
         if (bound is not None and not bound.projected and bound.settlement is None
                 and contract.get("complete") is True and _navigations.get(webspace) == navigation_id):
             require_navigation_release_identity(webspace, navigation_id, contract.get("scenario_id"), identity)
@@ -704,7 +744,7 @@ def publish(
                 # Retiring completed admission history must not depend on a
                 # still-resident projection. Projection and navigation caches
                 # have separate eviction lifecycles.
-                _navigation_requests[key] = replace(record, projected=True)
+                _navigation_requests[key] = replace(record, projected=True, staged_generation=None)
         while len(_projections) > _MAX_WEBSPACES:
             _projections.popitem(last=False)
 
@@ -749,6 +789,17 @@ def invocation_surface(
     """
     with _lock:
         current = _projections.get(webspace)
+        if current is None or current.get("generation") != generation or current.get("scenario_id") != scenario_id:
+            request_id = _navigations.get(webspace)
+            pending = _navigation_requests.get((webspace, request_id)) if request_id else None
+            if (pending is not None and not pending.projected and pending.settlement is None
+                    and pending.staged_generation == generation and pending.target is not None
+                    and pending.target.scenario_id == scenario_id
+                    and committed_navigation_id in (None, request_id)):
+                # The exact observed new render can wait for its own commit.
+                # Arbitrary/old generations cannot use this retry condition,
+                # and no launch or grant is issued until actual publication.
+                raise InvocationAdmissionError("context_stale", "materialization_rebuilding")
         if current is None:
             raise InvocationAdmissionError("context_missing", "materialization_unpublished")
         if current.get("generation") != generation or current.get("scenario_id") != scenario_id:

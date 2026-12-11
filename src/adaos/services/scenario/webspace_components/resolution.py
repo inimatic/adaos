@@ -28,7 +28,7 @@ from adaos.services.scenario.invocation_surfaces import (
 )
 from adaos.services.yjs.projection_convergence import (
     detach_projection_contract, navigation_commit, navigation_target, publish,
-    runtime_refresh_status_write,
+    runtime_refresh_status_write, stage_navigation_generation,
 )
 
 
@@ -1782,6 +1782,11 @@ class WebspaceResolutionService:
             runtime._last_projection_publication = publication
             if not defer_publication:
                 publish_materialization_observation(operations, webspace_id, publication)
+            elif expected_request_id and detached_surfaces is not None:
+                # The real YDoc transaction can already be visible to a
+                # connected client. Record only the exact pending generation,
+                # not a ready/launch receipt before the owner append.
+                stage_navigation_generation(webspace_id, expected_request_id, publication.contract)
 
         runtime._last_apply_summary = {
             "branch_count": len(target_paths),

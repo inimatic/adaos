@@ -394,6 +394,62 @@ def test_first_reads_use_the_committed_navigation_while_rebuild_finishes(world, 
         observe("desktop", "g2", "web_desktop")
 
 
+def test_exact_staged_generation_can_wait_but_cannot_issue_or_replace_a_launch(world):
+    from adaos.domain.application import ApplicationReleaseExpectation
+
+    space, request = "desktop", "nav:staged-provider"
+    original = world.service.issue(principal(), webspace_id=space, generation="g1", scenario_id="web_desktop")
+    assert convergence.claim_navigation(space, request, target=convergence.NavigationTarget(
+        "web_desktop", release_expectation=ApplicationReleaseExpectation(
+            world.host.application_id, world.host_release.release_digest,
+        ),
+    ))
+    staged = {**world.contract, "generation": "g2", "navigation_id": request}
+    assert convergence.stage_navigation_generation(space, request, staged)
+    with pytest.raises(InvocationAdmissionError, match="materialization_rebuilding"):
+        world.service.issue(principal(), webspace_id=space, generation="g2", scenario_id="web_desktop")
+    with pytest.raises(InvocationAdmissionError, match="materialization_changed"):
+        world.service.issue(principal(), webspace_id=space, generation="arbitrary", scenario_id="web_desktop")
+    with pytest.raises(InvocationAdmissionError, match="navigation_pending"):
+        world.service.resolve(original.ref, principal(), webspace_id=space)
+    # A live/persisted YDoc report about the staged generation is not the
+    # owner-published launch receipt and cannot turn the navigation ready.
+    convergence.publish(space, staged)
+    assert convergence.snapshot(space)["generation"] == "g1"
+    assert not convergence.current_navigation_projection(space)["ready"]
+    with pytest.raises(InvocationAdmissionError, match="materialization_rebuilding"):
+        world.service.issue(principal(), webspace_id=space, generation="g2", scenario_id="web_desktop")
+    convergence.publish(space, staged, launch_surfaces=[])
+    issued = world.service.issue(principal(), webspace_id=space, generation="g2", scenario_id="web_desktop")
+    assert issued.launch.origin.materialization_generation == "g2"
+    assert issued.launch.application.release_digest == world.host_release.release_digest
+    with pytest.raises(InvocationAdmissionError, match="materialization_changed"):
+        world.service.resolve(original.ref, principal(), webspace_id=space)
+
+
+@pytest.mark.parametrize("outcome", ["failed", "superseded"])
+def test_failed_or_superseded_staged_generation_is_not_retryable(world, outcome):
+    from adaos.domain.application import ApplicationReleaseExpectation
+
+    request = "nav:staged-old"
+    target = convergence.NavigationTarget("web_desktop", release_expectation=ApplicationReleaseExpectation(
+        world.host.application_id, world.host_release.release_digest,
+    ))
+    assert convergence.claim_navigation("desktop", request, target=target)
+    staged = {**world.contract, "generation": "g2", "navigation_id": request}
+    assert not convergence.stage_navigation_generation("desktop", request, {
+        **staged, "identity": {**staged["identity"], "application_release_digest": "sha256:" + "f" * 64},
+    })
+    assert convergence.stage_navigation_generation("desktop", request, staged)
+    if outcome == "failed":
+        assert convergence.fail_navigation_commit("desktop", request)
+    else:
+        assert convergence.claim_navigation("desktop", "nav:new", target=target)
+    assert not convergence.stage_navigation_generation("desktop", request, staged)
+    with pytest.raises(InvocationAdmissionError, match="materialization_changed"):
+        convergence.invocation_surface("desktop", "g2", "web_desktop")
+
+
 def test_rejected_navigation_retains_projection_but_rechecks_current_application(world):
     issued = issue_modal(world)
     assert convergence.claim_navigation('desktop', 'nav:missing')
