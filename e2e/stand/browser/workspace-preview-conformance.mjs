@@ -28,7 +28,8 @@ const decisionWitness = process.env.ADAOS_CW_DECISION_WITNESS === '1'
 const decisionOnly = process.env.ADAOS_CW_DECISION_ONLY === '1'
 const boundDecision = process.env.ADAOS_CW_BOUND_DECISION === '1'
 const boundPreview = process.env.ADAOS_CW_BOUND_PREVIEW === '1'
-assert.ok(['','builder','pm','museum','workshop','builder_content','builder_fields','loan_returns'].includes(nativeCase))
+const nativeResourceCase=['loan_returns','loan_returns_context'].includes(nativeCase)
+assert.ok(['','builder','pm','museum','workshop','builder_content','builder_fields','loan_returns','loan_returns_context'].includes(nativeCase))
 assert.ok(!structuralNative||(authorityNative&&nativeCase==='pm'))
 assert.ok(!studioNative||(authorityNative&&['builder','pm'].includes(nativeCase)&&!structuralNative))
 assert.ok(!installedNative||(!installed&&['builder','pm'].includes(nativeCase)))
@@ -37,12 +38,12 @@ assert.ok(!activityCopyAdoption || activityAdoption)
 assert.ok(!geometryAdoption || activityCopyAdoption)
 assert.ok(!contentAdoption || geometryAdoption)
 assert.ok(!decisionAdoption || contentAdoption)
-assert.ok(!activityNative||(!installed&&!installedNative&&!decisionWitness&&['builder','pm','workshop','builder_content','builder_fields','loan_returns'].includes(nativeCase)
-  &&(!authorityNative||activityNativeProposed&&['builder_fields','loan_returns'].includes(nativeCase))))
+assert.ok(!activityNative||(!installed&&!installedNative&&!decisionWitness&&['builder','pm','workshop','builder_content','builder_fields','loan_returns','loan_returns_context'].includes(nativeCase)
+  &&(!authorityNative||activityNativeProposed&&(nativeCase==='builder_fields'||nativeResourceCase))))
 assert.ok(!activityNativeCopy||(activityNative&&nativeCase==='builder'))
-assert.ok(!activityNativeProposed||(activityNative&&!activityNativeCopy&&['builder','pm','workshop','builder_content','builder_fields','loan_returns'].includes(nativeCase)))
-assert.ok(!['workshop','builder_content','builder_fields','loan_returns'].includes(nativeCase)||activityNativeProposed)
-assert.ok(nativeCase!=='loan_returns'||authorityNative)
+assert.ok(!activityNativeProposed||(activityNative&&!activityNativeCopy&&['builder','pm','workshop','builder_content','builder_fields','loan_returns','loan_returns_context'].includes(nativeCase)))
+assert.ok(!['workshop','builder_content','builder_fields','loan_returns','loan_returns_context'].includes(nativeCase)||activityNativeProposed)
+assert.ok(!nativeResourceCase||authorityNative)
 const hostScenario = installed||installedNative||automationRetry?'builder':boundDecision?'pm_reference':'cw_preview_host'
 const previewWidget = installed||installedNative?'design-preview-inline':'host-preview'
 const targetScenario = nativeCase?'cw_native_'+nativeCase:'builder_reference'
@@ -1420,17 +1421,18 @@ async function proposedNativeActivityDelivery(){
 
 async function nativeResourceActivityDelivery(){
   const proof=await api('/fixture/native-activity-proof')
-  assert.equal(proof.authoring_profile,'activity-resource-focus-v1')
+  const contextual=nativeCase==='loan_returns_context'
+  assert.equal(proof.authoring_profile,contextual?'activity-resource-focus-v2':'activity-resource-focus-v1')
   assert.equal(proof.human_acceptance,false)
   const runtimeResource=proof.runtime_resource
-  assert.ok(runtimeResource.resource_type.startsWith('prototype.scenario.cw_native_loan_returns.publication.'))
+  assert.ok(runtimeResource.resource_type.startsWith(`prototype.scenario.${targetScenario}.publication.`))
   assert.equal(runtimeResource.publication_ref,proof.authority_publication.publication_ref)
   const resourceState=()=>api('/fixture/native-resource-records')
   const initial=await resourceState()
-  assert.equal(initial.generation,0)
-  assert.deepEqual(initial.records.map(({revision,...row})=>row),Object.values(proof.records))
-  assert.ok(initial.records.every(row=>row.revision===1))
   const ordered=rows=>[...rows].sort((a,b)=>a.id.localeCompare(b.id))
+  assert.equal(initial.generation,0)
+  assert.deepEqual(ordered(initial.records.map(({revision,...row})=>row)),ordered(Object.values(proof.records)))
+  assert.ok(initial.records.every(row=>row.revision===1))
   const root='activity-'+proof.activity_id, draftText='Unsent return note — isolated local draft'
   // A single committed Prototype owner and resource bundle survive both
   // contexts. Each context performs a different source-admitted local
@@ -1462,6 +1464,14 @@ async function nativeResourceActivityDelivery(){
       await details.getByText(row[proof.fields.borrower],{exact:true}).waitFor({timeout:15000})
       await details.getByText(statusText(status),{exact:true}).waitFor({timeout:15000})
       await rowFor(subject).getByText(statusText(status),{exact:true}).waitFor({timeout:15000})
+      if(contextual){
+        const copy=proof.record_copy_witness,param=copy.parameters[0]
+        assert.equal(param.field_ref,proof.fields.title)
+        const expected=copy.translations[lang].replaceAll(`{${param.name}}`,row[param.field_ref])
+        const title=details.locator('ion-card-title').filter({hasText:expected})
+        await title.waitFor({timeout:15000})
+        assert.equal((await title.innerText()).trim(),expected)
+      }
     }
     const select=async(subject,status)=>{
       await rowFor(subject).click({timeout:20000})
@@ -1483,11 +1493,23 @@ async function nativeResourceActivityDelivery(){
     }
     const baseline=await resourceState()
     assert.equal(baseline.generation,compact?1:0)
-    if(!compact)await checkDetails('L1','out')
+    // The actual candidate may choose explicit open-detail activation rather
+    // than inline automatic display. Exercise that source-authored affordance
+    // instead of assuming the earlier witness's selection presentation.
+    if(!compact){
+      if(await details.isVisible())await checkDetails('L1','out')
+      else await select('L1','out')
+    }
     await select('L3','returned');await waitDisabled(true)
     assert.deepEqual(await resourceState(),baseline)
     const subject=compact?'L1':'L2'
     await select(subject,'out');await waitDisabled(false)
+    if(contextual){
+      // Ionic reflects aria-label into its native shadow button, so assert
+      // the actual accessible name rather than the host's attribute.
+      await widget(proof.editor).getByRole('button',{name:proof.command_label[lang],exact:true}).waitFor({timeout:15000})
+      assert.equal((await btn.textContent()).trim(),proof.command_label[lang])
+    }
     assert.deepEqual(await resourceState(),baseline)
     assert.equal(requests.length,0)
     if(await peer('dialogue').isVisible())await peer('dialogue').click()
@@ -1522,6 +1544,7 @@ async function nativeResourceActivityDelivery(){
     // the first decision, then accept exactly one local transition.
     const alert=child.locator('ion-alert').last()
     await btn.click({timeout:15000});await alert.waitFor({timeout:15000})
+    if(contextual)await alert.getByRole('button',{name:proof.command_label[lang],exact:true}).waitFor({timeout:15000})
     assert.deepEqual(await resourceState(),baseline)
     assert.equal(requests.length,0)
     await alert.locator('button').first().click()
@@ -1562,7 +1585,8 @@ async function nativeResourceActivityDelivery(){
       authorityPublication:proof.authority_publication,resourceType:runtimeResource.resource_type,
       selectedRecord:subject,request,recordsBefore:baseline.records,recordsAfter:after.records,
       conditionAndPreservation:true,cancelNoMutation:true,lockedRepeat:true,selectionNoMutation:true,
-      localDraftPreserved:true,exactFramePreserved:true,humanAcceptance:false,externalEffects:false})
+      localDraftPreserved:true,exactFramePreserved:true,humanAcceptance:false,externalEffects:false,
+      ...(contextual?{typedSelectedRecordCopy:proof.record_copy_witness,localizedCommandLabel:proof.command_label[lang]}:{})})
     await context.close();active=undefined
   }
 }
@@ -1578,7 +1602,7 @@ try{
   }else if(boundDecision){
     await boundDecisions()
   }else if(activityNative){
-    if(activityNativeProposed&&nativeCase==='loan_returns')await nativeResourceActivityDelivery()
+    if(activityNativeProposed&&nativeResourceCase)await nativeResourceActivityDelivery()
     else if(activityNativeProposed)await proposedNativeActivityDelivery()
     else await nativeActivityDelivery()
   }else if(nativeCase){

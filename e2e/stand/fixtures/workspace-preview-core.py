@@ -45,7 +45,7 @@ parser.add_argument("--native-activity-case-dir", type=Path,
                     help="Retained actual native activity primary; materialize it as an isolated inspection fixture")
 parser.add_argument("--native-authority-case-dir", type=Path,
                     help="Retained actual native v1 Core-owned publication and source")
-parser.add_argument("--native-case", choices=("builder", "pm", "museum", "workshop", "builder_content", "builder_fields", "loan_returns"))
+parser.add_argument("--native-case", choices=("builder", "pm", "museum", "workshop", "builder_content", "builder_fields", "loan_returns", "loan_returns_context"))
 parser.add_argument("--studio-witness", action="store_true",
                     help="Explore the native workbench's exact owner-held WebUI in ordinary UI Studio")
 parser.add_argument("--native-authoring-series", type=Path,
@@ -87,7 +87,7 @@ if args.native_case in {"workshop","builder_content"} and not args.native_activi
     parser.error("These cases require the raw-source activity inspection fixture")
 if args.native_case == "builder_fields" and not (args.native_activity_case_dir or args.native_authority_case_dir):
     parser.error("Exact raw field-value activity source or committed owner publication is required")
-if args.native_case == "loan_returns" and (not args.native_authority_case_dir or args.decision_witness or args.studio_witness):
+if args.native_case in {"loan_returns", "loan_returns_context"} and (not args.native_authority_case_dir or args.decision_witness or args.studio_witness):
     parser.error("Local resource activity requires the exact committed native owner publication")
 if args.studio_witness and (not args.native_authority_case_dir or args.native_case not in {"builder","pm"}):
     parser.error("UI Studio qualification needs a retained native workbench")
@@ -390,6 +390,15 @@ if args.native_authority_case_dir:
         pages=[page]+[modal.get("schema",modal) for modal in (application.get("modals") or {}).values()]
         for screen in pages:
             for widget in flatten_widgets(screen.get("widgets") or []):
+                for action in widget.get("actions") or []:
+                    confirmation=action.get("confirmation") or {}
+                    for text_field in ("message_i18n","confirmLabel_i18n"):
+                        item=confirmation.get(text_field)
+                        if isinstance(item,dict) and isinstance(item.get("key"),str) and set(item)<={"key","fallback","params","dataParams","translations"}:
+                            translations={locale:d[item["key"]] for locale,d in locales.items()
+                                if locale in {"en","ru"} and isinstance(d.get(item["key"]),str) and d[item["key"]].strip()}
+                            translations.update(item.get("translations") or {})
+                            if translations:item["translations"]=translations
                 field_name=choice_inputs.get(widget["type"])
                 for field in (widget.get("inputs") or {}).get(field_name,[]) if field_name else []:
                     prefix=field.get("valueI18nPrefix")
@@ -436,7 +445,7 @@ if args.native_authority_case_dir:
     write_json(base / "authority-source-proof.json", authority_source_proofs[authority_projection["revision"]])
     if len(authority_source_proofs)>1:
         write_json(base / "authority-lineage-proof.json",authority_source_proofs)
-    if args.native_case in {"builder_fields", "loan_returns"}:
+    if args.native_case in {"builder_fields", "loan_returns", "loan_returns_context"}:
         # Unlike a fixture-authored inspection revision, this witness starts
         # with the retained Core-owned generation publication, including the
         # real local resource bundles. Independently readmit the exact raw
@@ -457,7 +466,7 @@ if args.native_authority_case_dir:
         native_activity_verdict = {**verdict,"authority_publication":authority_source_proofs[authority_projection["revision"]]}
         materialized = PrototypePublications(authority_workflow.state_dir).ready(authority_projection["publication_ref"])["preparation"]
         assert materialized["compiled"]["webui"] == reference
-        if args.native_case == "loan_returns":
+        if args.native_case in {"loan_returns", "loan_returns_context"}:
             from adaos.services.resources.prototype import PrototypeResourceService
             [resource] = materialized["compiled"]["prototype_resources"]
             assert resource["resource_ref"] == verdict["resource_ref"]

@@ -11,7 +11,7 @@ from typing import Any
 
 from adaos.services.builder_intent import capture_intent, compile_prototype_brief
 
-from adaos.services.builder.activity_design_proposal import PROFILE, PROFILE_V1, PROFILE_V3, PROFILE_RESOURCE, core_owns_candidate_layout
+from adaos.services.builder.activity_design_proposal import PROFILE, PROFILE_V1, PROFILE_V3, PROFILE_RESOURCE, PROFILE_RESOURCE_V2, core_owns_candidate_layout
 from adaos.services.builder.semantic_activity import activity_text_slots, moment_members
 
 
@@ -67,6 +67,10 @@ TASK_STATEMENTS["loan_returns"] = "\n".join((
     "Keep an inline companion with two illustrative messages: a volunteer asks about a loan return and the assistant explains reviewing the loan before recording its return. An unsent draft is local presentation state, not a business record.",
     "This is an executable local Prototype on test records only. No external calls or destructive effects; no deletion.",
 ))
+TASK_STATEMENTS["loan_returns_context"] = TASK_STATEMENTS["loan_returns"] + "\n" + "\n".join((
+    "Use a localized review heading in the selected loan's Details. Compose a reusable message template with the selected record's existing title as a named display parameter. Keep the generic view label separate. Do not repeat any sample equipment name in the template or add a record field or second data source for this caption. When selection changes, the heading follows the exact selected title.",
+    "Keep the return command inline next to the selected details. Display a Russian translation of the English source command name Mark returned. Preserve the exact original English label and the same field transition and existing precondition.",
+))
 
 
 def raw_activity_task(name: str, project_ref: str):
@@ -107,7 +111,7 @@ def english(text):
     return text["en"] if "en" in text else text["translations"]["en"]
 
 
-def resource_activity_oracle(result, brief):
+def resource_activity_oracle(result, brief, *, contextual=False):
     """Independent task oracle; identities/layout choices come from the model.
 
     This verifies source-owned record tuples and the one local transition,
@@ -145,7 +149,7 @@ def resource_activity_oracle(result, brief):
         matches = [row for row in resource["records"] if all(row.get(field_refs[field]) == value for field, value in values.items())]
         require(len(matches) == 1, "Fixture subject association changed: " + identity)
         records[identity] = matches[0]
-    require(command["kind"] == "transition" and any(english(command["label"]) == label for label in ("Mark returned",))
+    require(command["kind"] == "transition" and english(command["label"]) == "Mark returned"
             and command["fixed_values"] == {field_refs["status"]: "returned"} and command["input_field_refs"] == [],
             "Command does not preserve exact requested local transition")
     require(resource.get("read_only_when") == {"field_ref": field_refs["status"], "operator": "not_equals", "value": "out"},
@@ -175,21 +179,38 @@ def resource_activity_oracle(result, brief):
     require(activity.get("geometry", {}).get("region_refs") == ["dialogue"], "Missing adjustable companion")
     require(result["task_acceptance"]["static_status"] == "passed" and len(result["prototype_resources"]) == 1,
             "Ordinary resource/TaskSpec acceptance missing")
+    copy_witness = None
+    if contextual:
+        from adaos.services.builder.semantic_activity import message_placeholders_match
+        message = details.get("record_title") or {}
+        require(candidate.get("record_copy_mode") == "selected_record_v1" and message
+                and message["key"] == f"view.{details['id']}.record_title"
+                and len(message["parameters"]) == 1 and message["parameters"][0]["field_ref"] == field_refs["title"]
+                and message_placeholders_match(message["translations"], message["parameters"]),
+                "The review heading does not use its exact existing selected title value")
+        require(all(token.casefold() not in text.casefold() for token in ("Tripod","Projector","Microphone")
+                    for text in (*message["translations"].values(),english(details["title"]))),
+                "The contextual template or generic title duplicated a sample record value")
+        require(editor["surface"] == "inline" and command["label"].get("ru") != command["label"].get("en")
+                and any("а" <= ch.casefold() <= "я" for ch in command["label"].get("ru", "")),
+                "The explicit inline command did not retain independent Russian presentation copy")
+        copy_witness={"view_id":details["id"],**message}
     # The provider resource type and command ID are retained for the browser
     # to observe real local records, not to call a synthetic mutation route.
-    return {"status":"passed", "authoring_profile":PROFILE_RESOURCE, "source_digest":candidate["source_digest"],
+    return {"status":"passed", "authoring_profile":PROFILE_RESOURCE_V2 if contextual else PROFILE_RESOURCE, "source_digest":candidate["source_digest"],
             "proposal_digest":candidate["proposal_digest"], "activity_id":activity["id"], "activity_kind":"focus",
             "current_moment":activity["moments"][0]["id"], "companion":chat["id"],
             "collection":collection["id"], "details":details["id"], "editor":editor["id"], "editor_surface":editor["surface"],
             "resource_ref":resource["id"], "resource_type":result["prototype_resources"][0]["resource_type"],
             "command": command["id"], "command_label":command["label"], "exposure":command["exposure"],
             "fields":field_refs, "records":records, "no_external_effects":True, "human_acceptance":False,
-            "actual_local_transition_observed":False}
+            "actual_local_transition_observed":False,
+            **({"record_copy_witness":copy_witness} if copy_witness else {})}
 
 
 def proposed_activity_oracle(name: str, result: dict[str, Any], brief: dict[str, Any]):
-    if name == "loan_returns":
-        return resource_activity_oracle(result, brief)
+    if name in {"loan_returns", "loan_returns_context"}:
+        return resource_activity_oracle(result, brief, contextual=name=="loan_returns_context")
     expected = EXPECTATIONS[name]
     document = result["semantic_document"]
     context = brief["interface_context"]
