@@ -1,5 +1,6 @@
 """Actual navigation consumers use addressed current Application facts."""
 from dataclasses import replace
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -86,12 +87,19 @@ def test_warm_exact_materialization_reuses_combined_registry_cut(tmp_path, monke
     from contextlib import contextmanager
     from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
     from adaos.services.scenario.webspace_components.cache import WebspaceCacheState
+    from adaos.services.workspaces import index
 
     store, nav, ctx, app, release_value = fixture_state(tmp_path)
     store.set_channel(app.application_id, "stable", release_value.release_digest, expected_release_digest=None)
     store.save_runtime_selection(selection(release_value, trial=False), expected_revision=0)
     monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
-    monkeypatch.setattr(webspace_runtime, "describe_webspace_overlay_state", lambda *_: {})
+    workspace_reads = []
+    def observe_workspace(target):
+        workspace_reads.append(target)
+        return index.WebspaceManifest(target, str(tmp_path / "desktop.yjs"), 0, kind="workspace", source_mode="workspace")
+    monkeypatch.setattr(index, "observe_workspace_manifest", observe_workspace)
+    monkeypatch.setattr(webspace_runtime, "describe_webspace_overlay_state",
+                        lambda *_: pytest.fail("exact identity entered legacy Workspace mutation path"))
     monkeypatch.setattr(webspace_runtime, "_skill_sources_fingerprint_for_materialization", lambda *_: "skills")
     monkeypatch.setattr(webspace_runtime, "_scenario_source_fingerprint_for_materialization", lambda *_, **__: "source")
     monkeypatch.setattr(webspace_runtime, "_RUNTIME", replace(webspace_runtime._RUNTIME, cache=WebspaceCacheState()))
@@ -103,6 +111,7 @@ def test_warm_exact_materialization_reuses_combined_registry_cut(tmp_path, monke
     retention = {}
     first = identity(retention)
     assert first is not None and first["runtime_authority_digest"] and retention["cut"]
+    assert workspace_reads == ["desktop"]
     original_read = ApplicationNavigationProjection._read
     reads = []
     @contextmanager
@@ -123,6 +132,17 @@ def test_warm_exact_materialization_reuses_combined_registry_cut(tmp_path, monke
     # One initial owner cut, one exact component-candidate read, one final
     # owner cut. Native source/authority witnesses are still independently read.
     assert reads == [True, True, True]
+    assert workspace_reads == ["desktop", "desktop"]
+    for absent_or_dev in (
+        None,
+        index.WebspaceManifest("desktop", str(tmp_path / "desktop.yjs"), 0,
+                               kind="dev", source_mode="dev"),
+    ):
+        with monkeypatch.context() as guard:
+            guard.setattr(index, "observe_workspace_manifest", lambda _target: absent_or_dev)
+            guard.setattr(runtime_selection, "selected_application",
+                          lambda *_a, **_kw: pytest.fail("missing/DEV Workspace reached selected Application"))
+            assert identity({}) is None
 
     from adaos.domain.application_access import ApplicationAccessGrant
     from test_application_registry_navigation import digest
@@ -582,6 +602,7 @@ def test_release_bound_materialization_fences_exact_edition_placement_and_source
     from adaos.domain.application import ApplicationReleaseExpectation, ApplicationReleaseChanged
     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
     from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
+    from adaos.services.workspaces import index
     from adaos.services.yjs import projection_convergence as convergence
 
     store, nav, ctx, app, value = fixture_state(tmp_path)
@@ -592,7 +613,10 @@ def test_release_bound_materialization_fences_exact_edition_placement_and_source
     monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
     monkeypatch.setattr(webspace_runtime, "_skill_sources_fingerprint_for_materialization", lambda *_, **__: "skills")
     monkeypatch.setattr(webspace_runtime, "_scenario_source_fingerprint_for_materialization", lambda *_, **__: "source")
-    monkeypatch.setattr(webspace_runtime, "describe_webspace_overlay_state", lambda *_: {})
+    monkeypatch.setattr(index, "observe_workspace_manifest", lambda target:
+                        index.WebspaceManifest(target, str(tmp_path / "desktop.yjs"), 0, kind="workspace", source_mode="workspace"))
+    monkeypatch.setattr(webspace_runtime, "describe_webspace_overlay_state",
+                        lambda *_: pytest.fail("exact identity entered legacy Workspace mutation path"))
     monkeypatch.setattr(webspace_runtime.WebspaceScenarioRuntime, "_list_desktop_scenarios", lambda *a, **k: [])
     identity = webspace_runtime._scenario_switch_materialization_identity(
         webspace_id="desktop", scenario_id="editor", source_mode="workspace", require_addressed=True,
@@ -1109,7 +1133,7 @@ def test_switch_observation_reuses_real_addressed_catalog_and_exact_payload_iden
     cache = WebspaceCacheState()
     monkeypatch.setattr(webspace_runtime, "_RUNTIME", replace(webspace_runtime._RUNTIME, cache=cache))
     monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
-    row = SimpleNamespace(is_dev=False, effective_source_mode="workspace", desktop_overlay={})
+    row = index.WebspaceManifest("desktop", str(tmp_path / "desktop.yjs"), 0, kind="workspace", source_mode="workspace")
     monkeypatch.setattr(index, "get_workspace", lambda _: row)
     monkeypatch.setattr(index, "observe_workspace_manifest", lambda _: row)
     monkeypatch.setattr(index, "ensure_workspace", lambda *_: pytest.fail("passive observation created a Workspace"))
@@ -1134,7 +1158,7 @@ def test_switch_observation_reuses_real_addressed_catalog_and_exact_payload_iden
               "_cache_size_bytes": 100}, max_entries=4, max_bytes=1024,
     )
     # A current-selector-only overlay creation no longer changes a page key.
-    row.has_ui_overlay = True
+    row.ui_overlay_json = json.dumps({"workspace": {"currentScenario": "editor"}})
     result = observe_application_switches("desktop")
     assert result["state"] == "ready"
     assert len(result["entries"]) == 1
@@ -1143,9 +1167,9 @@ def test_switch_observation_reuses_real_addressed_catalog_and_exact_payload_iden
     assert result["entries"][0]["view_state"] == "warm_view"
     assert result["entries"][0]["execution_state"] == "unknown"
     # An actual declarative overlay change invalidates the old cache identity.
-    row.desktop_overlay = {"pinnedApplications": ["changed"]}
+    row.ui_overlay_json = json.dumps({"desktop": {"pinnedApplications": ["changed"]}})
     assert observe_application_switches("desktop")["entries"] == []
-    row.desktop_overlay = {}
+    row.ui_overlay_json = None
     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
     from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition, TransitionStep
     channel = ApplicationRuntimeChannel(store.state_dir, app.application_id)
@@ -1233,7 +1257,7 @@ def test_unbound_desktop_observes_the_beta_it_will_open_not_its_old_stable_view(
     selected = selection(beta, room="other-room")
     store.save_runtime_selection(selected, expected_revision=0)
     room = "unbound-desktop"
-    row = SimpleNamespace(is_dev=False, effective_source_mode="workspace", effective_kind="workspace")
+    row = index.WebspaceManifest(room, str(tmp_path / "desktop.yjs"), 0, kind="workspace", source_mode="workspace")
     monkeypatch.setattr(index, "get_workspace", lambda _: row)
     monkeypatch.setattr(index, "observe_workspace_manifest", lambda _: row)
     monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)

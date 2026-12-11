@@ -197,6 +197,7 @@ def test_addressed_identities_separate_target_from_shared_desktop_context(tmp_pa
     from adaos.services.applications import lifecycle
     from adaos.services.scenario import webspace_runtime as runtime
     from adaos.services.scenario.webspace_components.container import WebspaceRuntimeContainer
+    from adaos.services.workspaces import index
     from adaos.services.yjs.scenario_projection import projection_scope
 
     store = ApplicationStore(tmp_path)
@@ -214,7 +215,9 @@ def test_addressed_identities_separate_target_from_shared_desktop_context(tmp_pa
     monkeypatch.setattr(runtime, "_RUNTIME", WebspaceRuntimeContainer.create_default())
     monkeypatch.setattr(runtime, "_skill_sources_fingerprint_for_materialization", lambda _: "shared-skills")
     monkeypatch.setattr(runtime, "_scenario_source_fingerprint_for_materialization", lambda name, **_: "source:"+name)
-    monkeypatch.setattr(runtime, "_scenario_identity_desktop_overlay", lambda _: {})
+    row = index.WebspaceManifest("desktop", str(tmp_path / "desktop.yjs"), 0,
+                                 kind="workspace", source_mode="workspace")
+    monkeypatch.setattr(index, "observe_workspace_manifest", lambda _: row)
     contexts: list[dict] = [{}, {}]
     identities = [
         runtime._scenario_switch_materialization_identity(

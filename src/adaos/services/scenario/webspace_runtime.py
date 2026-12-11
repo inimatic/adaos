@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 from collections.abc import Iterable, Mapping
+from copy import deepcopy
 import atexit
 import asyncio
 import base64
@@ -4122,6 +4123,16 @@ def _scenario_identity_desktop_overlay(webspace_id: str, *, workspace_row: Any =
     return {key: value for key, value in overlay.items() if key != "has_overlay"}
 
 
+def _observe_current_identity_desktop_overlay(
+    webspace_id: str, *, workspace_row: Any = None,
+) -> dict[str, Any] | None:
+    """Bound Open/observation cannot initialize or normalize a native Workspace."""
+    row = workspace_row if workspace_row is not None else workspace_index.observe_workspace_manifest(webspace_id)
+    if row is None or row.is_dev or row.effective_source_mode != "workspace":
+        return None
+    return _scenario_identity_desktop_overlay(webspace_id, workspace_row=row)
+
+
 def _shared_desktop_projection_context(
     initial_cut: str | None, runtime: Any,
     desktop_scenarios: Iterable[tuple[str, ...]], desktop_overlay: Mapping[str, Any],
@@ -4182,11 +4193,10 @@ def prepare_scenario_switch_identity_basis(
     timings.update({f"shared_basis.desktop_catalog.{key}": value
                     for key, value in desktop_runtime._last_desktop_catalog_timings_ms.items()})
     phase_started = time.perf_counter()
-    overlay = (
-        _scenario_identity_desktop_overlay(webspace_id, workspace_row=workspace_row)
-        if workspace_row is not None else _scenario_identity_desktop_overlay(webspace_id)
-    )
+    overlay = _observe_current_identity_desktop_overlay(webspace_id, workspace_row=workspace_row)
     timings["shared_basis.overlay"] = _elapsed_ms(phase_started)
+    if overlay is None:
+        return None
     return ScenarioSwitchIdentityBasis(
         webspace_id, source_mode, registry_cut, skill_fingerprint, tuple(rows), overlay,
     )
@@ -4285,8 +4295,15 @@ def _scenario_switch_materialization_identity(
             )
         phases_ms["desktop_catalog"] = _elapsed_ms(phase_started)
         phase_started = time.perf_counter()
-        desktop_overlay = basis.desktop_overlay if basis is not None else _scenario_identity_desktop_overlay(target_webspace)
+        if basis is not None:
+            desktop_overlay = basis.desktop_overlay
+        elif require_addressed:
+            desktop_overlay = _observe_current_identity_desktop_overlay(target_webspace)
+        else:
+            desktop_overlay = _scenario_identity_desktop_overlay(target_webspace)
         phases_ms["desktop_overlay"] = _elapsed_ms(phase_started)
+        if desktop_overlay is None:
+            return None
         phase_started = time.perf_counter()
         application = selected_application(
             ctx,
@@ -8391,25 +8408,35 @@ async def describe_webspace_validation_state(webspace_id: str) -> dict[str, Any]
     }
 
 
-def _workspace_overlay_observation(target_webspace_id: str, row: Any) -> dict[str, Any]:
-    """Pure projection of the already observed Workspace authority row."""
+def _workspace_overlay_observation(target_webspace_id: str, row: workspace_index.WebspaceManifest) -> dict[str, Any]:
+    """Project one normalized native overlay; do not reparse it for each field."""
+    # The native manifest's ui_overlay property already performs the complete
+    # persisted legacy/canonical normalization and returns a fresh JSON tree.
+    # Its individual derived properties repeat that entire decode (and
+    # normalization), once or twice for each field. The aggregate consumer
+    # needs one cut of the same normalized owner data, not those repeated
+    # projections. Keep independent copies for the duplicate public fields.
+    overlay = row.ui_overlay
+    desktop = dict(overlay.get("desktop") or {})
     return {
         "webspace_id": target_webspace_id,
         "source": "workspace_manifest_overlay",
-        "has_overlay": bool(getattr(row, "has_ui_overlay", False)),
-        "has_installed": bool(getattr(row, "has_installed_overlay", False)),
-        "has_pinned_widgets": bool(getattr(row, "has_pinned_widgets_overlay", False)),
-        "has_topbar": bool(getattr(row, "has_topbar_overlay", False)),
-        "has_page_schema": bool(getattr(row, "has_page_schema_overlay", False)),
-        "has_icon_order": bool(getattr(row, "has_icon_order_overlay", False)),
-        "has_widget_order": bool(getattr(row, "has_widget_order_overlay", False)),
-        "desktop": dict(getattr(row, "desktop_overlay", {}) or {}),
-        "installed": _coerce_dict(getattr(row, "installed_overlay", {}) or {}),
-        "pinned_widgets": _normalize_overlay_widget_entries(getattr(row, "pinned_widgets_overlay", []) or []),
-        "topbar": list(getattr(row, "topbar_overlay", []) or []),
-        "page_schema": _coerce_dict(getattr(row, "page_schema_overlay", {}) or {}),
-        "icon_order": list(getattr(row, "icon_order_overlay", []) or []),
-        "widget_order": list(getattr(row, "widget_order_overlay", []) or []),
+        "has_overlay": bool(overlay),
+        "has_installed": "installed" in desktop,
+        "has_pinned_widgets": "pinnedWidgets" in desktop,
+        "has_topbar": "topbar" in desktop,
+        "has_page_schema": "pageSchema" in desktop,
+        "has_icon_order": "iconOrder" in desktop,
+        "has_widget_order": "widgetOrder" in desktop,
+        "desktop": desktop,
+        "installed": deepcopy(desktop.get("installed", {
+            "apps": [], "widgets": [], "removedApps": [], "removedWidgets": [],
+        })),
+        "pinned_widgets": _normalize_overlay_widget_entries(deepcopy(desktop.get("pinnedWidgets", []))),
+        "topbar": deepcopy(desktop.get("topbar", [])),
+        "page_schema": deepcopy(desktop.get("pageSchema", {})),
+        "icon_order": list(desktop.get("iconOrder", [])),
+        "widget_order": list(desktop.get("widgetOrder", [])),
     }
 
 

@@ -119,6 +119,87 @@ def test_addressed_manifest_observation_projects_defaults_without_writer_or_sche
     assert workspace_index.workspace_catalog_version() == version + 1
 
 
+@pytest.mark.parametrize("raw_overlay", [
+    None,
+    "not-json",
+    {"workspace": {"currentScenario": "editor", "homeScenarioRef": {"id": "home"}}},
+    {"desktop": {"installed": {}, "pinnedWidgets": [], "pinnedApplications": [],
+                 "iconOrder": [], "widgetOrder": [], "hiddenSections": []}},
+    {"installed": {"apps": ["one", "one", " two "], "widgets": ["widget"]},
+     "pinnedWidgets": [{"id": " first ", "type": " chart ", "props": {"labels": ["A"]}},
+                       {"id": "first"}, {"type": "invalid"}, None],
+     "pinnedApplications": [" first ", "first"], "iconOrder": ["x", "x"], "widgetOrder": ["first"]},
+    {"desktop": {
+        "installed": {"apps": ["a"], "widgets": ["w"], "removedApps": ["b"], "removedWidgets": ["q"]},
+        "pinnedWidgets": [{"id": "chart", "type": "chart", "props": {"labels": ["one"]}}],
+        "pinnedApplications": ["app-one"], "iconOrder": ["app-one"], "widgetOrder": ["chart"],
+        "hiddenSections": ["hidden"], "iconMediaOverrides": {"app-one": {"src": "fixture.png"}},
+        "topbar": [{"id": "legacy"}], "pageSchema": {"title": "legacy"},
+    }, "workspace": {"currentScenario": "editor"}},
+])
+def test_aggregate_overlay_projects_exact_previous_fields_with_one_decode(raw_overlay, monkeypatch):
+    from adaos.services.scenario import webspace_runtime
+    payload = json.dumps(raw_overlay) if isinstance(raw_overlay, dict) else raw_overlay
+    row = workspace_index.WebspaceManifest("desktop", "fixture.yjs", 0, ui_overlay_json=payload)
+    original = workspace_index._decode_ui_overlay_json
+    decodes = []
+    def decode(value):
+        decodes.append(value)
+        return original(value)
+    monkeypatch.setattr(workspace_index, "_decode_ui_overlay_json", decode)
+    # Exact previous shape derived independently through the native individual
+    # properties, including explicitly empty and legacy/default declarations.
+    before = {
+        "webspace_id": "desktop", "source": "workspace_manifest_overlay",
+        "has_overlay": row.has_ui_overlay, "has_installed": row.has_installed_overlay,
+        "has_pinned_widgets": row.has_pinned_widgets_overlay, "has_topbar": row.has_topbar_overlay,
+        "has_page_schema": row.has_page_schema_overlay, "has_icon_order": row.has_icon_order_overlay,
+        "has_widget_order": row.has_widget_order_overlay, "desktop": row.desktop_overlay,
+        "installed": row.installed_overlay,
+        "pinned_widgets": webspace_runtime._normalize_overlay_widget_entries(row.pinned_widgets_overlay),
+        "topbar": row.topbar_overlay, "page_schema": row.page_schema_overlay,
+        "icon_order": row.icon_order_overlay, "widget_order": row.widget_order_overlay,
+    }
+    assert len(decodes) > 10
+    decodes.clear()
+    after = webspace_runtime._workspace_overlay_observation("desktop", row)
+    assert after == before and decodes == [payload]
+    assert webspace_runtime._fingerprint_json_like(after) == webspace_runtime._fingerprint_json_like(before)
+    if after["pinned_widgets"]:
+        # The duplicated presentation fields must not alias one another or
+        # the owner row; old consumers receive independent mutable copies.
+        after["pinned_widgets"][0].setdefault("props", {})["labels"] = ["consumer change"]
+        assert after["desktop"] == before["desktop"]
+        assert webspace_runtime._workspace_overlay_observation("desktop", row) == before
+
+
+def test_current_identity_overlay_never_enters_workspace_initializer_or_writer(monkeypatch, tmp_path):
+    from adaos.services.scenario import webspace_runtime
+    sql = _Sql(tmp_path / "identity-native-owner.db")
+    monkeypatch.setattr(workspace_index, "get_ctx", lambda: SimpleNamespace(sql=sql))
+    monkeypatch.setattr(workspace_index, "ystore_path_for_webspace", lambda target: tmp_path / f"{target}.yjs")
+    workspace_index.ensure_workspace("room")
+    workspace_index.ensure_workspace("scope-changed")
+    with sql.connect() as con:
+        con.execute("UPDATE y_workspaces SET kind='dev', source_mode='dev' WHERE workspace_id='scope-changed'")
+        con.execute("UPDATE y_workspaces SET display_name=NULL, kind=NULL, source_mode=NULL, "
+                    "ui_overlay_json=? WHERE workspace_id='room'",
+                    (json.dumps({"desktop": {"pinnedApplications": ["app-one"]}}),))
+    version = workspace_index.workspace_catalog_version()
+    expected = webspace_runtime._scenario_identity_desktop_overlay("room", workspace_row=workspace_index.observe_workspace_manifest("room"))
+    with monkeypatch.context() as guard:
+        guard.setattr(workspace_index, "_ensure_schema", lambda *_: pytest.fail("bound identity initialized schema"))
+        guard.setattr(workspace_index, "get_workspace", lambda *_: pytest.fail("bound identity normalized owner"))
+        guard.setattr(workspace_index, "ensure_workspace", lambda *_: pytest.fail("bound identity created Workspace"))
+        with sql.connect() as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            assert webspace_runtime._observe_current_identity_desktop_overlay("room") == expected
+            assert webspace_runtime._observe_current_identity_desktop_overlay("missing") is None
+            assert webspace_runtime._observe_current_identity_desktop_overlay("scope-changed") is None
+            assert writer.execute("SELECT display_name, kind, source_mode FROM y_workspaces WHERE workspace_id='room'").fetchone() == (None, None, None)
+    assert workspace_index.workspace_catalog_version() == version
+
+
 def test_workspace_schema_identity_detects_database_replacement_without_realpath(monkeypatch, tmp_path):
     from contextlib import closing
     path = tmp_path / "owner.db"
