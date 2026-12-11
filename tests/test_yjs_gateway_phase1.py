@@ -3240,6 +3240,40 @@ def test_cached_gateway_snapshot_observes_current_transport_edges(monkeypatch) -
     assert connected["transports"]["yws"]["active_connections"] == 1
 
 
+@pytest.mark.parametrize("committed", [False, True])
+def test_restored_projection_observation_requires_successful_owner_refresh(monkeypatch, committed) -> None:
+    from contextlib import contextmanager
+    from adaos.services import runtime_identity
+    from adaos.services.scenario import webspace_runtime
+    from adaos.services.yjs import projection_convergence
+
+    events = []
+    basis = {"generation": "previous", "navigation_fence": "nav:previous"}
+    room = SimpleNamespace(_diag_room_id=lambda: "desktop", _restored_scenario_for_origin="application")
+
+    @contextmanager
+    def restore(webspace, scenario):
+        assert (webspace, scenario) == ("desktop", "application")
+        yield basis
+
+    async def rebuild(webspace, **kwargs):
+        assert webspace == "desktop"
+        assert kwargs["refresh_basis"] is basis and kwargs["source_of_truth"] == "restored_room"
+        return {"ok": committed, "request_id": "refresh:exact"}
+
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(projection_convergence, "restore_projection_origin", restore)
+    monkeypatch.setattr(projection_convergence, "retained_projection_contract", lambda *_: {"complete": True})
+    monkeypatch.setattr(webspace_runtime, "rebuild_webspace_from_sources", rebuild)
+    monkeypatch.setattr(gateway_module, "_publish_runtime_event", lambda topic, payload: events.append((topic, payload)))
+    asyncio.run(gateway_module.DiagnosticYRoom._recover_restored_launch_origin(room, "application"))
+
+    assert room._restored_scenario_for_origin is None
+    assert events == ([
+        ("desktop.materialization.restored", {"webspace_id": "desktop", "request_id": "refresh:exact"}),
+    ] if committed else [])
+
+
 def test_apply_materialized_payload_reports_gateway_phase_timings(monkeypatch) -> None:
     key = "gateway-phase-timings"
     update = b"phase-update"
