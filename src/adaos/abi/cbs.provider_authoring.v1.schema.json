@@ -7,6 +7,12 @@
   "required": ["schema", "authorship", "capability", "binding"],
   "properties": {
     "schema": {"const": "adaos.cbs.provider_authoring.v1"},
+    "state_contracts": {
+      "type": "array",
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^contracts/state/[A-Za-z0-9][A-Za-z0-9._-]{0,80}\\.json$"}
+    },
     "authorship": {
       "type": "object",
       "additionalProperties": false,

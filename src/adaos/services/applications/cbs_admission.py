@@ -29,6 +29,7 @@ from adaos.domain.capability_binding_state import (
     EnvironmentProfile,
     EvidenceAssessment,
     EvidenceClaim,
+    StateContract,
 )
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.releases import ReleasePlan
@@ -448,6 +449,7 @@ class NativeApplicationCBSAdmissionService:
                 raise NativeApplicationCBSAdmissionError(f"verified package identity changed: {package.key}")
             if verified.cbs_provider_contracts is not None:
                 records.extend(verified.cbs_provider_contracts)
+                records.extend(verified.cbs_state_contracts)
                 records.extend(verified.binding_deliveries)
         self.portable_catalog.validate_many(records)
 
@@ -487,6 +489,7 @@ class NativeApplicationCBSAdmissionService:
 
         contracts: list[CapabilityContract] = []
         bindings: list[BindingDefinition] = []
+        state_contracts: list[StateContract] = []
         deliveries: list[BindingDelivery] = []
         verified_operation_maps: dict[str, tuple[
             str, str, tuple[tuple[str, str], ...], tuple[tuple[str, PreparedSkillToolPolicy], ...]
@@ -511,6 +514,7 @@ class NativeApplicationCBSAdmissionService:
             capability, binding = verified.cbs_provider_contracts
             contracts.append(capability)
             bindings.append(binding)
+            state_contracts.extend(verified.cbs_state_contracts)
             deliveries.extend(verified.binding_deliveries)
             if (
                 verified.cbs_operation_bindings
@@ -564,7 +568,7 @@ class NativeApplicationCBSAdmissionService:
         catalog = self.portable_catalog
         # A conflict must leave the complete imported set unchanged, including
         # otherwise valid records preceding the conflicting provider.
-        catalog.put_many((*contracts, *bindings, *deliveries))
+        catalog.put_many((*contracts, *bindings, *state_contracts, *deliveries))
 
         features = sorted(
             {
@@ -764,7 +768,7 @@ class NativeApplicationCBSAdmissionService:
                     semantic_revision_digest=str(compilation["semantic_revision_digest"]),
                     target_mode="production",
                     capability_contracts=contracts,
-                    state_contracts=(),
+                    state_contracts=state_contracts,
                     binding_definitions=bindings,
                     deliveries=deliveries,
                     environment_profile=profile,

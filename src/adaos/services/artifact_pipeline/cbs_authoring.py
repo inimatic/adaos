@@ -29,6 +29,8 @@ from adaos.domain.capability_binding_state import (
     BindingDelivery,
     CapabilityBindingStateContractError,
     CapabilityContract,
+    StateContract,
+    version_satisfies,
 )
 
 
@@ -101,6 +103,41 @@ class CBSProviderCompilation:
     # capability definitions and BindingDelivery identities must not change.
     operation_bindings: tuple[tuple[str, str], ...] = ()
     operation_policies: tuple[tuple[str, PreparedSkillToolPolicy], ...] = ()
+    state_contracts: tuple[StateContract, ...] = ()
+
+
+def _packaged_state_contracts(
+    files: Mapping[str, bytes], paths: list[str], capability: CapabilityContract, binding: BindingDefinition,
+) -> tuple[StateContract, ...]:
+    if not paths:
+        return ()
+    ports = capability.to_dict()["state_ports"]
+    supported = binding.to_dict()["state_support"]
+    contracts: dict[tuple[str, str], StateContract] = {}
+    for path in paths:
+        raw = files.get(path)
+        if raw is None:
+            raise CBSProviderAuthoringError(f"missing packaged StateContract: {path}")
+        try:
+            state = StateContract.from_mapping(_mapping(json.loads(raw), field=path))
+        except (UnicodeError, json.JSONDecodeError, CapabilityBindingStateContractError) as exc:
+            raise CBSProviderAuthoringError(f"invalid packaged StateContract: {path}") from exc
+        key = (state.state_contract_ref, state.version)
+        if key in contracts:
+            raise CBSProviderAuthoringError(f"duplicate packaged StateContract identity: {path}")
+        access = {
+            port["access"] for port in ports if port["contract_ref"] == state.state_contract_ref
+            and version_satisfies(state.version, port["contract_range"])
+        }
+        if not any(
+            item["state_contract_ref"] == state.state_contract_ref
+            and version_satisfies(state.version, item["contract_range"])
+            and access.intersection(item["access_modes"])
+            for item in supported
+        ):
+            raise CBSProviderAuthoringError(f"StateContract has no matching provider state port: {path}")
+        contracts[key] = state
+    return tuple(contracts[key] for key in sorted(contracts))
 
 
 def compile_cbs_provider_files(
@@ -283,6 +320,7 @@ def compile_cbs_provider_files(
     except CapabilityBindingStateContractError as exc:
         raise CBSProviderAuthoringError(str(exc)) from exc
 
+    state_contracts = _packaged_state_contracts(files, descriptor.get("state_contracts", []), capability, binding)
     generated_files = {
         CAPABILITY_OUTPUT_PATH: canonical_json_bytes(capability.to_dict()),
         BINDING_OUTPUT_PATH: canonical_json_bytes(binding.to_dict()),
@@ -343,6 +381,7 @@ def compile_cbs_provider_files(
         package_metadata=metadata,
         operation_bindings=tuple(sorted(operation_bindings)),
         operation_policies=tuple(sorted(operation_policies, key=lambda item: item[0])),
+        state_contracts=state_contracts,
     )
 
 

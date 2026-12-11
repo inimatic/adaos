@@ -72,6 +72,41 @@ def test_runtime_source_staging_cannot_bypass_compiler_owned_contract_parity(tmp
     assert prior.read_text(encoding="utf-8") == "previous prepared candidate"
 
 
+def _declare_state_contract(skill: Path):
+    import yaml
+    from test_capability_binding_state_contracts import _capability, _definition, _state_contract
+
+    authoring = skill / CBS_PROVIDER_AUTHORING_PATH
+    descriptor = yaml.safe_load(authoring.read_text(encoding="utf-8"))
+    contract = _state_contract()
+    member = "contracts/state/records.json"
+    descriptor["state_contracts"] = [member]
+    descriptor["capability"]["state_ports"] = _capability().to_dict()["state_ports"]
+    descriptor["binding"]["state_support"] = _definition().to_dict()["state_support"]
+    authoring.write_text(yaml.safe_dump(descriptor), encoding="utf-8")
+    path = skill / member
+    path.parent.mkdir()
+    path.write_bytes(canonical_json_bytes(contract.to_dict()))
+    return contract
+
+
+def test_verified_provider_exposes_its_declared_portable_state_contract(tmp_path):
+    import yaml
+
+    skill = _skill(tmp_path, name="mail_skill", physical_member="handlers/main.py")
+    contract = _declare_state_contract(skill)
+    package = build_artifact_package(skill, kind="skill", source_ref=_source())
+    verified = verify_artifact_package(package.archive_bytes, expected_digest=package.ref.digest)
+    assert verified.cbs_state_contracts == (contract,)
+
+    authoring = skill / CBS_PROVIDER_AUTHORING_PATH
+    descriptor = yaml.safe_load(authoring.read_text(encoding="utf-8"))
+    descriptor["capability"].pop("state_ports")
+    authoring.write_text(yaml.safe_dump(descriptor), encoding="utf-8")
+    with pytest.raises(PackageBuildError, match="StateContract has no matching provider state port"):
+        build_artifact_package(skill, kind="skill", source_ref=_source())
+
+
 def _descriptor(*, physical_member: str) -> str:
     return f"""\
 schema: adaos.cbs.provider_authoring.v1

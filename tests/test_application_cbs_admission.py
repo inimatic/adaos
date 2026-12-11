@@ -84,7 +84,7 @@ def _scenario(root: Path):
 
 def _provider(
     root: Path, *, presentation_ref: str | None = None,
-    operation_id: str = "list_messages",
+    operation_id: str = "list_messages", stateful: bool = False,
 ):
     source = root / "mail_provider"
     (source / "contracts").mkdir(parents=True)
@@ -156,6 +156,10 @@ binding:
             ),
             encoding="utf-8",
         )
+    if stateful:
+        from test_cbs_provider_authoring import _declare_state_contract
+
+        _declare_state_contract(source)
     return build_artifact_package(
         source, kind="skill", source_ref=_source("skills/mail_provider/")
     )
@@ -234,13 +238,14 @@ def _release(
     include_provider: bool = True,
     include_supporting_scenario: bool = False,
     provider_operation_id: str = "list_messages",
+    stateful_provider: bool = False,
 ):
     scenario = _scenario(tmp_path / "source")
     packages = [scenario]
     if include_supporting_scenario:
         packages.append(_scenario_named(tmp_path / "source", "mail_settings"))
     if include_provider:
-        packages.append(_provider(tmp_path / "source", operation_id=provider_operation_id))
+        packages.append(_provider(tmp_path / "source", operation_id=provider_operation_id, stateful=stateful_provider))
     store = ContentAddressedPackageStore(tmp_path / "packages")
     for package in packages:
         store.put(package.archive_bytes, expected_digest=package.ref.digest)
@@ -305,6 +310,33 @@ def test_native_cbs_reuses_verified_package_provider_contracts(tmp_path, monkeyp
     assert result["status"] == "admitted"
     assert result["requirements_resolved"] == result["requirements_total"] == 2
     assert duplicate_reads == []
+
+
+def test_native_cbs_admits_the_portable_state_contract_without_provisioning_a_space(tmp_path):
+    from adaos.domain.capability_binding_state import StateContract
+    from test_capability_binding_state_contracts import _state_contract
+
+    plan, store = _release(tmp_path, stateful_provider=True)
+    owner = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW)
+    state = _state_contract()
+    owner.preflight_portable_contracts(plan, store)
+    assert not owner.portable_catalog.root.exists()
+
+    admission = owner.admit(
+        application_ref="scenario:mail_client",
+        compilation=_compilation(),
+        release_plan=plan,
+        package_store=store,
+        workspace_ref="trial:mail-client",
+    )
+
+    assert owner.portable_catalog.load(state.digest, StateContract) == state
+    assert admission["status"] == "unresolved"
+    assert admission["requirements_resolved"] == 1
+    unbound, = admission["unresolved"]
+    assert unbound["requirement_ref"] == "requirement:scenario.mail_client.mail"
+    assert any(item["code"] == "insufficient_guarantee" and "no compatible StateSpace" in item["message"]
+               for item in unbound["rejections"])
 
 
 @pytest.mark.parametrize("changed_source", [False, True])
