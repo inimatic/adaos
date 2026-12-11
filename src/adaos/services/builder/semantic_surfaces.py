@@ -14,7 +14,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from adaos.domain.artifact_release import canonical_payload_digest
-from adaos.services.ui_component_contracts import load_workspace_component_contract, project_workspace_component_contract, workspace_profile_version
+from adaos.services.ui_component_contracts import (load_workspace_component_contract, project_workspace_component_contract,
+                                                    workspace_profile_version,WORKSPACE_INFORMATION_SURFACES)
 
 from .workflow import BuilderWorkflowError
 
@@ -26,6 +27,9 @@ SURFACE_DEFINITIONS = (
     "workspaceInspectionProof", "workspaceSummaryFixture", "workspaceSummaryProof", "workspaceMetricFixture",
     "workspaceMetricProof", "workspaceConversationSurface", "workspaceOperationSurface", "workspaceInspectionSurface",
     "workspaceSummarySurface", "workspaceMetricSurface", "workspacePreviewFixture", "workspacePreviewProof", "workspacePreviewSurface",
+    "workspaceFieldStackValue", "workspaceFieldStackItem", "workspaceFieldStackFixture", "workspaceFieldStackProof",
+    "workspaceFieldStackSurface", "workspaceReadOnlySummaryItem", "workspaceReadOnlySummaryFixture",
+    "workspaceReadOnlySummaryProof", "workspaceReadOnlySummarySurface",
 )
 
 
@@ -36,8 +40,11 @@ def admitted_fixture_surface_refs(brief: Mapping[str, Any] | None) -> set[str]:
 
 def surface_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any] | None, locales: list[str],
                              *, candidate_refs: set[str] | None = None) -> None:
-    mappings = load_workspace_component_contract()["surface_mappings"]
-    selected = admitted_fixture_surface_refs(brief) | (set(candidate_refs or ()) & mappings.keys())
+    admitted=admitted_fixture_surface_refs(brief)
+    layout=((brief or {}).get("interface_context") or {}).get("layout") or {}
+    version=workspace_profile_version(admitted | set(candidate_refs or ()),activity=layout.get("activity") or False)
+    mappings = load_workspace_component_contract(version)["surface_mappings"]
+    selected = admitted | (set(candidate_refs or ()) & mappings.keys())
     definitions = contract["$defs"]
     if not selected:
         definitions["capabilitySurface"] = {"$ref": "#/$defs/sitePreviewSurface"}
@@ -130,6 +137,13 @@ def surface_fixture_findings(document: Mapping[str, Any]) -> list[dict[str, Any]
         elif kind == "metric_value":
             if not math.isfinite(fixture["value"]) or proof["value"] != fixture["value"]:
                 report("state_proof_mismatch", "Metric proof requires the exact finite fixture value")
+        elif kind in {"field_stack","summary_items"}:
+            rows=fixture["fields"] if kind=="field_stack" else fixture["items"]
+            count=proof["field_count"] if kind=="field_stack" else proof["item_count"]
+            if len({row["id"] for row in rows})!=len(rows) or count!=len(rows):
+                report("state_proof_mismatch","Read-only observation needs distinct stable item identities and its exact count")
+            if kind=="field_stack" and any(type(row["value"]) in {int,float} and not math.isfinite(row["value"]) for row in rows):
+                report("value_invalid","Read-only observation numbers must be finite")
     return findings
 
 
@@ -201,6 +215,7 @@ def _render_fixture(surface, page, document_id, dictionaries, localize, *, activ
     identity = surface["id"]
     fixture = surface["fixture"]
     capability = surface["capability_ref"]
+    activity_text = activity_text or capability in WORKSPACE_INFORMATION_SURFACES
     title, title_i18n = localize(_fixture_heading(surface["title"]), dictionaries)
     base = {"id": identity, "area": surface["region_role"], "title": title, "title_i18n": title_i18n}
     key_prefix = f"surface.{identity}.fixture"
@@ -275,6 +290,28 @@ def _render_fixture(surface, page, document_id, dictionaries, localize, *, activ
             return {**base, "type": capability, "dataSource": {"kind": "static", "literal": True,
                 **display(translated, "summary.body", "value")}}, []
         return {**base, "type": capability, "dataSource": literal("**" + markdown_literal(title) + "**\n\n" + markdown_literal(content))}, []
+    if capability == "item.details":
+        fields=[]
+        values={}
+        for item in fixture["fields"]:
+            key="field_"+hashlib.sha256(item["id"].encode()).hexdigest()[:16]
+            value=item["value"]
+            if isinstance(value,Mapping):
+                values.update(display(value,"field."+item["id"]+".value",key))
+            else:
+                values[key]=value
+            fields.append({"id":item["id"],"key":key,**display(item["label"],"field."+item["id"]+".label","label"),
+                **display({"en":"Not observed","ru":"Нет наблюдения"},"field.unobserved","unobservedText")})
+        return {**base,"type":"item.details","inputs":{"fieldStack":True,"fields":fields},"dataSource":literal(values)},[]
+    if capability == "ui.list.summary":
+        records=[{"id":item["id"],**{name:value for field in ("title","subtitle","badge")
+            for name,value in display(item[field],"item."+item["id"]+"."+field,field).items()}} for item in fixture["items"]]
+        child=identity+"-summary"
+        widget={**base,"type":"layout.group","inputs":{"layout":"section","gap":"sm"},"children":[{
+            "id":child,"type":"ui.list","area":surface["region_role"],"slot":"body",
+            "inputs":{"variant":"summary","itemIdKey":"id","titleKey":"title","subtitleKey":"subtitle","badgeKey":"badge",
+                      "numbered":surface["numbered"],"hideTitle":True},"dataSource":literal(records)}]}
+        return widget,[child]
     if capability == "visual.workspacePreview":
         return {**base,"type":capability,"inputs":{"minHeight":surface["min_height_px"]},
             "dataSource":literal({"schema":"adaos.ui.workspace_preview.v1","source_webspace_id":"fixture","status":fixture["status"]})}, []

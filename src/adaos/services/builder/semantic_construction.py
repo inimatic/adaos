@@ -16,7 +16,8 @@ from .prototype_context import prototype_model_requirement_inventory
 OWNER_SCHEMAS = ('resource', 'relationship', 'field', 'view', 'queryControl',
                  'command', 'sourceTransitionCommand', 'representativeState', 'sitePreviewSurface',
                  'workspaceConversationSurface', 'workspaceOperationSurface', 'workspaceInspectionSurface',
-                 'workspaceSummarySurface', 'workspaceMetricSurface', 'workspacePreviewSurface')
+                 'workspaceSummarySurface', 'workspaceMetricSurface', 'workspacePreviewSurface',
+                 'workspaceFieldStackSurface', 'workspaceReadOnlySummarySurface')
 
 
 def source_transition_guidance():

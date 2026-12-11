@@ -449,6 +449,11 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     intent, seed, task = source["intent"], source["brief"], source["task_spec"]
     from .source_literals import source_preflight_findings
     source_findings = source_preflight_findings(task)
+    if task.get("activity_design_profile")==CORE_ACTIVITY_PROFILE:
+        from .source_literals import literal_inventory
+        if literal_inventory(task)["atoms"]:
+            source_findings.append({"code":"task.activity_record_profile_required","gate":"G0","owner":"source_admission",
+                "detail":"Explicit business record attributes require the ordinary resource-authoring profile, not observation-only activity design"})
     if source_findings:
         _save(Path(journal_dir) / ('source-preflight-' + task['digest'][7:39] + '.json'), {
             'schema':'adaos.builder.source_preflight_refusal.v1','status':'rejected',

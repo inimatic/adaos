@@ -72,6 +72,10 @@ def proposal_contract(task: Mapping[str, Any], *, provider: bool = False) -> dic
         branch.pop("anyOf", None)
         branch["required"] = ["en", "ru"]
     defs["activityDesignSurface"] = copy.deepcopy(definitions["activityDesignSurface"])
+    if task.get("activity_design_profile") == PROFILE_V1:
+        defs["activityDesignSurface"]["properties"]["capability_ref"]["enum"]=[
+            ref for ref in defs["activityDesignSurface"]["properties"]["capability_ref"]["enum"]
+            if ref not in {"item.details","ui.list.summary"}]
     clause_ids = [row["id"] for row in task["clauses"]]
     defs["activityDesignSurface"]["properties"]["source_clause_refs"]["items"]["enum"] = clause_ids
     defs["activityDesignQuote"] = {"type": "object", "additionalProperties": False,
@@ -111,6 +115,14 @@ def project_interpretation_contract(contract: dict[str, Any], task: Mapping[str,
     contract["$defs"].update(definitions)
     contract["properties"]["activity_design"] = design
     contract["required"].append("activity_design")
+    if task.get("activity_design_profile")==PROFILE:
+        # This explicitly selected lane has no business resource records or
+        # writes. Its observation values remain source-linked UI/information
+        # requirements and fixture ports, not persisted record attributes.
+        # The ordinary lexical record/effect gates are still applied, so an
+        # actual record-attribute or transition request cannot be discarded.
+        contract["properties"]["facts"]["maxItems"]=0
+        contract["properties"]["transitions"]["maxItems"]=0
 
 
 def design_guidance(profile=PROFILE) -> dict[str, Any]:
@@ -120,13 +132,16 @@ def design_guidance(profile=PROFILE) -> dict[str, Any]:
         "meaning": "Use journey only for an explicit ordered human process with distinct inspectable moments and supplied illustrative stage facts. Use focus for one decision with parallel independent observations; do not invent a linear process. The proposal is not human acceptance. Status/eligibility/current/inspected facts are illustrative, never installation, permission or live approval.",
         "surfaces": {"ui.chat": "Persistent project companion in dialogue, local unsent draft only.",
                      "ui.list": "Exact collection inspection with fixture evidence, independent current and selected identity; no record edits.",
+                     **({"item.details":"Typed labelled read-only fields about the person's outcome or evidence. Use scalar or localized values; null is unobserved. No editor or selection.",
+                         "ui.list.summary":"Read-only ordered criteria/plan/result rows with optional numbering and inert badge, where no independent selection is needed. Do not add an inspection cursor."} if profile==PROFILE else {}),
                      "feedback.taskProgress": "Independent observed operation or explicitly unbound decision; no command.",
                      "static.markdown": "Read-only explanation or summary. Source parameters are existing fixture values, not new data stores.",
                      "visual.metricTile": "An observed source value, not inferred business success.",
                      "visual.workspacePreview": "An unbound Preview placeholder only; no invented runtime destination."},
         "composition": "Use header_region_ref=toolbar and focus_region_ref=result. Declare each surface exactly once. A single chat companion, if requested, belongs in dialogue; diagnostics may be inspector-only. Every result surface belongs to exactly one moment focal/support/decision role, directly or inside one result group. A group reference is group:<id>; other refs are surface:<id>. Do not repeat a grouped surface in a moment. Never add a resource view, command or other authority. Core chooses viewport bounds, adaptive modes and user-controlled geometry.",
         "copy": "For fixed instructions return bilingual en/ru. For context-dependent display text use kind=message, bilingual translations with {name} placeholders, and parameters referencing already planned surface data (title; static.markdown fixture.text; visual.metricTile fixture.label or fixture.value). Separate reusable instructions from data and never turn a sample phrase into a requirement. Keep contextual values out of fixed language where practical.",
-        "source": "Each planned surface cites one or more exact source clause IDs, with a short purpose. Audience/outcome may be null; if explicit, use an exact source quote. Do not move presentation choices into requirements/facts/operations. An explicit locale-qualified display_label_lists entry is literal presentation evidence: retain the exact list in a UI/collection requirement and cite it from one inspection collection, never invent record fields from its words. Describe requested observation/inspection as information/UI as appropriate; do not invent a persisted business state or mutation merely because a preview includes a local cursor/draft. Distinct required source behaviors and verification remain in the ordinary grounded interpretation.",
+        "source": "Each planned surface cites one or more exact source clause IDs, with a short purpose. Audience/outcome may be null; if explicit, use an exact source quote. Do not move presentation choices into requirements/facts/operations. An explicit locale-qualified display_label_lists entry is literal presentation evidence: retain the exact list in a UI/collection requirement and cite it from one planned collection, never invent record fields from its words. Describe requested observation/inspection as information/UI as appropriate; do not invent a persisted business state or mutation merely because a preview includes a local cursor/draft. Distinct required source behaviors and verification remain in the ordinary grounded interpretation." + (
+            " In this observation-only profile facts and transitions are empty. Retain current/eligible/status/evidence observations in exact source-linked information/UI/data_state requirements and the planned read-only fixture port; never encode them as business resource fields with invented boolean literals. If actual records or mutations are required, this profile is insufficient." if profile==PROFILE else ""),
     }
 
 
@@ -188,7 +203,7 @@ def _surface_plan_refs(context):
         raise ValueError("Activity display literals need distinct source identities")
     for literal in literals:
         surface = surfaces.get(literal["surface_ref"]) or {}
-        if (surface.get("capability_ref") != "ui.list" or surface.get("region_role") != "result"
+        if (surface.get("capability_ref") not in {"ui.list","ui.list.summary"} or surface.get("region_role") != "result"
                 or literal["clause_id"] not in surface.get("source_clause_refs", [])):
             raise ValueError("Activity display literals require their exact planned collection owner")
 
@@ -197,7 +212,7 @@ def _display_literals(statement, source_digest, surface_plan):
     from .source_literals import source_literal_inventory
     result = []
     for row in source_literal_inventory(statement,source_digest).get("display_label_lists") or ():
-        matching = [surface for surface in surface_plan if surface["capability_ref"] == "ui.list"
+        matching = [surface for surface in surface_plan if surface["capability_ref"] in {"ui.list","ui.list.summary"}
                     and surface["region_role"] == "result" and row["clause_id"] in surface["source_clause_refs"]]
         if len(matching) != 1:
             raise ValueError("Explicit sample display names need one unambiguous planned inspection collection")

@@ -841,6 +841,12 @@
           "$ref": "#/$defs/workspaceSummarySurface"
         },
         {
+          "$ref": "#/$defs/workspaceFieldStackSurface"
+        },
+        {
+          "$ref": "#/$defs/workspaceReadOnlySummarySurface"
+        },
+        {
           "$ref": "#/$defs/workspaceMetricSurface"
         },
         {
@@ -1532,6 +1538,253 @@
         },
         "fulfills": {
           "$ref": "#/$defs/fulfills"
+        }
+      }
+    },
+    "workspaceFieldStackValue": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/surfaceText"
+        },
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1200
+        },
+        {
+          "type": "number",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "workspaceFieldStackItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "value"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/surfaceRecordId"
+        },
+        "label": {
+          "$ref": "#/$defs/surfaceText"
+        },
+        "value": {
+          "$ref": "#/$defs/workspaceFieldStackValue"
+        }
+      }
+    },
+    "workspaceFieldStackFixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fields"
+      ],
+      "properties": {
+        "fields": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 24,
+          "items": {
+            "$ref": "#/$defs/workspaceFieldStackItem"
+          }
+        }
+      }
+    },
+    "workspaceFieldStackProof": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "field_count"
+      ],
+      "properties": {
+        "kind": {
+          "const": "field_stack"
+        },
+        "field_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 24
+        }
+      }
+    },
+    "workspaceReadOnlySummaryItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title",
+        "subtitle",
+        "badge"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/surfaceRecordId"
+        },
+        "title": {
+          "$ref": "#/$defs/surfaceText"
+        },
+        "subtitle": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/surfaceText"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "badge": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/surfaceText"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "workspaceReadOnlySummaryFixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "items"
+      ],
+      "properties": {
+        "items": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/workspaceReadOnlySummaryItem"
+          }
+        }
+      }
+    },
+    "workspaceReadOnlySummaryProof": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "item_count"
+      ],
+      "properties": {
+        "kind": {
+          "const": "summary_items"
+        },
+        "item_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 32
+        }
+      }
+    },
+    "workspaceFieldStackSurface": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "capability_ref",
+        "region_role",
+        "title",
+        "binding_mode",
+        "binding_contract",
+        "fixture",
+        "proof"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "capability_ref": {
+          "type": "string",
+          "const": "item.details"
+        },
+        "region_role": {
+          "$ref": "#/$defs/id"
+        },
+        "title": {
+          "$ref": "#/$defs/localizedText"
+        },
+        "binding_mode": {
+          "type": "string",
+          "const": "fixture"
+        },
+        "binding_contract": {
+          "type": "string",
+          "const": "adaos.ui.workspace_field_stack_fixture.v1"
+        },
+        "fixture": {
+          "$ref": "#/$defs/workspaceFieldStackFixture"
+        },
+        "proof": {
+          "$ref": "#/$defs/workspaceFieldStackProof"
+        },
+        "fulfills": {
+          "$ref": "#/$defs/fulfills"
+        }
+      }
+    },
+    "workspaceReadOnlySummarySurface": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "capability_ref",
+        "region_role",
+        "title",
+        "binding_mode",
+        "binding_contract",
+        "fixture",
+        "proof",
+        "numbered"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "capability_ref": {
+          "type": "string",
+          "const": "ui.list.summary"
+        },
+        "region_role": {
+          "$ref": "#/$defs/id"
+        },
+        "title": {
+          "$ref": "#/$defs/localizedText"
+        },
+        "binding_mode": {
+          "type": "string",
+          "const": "fixture"
+        },
+        "binding_contract": {
+          "type": "string",
+          "const": "adaos.ui.workspace_readonly_summary_fixture.v1"
+        },
+        "fixture": {
+          "$ref": "#/$defs/workspaceReadOnlySummaryFixture"
+        },
+        "proof": {
+          "$ref": "#/$defs/workspaceReadOnlySummaryProof"
+        },
+        "fulfills": {
+          "$ref": "#/$defs/fulfills"
+        },
+        "numbered": {
+          "type": "boolean"
         }
       }
     },

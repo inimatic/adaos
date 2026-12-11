@@ -982,9 +982,10 @@ def _validated_interface_context(value: Mapping[str, Any]) -> dict[str, Any]:
             )
 
     if "functional_surface_refs" in context:
-        from adaos.services.ui_component_contracts import load_workspace_component_contract
+        from adaos.services.ui_component_contracts import load_workspace_component_contract,workspace_profile_version
         declared = set(context["functional_surface_refs"])
-        if not declared <= set(context["capability_refs"]) & set(load_workspace_component_contract()["surface_mappings"]):
+        version=workspace_profile_version(declared,activity=context["layout"].get("activity") or False)
+        if not declared <= set(context["capability_refs"]) & set(load_workspace_component_contract(version)["surface_mappings"]):
             raise ValueError("Prototype functional surfaces require explicitly admitted capability contracts")
     if context.get("functional_only"):
         if not context.get("functional_surface_refs") or context.get("initial_selection") is not None:

@@ -26,11 +26,16 @@ _RETAINED_WORKSPACE_CONTRACTS = {
     # 1.3 declaration remains exactly the already qualified family.
     "1.4.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.4.0.json"),
     "1.5.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.5.0.json"),
+    "1.6.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.6.0.json"),
 }
+WORKSPACE_INFORMATION_SURFACES = frozenset({"item.details", "ui.list.summary"})
 
 
 def workspace_profile_version(surface_refs, *, activity: bool | Mapping[str, Any] = False) -> str:
     """Use the original exact qualified profile unless a reviewed new port needs more."""
+    surface_refs = set(surface_refs)
+    if surface_refs & WORKSPACE_INFORMATION_SURFACES:
+        return "1.6.0"
     if activity:
         from .builder.semantic_activity import activity_uses_geometry, activity_uses_messages
         if isinstance(activity, Mapping) and activity_uses_geometry(activity):
@@ -38,7 +43,7 @@ def workspace_profile_version(surface_refs, *, activity: bool | Mapping[str, Any
         if isinstance(activity, Mapping) and activity_uses_messages(activity):
             return "1.4.0"
         return "1.3.0"
-    return "1.2.0" if "visual.workspacePreview" in set(surface_refs) else "1.1.0"
+    return "1.2.0" if "visual.workspacePreview" in surface_refs else "1.1.0"
 
 
 def _workspace_contract_path(version: str | None = None) -> Path:
@@ -201,7 +206,7 @@ def validate_component_contract(value: Mapping[str, Any]) -> dict[str, Any]:
 
 @lru_cache(maxsize=8)
 def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str | None = None,
-                        typed_copy: bool = False, geometry: bool = False) -> str:
+                        typed_copy: bool = False, geometry: bool = False, information: bool = False) -> str:
     # Retain all three typed forms of the accepted composition contract.
     shapes = {}
     for name, text in (("semantic", canonical), ("candidate", candidate), ("brief", brief)):
@@ -218,6 +223,8 @@ def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str
     if runtime is not None:
         definitions = json.loads(runtime)["$defs"]
         shapes["runtime"] = {name: definitions[name] for name in ("groupInputs", "stepsListInputs", "fieldPath", "i18nTextSpec")}
+        if information:
+            shapes["runtime"].update({name:definitions[name] for name in ("summaryListInputs","detailsInputs")})
         if typed_copy:
             shapes["runtime"].update({name: definitions[name] for name in ("i18nDataParameter", "i18nDataValue")})
         else:
@@ -229,11 +236,12 @@ def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str
     return canonical_payload_digest(shapes)
 
 
-def _workspace_composition_grammar_digest(*, activity: bool = False, typed_copy: bool = False, geometry: bool = False) -> str:
+def _workspace_composition_grammar_digest(*, activity: bool = False, typed_copy: bool = False, geometry: bool = False,
+                                          information: bool = False) -> str:
     return _composition_digest(*(CONTRACT_PATH.with_name(name).read_text(encoding="utf-8") for name in (
         "webui.semantic.v2.schema.json", "builder.semantic_prototype_candidate.v2.schema.json",
         "builder.prototype_brief.v1.schema.json")), runtime=CONTRACT_PATH.with_name("webui.v1.schema.json").read_text(encoding="utf-8") if activity else None,
-        typed_copy=typed_copy, geometry=geometry)
+        typed_copy=typed_copy, geometry=geometry, information=information)
 
 
 def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -248,8 +256,9 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
         provenance["semantic_surface_grammar_digest"] = canonical_payload_digest(surface_contracts)
         if contract["contract_id"] == "ui.workspace_observation":
             provenance["workspace_composition_grammar_digest"] = _workspace_composition_grammar_digest(
-                activity=contract["version"] in {"1.3.0", "1.4.0", "1.5.0"},
-                typed_copy=contract["version"] in {"1.4.0", "1.5.0"}, geometry=contract["version"] == "1.5.0")
+                activity=contract["version"] in {"1.3.0", "1.4.0", "1.5.0", "1.6.0"},
+                typed_copy=contract["version"] in {"1.4.0", "1.5.0", "1.6.0"},
+                geometry=contract["version"] in {"1.5.0", "1.6.0"}, information=contract["version"]=="1.6.0")
     units = []
     for component in contract["components"]:
         identity = component["id"]
@@ -273,9 +282,9 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
                 content["composition_authoring_bounds"] = provider_schema_bounds({
                     "$defs": {name: definitions[name] for name in WORKSPACE_DEFINITIONS}
                 })
-                if contract["version"] in {"1.3.0", "1.4.0", "1.5.0"}:
+                if contract["version"] in {"1.3.0", "1.4.0", "1.5.0", "1.6.0"}:
                     from .builder.semantic_activity import activity_definition_shapes, legacy_activity_text_shape
-                    shapes = activity_definition_shapes(definitions, geometry=contract["version"] == "1.5.0")
+                    shapes = activity_definition_shapes(definitions, geometry=contract["version"] in {"1.5.0", "1.6.0"})
                     if contract["version"] == "1.3.0":
                         shapes["activityText"] = legacy_activity_text_shape(definitions["activityText"])
                     content["activity_authoring_bounds"] = provider_schema_bounds({
@@ -366,10 +375,11 @@ def admitted_workspace_surface_refs(brief: Mapping[str, Any] | None) -> set[str]
         selected = set(interface["functional_surface_refs"])
     elif isinstance(layout, Mapping) and (isinstance(layout.get("workspace"), Mapping) or isinstance(layout.get("activity"), Mapping)):
         # The reviewed composition is itself an opt-in workspace profile.
-        selected = set(interface.get("capability_refs") or [])
+        selected = set(interface.get("capability_refs") or []) - WORKSPACE_INFORMATION_SURFACES
     else:
         return set()
-    return selected.intersection(load_workspace_component_contract()["surface_mappings"])
+    version=workspace_profile_version(selected,activity=layout.get("activity") or False)
+    return selected.intersection(load_workspace_component_contract(version)["surface_mappings"])
 
 
 def snapshot_family_sources(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -813,11 +823,22 @@ def _workspace_lowering_receipt(document: Mapping[str, Any], webui: Mapping[str,
                     or details.get("actions")):
                 raise ValueError("component.workspace_inspection_authority_changed:" + identity)
             realized = [collection, details]
+        elif capability == "ui.list.summary":
+            members=[widget_member(identity,"layout.group"),widget_member(identity+"-summary","ui.list")]
+            summary=by_id[identity+"-summary"]
+            inputs=summary.get("inputs") or {}
+            if (inputs.get("variant")!="summary" or summary.get("actions") or by_id[identity].get("actions")
+                    or any(key in inputs for key in ("selectedStateKey","currentKey","disabledKey","buttons","reorder"))):
+                raise ValueError("component.workspace_summary_authority_changed:"+identity)
+            realized=[summary]
         else:
             members = [widget_member(identity, capability)]
             realized = [by_id[identity]]
             if realized[0].get("actions"):
                 raise ValueError("component.workspace_fixture_effect_not_admitted:" + identity)
+            if capability=="item.details" and (realized[0].get("inputs",{}).get("fieldStack") is not True
+                    or "selectedStateKey" in realized[0].get("inputs",{})):
+                raise ValueError("component.workspace_fields_authority_changed:"+identity)
         for widget in realized:
             source = widget.get("dataSource") or {}
             if source.get("kind") != "static" or source.get("literal") is not True:
