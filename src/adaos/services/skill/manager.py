@@ -51,7 +51,7 @@ from adaos.services.skill.declarations import (
     runtime_skill_declarations_snapshot,
 )
 from adaos.services.skill.runtime_env import SkillRuntimeEnvironment, SkillSlotPaths, runtime_mutation_lock_path
-from adaos.services.skill.runtime_slot_observation import observe_runtime, observe_slot
+from adaos.services.skill.runtime_slot_observation import observe_runtime, observe_slot, runtime_activation_blocker
 from adaos.services.runtime_activation_observations import emit_runtime_activation_failure
 from adaos.services.skill.tests_runner import TestResult, run_tests as run_skill_tests
 from adaos.services.models.artifacts import (
@@ -2843,6 +2843,8 @@ class SkillManager:
             marker_path=slot_paths.legacy_state_adoption_marker,
             refresh=True,
         )
+        previous_healthcheck = lifecycle.get("healthcheck", {})
+        self._mark_slot_activation_pending(env, target_version, target_slot, metadata, lifecycle)
         env.set_active_slot(target_version, target_slot)
         env.active_version_marker().write_text(target_version, encoding="utf-8")
         env.record_active_selection(
@@ -2911,6 +2913,7 @@ class SkillManager:
                 previous_deactivation=previous_deactivation,
                 reason="activation_rehydrate_failed",
             )
+            self._retain_restored_slot_healthcheck(lifecycle, previous_healthcheck, target_version, target_slot)
             metadata.setdefault("slots", {}).setdefault(target_slot, {})["lifecycle"] = dict(lifecycle)
             history = metadata.setdefault("history", {})
             history["last_activation_error"] = str(exc)
@@ -5118,6 +5121,33 @@ class SkillManager:
                     return state
         return self._prepared_lifecycle_state()
 
+    def _mark_slot_activation_pending(
+        self, env: SkillRuntimeEnvironment, version: str, slot: str,
+        metadata: dict[str, Any], lifecycle: dict[str, Any],
+    ) -> None:
+        # Fresh preparation already blocks execution. A previously activated
+        # target needs a durable phase before the current selection changes.
+        if runtime_activation_blocker({"lifecycle": lifecycle}) == "runtime_activation_pending":
+            return
+        target = metadata.setdefault("slots", {}).setdefault(slot, {})
+        target["lifecycle"] = {**lifecycle, "healthcheck": {"ok": False, "stage": "activate", "pending": True}}
+        env.write_version_metadata(version, metadata)
+
+    @staticmethod
+    def _retain_restored_slot_healthcheck(
+        lifecycle: dict[str, Any], previous: Any, version: str, slot: str,
+    ) -> None:
+        rollback = lifecycle["rollback"]
+        if (
+            rollback.get("ok") is True
+            and rollback.get("restored_active_version") == version
+            and rollback.get("restored_active_slot") == slot
+            and isinstance(previous, Mapping)
+            and runtime_activation_blocker({"lifecycle": {"healthcheck": previous}}) is None
+        ):
+            rollback["failed_activation_healthcheck"] = lifecycle["healthcheck"]
+            lifecycle["healthcheck"] = dict(previous)
+
     def _read_json_dict(self, path: Path) -> dict[str, Any]:
         if not path.exists():
             return {}
@@ -6835,6 +6865,8 @@ class SkillManager:
             previous_active_version=previous_active_version,
             previous_active_slot=previous_active_slot,
         )
+        previous_healthcheck = lifecycle.get("healthcheck", {})
+        self._mark_slot_activation_pending(env, target_version, target_slot, metadata, lifecycle)
         env.set_active_slot(target_version, target_slot)
         env.active_version_marker().write_text(target_version, encoding="utf-8")
         env.record_active_selection(
@@ -6889,6 +6921,7 @@ class SkillManager:
                 previous_deactivation=previous_deactivation,
                 reason="activation_rehydrate_failed",
             )
+            self._retain_restored_slot_healthcheck(lifecycle, previous_healthcheck, target_version, target_slot)
             metadata.setdefault("slots", {}).setdefault(target_slot, {})["lifecycle"] = dict(lifecycle)
             env.write_version_metadata(target_version, metadata)
             raise RuntimeError(f"activation rehydrate failed: {exc}") from exc

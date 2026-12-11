@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -215,6 +217,73 @@ def read_resource(fixture, ref, name):
     })
     assert response.status_code == 200, response.text
     return response.json()["result"]
+
+
+def test_prepared_provider_waits_for_activation_through_the_exact_http_path(executor, monkeypatch):
+    from adaos.services.applications.runtime_integrity import runtime_slot_observation
+
+    f = executor
+    package = f.world.release.project_release.components[0]
+    packages = ContentAddressedPackageStore(f.world.state / "artifact_pipeline/packages")
+    target = ContentAddressedPackageStore(f.ctx.paths.state_dir() / "artifact_pipeline/packages")
+    target.put(packages.read(package.digest), expected_digest=package.digest)
+    monkeypatch.setattr(f.manager, "_prepare_runtime_environment", lambda **_: (Path(sys.executable), []))
+    f.manager.prepare_runtime(
+        "worker", path=f.world.root, version_override=package.version, preferred_slot="A",
+        package_digest=package.digest, package_manifest_digest=package.manifest_digest,
+    )
+    ref = issue_modal(f.world).ref
+    assert not f.env.current_selection_marker().exists()
+
+    def observe_unavailable(reason):
+        response = call(f, ref, args={"value": 7})
+        assert response.status_code == 503, response.text
+        assert response.json()["detail"]["reason"] == reason
+        assert f.manager.runtime_status("worker")["ready"] is False
+        assert runtime_slot_observation(f.ctx.paths.skills_dir(), "worker")["ready"] is False
+
+    observe_unavailable("runtime_activation_pending")
+    observed_during_activation = []
+    fail_rehydrate = False
+    actual_hook = f.manager._invoke_slot_lifecycle_hook
+
+    def observe_hook(**kwargs):
+        if kwargs["hook_key"] == "rehydrate" and not kwargs["payload"].get("rollback"):
+            assert f.env.current_selection_marker().is_file()
+            observe_unavailable("runtime_activation_pending")
+            observed_during_activation.append(kwargs["slot"].slot)
+            if fail_rehydrate:
+                raise RuntimeError("fixture rehydrate failed")
+        return actual_hook(**kwargs)
+
+    monkeypatch.setattr(f.manager, "_invoke_slot_lifecycle_hook", observe_hook)
+
+    def activate():
+        return f.manager.activate_runtime(
+            "worker", version=package.version, slot="A", package_digest=package.digest,
+            package_manifest_digest=package.manifest_digest, allow_prepare=False,
+        )
+
+    fail_rehydrate = True
+    with pytest.raises(RuntimeError, match="fixture rehydrate failed"):
+        activate()
+    observe_unavailable("runtime_activation_failed")
+
+    fail_rehydrate = False
+    for _ in range(2):
+        assert activate() == "A"
+        response = call(f, ref, args={"value": 7})
+        assert response.status_code == 200 and response.json()["result"]["value"] == 7, response.text
+
+    fail_rehydrate = True
+    with pytest.raises(RuntimeError, match="fixture rehydrate failed"):
+        activate()
+    response = call(f, ref, args={"value": 7})
+    assert response.status_code == 200 and response.json()["result"]["value"] == 7, response.text
+    status = f.manager.runtime_status("worker")
+    assert status["lifecycle"]["rollback"]["failed_activation_healthcheck"]["ok"] is False
+    assert status["lifecycle"]["healthcheck"] == {"ok": True, "stage": "activate"}
+    assert observed_during_activation == ["A"] * 4
 
 
 def test_actual_immutable_slot_and_accepted_sdk_use_same_declaration(qualified):

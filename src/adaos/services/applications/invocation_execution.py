@@ -192,8 +192,12 @@ def prepare_semantic_operation_contract(
 def _active_manifest(manager: Any, skill_name: str) -> tuple[dict[str, Any], dict[str, Any]]:
     try:
         status, manifest = manager.observe_active_runtime(skill_name)
-        if not isinstance(status, dict) or status.get("ready") is not True:
-            raise InvocationAdmissionError("binding_unavailable", "resolved_manifest_unavailable")
+        status = status if isinstance(status, dict) else {}
+        if status.get("ready") is not True:
+            reason = status.get("active_selection_reason")
+            if reason not in ("runtime_activation_pending", "runtime_activation_failed"):
+                reason = "resolved_manifest_unavailable"
+            raise InvocationAdmissionError("binding_unavailable", reason)
         if not isinstance(manifest, dict):
             raise InvocationAdmissionError("binding_unavailable", "resolved_manifest_invalid")
         return status, manifest

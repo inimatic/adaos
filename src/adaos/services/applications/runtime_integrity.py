@@ -100,6 +100,7 @@ def runtime_slot_observation(skills_root: Path, skill_id: str) -> dict[str, Any]
     """Read slot evidence without importing handlers, preparing, or activating."""
 
     from adaos.services.skill.runtime_env import SkillRuntimeEnvironment
+    from adaos.services.skill.runtime_slot_observation import runtime_activation_blocker
 
     env = SkillRuntimeEnvironment(skills_root=skills_root, skill_name=skill_id)
     version = env.resolve_active_version()
@@ -116,9 +117,11 @@ def runtime_slot_observation(skills_root: Path, skill_id: str) -> dict[str, Any]
     if declaration.is_file():
         actual_version = str((load_safe_yaml(declaration.read_text(encoding="utf-8-sig")) or {}).get("version") or "")
     deactivation = env.read_deactivation() or {}
+    activation_blocker = runtime_activation_blocker(info)
     return {"version": actual_version, "package_digest": info.get("package_digest"),
             "package_manifest_digest": info.get("package_manifest_digest"),
-            "active_slot": slot, "ready": resolved.is_file() and declaration.is_file(),
+            "active_slot": slot, "ready": activation_blocker is None and resolved.is_file() and declaration.is_file(),
+            **({"active_selection_valid": False} if activation_blocker else {}),
             "active": not (deactivation.get("deactivated") and
                            str(deactivation.get("version") or version) == str(version) and
                            str(deactivation.get("slot") or slot) == str(slot))}

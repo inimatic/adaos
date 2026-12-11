@@ -22,6 +22,18 @@ def _mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
+def runtime_activation_blocker(slot_metadata: Mapping[str, Any]) -> str | None:
+    """Interpret the lifecycle health check recorded by the slot owner."""
+    lifecycle = _mapping(slot_metadata.get("lifecycle"))
+    healthcheck = _mapping(lifecycle.get("healthcheck"))
+    stage = healthcheck.get("stage")
+    if stage == "prepare" or (stage == "activate" and healthcheck.get("pending") is True):
+        return "runtime_activation_pending"
+    if stage == "activate" and healthcheck.get("ok") is not True:
+        return "runtime_activation_failed"
+    return None
+
+
 def _legacy_manifest(path: Path) -> dict[str, Any]:
     # Preserve the diagnostic profile's historical treatment of a malformed
     # document. The exact execution profile below never accepts this fallback.
@@ -45,6 +57,7 @@ def observe_slot(
     read_manifest: Callable[[Path], dict[str, Any]] = _legacy_manifest,
     inspect_quarantined_manifest: bool = False,
     observe_source: Callable[[Path], None] | None = None,
+    require_activation: bool = False,
 ) -> SlotObservation:
     paths = env.build_slot_paths(version, slot)
     slot_meta = _mapping(_mapping(metadata.get("slots")).get(slot))
@@ -54,7 +67,9 @@ def observe_slot(
         observe_source(source_root)
     manifest_present = manifest_path.is_file()
     source_present = source_root.is_dir() and any(source_root.iterdir())
-    ready = manifest_present and source_present
+    prepared = manifest_present and source_present
+    activation_blocker = runtime_activation_blocker(slot_meta) if prepared and require_activation else None
+    ready = prepared and activation_blocker is None
     quarantined = bool(_mapping(slot_meta.get("quarantine")).get("quarantined"))
     manifest = read_manifest(manifest_path) if ready and (not quarantined or inspect_quarantined_manifest) else {}
     if quarantined:
@@ -63,6 +78,8 @@ def observe_slot(
         reason = "resolved_manifest_missing"
     elif not source_present:
         reason = "skill_source_missing"
+    elif activation_blocker:
+        reason = activation_blocker
     else:
         manifest_name = str(manifest.get("name") or "").strip()
         manifest_version = str(manifest.get("version") or "").strip()
@@ -149,7 +166,7 @@ def observe_runtime(env: SkillRuntimeEnvironment, name: str, *, current_only: bo
         metadata = read_owner(env.metadata_path(version))
         deactivation = read_owner(env.deactivation_marker(), required=False)
         active = observe_slot(env, name, version, slot, metadata, read_manifest=read_manifest,
-                              observe_source=lambda path: capture(path, required=False))
+                              observe_source=lambda path: capture(path, required=False), require_activation=True)
         # A newer activation (including an atomic same-size replacement) or
         # deactivation cannot be certified by a mixed marker/manifest read.
         if any(identity(path) != stamp for path, stamp in stamps.items()):
@@ -161,6 +178,7 @@ def observe_runtime(env: SkillRuntimeEnvironment, name: str, *, current_only: bo
         raise RuntimeError("no versions installed")
     slot = env.read_active_slot(version)
     metadata = env.read_version_metadata(version)
-    active = observe_slot(env, name, version, slot, metadata, inspect_quarantined_manifest=True)
+    active = observe_slot(env, name, version, slot, metadata, inspect_quarantined_manifest=True,
+                          require_activation=True)
     alternate = observe_slot(env, name, version, "B" if slot == "A" else "A", metadata)
     return NativeRuntimeObservation(version, slot, metadata, env.read_deactivation(), active, alternate)

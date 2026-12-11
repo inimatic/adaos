@@ -10,6 +10,7 @@ const knownReasons = new Set([
   'materialization_rebuilding', 'materialization_changed', 'materialization_unpublished',
   'materialization_subject_mismatch', 'selection_missing', 'selection_release_changed',
   'launch_scope_mismatch', 'application_claim_mismatch', 'release_claim_mismatch',
+  'runtime_activation_pending', 'runtime_activation_failed',
 ])
 const timingFields = new Set([
   'runtime-selection', 'application-admission', 'application-decision', 'action-admission',
