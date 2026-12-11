@@ -253,6 +253,113 @@ def _background_boot_enabled() -> bool:
     return _truthy_value(os.getenv("ADAOS_SUPERVISOR_ENABLED")) or _truthy_value(os.getenv("ADAOS_AUTOSTART_MODE"))
 
 
+async def _observe_telegram_startup_delivery(
+    app: FastAPI, *, settings: Any, subnet_id: str, api_base: str, link_url: str,
+) -> None:
+    """Observe startup delivery after the Telegram binding probe succeeded.
+
+    Repeated local development refreshes may explicitly omit the greeting.
+    A successful binding probe is not evidence of successful message delivery.
+    """
+    from adaos.services.runtime_environment import runtime_environment_payload
+
+    if (
+        _truthy_value(os.getenv("ADAOS_LOCAL_CORE_REFRESH_SILENT_BOOT"))
+        and runtime_environment_payload(settings)["envType"] == "dev"
+    ):
+        try:
+            set_integration_readiness(
+                "telegram",
+                status=ReadinessStatus.UNKNOWN,
+                summary="telegram binding validated; startup delivery not checked during local refresh",
+                details={
+                    "hub_id": subnet_id, "url": link_url,
+                    "binding_validated": True, "delivery_validated": False,
+                    "startup_notice": "suppressed",
+                },
+            )
+        except Exception:
+            pass
+        return
+
+    import requests as _requests
+
+    startup_notice_key = "subnet.restarted" if getattr(app.state, "restart_marker", None) else "subnet.started"
+    try:
+        from adaos.sdk.data.i18n import _ as _t
+
+        message = _t(startup_notice_key)
+    except Exception:
+        message = startup_notice_key
+    send_url = f"{api_base.rstrip('/')}/io/tg/send"
+    try:
+        alias = display_subnet_alias(
+            load_subnet_alias(subnet_id=subnet_id) or getattr(settings, "default_hub", None),
+            subnet_id,
+        )
+        prefixed_text = f"[{alias}]: {message}" if alias else message
+
+        def _safe_post() -> tuple[int, str]:
+            sess = _requests.Session()
+            try:
+                try:
+                    sess.trust_env = False
+                except Exception:
+                    pass
+                resp = sess.post(send_url, json={"hub_id": subnet_id, "text": prefixed_text}, timeout=(1.5, 1.5))
+                try:
+                    body = (resp.text or "")[:300]
+                except Exception:
+                    body = ""
+                return int(resp.status_code or 0), body
+            finally:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+
+        with _StartupTimer("telegram_startup_send"):
+            status, body = await asyncio.to_thread(_safe_post)
+        if status not in (200, 201, 202):
+            try:
+                set_integration_readiness(
+                    "telegram",
+                    status=ReadinessStatus.DEGRADED,
+                    summary="telegram binding exists, but startup send failed",
+                    details={"hub_id": subnet_id, "url": send_url, "status": status, "body": body},
+                )
+            except Exception:
+                pass
+            logging.getLogger("adaos.router").warning(
+                "telegram broadcast (%s) failed",
+                startup_notice_key,
+                extra={"hub_id": subnet_id, "status": status, "body": body},
+            )
+        else:
+            try:
+                set_integration_readiness(
+                    "telegram",
+                    status=ReadinessStatus.READY,
+                    summary="telegram binding and startup send validated",
+                    details={"hub_id": subnet_id, "url": send_url, "status": status},
+                )
+            except Exception:
+                pass
+    except Exception:
+        try:
+            set_integration_readiness(
+                "telegram",
+                status=ReadinessStatus.DEGRADED,
+                summary="telegram binding exists, but startup send raised an exception",
+                details={"hub_id": subnet_id, "url": send_url},
+            )
+        except Exception:
+            pass
+        logging.getLogger("adaos.router").warning(
+            "telegram broadcast (%s) exception", startup_notice_key, exc_info=True
+        )
+
+
 def _post_ready_prewarm_delay_sec() -> float:
     """Leave the first browser requests uncontended after API readiness."""
     raw = str(os.getenv("ADAOS_POST_READY_PREWARM_DELAY_SEC") or "1.5").strip()
@@ -2789,81 +2896,10 @@ async def _runtime_context(app: FastAPI):
                         pass
 
                 await asyncio.to_thread(_install_telegram_capacity)
-                # Send greeting via Root
-                startup_notice_key = "subnet.restarted" if getattr(app.state, "restart_marker", None) else "subnet.started"
-                try:
-                    from adaos.sdk.data.i18n import _ as _t
-
-                    text = _t(startup_notice_key)
-                except Exception:
-                    text = startup_notice_key
-                alias = display_subnet_alias(
-                    load_subnet_alias(subnet_id=conf.subnet_id) or getattr(get_ctx().settings, "default_hub", None),
-                    conf.subnet_id,
+                await _observe_telegram_startup_delivery(
+                    app, settings=ctx.settings, subnet_id=conf.subnet_id,
+                    api_base=api_base, link_url=link_url,
                 )
-                try:
-                    prefixed_text = f"[{alias}]: {text}" if alias else text
-                    send_url = f"{api_base.rstrip('/')}/io/tg/send"
-
-                    def _safe_post() -> tuple[int, str]:
-                        sess = _requests.Session()
-                        try:
-                            try:
-                                sess.trust_env = False
-                            except Exception:
-                                pass
-                            resp = sess.post(send_url, json={"hub_id": conf.subnet_id, "text": prefixed_text}, timeout=(1.5, 1.5))
-                            try:
-                                txt = (resp.text or "")[:300]
-                            except Exception:
-                                txt = ""
-                            return int(resp.status_code or 0), txt
-                        finally:
-                            try:
-                                sess.close()
-                            except Exception:
-                                pass
-
-                    with _StartupTimer("telegram_startup_send"):
-                        st2, body2 = await asyncio.to_thread(_safe_post)
-                    if st2 not in (200, 201, 202):
-                        try:
-                            set_integration_readiness(
-                                "telegram",
-                                status=ReadinessStatus.DEGRADED,
-                                summary="telegram binding exists, but startup send failed",
-                                details={"hub_id": conf.subnet_id, "url": send_url, "status": st2, "body": body2},
-                            )
-                        except Exception:
-                            pass
-                        logging.getLogger("adaos.router").warning(
-                            "telegram broadcast (%s) failed",
-                            startup_notice_key,
-                            extra={"hub_id": conf.subnet_id, "status": st2, "body": body2},
-                        )
-                    else:
-                        try:
-                            set_integration_readiness(
-                                "telegram",
-                                status=ReadinessStatus.READY,
-                                summary="telegram binding and startup send validated",
-                                details={"hub_id": conf.subnet_id, "url": send_url, "status": st2},
-                            )
-                        except Exception:
-                            pass
-                except Exception:
-                    try:
-                        set_integration_readiness(
-                            "telegram",
-                            status=ReadinessStatus.DEGRADED,
-                            summary="telegram binding exists, but startup send raised an exception",
-                            details={"hub_id": conf.subnet_id, "url": send_url},
-                        )
-                    except Exception:
-                        pass
-                    logging.getLogger("adaos.router").warning(
-                        "telegram broadcast (%s) exception", startup_notice_key, exc_info=True
-                    )
                 tg_enabled = True
     except Exception:
         try:

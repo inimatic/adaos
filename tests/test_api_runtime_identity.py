@@ -422,6 +422,81 @@ def test_background_boot_explicit_env_overrides_managed_mode(monkeypatch) -> Non
     assert api_server._background_boot_enabled() is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env_type", "flag", "send_status", "expected"),
+    [
+        ("dev", "1", 202, api_server.ReadinessStatus.UNKNOWN),
+        ("development", "yes", 202, api_server.ReadinessStatus.UNKNOWN),
+        ("dev", None, 202, api_server.ReadinessStatus.READY),
+        ("dev", "0", 202, api_server.ReadinessStatus.READY),
+        ("prod", "1", 202, api_server.ReadinessStatus.READY),
+        ("prod", "1", 503, api_server.ReadinessStatus.DEGRADED),
+    ],
+)
+async def test_local_refresh_can_omit_telegram_startup_notice_without_claiming_delivery(
+    monkeypatch, env_type, flag, send_status, expected,
+) -> None:
+    import requests
+
+    if flag is None:
+        monkeypatch.delenv("ADAOS_LOCAL_CORE_REFRESH_SILENT_BOOT", raising=False)
+    else:
+        monkeypatch.setenv("ADAOS_LOCAL_CORE_REFRESH_SILENT_BOOT", flag)
+    # The serving runtime's explicit environment wins over a shell default.
+    monkeypatch.setenv("ENV_TYPE", "dev")
+    sessions = []
+    sent = []
+    readiness = []
+
+    class Session:
+        def __init__(self):
+            sessions.append(self)
+            self.trust_env = True
+
+        def post(self, url, *, json, timeout):
+            assert self.trust_env is False
+            sent.append((url, json, timeout))
+            return types.SimpleNamespace(status_code=send_status, text="")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(requests, "Session", Session)
+    monkeypatch.setattr(api_server, "load_subnet_alias", lambda **_kwargs: "Test Hub")
+    monkeypatch.setattr(api_server, "display_subnet_alias", lambda alias, _subnet: alias)
+    monkeypatch.setattr(
+        api_server, "set_integration_readiness",
+        lambda name, **signal: readiness.append((name, signal)),
+    )
+    await api_server._observe_telegram_startup_delivery(
+        FastAPI(),
+        settings=types.SimpleNamespace(env_type=env_type, default_hub=None),
+        subnet_id="sn-test",
+        api_base="https://root.invalid",
+        link_url="https://root.invalid/io/tg/pair/link",
+    )
+
+    assert len(readiness) == 1
+    name, signal = readiness[0]
+    assert name == "telegram"
+    assert signal["status"] is expected
+    if expected is api_server.ReadinessStatus.UNKNOWN:
+        assert sessions == []
+        assert sent == []
+        assert signal["details"]["binding_validated"] is True
+        assert signal["details"]["delivery_validated"] is False
+        assert signal["details"]["startup_notice"] == "suppressed"
+    else:
+        assert len(sessions) == len(sent) == 1
+        url, payload, timeout = sent[0]
+        assert url == "https://root.invalid/io/tg/send"
+        assert payload["hub_id"] == "sn-test"
+        assert payload["text"].startswith("[Test Hub]: ")
+        assert timeout == (1.5, 1.5)
+        assert signal["details"]["status"] == send_status
+
+
 def test_runtime_retire_shutdown_skips_subnet_lifecycle(monkeypatch) -> None:
     emitted: list[str] = []
 
