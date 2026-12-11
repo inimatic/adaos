@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sqlite3
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -70,7 +71,7 @@ def invocation_context_service(ctx: Any) -> InvocationContextService:
 
 
 def verified_browser_invocation_principal(
-    request: Request, ctx: Any, webspace_id: str,
+    request: Request, ctx: Any, webspace_id: str, *, production_workspace: bool = False,
 ) -> tuple[InvocationPrincipal, DesktopPrincipal]:
     """Use only the actual authenticated transport principal.
 
@@ -89,11 +90,26 @@ def verified_browser_invocation_principal(
     try:
         from adaos.services.personalization_runtime import personalization_access_service
 
-        desktop = DesktopAccessService(access=personalization_access_service(ctx))
-        desktop.require_attachment(principal, webspace_id)
-        subject, session_ref = desktop.invocation_subject(principal)
+        access = personalization_access_service(ctx)
+        desktop = DesktopAccessService(access=access)
+        with access.read_batch():
+            if production_workspace:
+                desktop.require(principal, webspace_id)
+            else:
+                desktop.require_attachment(principal, webspace_id)
+            subject, session_ref = desktop.invocation_subject(principal)
     except (CallerAccessDenied, ValueError) as exc:
         raise InvocationAdmissionError("not_authorized", "desktop_authority_unavailable") from exc
+    if production_workspace:
+        # The current classification also confirms attachment to an existing row.
+        from adaos.services.workspaces.index import get_workspace_kind
+
+        try:
+            workspace_kind = get_workspace_kind(webspace_id)
+        except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
+            raise InvocationAdmissionError("authority_invalid", "workspace_authority_unavailable") from exc
+        if not workspace_kind or str(workspace_kind).lower() == "dev":
+            raise InvocationAdmissionError("authority_invalid", "launch_cannot_execute_dev")
     return InvocationPrincipal(actor, subject, session_ref, session_ref or actor.ref()), principal
 
 

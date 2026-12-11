@@ -3802,16 +3802,8 @@ async def _call_tool_from_launch(
                     "controller_device_ref", "controller_playback_target_id")
     ):
         raise InvocationAdmissionError("authority_invalid", "logical_physical_route_override")
-    from adaos.services.workspaces.index import get_workspace_kind
-    try:
-        workspace_kind = await asyncio.to_thread(get_workspace_kind, webspace)
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise InvocationAdmissionError("authority_invalid", "workspace_authority_unavailable") from exc
-    if not workspace_kind or str(workspace_kind).lower() == "dev":
-        raise InvocationAdmissionError("authority_invalid", "launch_cannot_execute_dev")
-
     def resolve_authority():
-        principal, _desktop = verified_browser_invocation_principal(request, ctx, webspace)
+        principal, _desktop = verified_browser_invocation_principal(request, ctx, webspace, production_workspace=True)
         # Authenticate the caller before canonicalizing attacker-controlled
         # tool arguments. The byte limit bounds this work; it is not an
         # authorization check and must not run on the unauthenticated path.
@@ -4790,16 +4782,14 @@ async def _call_tool_impl(
     if implicit_dev_runtime_available:
         body = body.model_copy(update={"dev": True})
 
-    phase_started = time.perf_counter()
-    preview_data_binding = await asyncio.to_thread(
-        _verified_preview_data_binding,
-        body=body,
-        ctx=ctx,
-        skill_name=skill_name,
-    )
-    phase_timings["preview_data_binding_ms"] = (
-        time.perf_counter() - phase_started
-    ) * 1000.0
+    preview_data_binding = None
+    phase_timings["preview_data_binding_ms"] = 0.0
+    if body.dev:
+        phase_started = time.perf_counter()
+        preview_data_binding = await asyncio.to_thread(
+            _verified_preview_data_binding, body=body, ctx=ctx, skill_name=skill_name,
+        )
+        phase_timings["preview_data_binding_ms"] = (time.perf_counter() - phase_started) * 1000.0
 
     simulation = _mapping(_mapping(body.context).get("dev_role_simulation"))
     if simulation.get("verified") is True and not body.dev:

@@ -159,6 +159,44 @@ def test_actual_json_handler_observes_same_application_and_envelope(executor, mo
     assert call(executor, ref, context={"application_id": "desktop-host"}).status_code == 403
 
 
+def test_exact_production_read_reuses_workspace_classification_at_ingress(executor, monkeypatch):
+    from adaos.services.workspaces import index
+
+    ref = issue_modal(executor.world).ref
+    reads = {"kind": 0, "exists": 0, "preview": 0}
+    workspace_kind = "workspace"
+    workspace_exists = index.workspace_exists
+    preview_binding = tool_bridge._verified_preview_data_binding
+
+    def observe_kind(webspace_id):
+        assert webspace_id == "desktop"
+        reads["kind"] += 1
+        return workspace_kind
+
+    def observe_exists(webspace_id):
+        reads["exists"] += 1
+        return workspace_exists(webspace_id)
+
+    def observe_preview(**kwargs):
+        reads["preview"] += 1
+        return preview_binding(**kwargs)
+
+    monkeypatch.setattr(index, "get_workspace_kind", observe_kind)
+    monkeypatch.setattr(index, "workspace_exists", observe_exists)
+    monkeypatch.setattr(tool_bridge, "_verified_preview_data_binding", observe_preview)
+
+    result = call(executor, ref, args={"value": 5})
+    assert result.status_code == 200, result.text
+    assert result.json()["result"]["value"] == 5
+    # The worker independently checks current attachment before dispatch.
+    assert reads == {"kind": 1, "exists": 1, "preview": 0}
+
+    for workspace_kind in (None, "dev"):
+        refused = call(executor, ref)
+        assert refused.status_code == 403, refused.text
+        assert refused.json()["detail"]["reason"] == "launch_cannot_execute_dev"
+
+
 def test_actual_toolcall_adapter_consumes_the_normalized_request_contract(executor, monkeypatch):
     from adaos.domain.invocation import InvocationRequest
     from adaos.domain.artifact_release import canonical_payload_digest
