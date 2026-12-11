@@ -1440,8 +1440,10 @@
         "maxPx": { "type": "integer", "minimum": 160, "maximum": 2400 },
         "grow": { "type": "number", "minimum": 0, "maximum": 8 },
         "resizable": { "type": "boolean" },
-        "remember": { "type": "boolean", "description": "Remember presentation width per subnet, surface scope, page, layout variant and region. Never restores actions or business state." }
-      }
+        "remember": { "type": "boolean", "description": "Remember presentation width per subnet, surface scope, page, layout variant and region. Never restores actions or business state." },
+        "preferenceMode": { "const": "scoped", "description": "Opt in to explicit authenticated personal geometry preferences and optional feedback; retain legacy local remember behavior when omitted." }
+      },
+      "allOf": [{ "if": { "required": ["preferenceMode"] }, "then": { "required": ["minPx", "preferredPx", "maxPx", "resizable", "remember"], "properties": { "resizable": { "const": true }, "remember": { "const": true } } } }]
     },
     "layoutRegionPresentation": {
       "type": "object",
@@ -1736,8 +1738,25 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "minHeight": { "type": "integer", "minimum": 280, "maximum": 960, "description": "Minimum inline viewport height; may expand within its region." }
-      }
+        "minHeight": { "type": "integer", "minimum": 280, "maximum": 960, "description": "Legacy fixed inline viewport height." },
+        "viewportSize": { "$ref": "#/$defs/workspaceViewportSize" }
+      },
+      "oneOf": [
+        { "type": "object", "properties": { "minHeight": {} }, "additionalProperties": false },
+        { "type": "object", "required": ["viewportSize"], "properties": { "viewportSize": {} }, "additionalProperties": false }
+      ]
+    },
+    "workspaceViewportSize": {
+      "type": "object", "additionalProperties": false,
+      "required": ["minPx", "preferredPx", "maxPx"],
+      "properties": {
+        "minPx": { "type": "integer", "minimum": 280, "maximum": 960 },
+        "preferredPx": { "type": "integer", "minimum": 280, "maximum": 960 },
+        "maxPx": { "type": "integer", "minimum": 280, "maximum": 960 },
+        "remember": { "type": "boolean", "description": "Remember a compatible vertical presentation preference, not the embedded application's state." },
+        "preferenceMode": { "const": "scoped" }
+      },
+      "allOf": [{ "if": { "required": ["preferenceMode"] }, "then": { "required": ["remember"], "properties": { "remember": { "const": true } } } }]
     },
     "taskProgressInputs": {
       "type": "object",

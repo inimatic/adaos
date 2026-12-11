@@ -1287,7 +1287,8 @@
       "manifest": {
         "widget_type": "visual.workspacePreview",
         "inputs": {
-          "minHeight": "280–960 px"
+          "minHeight": "280–960 px, fixed legacy viewport",
+          "viewportSize": "Optional bounded user-resizable height: minPx <= preferredPx <= maxPx, 280–960 px, optional remembered/scoped presentation preference. Mutually exclusive with minHeight."
         },
         "data_contract": "adaos.ui.workspace_preview.v1",
         "semantic_surface": "Use the explicitly selected workspace Preview fixture availability contract. Prototype cannot emit a ready owner address; Automation must admit the exact owner independently.",
@@ -1297,11 +1298,11 @@
         "kind": "exact_workspace_preview_observation"
       },
       "responsive": {
-        "contract": "inline responsive viewport with explicit unavailable state"
+        "contract": "inline responsive viewport with explicit unavailable state and opt-in bounded vertical resize without replacing the exact frame"
       },
       "postconditions": [
         "Only the exact owner-approved selected revision is rendered; stale, missing, different owner and unavailable observations never substitute another target.",
-        "Opening an inline view does not alter the source Desktop preference or any project lifecycle decision."
+        "Opening or resizing an inline view does not alter the embedded application, exact Preview selection or any project lifecycle decision."
       ]
     },
     {

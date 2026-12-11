@@ -57,6 +57,29 @@ def placement_findings(config: Mapping[str, Any], *, report, path: str = "") -> 
             report("ui.layout.placement_band_presentation", at, "Bands must remain directly visible on compact viewports")
 
 
+def scoped_geometry_findings(config: Mapping[str, Any], *, report, path: str = "") -> None:
+    """An explicit preference belongs to a bounded, adjustable body pane."""
+    for index, region in enumerate(config.get("regions") or []):
+        if not isinstance(region, Mapping) or not isinstance(region.get("size"), Mapping):
+            continue
+        size = region["size"]
+        if "preferenceMode" not in size:
+            continue
+        values = [size.get(key) for key in ("minPx", "preferredPx", "maxPx")]
+        placement = region.get("placement") or {}
+        presentation = region.get("presentation") or {}
+        role = region.get("role")
+        if (size.get("preferenceMode") != "scoped" or size.get("resizable") is not True or size.get("remember") is not True
+                or not all(type(value) is int for value in values) or not 160 <= values[0] < values[2] <= 2400
+                or not values[0] <= values[1] <= min(values[2], 1600)
+                or config.get("pattern") not in {"workbench", "master-detail", "collection-detail"}
+                or role in {"main", "collection", "toolbar", "status", "commands"}
+                or not isinstance(placement, Mapping) or placement.get("band", "body") != "body"
+                or not isinstance(presentation, Mapping) or presentation.get("wide") != "pane"):
+            report("ui.layout.scoped_geometry_invalid", f"{path}.regions[{index}].size",
+                   "Scoped geometry requires an explicitly bounded resizable remembered secondary body pane.")
+
+
 def compact_peer_findings(config: Mapping[str, Any], widgets: list[Any], *, report, path: str = "") -> None:
     """Check the cross-references of an explicitly opted-in compact group.
 
@@ -247,10 +270,12 @@ def layout_v2_findings(
         )
     widgets = page.get("widgets") if isinstance(page.get("widgets"), list) else []
     placement_findings(layout, report=report)
+    scoped_geometry_findings(layout, report=report)
     compact_peer_findings(layout, widgets, report=report)
     for index, variant in enumerate(layout.get("variants") or []):
         if isinstance(variant, Mapping):
             placement_findings(variant, report=report, path=f".variants[{index}]")
+            scoped_geometry_findings(variant, report=report, path=f".variants[{index}]")
             compact_peer_findings(variant, widgets, report=report, path=f".variants[{index}]")
     for index, widget in enumerate(widgets):
         if not isinstance(widget, Mapping):

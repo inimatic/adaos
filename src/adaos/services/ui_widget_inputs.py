@@ -245,6 +245,14 @@ def widget_input_findings(document: Mapping[str, Any]) -> list[dict[str, Any]]:
                     if contract:
                         for error in Draft202012Validator(contract).iter_errors(item.get("inputs", {})):
                             report(at + ".inputs" + "".join(f".{part}" for part in error.path), error.message)
+                    if item.get("type") == "visual.workspacePreview" and isinstance(inputs, Mapping):
+                        size = inputs.get("viewportSize")
+                        if isinstance(size, Mapping):
+                            values = [size.get(key) for key in ("minPx", "preferredPx", "maxPx")]
+                            if (not all(type(value) is int for value in values)
+                                    or not 280 <= values[0] < values[2] <= 960
+                                    or not values[0] <= values[1] <= values[2]):
+                                report(at + ".inputs.viewportSize", "Resizable viewport requires 280 <= minPx <= preferredPx <= maxPx <= 960 and minPx < maxPx.")
                     if is_steps:
                         key = inputs.get("selectedStateKey")
                         identity = inputs.get("itemIdKey")
