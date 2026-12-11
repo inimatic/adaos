@@ -74,6 +74,8 @@ async def test_exact_transport_repair_never_reexecutes_navigation(monkeypatch, o
             key, store, room, payload, reason="scenario_switch_rebuild", materialization_identity=identity,
         )
         assert committed["ready"] is True and len(writes) == 1
+        assert committed["phase_timings_ms"]["projection_encoding.function_wall"] >= 0
+        assert "projection_encoding.loop_resume_delay" in committed["phase_timings_ms"]
         receipt = convergence.snapshot(key)
         assert receipt["navigation_id"] == request
         raw_contract = doc.get_map("runtime").get("materialization")
@@ -136,3 +138,64 @@ async def test_exact_transport_repair_never_reexecutes_navigation(monkeypatch, o
         gateway._AUTHORITATIVE_SCENARIO_LEASES.pop(key, None)
         room = doc = None
         gc.collect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["superseded", "release"])
+async def test_prepared_live_encoding_cannot_cross_changed_owner_boundary(monkeypatch, change):
+    key = f"prepared-live-{change}"
+    scenario = "applications"
+    request = f"nav:prepared-{change}"
+    expectation = ApplicationReleaseExpectation(scenario, "sha256:" + "a" * 64)
+    identity = runtime.canonical_materialization_identity(
+        webspace_id=key, scenario_id=scenario, application_id=scenario,
+        application_release_digest=expectation.release_digest,
+    )
+    workspace_index.ensure_workspace(key)
+    assert convergence.claim_navigation(key, request, target=convergence.NavigationTarget(
+        scenario, release_expectation=expectation,
+    ))
+    runtime._set_webspace_rebuild_status(key, status="running", pending=True, request_id=request,
+                                         scenario_id=scenario)
+    payload = runtime._resolved_outputs_to_materialized_payload(runtime.WebspaceResolverOutputs(
+        webspace_id=key, scenario_id=scenario, source_mode="workspace",
+        application={"desktop": {"pageSchema": {"id": scenario, "widgets": []}},
+                     "modals": {"apps_catalog": {}, "widgets_catalog": {}, "text": "abc" * 20000}},
+    ))
+    payload["navigation_id"] = request
+    payload["metadata"] = {"materialization": {"identity": identity}, "application": {
+        "id": scenario, "release_digest": expectation.release_digest,
+    }}
+    changed = False
+    checks = []
+    original_prepare = runtime.prepare_live_materialized_projection
+
+    async def prepare(*args):
+        nonlocal changed
+        result = await original_prepare(*args)
+        if change == "superseded":
+            assert convergence.claim_navigation(key, "nav:new-while-prepared",
+                target=convergence.NavigationTarget("other"))
+        changed = True
+        return result
+
+    monkeypatch.setattr(runtime, "prepare_live_materialized_projection", prepare)
+    def verify(*_):
+        checks.append(changed)
+        return False
+    monkeypatch.setattr(runtime, "_verify_expected_scenario_release", verify)
+
+    class Store:
+        async def write_update(self, *_args, **_kwargs):
+            pytest.fail("obsolete prepared content was persisted")
+
+    doc = Y.YDoc()
+    before = Y.encode_state_vector(doc)
+    room = SimpleNamespace(ydoc=doc, clients=[])
+    update, result = await gateway._apply_room_materialized_payload(
+        key, Store(), room, payload, reason="scenario_switch_rebuild", materialization_identity=identity,
+    )
+    assert changed and result["ok"] is False and update == b""
+    assert Y.encode_state_vector(doc) == before
+    assert checks == ([True] if change == "release" else [])
+    assert not convergence.navigation_request_projected(key, request)

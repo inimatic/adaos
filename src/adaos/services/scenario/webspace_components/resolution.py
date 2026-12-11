@@ -20,6 +20,7 @@ from adaos.services.yjs.scenario_projection import (
     projection_can_be_retained,
     projection_scope,
     retained_projection_matches,
+    write_prepared_projection_branch,
     write_projection_branch,
 )
 from adaos.services.scenario.invocation_surfaces import (
@@ -1463,6 +1464,7 @@ class WebspaceResolutionService:
         expected_request_id: str | None = None,
         force_selector_write: bool = False,
         defer_publication: bool = False,
+        prepared_projection_branches: Mapping[str, Any] | None = None,
     ) -> None:
         runtime._last_projection_publication = None
         operations.raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
@@ -1698,6 +1700,7 @@ class WebspaceResolutionService:
                     and ui_map.get("current_scenario") != projection_scenario
                     and retained_projection_matches(
                         node, payload_hash, structure_branches | interactive_branches,
+                        prepared=prepared_projection_branches,
                     )
                 )
                 phase_started = time.perf_counter()
@@ -1710,7 +1713,11 @@ class WebspaceResolutionService:
                     operations.raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
                     for path, value in branches.items():
                         branch_started = time.perf_counter()
-                        changed = not reuse_projection and write_projection_branch(node, txn, path, value)
+                        changed = not reuse_projection and (
+                            write_prepared_projection_branch(node, txn, path, prepared_projection_branches[path])
+                            if prepared_projection_branches is not None
+                            else write_projection_branch(node, txn, path, value)
+                        )
                         branch_timings_ms[path] = {"apply": operations.elapsed_ms(branch_started)}
                         branch_apply_modes[path] = (
                             "retained:verified_projection" if reuse_projection

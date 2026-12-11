@@ -1319,6 +1319,15 @@ class WebspaceResolverOutputs:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedMaterializedProjection:
+    """An ephemeral encoding of this exact private resolver payload."""
+    payload: Mapping[str, Any]
+    resolved: WebspaceResolverOutputs
+    branch_fingerprints: Mapping[str, str]
+    wire_branches: Mapping[str, Any]
+
+
 def _mark_entry(entry: Dict[str, Any], *, source: str, dev: bool) -> Dict[str, Any]:
     """
     Attach provenance / dev flag to a catalog entry without overwriting its
@@ -3036,6 +3045,30 @@ def _resolved_outputs_from_cache_payload(payload: Mapping[str, Any]) -> Webspace
     )
 
 
+def _prepare_materialized_projection(
+    payload: Mapping[str, Any], resident_encodings: Mapping[str, str],
+) -> _PreparedMaterializedProjection:
+    from adaos.services.yjs.scenario_projection import prepare_projection_branch_values
+
+    # The materialization resolver hands off private plain-Python branch
+    # values which its cache and the owner treat as immutable. Do not borrow
+    # any YDoc/YMap across the executor boundary, or change its raw payload.
+    resolved = _resolved_outputs_from_cache_payload(payload)
+    branches = {
+        "ui.application": resolved.application,
+        "data.catalog": resolved.catalog,
+        "data.installed": resolved.installed,
+        "data.desktop": resolved.desktop,
+        "data.webio": resolved.webio,
+        "data.routing": resolved.routing,
+        "registry.merged": resolved.registry,
+    }
+    return _PreparedMaterializedProjection(
+        payload, resolved, _materialized_payload_branch_fingerprints(dict(payload)),
+        prepare_projection_branch_values(branches, resident_encodings),
+    )
+
+
 def _materialized_payload_inputs(
     webspace_id: str,
     payload: Mapping[str, Any],
@@ -4668,6 +4701,21 @@ atexit.register(_shutdown_materialization_cpu_executor)
 async def _run_observed_materialization_cpu(timings, stage, function, /, *args, **kwargs):
     with capture_cpu_timings(timings, stage):
         return await _run_materialization_cpu(function, *args, **kwargs)
+
+
+async def prepare_live_materialized_projection(
+    ydoc: Y.YDoc, payload: Mapping[str, Any], timings: dict[str, float],
+) -> _PreparedMaterializedProjection:
+    """Keep canonical JSON/gzip preparation off a live room's owner loop."""
+    from adaos.services.yjs.scenario_projection import observe_resident_projection_encodings
+
+    started = time.perf_counter()
+    resident = observe_resident_projection_encodings(ydoc, str(payload.get("scenario_id") or ""))
+    _record_timing(timings, "projection_encoding_capture", started)
+    # This is interactive delivery of an admitted request, not opportunistic
+    # background warming. Reuse the existing bounded materialization lane.
+    with capture_cpu_timings(timings, "projection_encoding", interactive=True):
+        return await _run_materialization_cpu(_prepare_materialized_projection, payload, resident)
 
 
 def _materialization_worker_timeout_s() -> float:
@@ -6859,6 +6907,7 @@ class WebspaceScenarioRuntime:
         expected_request_id: str | None = None,
         force_selector_write: bool = False,
         defer_publication: bool = False,
+        prepared_projection_branches: Mapping[str, Any] | None = None,
     ) -> None:
         _RUNTIME.resolution.apply(
             self,
@@ -6871,6 +6920,7 @@ class WebspaceScenarioRuntime:
             expected_request_id=expected_request_id,
             force_selector_write=force_selector_write,
             defer_publication=defer_publication,
+            prepared_projection_branches=prepared_projection_branches,
         )
 
     def apply_materialized_payload_to_doc(
@@ -6882,6 +6932,7 @@ class WebspaceScenarioRuntime:
         expected_request_id: str | None = None,
         materialization_identity: Mapping[str, Any] | None = None,
         defer_publication: bool = False,
+        prepared_projection: _PreparedMaterializedProjection | None = None,
     ) -> WebUIRegistryEntry:
         apply_started = time.perf_counter()
         timings: Dict[str, float] = {}
@@ -6906,8 +6957,18 @@ class WebspaceScenarioRuntime:
                     raise ApplicationReleaseChanged()
 
         stage_started = time.perf_counter()
-        payload_branch_fingerprints = _materialized_payload_branch_fingerprints(payload)
-        resolved = _resolved_outputs_from_cache_payload(payload)
+        if prepared_projection is None:
+            payload_branch_fingerprints = _materialized_payload_branch_fingerprints(payload)
+            resolved = _resolved_outputs_from_cache_payload(payload)
+            wire_branches = None
+        else:
+            if prepared_projection.payload is not payload:
+                raise RuntimeError("materialized_payload_preparation_mismatch")
+            payload_branch_fingerprints = prepared_projection.branch_fingerprints
+            resolved = prepared_projection.resolved
+            wire_branches = prepared_projection.wire_branches
+            if isinstance(payload, dict) and payload_branch_fingerprints:
+                payload[_MATERIALIZED_PAYLOAD_BRANCH_FINGERPRINTS_KEY] = dict(payload_branch_fingerprints)
         inputs = _materialized_payload_inputs(
             webspace_id,
             payload,
@@ -6927,6 +6988,7 @@ class WebspaceScenarioRuntime:
             expected_request_id=expected_request_id,
             force_selector_write=True,
             defer_publication=defer_publication,
+            **({"prepared_projection_branches": wire_branches} if wire_branches is not None else {}),
         )
         _record_timing(timings, "apply", stage_started)
         apply_phase_timings = _copy_timing_map(self._last_apply_phase_timings_ms) or {}

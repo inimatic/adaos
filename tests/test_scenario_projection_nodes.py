@@ -52,6 +52,75 @@ def test_exact_resident_compressed_branch_is_not_recompressed_or_rewritten(monke
     assert projection.decode_projection_branch(node.get(path)) == changed
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tamper_after_capture", [False, True])
+async def test_live_prepared_projection_encodes_off_owner_and_rechecks_actual_bytes(monkeypatch, tamper_after_capture):
+    import threading
+    from adaos.services.scenario.webspace_runtime import prepare_live_materialized_projection
+    from adaos.services.yjs import scenario_projection as projection
+
+    doc = Y.YDoc()
+    room = f"prepared-branch-{tamper_after_capture}"
+    runtime = WebspaceScenarioRuntime(SimpleNamespace())
+    owner = threading.get_ident()
+    worker_threads = []
+    encode = projection._projection_branch_wire_value
+
+    def observed_encoding(*args):
+        worker_threads.append(threading.get_ident())
+        return encode(*args)
+
+    def materialization(scenario):
+        desktop = {"pageSchema": {"id": scenario, "widgets": []}}
+        identity = canonical_materialization_identity(
+            webspace_id=room, scenario_id=scenario, source_fingerprint="fixture",
+            dependencies_fingerprint="same-scope",
+        )
+        payload = _resolved_outputs_to_materialized_payload(WebspaceResolverOutputs(
+            webspace_id=room, scenario_id=scenario, source_mode="workspace",
+            application={"desktop": desktop, "modals": {"apps_catalog": {}, "widgets_catalog": {},
+                "contents": {"text": scenario + "abc " * 20000}}},
+            catalog={"apps": [], "widgets": []}, registry={"modals": ["contents"], "widgets": []},
+            installed={"apps": [scenario], "widgets": []}, desktop=desktop,
+        ))
+        return payload, identity
+
+    first, first_identity = materialization("first")
+    second, second_identity = materialization("second")
+    runtime.apply_materialized_payload_to_doc(doc, room, first, materialization_identity=first_identity)
+    runtime.apply_materialized_payload_to_doc(doc, room, second, materialization_identity=second_identity)
+    node = doc.get_map("ui").get("application_projections").get("first")
+    packed = node.get("ui.application")
+    assert isinstance(packed, str) and packed.startswith("gzip:")
+    monkeypatch.setattr(projection, "_projection_branch_wire_value", observed_encoding)
+    monkeypatch.delenv("ADAOS_DEV_TOOL_EXECUTION_MODE", raising=False)
+    timings = {}
+    prepared = await prepare_live_materialized_projection(doc, first, timings)
+    assert len(worker_threads) == len(projection.PROJECTED_BRANCHES)
+    assert set(worker_threads) != {owner} and owner not in worker_threads
+    assert prepared.wire_branches["ui.application"] == packed
+    assert timings["projection_encoding.function_wall"] >= 0
+    assert "projection_encoding.loop_resume_delay" in timings
+    if tamper_after_capture:
+        with doc.begin_transaction() as txn:
+            node.set(txn, "ui.application", "gzip:invalid-after-preparation")
+
+    # Preparation can neither bless later changed resident bytes nor be
+    # relabelled as some other materialization. No canonical serialization
+    # or compressed branch decoding is needed on the actual owner.
+    monkeypatch.setattr(projection, "_encode_branch", lambda *_: pytest.fail("owner encoded branch"))
+    monkeypatch.setattr(projection, "_projection_branch_bytes", lambda *_: pytest.fail("owner decoded branch"))
+    with pytest.raises(RuntimeError, match="materialized_payload_preparation_mismatch"):
+        runtime.apply_materialized_payload_to_doc(doc, room, dict(first),
+            materialization_identity=first_identity, prepared_projection=prepared)
+    runtime.apply_materialized_payload_to_doc(doc, room, first,
+        materialization_identity=first_identity, prepared_projection=prepared)
+    assert effective_branch(doc, "ui", "application") == first["application"]
+    assert node.get("ui.application") == packed
+    assert runtime._last_apply_summary["branch_apply_modes"]["ui.application"] == (
+        "changed:projection_node" if tamper_after_capture else "retained:verified_projection")
+
+
 def _publish(doc, scenario, *, version="original", dependencies="desktop-catalog", user_id=None,
              shared_context=None, state=None, stage="stable", room="desktop", stale_context=False,
              defer_publish=False):

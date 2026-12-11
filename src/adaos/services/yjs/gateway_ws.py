@@ -8388,7 +8388,7 @@ async def _apply_room_materialized_payload(
         from adaos.services.scenario.webspace_runtime import (  # pylint: disable=import-outside-toplevel
             WebspaceScenarioRuntime, commit_materialization_publication,
             _raise_if_rebuild_request_superseded, validate_materialization_publication,
-            require_current_navigation_release,
+            require_current_navigation_release, prepare_live_materialized_projection,
         )
 
         runtime = WebspaceScenarioRuntime()
@@ -8398,10 +8398,20 @@ async def _apply_room_materialized_payload(
         # between the atomic materialization commit and the old post-apply
         # lease publication.
         overlay_persistence = None
+        prepared_projection = None
         if navigation_id:
             _raise_if_rebuild_request_superseded(webspace_id, navigation_id)
             if not persist_repair or ystore is None:
                 return b"", {"ok": False, "ready": False, "error": "navigation_store_unavailable"}
+            if (payload.get("schema") == "adaos.webspace.materialized_payload.v1"
+                    and isinstance(materialization_identity, Mapping)):
+                # Only plain resident encodings and the detached resolver
+                # payload leave the owner. The final release recheck and
+                # request fence still precede the actual YDoc transaction.
+                prepared_projection = await prepare_live_materialized_projection(
+                    ydoc, payload, phase_timings_ms,
+                )
+                _raise_if_rebuild_request_superseded(webspace_id, navigation_id)
             stage_started = time.perf_counter()
             try:
                 await require_current_navigation_release(webspace_id, navigation_id, payload_scenario, materialization_identity)
@@ -8444,6 +8454,8 @@ async def _apply_room_materialized_payload(
                         if navigation_id:
                             apply_kwargs["expected_request_id"] = navigation_id
                             apply_kwargs["defer_publication"] = True
+                        if prepared_projection is not None:
+                            apply_kwargs["prepared_projection"] = prepared_projection
                         runtime.apply_materialized_payload_to_doc(
                             ydoc,
                             webspace_id,
