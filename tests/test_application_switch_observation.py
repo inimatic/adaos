@@ -316,6 +316,121 @@ async def test_navigation_rechecks_actual_origin_before_effect_and_publication_n
     assert Y.encode_state_vector(doc) == committed_vector
 
 
+async def _native_navigation_publication(r, request_id):
+    import y_py as Y
+
+    _, identity = _placed_navigation_access(r, request_id)
+    await runtime.require_current_navigation_release(r.room, request_id, "family_tasks", identity)
+    desktop = {"pageSchema": {"id": "family_tasks", "widgets": []}}
+    payload = runtime._resolved_outputs_to_materialized_payload(runtime.WebspaceResolverOutputs(
+        webspace_id=r.room, scenario_id="family_tasks", source_mode="workspace",
+        application={"desktop": desktop}, desktop=desktop,
+        scenario_ydoc_defaults={"data/family_fixture_value": 7},
+    ), inputs=runtime.WebspaceResolverInputs(webspace_id=r.room, scenario_id="family_tasks", source_mode="workspace",
+        metadata={"application": {"id": r.beta.application_id, "release_digest": r.beta.release_digest},
+                  "materialization": {"identity": identity}}))
+    doc = Y.YDoc()
+    owner = runtime.WebspaceScenarioRuntime(r.ctx)
+    owner.apply_materialized_payload_to_doc(doc, r.room, payload, expected_request_id=request_id,
+        materialization_identity=identity, defer_publication=True)
+    assert doc.get_map("data").get("family_fixture_value") == 7
+    return doc, owner._last_projection_publication
+
+
+@pytest.mark.asyncio
+async def test_confirmed_owner_append_uses_one_interactive_settlement_handoff(native_launcher, monkeypatch):
+    import uuid
+    import y_py as Y
+    from adaos.services.workspaces import index
+
+    r = native_launcher
+    request_id = "nav:" + uuid.uuid4().hex
+    doc, publication = await _native_navigation_publication(r, request_id)
+    vector = Y.encode_state_vector(doc)
+    before = index.observe_workspace_manifest(r.room)
+    actual = runtime.run_runtime_interactive
+    dispatched = []
+
+    async def counted(func, *args, **kwargs):
+        dispatched.append(func.__name__)
+        return await actual(func, *args, **kwargs)
+    monkeypatch.setattr(runtime, "run_runtime_interactive", counted)
+    timings = {}
+    overlay = await runtime.commit_materialization_publication(r.room, publication,
+        request_id=request_id, scenario_id="family_tasks", phase_timings_ms=timings)
+    assert dispatched == ["settle_confirmed_owner_append"]
+    assert overlay["state"] == "ready"
+    assert index.observe_workspace_manifest(r.room).current_scenario_overlay == "family_tasks"
+    assert index.observe_workspace_manifest(r.room).desktop_overlay == before.desktop_overlay
+    assert convergence.current_navigation_projection(r.room)["ready"]
+    assert Y.encode_state_vector(doc) == vector
+    assert set(timings) >= {"post_append_release_check", "navigation_selector_receipt",
+        "selector_worker_queue_wait", "selector_worker_execution", "selector_worker_dispatch_wall"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["cancelled", "superseded"])
+async def test_detached_post_append_check_cannot_mint_a_selector(native_launcher, monkeypatch, interruption):
+    import asyncio
+    import threading
+    import uuid
+    import y_py as Y
+    from adaos.services.workspaces import index
+
+    r = native_launcher
+    request_id = "nav:" + uuid.uuid4().hex
+    doc, publication = await _native_navigation_publication(r, request_id)
+    before = index.observe_workspace_manifest(r.room)
+    vector = Y.encode_state_vector(doc)
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    actual_prepare = runtime._prepare_current_navigation_release_check
+    actual_dispatch = runtime.run_runtime_interactive
+
+    def delayed_prepare(*args, **kwargs):
+        check = actual_prepare(*args, **kwargs)
+
+        def held():
+            # Finish the real current native/actor observation first, then
+            # hold before the worker may claim the confirmed selector.
+            value = check()
+            entered.set()
+            assert release.wait(10)
+            return value
+        return held
+
+    async def tracked(func, *args, **kwargs):
+        def wrapper():
+            try:
+                return func(*args, **kwargs)
+            finally:
+                finished.set()
+        return await actual_dispatch(wrapper)
+
+    monkeypatch.setattr(runtime, "_prepare_current_navigation_release_check", delayed_prepare)
+    monkeypatch.setattr(runtime, "run_runtime_interactive", tracked)
+    task = asyncio.create_task(runtime.commit_materialization_publication(r.room, publication,
+        request_id=request_id, scenario_id="family_tasks"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        if interruption == "cancelled":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert convergence.claim_navigation(r.room, "nav:" + uuid.uuid4().hex,
+                target=convergence.NavigationTarget("stable_screen"))
+            release.set()
+            with pytest.raises((convergence.NavigationSuperseded, runtime._StaleRebuildRequestError)):
+                await task
+    finally:
+        release.set()
+        assert await asyncio.to_thread(finished.wait, 10)
+    assert convergence.navigation_selector_persistence(r.room, request_id) is None
+    assert not convergence.current_navigation_projection(r.room)["ready"]
+    assert index.observe_workspace_manifest(r.room) == before
+    assert Y.encode_state_vector(doc) == vector
+
+
 def test_locked_selector_retry_rechecks_current_application_access(native_launcher, monkeypatch):
     import time
     import uuid

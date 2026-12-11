@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 from collections.abc import Iterable, Mapping
 import atexit
 import asyncio
@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import sys
+import threading
 import time
 
 import y_py as Y
@@ -5818,14 +5819,19 @@ def _verify_expected_scenario_release(
         return False
 
 
-async def require_current_navigation_release(
+def _prepare_current_navigation_release_check(
     webspace_id: str, request_id: str, scenario_id: str, identity: Any,
     *,
     launch_surfaces: list[dict[str, str]] | None = None,
     launch_profile_state: Path | None = None,
     transport_only: bool = False,
-) -> dict[str, Any] | None:
-    """Recheck the current intended release and external access at the owner boundary."""
+) -> Callable[[], dict[str, Any] | None] | None:
+    """Capture one request's exact current check, not a reusable admission.
+
+    The returned synchronous operation reads the same current owners. Keeping
+    it separate from dispatch lets the confirmed post-append continuation use
+    one worker handoff without removing its current access/release checks.
+    """
     from adaos.services.yjs.projection_convergence import (
         navigation_target, require_navigation_release_identity, navigation_runtime_authority_component_cut,
         navigation_request_projected,
@@ -5844,7 +5850,7 @@ async def require_current_navigation_release(
                               and isinstance(identity, Mapping)
                               and (launch_surfaces or (identity.get("application_id") and identity.get("application_release_digest"))))
     if expectation is None and not prepare_launch_profile and desktop_access is None:
-        return
+        return None
     if expectation is not None:
         require_navigation_release_identity(webspace_id, request_id, scenario_id, identity)
     component_cut = navigation_runtime_authority_component_cut(webspace_id, request_id)
@@ -5865,20 +5871,15 @@ async def require_current_navigation_release(
             )
 
     if not prepare_launch_profile:
-        if desktop_access is None:
-            allowed = await run_runtime_interactive(_verify_expected_scenario_release, webspace_id, scenario_id,
-                                                    expectation, identity.get("runtime_authority_digest"), **verify_options())
-        else:
-            def verify_current():
+        def verify_current():
+            if desktop_access is not None:
                 verify_desktop_access()
-                return expectation is None or _verify_expected_scenario_release(
-                    webspace_id, scenario_id, expectation, identity.get("runtime_authority_digest"), **verify_options(),
-                )
-            allowed = await run_runtime_interactive(verify_current)
-        if not allowed:
-            raise ApplicationReleaseChanged()
-        _raise_if_rebuild_request_superseded(webspace_id, request_id)
-        return None
+            if expectation is not None and not _verify_expected_scenario_release(
+                webspace_id, scenario_id, expectation, identity.get("runtime_authority_digest"), **verify_options(),
+            ):
+                raise ApplicationReleaseChanged()
+            return None
+        return verify_current
 
     def observe_and_verify():
         # The profile is an optional non-authorizing hint. Do not issue a
@@ -5896,17 +5897,34 @@ async def require_current_navigation_release(
         except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
             pass
         if expectation is None:
-            return True, profile
+            return profile
         verified_cut: list[tuple[int, str]] = []
         allowed = _verify_expected_scenario_release(
             webspace_id, scenario_id, expectation, identity.get("runtime_authority_digest"),
             **verify_options(), **({"verified_component_cut": verified_cut} if cut is not None else {}),
         )
-        return bool(allowed), profile if cut is not None and verified_cut == [cut] else None
+        if not allowed:
+            raise ApplicationReleaseChanged()
+        return profile if cut is not None and verified_cut == [cut] else None
 
-    allowed, launch_profile = await run_runtime_interactive(observe_and_verify)
-    if not allowed:
-        raise ApplicationReleaseChanged()
+    return observe_and_verify
+
+
+async def require_current_navigation_release(
+    webspace_id: str, request_id: str, scenario_id: str, identity: Any,
+    *,
+    launch_surfaces: list[dict[str, str]] | None = None,
+    launch_profile_state: Path | None = None,
+    transport_only: bool = False,
+) -> dict[str, Any] | None:
+    """Recheck the current intended release and external access at the owner boundary."""
+    check = _prepare_current_navigation_release_check(
+        webspace_id, request_id, scenario_id, identity, launch_surfaces=launch_surfaces,
+        launch_profile_state=launch_profile_state, transport_only=transport_only,
+    )
+    if check is None:
+        return None
+    launch_profile = await run_runtime_interactive(check)
     _raise_if_rebuild_request_superseded(webspace_id, request_id)
     return launch_profile
 
@@ -5944,18 +5962,73 @@ async def commit_materialization_publication(
         publication, request_id=request_id, scenario_id=scenario_id,
     )
     observed("publication_validate", started)
-    started = time.perf_counter()
-    try:
-        await require_current_navigation_release(webspace_id, request_id, scenario_id, publication.contract.get("identity"))
-    finally:
+    identity = publication.contract.get("identity")
+    check = _prepare_current_navigation_release_check(webspace_id, request_id, scenario_id, identity)
+    if check is None:
+        # Unbound/internal compatibility commands keep their original path.
+        started = time.perf_counter()
         observed("post_append_release_check", started)
-    started = time.perf_counter()
-    try:
-        overlay = await persist_confirmed_navigation_selector(
-            webspace_id, request_id, scenario_id, identity=publication.contract.get("identity"),
+        started = time.perf_counter()
+        try:
+            overlay = await persist_confirmed_navigation_selector(
+                webspace_id, request_id, scenario_id, identity=identity,
+            )
+        finally:
+            observed("navigation_selector_receipt", started)
+    else:
+        from adaos.services.yjs.projection_convergence import (
+            NavigationSuperseded, confirm_navigation_selection, navigation_commit,
         )
-    finally:
-        observed("navigation_selector_receipt", started)
+
+        cancelled = threading.Event()
+        worker_phases: dict[str, float] = {}
+        dispatched_at = time.perf_counter()
+
+        def settle_confirmed_owner_append():
+            worker_started = time.perf_counter()
+            worker_phases["selector_worker_queue_wait"] = round((worker_started - dispatched_at) * 1000, 3)
+            try:
+                started = time.perf_counter()
+                try:
+                    if cancelled.is_set():
+                        raise NavigationSuperseded()
+                    check()
+                    _raise_if_rebuild_request_superseded(webspace_id, request_id)
+                finally:
+                    worker_phases["post_append_release_check"] = round((time.perf_counter() - started) * 1000, 3)
+                started = time.perf_counter()
+                try:
+                    # The actual owner append has already been confirmed by
+                    # the caller. A cancelled waiter cannot mint a selector
+                    # from a later detached check. Once this exact receipt is
+                    # committed, its native writer owns completion/retry.
+                    with navigation_commit(webspace_id, request_id):
+                        # This claim under the existing gate is the boundary:
+                        # cancellation after it cannot undo the actual owner
+                        # append/confirmed selector, just as before dispatch.
+                        if cancelled.is_set():
+                            raise NavigationSuperseded()
+                        receipt = confirm_navigation_selection(
+                            webspace_id, request_id, scenario_id, identity=identity,
+                        )
+                    return (workspace_index.apply_navigation_selector_receipt(receipt)
+                            if receipt is not None else None)
+                finally:
+                    worker_phases["navigation_selector_receipt"] = round((time.perf_counter() - started) * 1000, 3)
+            finally:
+                worker_phases["selector_worker_execution"] = round((time.perf_counter() - worker_started) * 1000, 3)
+
+        try:
+            # Reuse the same interactive lane, native owner and current
+            # policy checks. Remove only a worker -> owner -> worker roundtrip.
+            overlay = await run_runtime_interactive(settle_confirmed_owner_append)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        finally:
+            if not cancelled.is_set() and phase_timings_ms is not None:
+                phase_timings_ms.update(worker_phases)
+                phase_timings_ms["selector_worker_dispatch_wall"] = round((time.perf_counter() - dispatched_at) * 1000, 3)
     if overlay is not None and overlay.get("state") == "failed":
         raise RuntimeError("navigation_selector_persistence_failed")
     from adaos.services.yjs.projection_convergence import navigation_commit_async
