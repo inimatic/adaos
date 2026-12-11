@@ -27,7 +27,6 @@ if TYPE_CHECKING:
     from .cbs_activation import ActiveApplicationBindingObservation
 
 
-_MAX_RESOLVED_MANIFEST_BYTES = 8 * 1024 * 1024
 # The UI and tool bridge still attach these routing/context fields to the
 # argument mapping. A closed application input schema does not have to repeat
 # them. If the application declares a field, validate it like any other input.
@@ -159,17 +158,15 @@ class PreparedInvocation:
 
 def _active_manifest(manager: Any, skill_name: str) -> tuple[dict[str, Any], dict[str, Any]]:
     try:
-        status = manager.runtime_status(skill_name)
-        path = Path(str(status.get("resolved_manifest") or ""))
-        if not path.is_file() or path.stat().st_size > _MAX_RESOLVED_MANIFEST_BYTES:
+        status, manifest = manager.observe_active_runtime(skill_name)
+        if not isinstance(status, dict) or status.get("ready") is not True:
             raise InvocationAdmissionError("binding_unavailable", "resolved_manifest_unavailable")
-        manifest = json.loads(path.read_bytes().decode("utf-8"))
         if not isinstance(manifest, dict):
             raise InvocationAdmissionError("binding_unavailable", "resolved_manifest_invalid")
         return status, manifest
     except InvocationAdmissionError:
         raise
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
         raise InvocationAdmissionError("binding_unavailable", "active_runtime_unavailable") from exc
 
 

@@ -51,6 +51,7 @@ from adaos.services.skill.declarations import (
     runtime_skill_declarations_snapshot,
 )
 from adaos.services.skill.runtime_env import SkillRuntimeEnvironment, SkillSlotPaths, runtime_mutation_lock_path
+from adaos.services.skill.runtime_slot_observation import observe_runtime, observe_slot
 from adaos.services.runtime_activation_observations import emit_runtime_activation_failure
 from adaos.services.skill.tests_runner import TestResult, run_tests as run_skill_tests
 from adaos.services.models.artifacts import (
@@ -3395,169 +3396,57 @@ class SkillManager:
                 transient=transient,
             )
 
-    def runtime_status(self, name: str) -> Dict[str, Any]:
-        env = self._runtime_env(name)
-        version = env.resolve_active_version()
-        if not version:
-            raise RuntimeError("no versions installed")
-        version_root = env.version_root(version)
-        active_marker = version_root / "active"
-        active_slot = "A"
-        if active_marker.exists():
-            value = active_marker.read_text(encoding="utf-8").strip().upper()
-            if value in {"A", "B"}:
-                active_slot = value
-        metadata_path = version_root / "meta.json"
-        try:
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {}
-        except json.JSONDecodeError:
-            metadata = {}
-        slot_root = version_root / "slots" / active_slot
-        slot_meta = metadata.get("slots", {}).get(active_slot, {})
-        resolved_path = Path(slot_meta.get("resolved_manifest") or (slot_root / "resolved.manifest.json"))
-        slot_source_root = slot_root / "src" / "skills" / name
-        ready = resolved_path.exists() and slot_source_root.exists() and any(slot_source_root.iterdir())
-        active_selection = self._runtime_selection_evidence(
-            env=env,
-            name=name,
-            version=version,
-            slot=active_slot,
-        )
-        alternate_slot = "B" if active_slot == "A" else "A"
-        alternate = self._runtime_selection_evidence(
-            env=env,
-            name=name,
-            version=version,
-            slot=alternate_slot,
-        )
-        history = metadata.get("history", {})
-        deactivation = env.read_deactivation()
+    def _runtime_status_and_manifest(
+        self, name: str, env: SkillRuntimeEnvironment, *, current_only: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        native = observe_runtime(env, name, current_only=current_only)
+        version, active_slot = native.version, native.active_slot
+        slot_meta = native.metadata.get("slots", {}).get(active_slot, {})
+        history = native.metadata.get("history", {})
+        deactivation = native.deactivation
         deactivation_applies = _deactivation_applies_to_runtime(
-            deactivation,
-            version=version,
-            slot=active_slot,
-        )
-        alternate_quarantined = _deactivation_applies_to_runtime(
-            deactivation,
-            version=version,
-            slot=alternate_slot,
+            deactivation, version=version, slot=active_slot,
         )
         deactivated = bool(deactivation.get("deactivated")) and deactivation_applies
-        state: Dict[str, Any] = {
-            "name": name,
-            "version": version,
-            "runtime_bucket": env.runtime_bucket(version),
-            "active_slot": active_slot,
-            "resolved_manifest": str(resolved_path),
+        alternate_slot = "B" if active_slot == "A" else "A"
+        recoverable_slot = (
+            alternate_slot if native.alternate is not None and native.alternate.evidence["valid"]
+            and not _deactivation_applies_to_runtime(deactivation, version=version, slot=alternate_slot)
+            else None
+        )
+        state: dict[str, Any] = {
+            "name": name, "version": version, "runtime_bucket": env.runtime_bucket(version),
+            "active_slot": active_slot, "resolved_manifest": native.active.evidence["resolved_manifest"],
             "source_manifest_digest": slot_meta.get("source_manifest_digest"),
             "package_digest": slot_meta.get("package_digest"),
             "package_manifest_digest": slot_meta.get("package_manifest_digest"),
-            "ready": ready,
-            "active_selection_valid": bool(active_selection["valid"]),
-            "active_selection_reason": active_selection["reason"],
-            "recoverable_slot": alternate_slot if alternate["valid"] and not alternate_quarantined else None,
-            "active": not deactivated,
-            "deactivated": deactivated,
+            "ready": native.active.ready,
+            "active_selection_valid": native.active.evidence["valid"],
+            "active_selection_reason": native.active.evidence["reason"],
+            "recoverable_slot": recoverable_slot,
+            "active": not deactivated, "deactivated": deactivated,
             "deactivation_applies_to_active": deactivation_applies,
-            "deactivation": deactivation,
-            "tests": slot_meta.get("tests", {}),
-            "history": history,
-            "data_migration": slot_meta.get("data_migration", {}),
+            "deactivation": deactivation, "tests": slot_meta.get("tests", {}),
+            "history": history, "data_migration": slot_meta.get("data_migration", {}),
             "lifecycle": slot_meta.get("lifecycle", {}),
         }
-        if not ready:
+        if not native.active.ready:
             state["pending_slot"] = history.get("last_install_slot")
             state["pending_version"] = history.get("last_install_version")
             state["default_tool"] = history.get("last_default_tool")
         else:
-            try:
-                manifest = json.loads(resolved_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                manifest = {}
-            state["default_tool"] = manifest.get("default_tool")
-        return state
+            state["default_tool"] = native.active.manifest.get("default_tool")
+        return state, native.active.manifest
+
+    def runtime_status(self, name: str) -> Dict[str, Any]:
+        return self._runtime_status_and_manifest(name, self._runtime_env(name))[0]
 
     def dev_runtime_status(self, name: str) -> Dict[str, Any]:
-        env = self._runtime_env_dev(name)
-        version = env.resolve_active_version()
-        if not version:
-            raise RuntimeError("no versions installed")
-        version_root = env.version_root(version)
-        active_marker = version_root / "active"
-        active_slot = "A"
-        if active_marker.exists():
-            value = active_marker.read_text(encoding="utf-8").strip().upper()
-            if value in {"A", "B"}:
-                active_slot = value
-        metadata_path = version_root / "meta.json"
-        try:
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {}
-        except json.JSONDecodeError:
-            metadata = {}
-        slot_root = version_root / "slots" / active_slot
-        slot_meta = metadata.get("slots", {}).get(active_slot, {})
-        resolved_path = Path(slot_meta.get("resolved_manifest") or (slot_root / "resolved.manifest.json"))
-        slot_source_root = slot_root / "src" / "skills" / name
-        ready = resolved_path.exists() and slot_source_root.exists() and any(slot_source_root.iterdir())
-        active_selection = self._runtime_selection_evidence(
-            env=env,
-            name=name,
-            version=version,
-            slot=active_slot,
-        )
-        alternate_slot = "B" if active_slot == "A" else "A"
-        alternate = self._runtime_selection_evidence(
-            env=env,
-            name=name,
-            version=version,
-            slot=alternate_slot,
-        )
-        history = metadata.get("history", {})
-        deactivation = env.read_deactivation()
-        deactivation_applies = _deactivation_applies_to_runtime(
-            deactivation,
-            version=version,
-            slot=active_slot,
-        )
-        alternate_quarantined = _deactivation_applies_to_runtime(
-            deactivation,
-            version=version,
-            slot=alternate_slot,
-        )
-        deactivated = bool(deactivation.get("deactivated")) and deactivation_applies
-        state: Dict[str, Any] = {
-            "name": name,
-            "version": version,
-            "runtime_bucket": env.runtime_bucket(version),
-            "active_slot": active_slot,
-            "resolved_manifest": str(resolved_path),
-            "source_manifest_digest": slot_meta.get("source_manifest_digest"),
-            "package_digest": slot_meta.get("package_digest"),
-            "package_manifest_digest": slot_meta.get("package_manifest_digest"),
-            "ready": ready,
-            "active_selection_valid": bool(active_selection["valid"]),
-            "active_selection_reason": active_selection["reason"],
-            "recoverable_slot": alternate_slot if alternate["valid"] and not alternate_quarantined else None,
-            "active": not deactivated,
-            "deactivated": deactivated,
-            "deactivation_applies_to_active": deactivation_applies,
-            "deactivation": deactivation,
-            "tests": slot_meta.get("tests", {}),
-            "history": history,
-            "data_migration": slot_meta.get("data_migration", {}),
-            "lifecycle": slot_meta.get("lifecycle", {}),
-        }
-        if not ready:
-            state["pending_slot"] = history.get("last_install_slot")
-            state["pending_version"] = history.get("last_install_version")
-            state["default_tool"] = history.get("last_default_tool")
-        else:
-            try:
-                manifest = json.loads(resolved_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                manifest = {}
-            state["default_tool"] = manifest.get("default_tool")
-        return state
+        return self._runtime_status_and_manifest(name, self._runtime_env_dev(name))[0]
+
+    def observe_active_runtime(self, name: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Core-private fresh execution cut; no alternate/history fallback."""
+        return self._runtime_status_and_manifest(name, self._runtime_env(name), current_only=True)
 
     @_serialize_runtime_mutation(dev=True)
     def deactivate_dev_runtime(
@@ -3832,7 +3721,12 @@ class SkillManager:
             if envelope is None and immutable_authority and slot is None and not allow_inactive
             else None
         )
-        if isinstance(cached_runtime, tuple) and len(cached_runtime) == 2:
+        observed_manifest = None
+        if envelope is not None:
+            from adaos.services.applications.invocation_execution import _active_manifest
+
+            status, observed_manifest = _active_manifest(self, name)
+        elif isinstance(cached_runtime, tuple) and len(cached_runtime) == 2:
             status = cached_runtime[0]
         else:
             status = self.runtime_status(name)
@@ -3877,7 +3771,9 @@ class SkillManager:
             reason = str((status.get("deactivation") or {}).get("reason") or "deactivated").strip()
             raise RuntimeError(f"skill '{name}' is deactivated: {reason}")
 
-        if isinstance(cached_runtime, tuple) and len(cached_runtime) == 2:
+        if observed_manifest is not None:
+            data = observed_manifest
+        elif isinstance(cached_runtime, tuple) and len(cached_runtime) == 2:
             data = cached_runtime[1]
         else:
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -5968,36 +5864,9 @@ class SkillManager:
                 "slot": selected_slot,
             }
 
-        paths = env.build_slot_paths(selected_version, selected_slot)
-        metadata = env.read_version_metadata(selected_version)
-        slot_meta = metadata.get("slots", {}).get(selected_slot, {})
-        manifest_path = Path(slot_meta.get("resolved_manifest") or paths.resolved_manifest)
-        source_root = paths.src_dir / "skills" / name
-        quarantine = _mapping_or_empty(slot_meta.get("quarantine"))
-        if bool(quarantine.get("quarantined")):
-            reason = "quarantined_runtime"
-        elif not manifest_path.is_file():
-            reason = "resolved_manifest_missing"
-        elif not source_root.is_dir() or not any(source_root.iterdir()):
-            reason = "skill_source_missing"
-        else:
-            manifest = self._read_json_dict(manifest_path)
-            manifest_name = str(manifest.get("name") or "").strip()
-            manifest_version = str(manifest.get("version") or "").strip()
-            if manifest_name and manifest_name != name:
-                reason = "manifest_skill_mismatch"
-            elif manifest_version and manifest_version != selected_version:
-                reason = "manifest_version_mismatch"
-            else:
-                reason = "ready"
-        return {
-            "valid": reason == "ready",
-            "reason": reason,
-            "version": selected_version,
-            "slot": selected_slot,
-            "resolved_manifest": str(manifest_path),
-            "skill_source_root": str(source_root),
-        }
+        return observe_slot(
+            env, name, selected_version, selected_slot, env.read_version_metadata(selected_version),
+        ).evidence
 
     def _record_slot_quarantine(
         self,

@@ -272,6 +272,7 @@ def test_prepared_operation_contract_observation_does_not_require_a_local_execut
     # is observable without any local worker, package bytes or source read.
     drain(f)
     monkeypatch.setattr(f.manager, "runtime_status", lambda *_: pytest.fail("observation required local slot"))
+    monkeypatch.setattr(f.manager, "observe_active_runtime", lambda *_: pytest.fail("observation required local slot"))
     monkeypatch.setattr(ContentAddressedPackageStore, "read_verified", lambda *_: pytest.fail("observation reopened package"))
     monkeypatch.setattr(ContentAddressedPackageStore, "read", lambda *_: pytest.fail("observation reopened archive"))
     member = sdk.observe_logical_service(**address, include_operation_contract=True)

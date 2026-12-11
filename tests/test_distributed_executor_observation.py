@@ -144,7 +144,7 @@ def test_executor_observation_refuses_changed_activation_during_read(logical_exe
     f = logical_executor
     route = current_route(f)
     request = build_executor_observation_request(route.active_binding, route.selected, issuer_node_id="local")
-    original = f.manager.runtime_status
+    original = f.manager.observe_active_runtime
     activation = f.runtime.deployment_store.get_activation(route.selected.activation_id)
     calls = []
     def observe(name):
@@ -153,7 +153,7 @@ def test_executor_observation_refuses_changed_activation_during_read(logical_exe
         if len(calls) == 2:
             f.runtime.deployment_store.put_activation(replace(activation, status="draining"))
         return value
-    monkeypatch.setattr(f.manager, "runtime_status", observe)
+    monkeypatch.setattr(f.manager, "observe_active_runtime", observe)
     result = local_observe(f, request)
     assert calls == ["worker", "worker"]
     assert result["state"] == "unavailable"
