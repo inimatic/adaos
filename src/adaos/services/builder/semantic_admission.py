@@ -50,7 +50,8 @@ def compiler_digest():
                   abi / 'ui.workspace_observation.contract.v1.json', abi / 'ui.workspace_observation.contract.v1.1.0.json',
                   *(abi / f'ui.workspace_observation.contract.v{version}.json' for version in ('1.2.0','1.4.0','1.5.0','1.6.0','1.7.0','1.8.0')),
                   abi / 'ui.workspace_preview.v1.schema.json',
-                  abi / 'ui.component_contract.v1.schema.json', abi / 'webui.v1.schema.json', abi / 'ui.task_progress.v1.schema.json',
+                  abi / 'ui.component_contract.v1.schema.json', abi / 'ui.choice_value_label_texts.v1.schema.json',
+                  abi / 'webui.v1.schema.json', abi / 'ui.task_progress.v1.schema.json',
                   source.parent / 'ui_component_contracts.py'])
     from adaos.services.ui_component_contracts import project_component_contract, project_workspace_component_contract
     from adaos.services.webui_interaction import webui_interaction_policy

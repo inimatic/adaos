@@ -139,17 +139,20 @@ def _activity_copy(value, owners):
     return translations, parameters
 
 
+def message_placeholders_match(translations, parameters):
+    names = {parameter["name"] for parameter in parameters}
+    return len(names) == len(parameters) and all(
+        set(_PLACEHOLDER.findall(text)) == names and "{" not in _PLACEHOLDER.sub("", text)
+        and "}" not in _PLACEHOLDER.sub("", text) for text in translations.values())
+
+
 def activity_copy_findings(activity, owners):
     findings = []
     for _, path, value in activity_text_slots(activity):
         if value.get("kind") != "message":
             continue
         parameters = value["parameters"]
-        names = {parameter["name"] for parameter in parameters}
-        if len(names) != len(parameters) or any(
-            set(_PLACEHOLDER.findall(text)) != names or "{" in _PLACEHOLDER.sub("", text) or "}" in _PLACEHOLDER.sub("", text)
-            for text in value["translations"].values()
-        ):
+        if not message_placeholders_match(value["translations"], parameters):
             findings.append((path, "Each message locale must use exactly its uniquely declared parameters", ()))
         if owners is not None:
             for index, parameter in enumerate(parameters):
@@ -171,15 +174,19 @@ def accepted_presentation_copy_handoff(document: Mapping[str, Any], acceptance: 
     activity = layout.get("activity") if isinstance(layout, Mapping) else None
     meaning = acceptance.get("admitted_meaning")
     if (document.get("schema") != "adaos.webui.semantic.v2"
-            or not isinstance(activity, Mapping) or not activity_uses_messages(activity)
             or acceptance.get("decision") != "accepted" or not isinstance(meaning, Mapping)):
+        return None
+    from .semantic_record_copy import record_title_sources, record_title_findings
+    records = record_title_sources(document)
+    slots = list(activity_text_slots(activity)) if isinstance(activity, Mapping) else []
+    if not records and not any(value.get("kind") == "message" for _,_,value in slots):
         return None
     from adaos.domain.artifact_release import canonical_payload_digest
     semantic_digest = canonical_payload_digest(document)
     if meaning.get("semantic_digest") != semantic_digest:
         raise ValueError("Accepted typed presentation copy differs from its exact semantic source digest")
     owners = {"surface:" + row["id"]: row for row in document.get("capability_surfaces") or []}
-    if activity_copy_findings(activity, owners):
+    if (isinstance(activity, Mapping) and activity_copy_findings(activity, owners)) or record_title_findings(document):
         raise ValueError("Accepted presentation copy has unresolved data dependencies")
     accepted_refs = sorted({row["requirement_ref"] for row in acceptance.get("automation_requirements") or []})
     semantic_refs = sorted({row["requirement_ref"] for row in document.get("automation_requirements") or []})
@@ -193,8 +200,8 @@ def accepted_presentation_copy_handoff(document: Mapping[str, Any], acceptance: 
             {"owner_ref": f"moment:{moment}" if moment else f"activity:{activity['id']}",
              "path": "$.layout.activity" + path,
              "parameters": [{**copy.deepcopy(parameter), "binding_mode": "fixture"} for parameter in value["parameters"]]}
-            for moment, path, value in activity_text_slots(activity) if value.get("kind") == "message"
-        ],
+            for moment, path, value in slots if value.get("kind") == "message"
+        ] + records,
         "automation_requirement_refs": accepted_refs,
         "policy": "accepted_requirements_only; presentation_copy_never_grants_authority",
     }

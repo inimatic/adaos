@@ -2014,6 +2014,20 @@
         "detail": { "$ref": "#/$defs/localizedText" }
       }
     },
+    "recordTitleMessage": {
+      "type": "object", "additionalProperties": false, "required": ["key", "translations", "parameters"],
+      "properties": {
+        "key": {"$ref": "#/$defs/id"},
+        "translations": {"type": "object", "additionalProperties": false,
+          "anyOf": [{"required": ["en"]}, {"required": ["ru"]}],
+          "properties": {"en": {"type": "string", "minLength": 1, "maxLength": 500},
+                         "ru": {"type": "string", "minLength": 1, "maxLength": 500}}},
+        "parameters": {"type": "array", "minItems": 1, "maxItems": 4,
+          "items": {"type": "object", "additionalProperties": false, "required": ["name", "field_ref"],
+            "properties": {"name": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,31}$"},
+                           "field_ref": {"$ref": "#/$defs/id"}}}}
+      }
+    },
     "view": {
       "type": "object",
       "additionalProperties": false,
@@ -2043,6 +2057,7 @@
           "description": "Details-only link to the collection whose row activation reveals this projection. Null for collections/editors and for details that are not activated from a collection row."
         },
         "title": { "$ref": "#/$defs/localizedText" },
+        "record_title": {"$ref": "#/$defs/recordTitleMessage"},
         "field_refs": {
           "type": "array",
           "uniqueItems": true,

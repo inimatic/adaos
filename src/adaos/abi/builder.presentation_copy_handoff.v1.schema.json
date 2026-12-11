@@ -13,7 +13,7 @@
     "webui_digest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
     "message_sources": {
       "type": "array", "minItems": 1, "maxItems": 64,
-      "items": {
+      "items": {"anyOf": [{
         "type": "object", "additionalProperties": false, "required": ["owner_ref", "path", "parameters"],
         "properties": {
           "owner_ref": { "type": "string", "pattern": "^(activity|moment):[a-z][a-z0-9_-]{0,63}$" },
@@ -34,7 +34,24 @@
             }
           }
         }
-      }
+      }, {
+        "type": "object", "additionalProperties": false, "required": ["owner_ref", "path", "parameters"],
+        "properties": {
+          "owner_ref": {"type": "string", "pattern": "^view:[A-Za-z][A-Za-z0-9_.-]*$"},
+          "path": {"type": "string", "pattern": "^\\$\\.views\\.@[A-Za-z][A-Za-z0-9_.-]*\\.record_title$", "maxLength": 240},
+          "parameters": {"type": "array", "minItems": 1, "maxItems": 4,
+            "items": {"type": "object", "additionalProperties": false,
+              "required": ["name", "resource_ref", "field_ref", "binding_mode"],
+              "properties": {
+                "name": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,31}$"},
+                "resource_ref": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.-]*$"},
+                "field_ref": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,127}$"},
+                "binding_mode": {"const": "record"}
+              }
+            }
+          }
+        }
+      }]}
     },
     "automation_requirement_refs": {
       "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 200 }

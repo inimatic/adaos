@@ -2072,6 +2072,17 @@
         }
       }
     },
+    "recordTitleMessage": {
+      "type": "object", "additionalProperties": false, "required": ["translations", "parameters"],
+      "properties": {
+        "translations": {"$ref": "#/$defs/localizedText"},
+        "parameters": {"type": "array", "minItems": 1, "maxItems": 4,
+          "items": {"type": "object", "additionalProperties": false, "required": ["name", "field_ref"],
+            "properties": {"name": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,31}$"},
+              "field_ref": {"$ref": "#/$defs/id"}}}}
+      },
+      "description": "Contextual heading of a Details view. Named parameters use that same selected record's visible short-text field IDs, never another data port or a duplicated fixture value."
+    },
     "view": {
       "type": "object",
       "additionalProperties": false,
@@ -2101,6 +2112,7 @@
           "description": "Responsive override for a table collection. cards keeps the wide layout tabular and renders labeled record cards on compact screens. Null preserves the presentation at every breakpoint."
         },
         "title": { "$ref": "#/$defs/localizedText" },
+        "record_title": {"anyOf": [{"$ref": "#/$defs/recordTitleMessage"}, {"type": "null"}]},
         "field_refs": { "type": "array", "maxItems": 24, "uniqueItems": true, "items": { "$ref": "#/$defs/id" } },
         "presentation_options": { "anyOf": [{ "$ref": "#/$defs/presentationOptions" }, { "type": "null" }] },
         "section": { "anyOf": [{ "$ref": "#/$defs/viewSection" }, { "type": "null" }] },
@@ -2235,6 +2247,8 @@
         "view_ref": { "$ref": "#/$defs/id" },
         "field_ref": { "$ref": "#/$defs/id" },
         "transition_ref": { "type": "string", "minLength": 1 },
+        "presentation_label": {"anyOf": [{"$ref": "#/$defs/localizedText"}, {"type": "null"}],
+          "description": "Optional display translation; the exact source locale command label must remain unchanged. No effect, field or authority is provided here."},
         "exposure": { "$ref": "#/$defs/commandExposure" },
         "fulfills": { "$ref": "#/$defs/fulfills" }
       },

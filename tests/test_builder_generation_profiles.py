@@ -14,7 +14,8 @@ def test_existing_projects_keep_the_default_route(name):
 
 
 @pytest.mark.parametrize('name,design', [('s2-inline-activity-observation-v3','activity-observation-v3'),
-    ('s2-inline-activity-resource-focus-v1','activity-resource-focus-v1')])
+    ('s2-inline-activity-resource-focus-v1','activity-resource-focus-v1'),
+    ('s2-inline-activity-resource-focus-v2','activity-resource-focus-v2')])
 def test_activity_profile_is_explicit_first_prototype_choice_with_normal_owner_protocol(name,design):
     metadata=profile_metadata(name)
     assert metadata['builder_activity_design_profile']==design

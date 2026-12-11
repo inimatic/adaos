@@ -5,7 +5,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from adaos.services.builder.activity_design_proposal import (
-    PROFILE_RESOURCE, PROFILE_V3, PROPOSAL_SCHEMA, compile_design,
+    PROFILE_RESOURCE, PROFILE_RESOURCE_V2, PROFILE_V3, PROPOSAL_SCHEMA, compile_design,
     planned_view_findings, proposal_contract,
 )
 from adaos.services.builder.task_interpretation import (
@@ -29,7 +29,7 @@ def tr(en, ru):
     return {"en": en, "ru": ru}
 
 
-def prepared(*, chat=False, modal=False):
+def prepared(*, chat=False, modal=False, record_copy=False):
     lines = ["Show a collection of loans with title, borrower and status.",
              "Selecting a loan shows its details.",
              *[f"Loan {identity}: title {title}, borrower {borrower}, status {status}."
@@ -43,7 +43,7 @@ def prepared(*, chat=False, modal=False):
                             authority={"external_effects": "denied", "destructive_effects": "denied"})
     seed = compile_prototype_brief(intent)
     task = admit_task_source(source, metadata={"prototype_intent": intent, "prototype_brief": seed,
-                 "builder_activity_design_profile": PROFILE_RESOURCE})["task_spec"]
+                 "builder_activity_design_profile": PROFILE_RESOURCE_V2 if record_copy else PROFILE_RESOURCE})["task_spec"]
     def clause(index):
         return f"clause:{index:03d}"
     def requirement(identity, index, kind, operation, family):
@@ -88,8 +88,8 @@ def prepared(*, chat=False, modal=False):
     return intent, seed, task, base, design
 
 
-def admitted(*, chat=False, modal=False):
-    intent, _, task, base, design = prepared(chat=chat, modal=modal)
+def admitted(*, chat=False, modal=False, record_copy=False):
+    intent, _, task, base, design = prepared(chat=chat, modal=modal, record_copy=record_copy)
     return admit_interpretation(task, {**base, "activity_design": design}, intent)[1]
 
 
@@ -101,7 +101,7 @@ def candidate_for(brief):
                 "fulfills": [], "options": [{"value": value, "label": tr(value, label)} for value, label in options]}
     def view(plan):
         collection = plan["role"] == "collection"
-        return {"id": plan["id"], "resource_ref": "loan-records", "role": plan["role"], "surface": plan["surface"],
+        result = {"id": plan["id"], "resource_ref": "loan-records", "role": plan["role"], "surface": plan["surface"],
                 "region_role": "result", "title": tr(plan["id"], plan["id"]), "fulfills": [], "section": None,
                 "presentation": "table" if collection else None, "compact_presentation": "cards" if collection else None,
                 "field_refs": ["title", "borrower", "status"], "filter": None, "query_controls": [], "empty_state": None,
@@ -109,6 +109,10 @@ def candidate_for(brief):
                 "scope_filters": [], "selection_filter": None, "initial_selection_id": "L1" if collection else None,
                 "selection": {"mode": "single", "indicator": "row_accent", "row_activation": "select"} if collection else None,
                 "activation_source_view_ref": None}
+        if ctx.get("record_copy_mode") and plan["role"] == "details":
+            result["record_title"] = {"translations":tr("Review: {equipment}","Проверьте: {equipment}"),
+                                      "parameters":[{"name":"equipment","field_ref":"title"}]}
+        return result
     task = brief["task_contract"]
     transition = task["transitions"][0]
     modal = ctx["view_plan"][-1]["surface"] == "modal"
@@ -133,6 +137,7 @@ def candidate_for(brief):
             "relationships": [], "views": [view(row) for row in ctx["view_plan"]],
             "commands": [{"id": "mark-returned", "kind": "source_transition_context", "view_ref": "return-editor",
                 "field_ref": "status", "transition_ref": transition["requirement_id"], "fulfills": [],
+                **({"presentation_label":tr("Mark returned","Отметить возврат")} if ctx.get("record_copy_mode") else {}),
                 "exposure": {"placement": "row_action" if modal else "editor_primary", "presentation": "button",
                              "collection_view_ref": "loans" if modal else None}}],
             "representative_states": [], "capability_surfaces": ([{"id": "discussion", "capability_ref": "ui.chat",
@@ -241,3 +246,76 @@ def test_presentation_plan_cannot_waive_exact_record_or_transition_checks():
     candidate["commands"] = []
     with pytest.raises(SemanticPrototypeValidationError):
         compile_semantic_prototype_candidate(candidate, brief=brief)
+
+
+def test_selected_record_message_keeps_exact_data_query_effect_and_automation_handoff():
+    from adaos.services.builder.semantic_graph_model import semantic_document_to_graph
+    from adaos.services.builder.semantic_activity import accepted_presentation_copy_handoff
+    brief = admitted(chat=True, record_copy=True)
+    assert brief["interface_context"]["design_candidate"]["record_copy_mode"] == "selected_record_v1"
+    candidate = candidate_for(brief)
+    schema=semantic_prototype_provider_contract(version="v2",brief=brief)
+    Draft202012Validator.check_schema(schema)
+    Draft202012Validator(schema).validate(candidate)
+    assert not any("record_title" in branch["properties"] for branch in semantic_prototype_provider_contract(
+        version="v2",brief=admitted(chat=True))["$defs"]["view"]["anyOf"])
+    original=copy.deepcopy(candidate)
+    result=compile_semantic_prototype_candidate(candidate,brief=brief)
+    assert candidate==original
+    doc=result["semantic_document"]
+    view=next(row for row in doc["views"] if row["role"]=="details")
+    assert view["record_title"]["key"]=="view.loan-details.record_title"
+    assert view["record_title"]["parameters"]==[{"name":"equipment","field_ref":"title"}]
+    assert doc["commands"][0]["label"]["ru"]=="Отметить возврат" and doc["commands"][0]["fixed_values"]=={"status":"returned"}
+    baseline_brief=admitted(chat=True);baseline=compile_semantic_prototype_candidate(candidate_for(baseline_brief),brief=baseline_brief)
+    def widget(compiled,identity):
+        return next(row for row in flatten_widgets(compiled["webui"]["ui"]["application"]["desktop"]["pageSchema"]["widgets"]) if row["id"]==identity)
+    actual=widget(result,"loan-details");before=widget(baseline,"loan-details")
+    assert actual["dataSource"]==before["dataSource"] and actual["inputs"]==before["inputs"]
+    spec=actual["title_i18n"]
+    assert spec["translations"]==tr("Review: {equipment}","Проверьте: {equipment}")
+    assert spec["dataParams"]=={"equipment":{"source":"record","path":"title","fallback":{"translations":tr("Not observed","Нет наблюдения")}}}
+    assert result["prototype_resources"]==baseline["prototype_resources"]
+    assert not doc["automation_requirements"]
+    graph=semantic_document_to_graph(doc,brief=brief)
+    assert any(edge["source"]=="view:loan-details" and edge["path"].endswith(".record_title.parameters[0].field_ref")
+               for edge in graph["edges"])
+    acceptance={"decision":"accepted","revision":"001","webui_digest":"sha256:"+"a"*64,
+        "admitted_meaning":{"semantic_digest":result["semantic_digest"],"publication_ref":"prototype-publication:"+"b"*24},
+        "automation_requirements":[]}
+    handoff=accepted_presentation_copy_handoff(doc,acceptance)
+    assert handoff["message_sources"]==[{"owner_ref":"view:loan-details","path":"$.views.@loan-details.record_title",
+        "parameters":[{"name":"equipment","field_ref":"title","resource_ref":"loan-records","binding_mode":"record"}]}]
+    assert handoff["automation_requirement_refs"]==[]
+
+
+@pytest.mark.parametrize("fault", ["foreign","hidden","choice","duplicate","missing-placeholder","wrong-owner","no-selection","source-label"])
+def test_contextual_title_and_command_translation_cannot_change_owner_or_source_authority(fault):
+    brief=admitted(record_copy=True)
+    candidate=candidate_for(brief)
+    details=next(row for row in candidate["views"] if row["role"]=="details")
+    message=details["record_title"]
+    if fault=="foreign":message["parameters"][0]["field_ref"]="unknown"
+    elif fault=="hidden":details["field_refs"].remove("title")
+    elif fault=="choice":message["parameters"][0]["field_ref"]="status"
+    elif fault=="duplicate":message["parameters"].append(copy.deepcopy(message["parameters"][0]))
+    elif fault=="missing-placeholder":message["translations"]["ru"]="Проверьте запись"
+    elif fault=="wrong-owner":candidate["views"][0]["record_title"]=details.pop("record_title")
+    elif fault=="no-selection":
+        candidate["views"][0]["selection"]={"mode":"none","indicator":"none","row_activation":"none"}
+        candidate["views"][0]["initial_selection_id"]=None
+    elif fault=="source-label":candidate["commands"][0]["presentation_label"]["en"]="Different operation"
+    with pytest.raises(SemanticPrototypeValidationError) as error:
+        compile_semantic_prototype_candidate(candidate,brief=brief)
+    expected="semantic.construction_transition_presentation_label_conflict" if fault=="source-label" else "semantic.record_title_invalid"
+    assert any(row["code"]==expected for row in error.value.findings)
+
+
+def test_older_resource_wire_cannot_opt_into_record_copy_by_adding_a_property():
+    brief=admitted()
+    candidate=candidate_for(brief)
+    candidate["views"][1]["record_title"]={"translations":tr("Review {name}","Проверьте {name}"),
+        "parameters":[{"name":"name","field_ref":"title"}]}
+    with pytest.raises(SemanticPrototypeValidationError) as error:
+        compile_semantic_prototype_candidate(candidate,brief=brief)
+    assert error.value.findings[0]["code"]=="semantic.record_copy_profile_not_admitted"

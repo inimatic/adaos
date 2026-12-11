@@ -890,7 +890,7 @@ def semantic_prototype_candidate_contract(*, version: str = "v1") -> dict[str, A
 from .semantic_schema_bounds import PROVIDER_OMITTED_ASSERTIONS as _PROVIDER_OMITTED_ASSERTIONS, provider_schema_bounds
 
 
-def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequence[str] = ("en", "ru"), brief: Mapping[str, Any] | None = None, _view_variants: bool = True, _strict_objects: bool = True, requirement_mode: str = "explicit", _workspace_candidate: bool = False, _surface_candidate_refs: set[str] | None = None, _activity_candidate: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequence[str] = ("en", "ru"), brief: Mapping[str, Any] | None = None, _view_variants: bool = True, _strict_objects: bool = True, requirement_mode: str = "explicit", _workspace_candidate: bool = False, _surface_candidate_refs: set[str] | None = None, _activity_candidate: Mapping[str, Any] | None = None, _record_copy_candidate: bool = False) -> dict[str, Any]:
     """Return the candidate schema projected to the provider strict subset."""
 
     if requirement_mode not in {"explicit", "owner_local", "total"}:
@@ -921,6 +921,16 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
         from .semantic_workspace import workspace_provider_profile
         from .semantic_activity import activity_provider_profile
         from .semantic_surfaces import surface_provider_profile
+        from .semantic_record_copy import record_copy_profile
+        record_copy = _record_copy_candidate or record_copy_profile(brief)
+        if not record_copy:
+            # Older exact candidate wires keep their original fields and
+            # definition closure; selected-record copy is explicitly opt-in.
+            contract["$defs"]["view"]["properties"].pop("record_title")
+            contract["$defs"].pop("recordTitleMessage")
+            contract["$defs"]["sourceTransitionCommand"]["properties"].pop("presentation_label")
+        elif _strict_objects:
+            contract["$defs"]["sourceTransitionCommand"]["required"].append("presentation_label")
         workspace_provider_profile(contract, brief, requested_locales, candidate_workspace=_workspace_candidate)
         activity_provider_profile(contract, brief, requested_locales, candidate_activity=_activity_candidate)
         surface_provider_profile(contract, brief, requested_locales, candidate_refs=_surface_candidate_refs)
@@ -982,6 +992,7 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
             collection["properties"]["role"] = {"type": "string", "enum": ["collection"]}
             collection["properties"]["surface"] = {"type": "string", "enum": ["inline"]}
             collection["properties"]["activation_source_view_ref"] = {"type": "null"}
+            collection["properties"].pop("record_title", None)
             collection["properties"]["presentation"] = copy.deepcopy(
                 collection["properties"]["presentation"]["anyOf"][0]
             )
@@ -993,9 +1004,12 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
             details = copy.deepcopy(record)
             details["properties"]["role"] = {"type": "string", "enum": ["details"]}
             details["properties"]["surface"] = {"type": "string", "enum": ["inline"]}
+            if record_copy and _strict_objects:
+                details["required"].append("record_title")
             editor = copy.deepcopy(record)
             editor["properties"]["role"] = {"type": "string", "enum": ["editor"]}
             editor["properties"]["activation_source_view_ref"] = {"type": "null"}
+            editor["properties"].pop("record_title", None)
             editor['properties']['media'] = {'type': 'null'}
             from .semantic_view_contract import collection_variants
             contract["$defs"]["view"] = {"anyOf": [
@@ -3174,6 +3188,7 @@ def _canonicalize_semantic_prototype_candidate_v2(
             semantic_prototype_provider_contract(version="v2", locales=_text_locales(candidate["title"]), _view_variants=False, _strict_objects=False,
                 _workspace_candidate=isinstance(candidate.get("layout"), Mapping) and "workspace" in candidate["layout"],
                 _activity_candidate=candidate["layout"].get("activity") if isinstance(candidate.get("layout"), Mapping) else None,
+                _record_copy_candidate=any(isinstance(view, Mapping) and "record_title" in view for view in candidate.get("views") or []),
                 _surface_candidate_refs={str(surface.get("capability_ref")) for surface in candidate.get("capability_surfaces") or [] if isinstance(surface, Mapping)})
         ).validate(candidate)
     except ValidationError as exc:
@@ -3345,6 +3360,12 @@ def _canonicalize_semantic_prototype_candidate_v2(
                 else None
             )
             normalized_view["region_role"] = str(raw_view["region_role"])
+            if raw_view.get("record_title"):
+                message = raw_view["record_title"]
+                normalized_view["record_title"] = {"key": f"view.{normalized_view['id']}.record_title",
+                    "translations": copy.deepcopy(message["translations"]),
+                    "parameters": [{**row,"field_ref":field_refs_by_resource[raw_resource_id].get(row["field_ref"],row["field_ref"])}
+                                   for row in message["parameters"]]}
             normalized_view["activation_source_view_ref"] = (
                 _canonical_candidate_identifier(
                     raw_view["activation_source_view_ref"], namespace="view"
@@ -4533,6 +4554,9 @@ def _validate_semantic_prototype_v2(
     workspace_findings = workspace_layout_findings(document["layout"], layout_owners) + activity_layout_findings(document["layout"], layout_owners, list(commands.values()))
     if workspace_findings:
         raise SemanticPrototypeValidationError(workspace_findings)
+    from .semantic_record_copy import record_title_findings
+    if copy_findings := record_title_findings(document):
+        raise SemanticPrototypeValidationError(copy_findings)
     all_fields: dict[str, dict[str, Any]] = {}
     for resource in resources.values():
         for field in resource["fields"]:
@@ -5553,6 +5577,8 @@ def _compile_semantic_prototype_v2(
     from .semantic_media import compile_media
     compile_media(document, webui, prototype_resources, source_map)
     compile_presentations(document, webui, source_map)
+    from .semantic_record_copy import compile_record_titles
+    compile_record_titles(document, webui, source_map, dictionaries, localize=_localized)
     if collection_presentations:
         widgets_by_id = {widget["id"]: widget for widget in page_schema["widgets"]}
         for view_ref, presentation in sorted(collection_presentations.items()):
@@ -5684,6 +5710,8 @@ def normalize_semantic_prototype_candidate(
         _fail('A preservation constructor requires full compilation with its exact Core baseline')
     if value.get("schema") != SEMANTIC_PROTOTYPE_CANDIDATE_V2_SCHEMA:
         return _normalize_semantic_prototype_candidate_v1(value, brief=brief)
+    from .semantic_record_copy import validate_record_copy_candidate
+    validate_record_copy_candidate(value, brief)
     from .semantic_construction import lower_constructions
     value, _ = lower_constructions(value, brief, semantic_prototype_candidate_contract(version="v2"))
     from .prototype_context import expand_prototype_requirement_aliases
@@ -5776,6 +5804,8 @@ def compile_semantic_prototype_candidate(
 ) -> dict[str, Any]:
     from .prototype_context import expand_prototype_requirement_aliases
     from .activity_design_proposal import bind_candidate_layout
+    from .semantic_record_copy import validate_record_copy_candidate
+    validate_record_copy_candidate(value, brief)
     value, layout_normalizations = bind_candidate_layout(value, brief)
 
     if value.get('schema')==SEMANTIC_PROTOTYPE_CANDIDATE_V2_SCHEMA and 'preserve_baseline' in value:

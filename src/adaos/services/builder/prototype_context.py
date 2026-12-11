@@ -447,6 +447,17 @@ def compile_prototype_model_context(brief: Mapping[str, Any], *, compact: bool =
                     "requirements and commands. Commands (including source_transition_context) must target a planned editor; "
                     "do not derive an additional technical editor from a collection/details context. "
                     "The view plan is presentation only and does not add functional or Automation authority.")
+                from .semantic_record_copy import record_copy_profile
+                if record_copy_profile(value):
+                    context["candidate_layout_policy"] += (
+                        " For inline Details the new record_title slot is null unless contextual copy is useful. "
+                        "When used, keep the generic localized view.title; record_title.translations are templates "
+                        "with uniquely named {name} parameters referencing exact already visible same-resource short_text "
+                        "field IDs (simple path-safe identifiers, not a record value or a new query). Do not duplicate a "
+                        "sample record name in the template. The compiler resolves that exact selected record and owns the "
+                        "localized unobserved fallback. A source_transition_context may specify presentation_label: keep "
+                        "the exact source-locale command name, translate other admitted locales; source transition identity, "
+                        "field/effect/precondition remain Core-owned. Null keeps the original source label.")
         from adaos.services.ui_component_contracts import component_context_for_workspace
         workspace_context = component_context_for_workspace(value)
         if workspace_context:

@@ -22,8 +22,10 @@ PROFILE_V1 = "activity-observation-v1"
 PROFILE = "activity-observation-v2"
 PROFILE_V3 = "activity-observation-v3"
 PROFILE_RESOURCE = "activity-resource-focus-v1"
+PROFILE_RESOURCE_V2 = "activity-resource-focus-v2"
+RESOURCE_PROFILES = frozenset({PROFILE_RESOURCE, PROFILE_RESOURCE_V2})
 OBSERVATION_ONLY_PROFILES = frozenset({PROFILE, PROFILE_V3})
-CORE_LAYOUT_PROFILES = OBSERVATION_ONLY_PROFILES | {PROFILE_RESOURCE}
+CORE_LAYOUT_PROFILES = OBSERVATION_ONLY_PROFILES | RESOURCE_PROFILES
 PROFILES = frozenset({PROFILE_V1, *CORE_LAYOUT_PROFILES})
 PROPOSAL_SCHEMA = "adaos.builder.activity_design_proposal.v1"
 CANDIDATE_SCHEMA = "adaos.builder.activity_design_candidate.v1"
@@ -39,10 +41,10 @@ def proposal_contract(task: Mapping[str, Any], *, provider: bool = False) -> dic
     from .semantic_activity import activity_definition_shapes
     definitions = _definitions()
     profile = task.get("activity_design_profile")
-    resource_focus = profile == PROFILE_RESOURCE
+    resource_focus = profile in RESOURCE_PROFILES
     defs = activity_definition_shapes(definitions, geometry=False,
         deferred_content=profile in OBSERVATION_ONLY_PROFILES,
-        field_values=profile in {PROFILE_V3, PROFILE_RESOURCE})
+        field_values=profile in {PROFILE_V3, *RESOURCE_PROFILES})
     # Core, not the model, chooses the navigation-only lowering marker.
     defs["activityExperience"]["properties"].pop("deferred_content",None)
     # Canonical JSON Schema permits an enum/const without an explicit type.
@@ -124,7 +126,7 @@ def proposal_contract(task: Mapping[str, Any], *, provider: bool = False) -> dic
         group["properties"]["member_refs"] = group["properties"].pop("surface_ids")
         group["properties"]["member_refs"]["items"] = {
             "type": "string", "pattern": "^(surface|view):[a-z][a-z0-9_-]{0,63}$"}
-    if profile in {PROFILE_V3, PROFILE_RESOURCE}:
+    if profile in {PROFILE_V3, *RESOURCE_PROFILES}:
         # Encode the existing UI composition invariants on the strict
         # authoring wire. A stack cannot accidentally declare grid columns,
         # nor can a grid acquire a disclosure state by free-text guessing.
@@ -192,16 +194,22 @@ def design_guidance(profile=PROFILE) -> dict[str, Any]:
             " An eligible moment always needs focal work. An explicitly unavailable future moment may have empty focal_refs and supporting_refs and decision=null; Core will retain its essential navigation observation without inventing a hidden result." if profile in CORE_LAYOUT_PROFILES else "") + (
             " Only grid groups declare columns (1–3); only disclosure groups declare expanded; for stack/section both are null." if profile==PROFILE_V3 else ""),
         "copy": "For fixed instructions return bilingual en/ru. For context-dependent display text use kind=message, bilingual translations with {name} placeholders, and parameters referencing already planned surface data (title; static.markdown fixture.text; visual.metricTile fixture.label or fixture.value). Separate reusable instructions from data and never turn a sample phrase into a requirement. Keep contextual values out of fixed language where practical." + (
-            " For a value displayed in item.details, reserve the stable field ID and reference field=fixture.fields.<id>.value (for example fixture.fields.application_name.value). The subsequent candidate must supply that exact field, not duplicate its value in a card's title or a message template. This selector is allowed only on the planned read-only field stack; no array indices, arbitrary expressions, or new external data ports. Null is explicitly unobserved." if profile in {PROFILE_V3, PROFILE_RESOURCE} else ""),
+            " For a value displayed in item.details, reserve the stable field ID and reference field=fixture.fields.<id>.value (for example fixture.fields.application_name.value). The subsequent candidate must supply that exact field, not duplicate its value in a card's title or a message template. This selector is allowed only on the planned read-only field stack; no array indices, arbitrary expressions, or new external data ports. Null is explicitly unobserved." if profile in {PROFILE_V3, *RESOURCE_PROFILES} else ""),
         "source": "Each planned surface cites one or more exact source clause IDs, with a short purpose. Audience/outcome may be null; if explicit, use an exact source quote. Do not move presentation choices into requirements/facts/operations. An explicit locale-qualified display_label_lists entry is literal presentation evidence: retain the exact list in a UI/collection requirement and cite it from one planned collection, never invent record fields from its words. Describe requested observation/inspection as information/UI as appropriate; do not invent a persisted business state or mutation merely because a preview includes a local cursor/draft. Distinct required source behaviors and verification remain in the ordinary grounded interpretation." + (
             " In this observation-only profile facts and transitions are empty. Retain current/eligible/status/evidence observations in exact source-linked information/UI/data_state requirements and the planned read-only fixture port; never encode them as business resource fields with invented boolean literals. If actual records or mutations are required, this profile is insufficient." if profile in CORE_LAYOUT_PROFILES else ""),
     }
-    if profile == PROFILE_RESOURCE:
+    if profile in RESOURCE_PROFILES:
         guidance.update(
             role="Design the person's actual focal work alongside ordinary grounded requirements, record facts and effects. These are reversible presentation choices, not approved business logic or human acceptance.",
             meaning="This bounded mode uses one independent focus, exactly one moment and observation=null. The collection of records is real interactive local Prototype data, not an observation-only fixture list. Independent history over mutable records is not available in this profile.",
             composition="Use header_region_ref=toolbar and focus_region_ref=result. Plan at least one ordinary collection in view_plan; use details for reading the selected record and editor only for a source-required interaction. Every view has a stable id, role, inline or modal surface, source_clause_refs and purpose. Collection/details are inline; an editor can be inline or explicit modal. All inline views and result fixture surfaces belong to exactly one moment role, directly or in a group; use view:<id>, surface:<id>, or group:<id>. A group declares member_refs (view: or surface:). Only grid declares columns; only disclosure declares expanded; otherwise both null. Modal editor is a command context, not a moment/group member. A single optional chat belongs in dialogue. Core owns responsive geometry and layout. Plan no additional view IDs in the subsequent candidate. Use surface_plan=[] when no independent fixture information/companion is requested.",
             source="Keep the exact ordinary requirements/facts/transitions/constraints, including stated record literals, preconditions and postconditions. The view plan reserves presentation roles only; it does not add or change storage, record fields, accepted operations, permissions or Automation. Use ordinary resources/views for actual records, not separate illustrative item copies. Only independent read-only observations use surface_plan and existing typed fixture ports. Every plan row cites exact source clause IDs; audience/outcome may be null or exact quotes. The next candidate must realize all and only those planned views and use explicit planned editor contexts for source transitions (no new derived view). Do not invent record states, effects, or external binding from a display choice.")
+        if profile == PROFILE_RESOURCE_V2:
+            guidance["copy"] += (" In this profile a planned inline Details view can later provide record_title: a localized template "
+                "with uniquely named parameters from the same selected record's already visible short-text fields. "
+                "Keep the generic view title separate; no duplicated sample value, extra fixture/storage field or read. "
+                "Do not refer to record values from another view, an arbitrary path or a title of a fixture copy. "
+                "The source command identity remains exact; its other-locale display label may be translated separately.")
     return guidance
 
 
@@ -346,7 +354,7 @@ def compile_design(task: Mapping[str, Any], proposal: Mapping[str, Any]) -> tupl
                 raise ValueError("Activity knowledge must use an exact unique source quote")
             knowledge[target] = {"state": "known", "value": quote, "evidence": [task["source"]["intent_ref"] + "/" + row["clause_id"]], "confidence": 1.0}
     rows = copy.deepcopy(proposal["surface_plan"])
-    resource_focus = task["activity_design_profile"] == PROFILE_RESOURCE
+    resource_focus = task["activity_design_profile"] in RESOURCE_PROFILES
     view_rows = copy.deepcopy(proposal["view_plan"]) if resource_focus else []
     display_literals = _display_literals(task["source"]["statement"],task["source"]["digest"],rows)
     activity = copy.deepcopy(proposal["activity"])
@@ -389,6 +397,7 @@ def compile_design(task: Mapping[str, Any], proposal: Mapping[str, Any]) -> tupl
         "design_candidate": {"schema": CANDIDATE_SCHEMA,"source_digest":task["source"]["digest"],"proposal_digest":proposal_digest,
                              "proposal_ref":"activity-design:"+proposal_digest[7:31],"review_state":"proposal","surface_plan":rows,
                              **({"view_plan":view_rows} if resource_focus else {}),
+                             **({"record_copy_mode":"selected_record_v1"} if task["activity_design_profile"] == PROFILE_RESOURCE_V2 else {}),
                              **({"candidate_layout_mode":CORE_LAYOUT_MODE} if task["activity_design_profile"] in CORE_LAYOUT_PROFILES else {}),
                              **({"display_literals":display_literals} if display_literals else {})}}
     from adaos.services.builder_intent import _validated_interface_context
