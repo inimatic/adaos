@@ -84,6 +84,7 @@ class WebspaceRebuildService:
         skill_source_mode: str | None = None,
         skill_decls_snapshot: Any = None,
         skill_decls_fingerprint: str | None = None,
+        refresh_basis: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         Single semantic rebuild primitive for the current runtime.
@@ -118,7 +119,7 @@ class WebspaceRebuildService:
         previous_status = operations.describe_rebuild_state(webspace_id)
         request_status = previous_status
         if (
-            requested_action == "scenario_switch_rebuild"
+            requested_action in {"scenario_switch_rebuild", "runtime_selection_refresh"}
             and request_id
             and previous_status.get("request_id") != request_id
         ):
@@ -226,14 +227,28 @@ class WebspaceRebuildService:
 
             if not navigation_can_commit(webspace_id, request_id):
                 raise operations.stale_request_error_type(webspace_id, request_id, "newer_navigation")
-        from adaos.services.yjs.projection_convergence import navigation_commit
+        from adaos.services.yjs.projection_convergence import (
+            navigation_commit, runtime_refresh_basis, runtime_refresh_status_write,
+        )
 
-        with navigation_commit(webspace_id, request_id if requested_action == "scenario_switch_rebuild" else None):
+        if refresh_basis is not None:
+            status_gate = runtime_refresh_status_write(webspace_id, refresh_basis["navigation_fence"])
+        else:
+            status_gate = navigation_commit(webspace_id, request_id if requested_action == "scenario_switch_rebuild" else None)
+        with status_gate as fence_current:
+            if refresh_basis is not None and (
+                not fence_current or runtime_refresh_basis(webspace_id) != dict(refresh_basis)
+                or refresh_basis["scenario_id"] and refresh_basis["scenario_id"] != target_scenario
+            ):
+                return {"ok": False, "accepted": False, "error": "refresh_basis_changed",
+                        "request_id": request_id, "webspace_id": webspace_id, "scenario_id": target_scenario}
             operations.set_rebuild_status(
                 webspace_id,
                 status="running",
                 pending=True,
-                background=bool(request_status.get("background")),
+                background=bool(request_status.get("background")) or (
+                    refresh_basis is not None and source_of_truth == "application_core_lifecycle"
+                ),
                 request_id=request_id,
                 action=requested_action,
                 source_of_truth=source_of_truth,
@@ -253,6 +268,10 @@ class WebspaceRebuildService:
                 semantic_rebuild_timings_ms=None,
                 phase_timings_ms=None,
                 materialization=running_materialization,
+                **({
+                    "refresh_navigation_fence": refresh_basis["navigation_fence"],
+                    "refresh_generation": refresh_basis["generation"],
+                } if refresh_basis is not None else {}),
             )
 
         reset_room_result: dict[str, Any] | None = None

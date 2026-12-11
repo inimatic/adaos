@@ -7595,6 +7595,107 @@ def test_scenario_rebuild_carries_selected_application_identity(monkeypatch, act
     assert rebuild_kwargs["materialization_identity"] == expected_identity
 
 
+@pytest.mark.parametrize("case", ["historical", "before_status", "during_apply", "cancelled"])
+def test_runtime_selection_refresh_is_its_own_fenced_attempt(monkeypatch, case):
+    from collections import OrderedDict
+    import y_py as Y
+    from adaos.services.yjs import projection_convergence as convergence
+
+    room = "runtime-refresh-" + case
+    scenario = "web_desktop"
+    for name in ("_projections", "_navigations", "_navigation_requests", "_browser_navigation_sequences"):
+        monkeypatch.setattr(convergence, name, OrderedDict())
+    identity = webspace_runtime_module.canonical_materialization_identity(
+        webspace_id=room, scenario_id=scenario, source_fingerprint="fixture",
+    )
+    convergence.publish(room, {
+        "scenario_id": scenario, "generation": "old-generation", "payload_hash": "old-hash",
+        "identity": identity, "complete": True, "navigation_id": "nav:historical",
+    })
+    assert not convergence.navigation_can_commit(room, "nav:historical")
+    prior_basis = convergence.runtime_refresh_basis(room)
+    assert prior_basis["navigation_fence"] == "nav:historical"
+    doc = Y.YDoc()
+    with doc.begin_transaction() as txn:
+        doc.get_map("ui").set(txn, "current_scenario", scenario)
+
+    def newer_navigation():
+        assert convergence.claim_navigation(room, "nav:new")
+        webspace_runtime_module._set_webspace_rebuild_status(
+            room, status="scheduled", pending=True, action="scenario_switch_rebuild",
+            request_id="nav:new", scenario_id="other",
+        )
+
+    def identity_read(**_):
+        if case == "before_status":
+            newer_navigation()
+        return dict(identity)
+
+    async def projection_rules(*_, **__):
+        return {"attempted": True}
+
+    calls = []
+    async def actual_apply(self, room_id, **kwargs):
+        calls.append(kwargs["request_id"])
+        assert kwargs["request_id"].startswith("refresh:")
+        if case == "cancelled":
+            raise asyncio.CancelledError()
+        if case == "during_apply":
+            newer_navigation()
+        inputs = webspace_runtime_module.WebspaceResolverInputs(
+            webspace_id=room_id, scenario_id=scenario, source_mode="workspace",
+            scenario_application={"desktop": {"pageSchema": {"id": "fixture", "widgets": []}}},
+            scenario_catalog={"apps": [], "widgets": []}, skill_decls=[],
+            desktop_scenarios=[], metadata={"materialization": {"identity": identity, "scenario_id": scenario}},
+        )
+        resolved = self.resolve_webspace(inputs)
+        self._apply_resolved_state_in_doc(doc, room_id, resolved, inputs=inputs,
+                                          expected_request_id=kwargs["request_id"])
+        self._last_rebuild_timings_ms = {"total": 1.0}
+        self._last_rebuild_ydoc_timings_ms = {"total": 1.0}
+        return resolved.to_registry_entry()
+
+    monkeypatch.setattr(webspace_runtime_module, "_scenario_switch_materialization_identity", identity_read)
+    monkeypatch.setattr(webspace_runtime_module, "_refresh_projection_rules_for_rebuild", projection_rules)
+    monkeypatch.setattr(webspace_runtime_module.WebspaceScenarioRuntime, "rebuild_webspace_async", actual_apply)
+    def refresh():
+        return asyncio.run(webspace_runtime_module.rebuild_webspace_from_sources(
+            room, action="runtime_selection_refresh", source_of_truth="application_core_lifecycle",
+            scenario_id=scenario, scenario_resolution="active_projection", refresh_basis=prior_basis,
+        ))
+
+    if case == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            refresh()
+        status = webspace_runtime_module.describe_webspace_rebuild_state(room)
+        assert status["status"] == "cancelled" and not status["pending"]
+        assert status["error"] == "runtime_refresh_cancelled"
+        return
+
+    result = refresh()
+    status = webspace_runtime_module.describe_webspace_rebuild_state(room)
+    if case == "historical":
+        assert result["ok"] and result["accepted"]
+        assert status["status"] == "ready" and not status["pending"]
+        assert status["request_id"] == calls[0] == result["request_id"]
+        assert status["refresh_navigation_fence"] == "nav:historical"
+        current = convergence.snapshot(room)
+        assert current["navigation_id"] == "nav:historical"
+        assert current["generation"] != "old-generation"
+        assert not convergence.navigation_can_commit(room, "nav:historical")
+        assert convergence.runtime_refresh_basis(room)["ready"]
+        # Real resolver publication, not the historical persisted receipt.
+        observed = webspace_runtime_module.observe_invocation_materialization(
+            room, current["generation"], scenario,
+        )
+        assert observed.generation == current["generation"]
+    else:
+        assert not result["ok"] and not result["accepted"]
+        assert status["request_id"] == "nav:new" and status["status"] == "scheduled"
+        assert convergence.snapshot(room)["generation"] == "old-generation"
+        assert calls == [] if case == "before_status" else len(calls) == 1
+
+
 def test_resolver_reuses_scenario_core_across_webspaces_without_overlay_leakage() -> None:
     webspace_runtime_module._RUNTIME.cache.clear_resolved_webspaces()
     runtime = webspace_runtime_module.WebspaceScenarioRuntime(get_ctx())

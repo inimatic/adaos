@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from uuid import uuid4
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -65,10 +66,23 @@ def _materialization_identity(application_id: str, selections, rooms, priority, 
     return canonical_payload_digest(payload)
 
 
+def _room_materialization_witnesses(application_id, selections, rooms, *, selected_edition=None):
+    """An edition change affects its rooms; an unrelated placement does not."""
+    edition = selected_edition.to_dict() if selected_edition is not None else None
+    by_room = {item.webspace_id: item.to_dict() for item in selections}
+    return {
+        room: canonical_payload_digest({
+            "application_id": application_id, "webspace_id": room,
+            "selected_edition": edition, "placement": by_room.get(room),
+        }) for room in rooms
+    }
+
+
 def _record_materialization_request(state: Path, application_id: str, selections, webspace_ids, *,
                                     retained_webspace_ids=(), expected_request_digest: str | None = None,
                                     preserve_priority: bool = False, selected_edition=None) -> dict:
     priority = sorted(set(webspace_ids))
+    explicit_rooms = set(priority) if not preserve_priority and expected_request_digest is None else set()
     path = request_path(state, application_id)
     with mutation_lock(path.with_suffix(".lock")):
         prior = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
@@ -81,7 +95,14 @@ def _record_materialization_request(state: Path, application_id: str, selections
             retained_webspace_ids = set(retained_webspace_ids) | set(prior.get("webspace_ids", ()))
         rooms = sorted(set(priority) | set(retained_webspace_ids) | {s.webspace_id for s in selections})
         identity = _materialization_identity(application_id, selections, rooms, priority, selected_edition=selected_edition)
+        witnesses = _room_materialization_witnesses(application_id, selections, rooms, selected_edition=selected_edition)
+        witness_digest = canonical_payload_digest(witnesses)
         if prior.get("request_digest") == identity and prior.get("status") in {"pending", "completed"}:
+            if prior.get("room_witnesses") != witnesses or prior.get("room_witnesses_digest") != witness_digest:
+                # The unchanged full request digest qualifies this native
+                # cut even for an older receipt without per-room witnesses.
+                atomic_write_json(path, {**prior, "room_witnesses": witnesses,
+                                        "room_witnesses_digest": witness_digest})
             return {"ok": prior["status"] == "completed", "pending": prior["status"] != "completed",
                     "status": "refreshed" if prior["status"] == "completed" else "refresh_pending",
                     "request_digest": identity, "webspace_ids": rooms}
@@ -91,14 +112,29 @@ def _record_materialization_request(state: Path, application_id: str, selections
         priority_at = requested_at
         if expected_request_digest is not None or (preserve_priority and prior):
             priority_at = prior.get("priority_requested_at") or prior["requested_at"]
+        old_witnesses = prior.get("room_witnesses")
+        if (not isinstance(old_witnesses, dict)
+                or prior.get("room_witnesses_digest") != canonical_payload_digest(old_witnesses)):
+            old_witnesses = {}
+        retained = [
+            item for item in prior.get("observations", ())
+            if isinstance(item, dict) and item.get("webspace_id") in witnesses
+            and item["webspace_id"] not in explicit_rooms
+            and old_witnesses.get(item["webspace_id"]) == witnesses[item["webspace_id"]]
+        ]
+        complete = bool(rooms) and {
+            item["webspace_id"] for item in retained if item.get("ok") is True
+        } == set(rooms)
         atomic_write_json(path, {"schema": "adaos.application.materialization_request.v1",
             "application_id": application_id, "request_digest": identity, "webspace_ids": rooms,
             "priority_webspace_ids": priority,
+            "room_witnesses": witnesses, "room_witnesses_digest": witness_digest,
+            "observations": retained,
             **({"priority_requested_at": priority_at} if priority else {}),
             "last_dispatch": int(prior.get("last_dispatch") or 0),
             "priority_streak": int(prior.get("priority_streak") or 0),
-            "status": "pending", "requested_at": requested_at, "attempts": 0})
-    return {"ok": False, "pending": True, "status": "refresh_pending",
+            "status": "completed" if complete else "pending", "requested_at": requested_at, "attempts": 0})
+    return {"ok": complete, "pending": not complete, "status": "refreshed" if complete else "refresh_pending",
             "request_digest": identity, "webspace_ids": rooms}
 
 
@@ -171,7 +207,9 @@ def _prepare_materialization_work(state: Path, limit: int, room_limit: int, now:
         rooms = sorted(set(request["webspace_ids"]) | {s.webspace_id for s in selections})
         expected = _materialization_identity(request["application_id"], selections, rooms,
                                              request.get("priority_webspace_ids", []), selected_edition=edition)
-        if request.get("request_digest") != expected:
+        witnesses = request.get("room_witnesses")
+        if (request.get("request_digest") != expected or not isinstance(witnesses, dict)
+                or set(witnesses) != set(rooms) or not request.get("room_witnesses_digest")):
             if revised >= limit:
                 continue
             saved = _record_materialization_request(state, request["application_id"], selections,
@@ -263,7 +301,7 @@ async def reconcile_materializations(owner: Any, *, limit: int = 8, room_limit: 
     from adaos.services.runtime_pressure import DEFERRABLE_OWNERS
     from adaos.services.scenario.webspace_runtime import rebuild_webspace_from_sources
     from adaos.services.workspaces.index import WorkspaceDeletedError
-    from adaos.services.yjs.projection_convergence import current_navigation_projection
+    from adaos.services.yjs.projection_convergence import runtime_refresh_basis
 
     owner = getattr(owner, "authority_context", None) or owner
     state = Path(owner.paths.state_dir())
@@ -297,17 +335,22 @@ async def reconcile_materializations(owner: Any, *, limit: int = 8, room_limit: 
             if room is not None:
                 failures = int(entry.observations[room].get("failure_count") or 0)
                 try:
-                    navigation = current_navigation_projection(room)
+                    navigation = runtime_refresh_basis(room)
                     if navigation["ready"]:
                         await asyncio.to_thread(lambda: ComponentUpdateService(state_dir=state).reconcile_local_trials(
                             room, application_id=application_id))
-                        result = await rebuild_webspace_from_sources(room, action="runtime_selection_refresh",
-                            source_of_truth="application_core_lifecycle", reseed_from_scenario=False,
-                            scenario_id=navigation["scenario_id"],
-                            scenario_resolution="active_projection" if navigation["scenario_id"] else None,
-                            request_id=navigation["request_id"])
-                        observation = {"webspace_id": room, "ok": bool(result.get("ok"))
-                                       and result.get("accepted") is not False}
+                        if runtime_refresh_basis(room) != navigation:
+                            observation = {"webspace_id": room, "ok": False, "reason": "refresh_basis_changed"}
+                        else:
+                            result = await rebuild_webspace_from_sources(room, action="runtime_selection_refresh",
+                                source_of_truth="application_core_lifecycle", reseed_from_scenario=False,
+                                scenario_id=navigation["scenario_id"],
+                                scenario_resolution="active_projection" if navigation["scenario_id"] else None,
+                                request_id="refresh:" + uuid4().hex, refresh_basis=navigation)
+                            observation = {"webspace_id": room, "ok": bool(result.get("ok"))
+                                           and result.get("accepted") is not False}
+                            if not observation["ok"]:
+                                observation["reason"] = str(result.get("error") or "runtime_refresh_unqualified")[:120]
                     else:
                         observation = {"webspace_id": room, "ok": False, "reason": navigation["reason"]}
                 except WorkspaceDeletedError:

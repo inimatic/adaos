@@ -418,6 +418,31 @@ def current_navigation_fence(webspace: str) -> str | None:
         return str(published.get("navigation_id") or "").strip() or None
 
 
+def runtime_refresh_basis(webspace: str) -> dict[str, Any]:
+    """A background refresh observations cut, not a new navigation admission.
+
+    A persisted navigation ID is still a valid fence after restart, although
+    its historical request no longer exists in the current process.
+    """
+    with _lock:
+        current = current_navigation_projection(webspace)
+        published = _projections.get(webspace) or {}
+        return {
+            "ready": current["ready"],
+            "reason": current["reason"],
+            "scenario_id": current["scenario_id"],
+            "navigation_fence": current_navigation_fence(webspace),
+            "generation": published.get("generation"),
+        }
+
+
+@contextmanager
+def runtime_refresh_status_write(webspace: str, expected_fence: str | None):
+    """Serialize refresh status/apply with a newer navigation claim."""
+    with _navigation_gate(webspace):
+        yield current_navigation_fence(webspace) == expected_fence
+
+
 def recent_confirmed_navigation_targets(webspace: str, *, limit: int = 8) -> tuple[str, ...]:
     """Bounded completed navigation history. Never an execution/readiness fact."""
     if limit <= 0:

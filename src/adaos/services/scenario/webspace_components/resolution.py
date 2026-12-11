@@ -6,6 +6,7 @@ import json
 import logging
 from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
@@ -24,7 +25,10 @@ from adaos.services.yjs.scenario_projection import (
 from adaos.services.scenario.invocation_surfaces import (
     MaterializedLauncher, local_immutable_ui_source, resolved_launch_surfaces,
 )
-from adaos.services.yjs.projection_convergence import detach_projection_contract, navigation_commit, navigation_target, publish
+from adaos.services.yjs.projection_convergence import (
+    detach_projection_contract, navigation_commit, navigation_target, publish,
+    runtime_refresh_status_write,
+)
 
 
 _SHARED_UI_CACHE_LOCK = RLock()
@@ -213,13 +217,26 @@ class MaterializationPublication:
     materialization: dict[str, Any]
 
 
+@contextmanager
+def _projection_request_commit(operations, webspace_id: str, request_id: str | None):
+    if str(request_id or "").startswith("refresh:"):
+        operations.raise_if_rebuild_request_superseded(webspace_id, request_id)
+        state = operations.describe_webspace_rebuild_state(webspace_id)
+        with runtime_refresh_status_write(webspace_id, state["refresh_navigation_fence"]):
+            operations.raise_if_rebuild_request_superseded(webspace_id, request_id)
+            yield
+    else:
+        navigation_id = request_id if str(request_id or "").startswith("nav:") else None
+        with navigation_commit(webspace_id, navigation_id):
+            yield
+
+
 def publish_materialization_observation(
     operations: WebspaceResolutionOperations, webspace_id: str,
     publication: MaterializationPublication,
 ) -> None:
     request_id = publication.request_id
-    navigation_id = request_id if str(request_id or "").startswith("nav:") else None
-    with navigation_commit(webspace_id, navigation_id):
+    with _projection_request_commit(operations, webspace_id, request_id):
         operations.raise_if_rebuild_request_superseded(webspace_id, request_id)
         publish(webspace_id, publication.contract, launch_surfaces=publication.launch_surfaces)
         # Never use a newer request's ID for the result of an older apply.
@@ -1449,8 +1466,15 @@ class WebspaceResolutionService:
     ) -> None:
         runtime._last_projection_publication = None
         operations.raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
+        refresh_request = str(expected_request_id or "").startswith("refresh:")
+        rebuild_status = (
+            operations.describe_webspace_rebuild_state(webspace_id)
+            if refresh_request or not expected_request_id else {}
+        )
+        if refresh_request and rebuild_status.get("scenario_id") != resolved.scenario_id:
+            raise RuntimeError("runtime_refresh_target_changed")
         status_request_id = expected_request_id or (
-            str(operations.describe_webspace_rebuild_state(webspace_id).get("request_id") or "").strip() or None
+            str(rebuild_status.get("request_id") or "").strip() or None
         )
         effective_inputs = inputs or operations.resolver_inputs_type(
             webspace_id=webspace_id,
@@ -1558,7 +1582,10 @@ class WebspaceResolutionService:
         materialization_contract = dict(materialization_contract) | {
             "generation": generation or uuid.uuid4().hex,
             "payload_hash": payload_hash,
-            "navigation_id": expected_request_id or materialization_contract.get("navigation_id") or previous_contract.get("navigation_id"),
+            "navigation_id": (
+                rebuild_status["refresh_navigation_fence"] if refresh_request
+                else expected_request_id or materialization_contract.get("navigation_id") or previous_contract.get("navigation_id")
+            ),
             "complete": True,
         }
         runtime_environment["materialization"] = materialization_contract
@@ -1660,8 +1687,7 @@ class WebspaceResolutionService:
             "data.routing": resolved.routing,
         }
         combined_started = time.perf_counter()
-        navigation_id = expected_request_id if str(expected_request_id or "").startswith("nav:") else None
-        with navigation_commit(webspace_id, navigation_id), ydoc.begin_transaction() as txn:
+        with _projection_request_commit(operations, webspace_id, expected_request_id), ydoc.begin_transaction() as txn:
             operations.raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
             try:
                 projections, node = open_projection(

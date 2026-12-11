@@ -5215,6 +5215,9 @@ def _set_webspace_rebuild_status(webspace_id: str, **fields: Any) -> dict[str, A
     current = dict(_RUNTIME.tasks.get_record(_RUNTIME.tasks.WEBSPACE_REBUILD_STATUS, target) or {})
     if "request_id" in fields and fields["request_id"] != current.get("request_id"):
         current.pop("payload_preparation", None)
+    if fields.get("action") and fields["action"] != "runtime_selection_refresh":
+        current.pop("refresh_navigation_fence", None)
+        current.pop("refresh_generation", None)
     current.update(fields)
     if str(current.get("status") or "").strip() == "ready" and "invalidation_reason" not in fields:
         current.pop("invalidation_reason", None)
@@ -5568,6 +5571,29 @@ def _set_webspace_rebuild_status_if_current(webspace_id: str, request_id: str | 
             fields.get("status") in {"scheduled", "running", "ready"}
             or (isinstance(materialization, Mapping) and materialization.get("ready") is True)
         )
+        if request_token.startswith("refresh:"):
+            from adaos.services.yjs.projection_convergence import runtime_refresh_status_write
+
+            if (current.get("request_id") != request_token
+                    or current.get("action") != "runtime_selection_refresh"
+                    or "refresh_navigation_fence" not in current):
+                return current
+            fence = current["refresh_navigation_fence"]
+            with runtime_refresh_status_write(target, fence) as fence_current:
+                current = dict(_RUNTIME.tasks.get_record(_RUNTIME.tasks.WEBSPACE_REBUILD_STATUS, target) or {})
+                if (current.get("request_id") != request_token
+                        or current.get("action") != "runtime_selection_refresh"
+                        or current.get("refresh_navigation_fence") != fence):
+                    return current
+                if establishing_readiness and not fence_current:
+                    return _set_webspace_rebuild_status(
+                        target, status="cancelled", pending=False, finished_at=time.time(),
+                        error="navigation_superseded",
+                    )
+                if establishing_readiness and current.get("status") in {"failed", "cancelled"}:
+                    return current
+                fields.setdefault("request_id", request_token)
+                return _set_webspace_rebuild_status(target, **fields)
         if navigation:
             with navigation_status_write(target, request_token) as is_current:
                 current = dict(_RUNTIME.tasks.get_record(_RUNTIME.tasks.WEBSPACE_REBUILD_STATUS, target) or {})
@@ -5603,6 +5629,16 @@ def _raise_if_rebuild_request_superseded(webspace_id: str, request_id: str | Non
 
     state = describe_webspace_rebuild_state(webspace_id)
     current_request = str(state.get("request_id") or "").strip()
+    if request_token.startswith("refresh:"):
+        from adaos.services.yjs.projection_convergence import current_navigation_fence
+
+        if (
+            current_request != request_token or state.get("action") != "runtime_selection_refresh"
+            or state.get("status") != "running" or "refresh_navigation_fence" not in state
+            or current_navigation_fence(webspace_id) != state["refresh_navigation_fence"]
+        ):
+            raise _StaleRebuildRequestError(webspace_id, request_token, current_request or "newer_navigation")
+        return
     navigation = (
         request_token.startswith("nav:") or navigation_request_known(webspace_id, request_token)
         or (state.get("action") == "scenario_switch_rebuild" and current_request == request_token)
@@ -5772,6 +5808,10 @@ def describe_webspace_rebuild_state(webspace_id: str) -> dict[str, Any]:
         "background": bool(current.get("background")),
         "action": str(current.get("action") or "") or None,
         "request_id": str(current.get("request_id") or "") or None,
+        **({
+            "refresh_navigation_fence": current["refresh_navigation_fence"],
+            "refresh_generation": current.get("refresh_generation"),
+        } if current.get("action") == "runtime_selection_refresh" and "refresh_navigation_fence" in current else {}),
         **({"runtime_authority_digest": bound_runtime_authority} if bound_runtime_authority else {}),
         "request_source": str(current.get("request_source") or "") or None,
         "request_client": str(current.get("request_client") or "") or None,
@@ -6988,7 +7028,18 @@ class WebspaceScenarioRuntime:
         )
         # Unsolicited lifecycle/reload work has no navigation request to fence.
         # It must not publish the old page after a newer projection has landed.
-        projection_basis = _projection_basis_in_doc(ydoc) if not expected_request_id else None
+        projection_basis = (
+            _projection_basis_in_doc(ydoc)
+            if not expected_request_id or expected_request_id.startswith("refresh:") else None
+        )
+        if expected_request_id and expected_request_id.startswith("refresh:"):
+            state = describe_webspace_rebuild_state(webspace_id)
+            if (
+                state.get("scenario_id") != scenario_id
+                or state.get("refresh_generation") and projection_basis[1]
+                and projection_basis[1] != state["refresh_generation"]
+            ):
+                raise _StaleRebuildRequestError(webspace_id, expected_request_id, "projection_basis_changed")
 
         def _check_background_projection_basis() -> None:
             if projection_basis is not None and _projection_basis_in_doc(ydoc) != projection_basis:
@@ -9431,25 +9482,67 @@ async def rebuild_webspace_from_sources(
     skill_source_mode: str | None = None,
     skill_decls_snapshot: Iterable[Mapping[str, Any]] | None = None,
     skill_decls_fingerprint: str | None = None,
+    refresh_basis: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return await _RUNTIME.rebuild.rebuild(
-        _rebuild_operations(),
-        webspace_id,
-        action=action,
-        scenario_id=scenario_id,
-        scenario_resolution=scenario_resolution,
-        source_of_truth=source_of_truth,
-        reseed_from_scenario=reseed_from_scenario,
-        event_payload=event_payload,
-        request_id=request_id,
-        switch_mode=switch_mode,
-        switch_timings_ms=switch_timings_ms,
-        materialization_identity=materialization_identity,
-        scenario_content_override=scenario_content_override,
-        skill_source_mode=skill_source_mode,
-        skill_decls_snapshot=skill_decls_snapshot,
-        skill_decls_fingerprint=skill_decls_fingerprint,
-    )
+    is_refresh = str(action).strip().lower() == "runtime_selection_refresh"
+    if is_refresh:
+        from uuid import uuid4
+        from adaos.services.yjs.projection_convergence import runtime_refresh_basis
+
+        current = runtime_refresh_basis(webspace_id)
+        if (not current["ready"] or refresh_basis is not None and dict(refresh_basis) != current
+                or scenario_id and current["scenario_id"] and scenario_id != current["scenario_id"]):
+            return {"ok": False, "accepted": False, "error": "refresh_basis_changed",
+                    "webspace_id": webspace_id, "scenario_id": scenario_id}
+        # A refresh is a distinct attempt. A persisted/retained navigation is
+        # a projection fence, not a request that can be executed again.
+        request_id = request_id if str(request_id or "").startswith("refresh:") else "refresh:" + uuid4().hex
+        refresh_basis = current
+    elif refresh_basis is not None:
+        raise ValueError("refresh basis requires runtime_selection_refresh")
+    try:
+        result = await _RUNTIME.rebuild.rebuild(
+            _rebuild_operations(),
+            webspace_id,
+            action=action,
+            scenario_id=scenario_id,
+            scenario_resolution=scenario_resolution,
+            source_of_truth=source_of_truth,
+            reseed_from_scenario=reseed_from_scenario,
+            event_payload=event_payload,
+            request_id=request_id,
+            switch_mode=switch_mode,
+            switch_timings_ms=switch_timings_ms,
+            materialization_identity=materialization_identity,
+            scenario_content_override=scenario_content_override,
+            skill_source_mode=skill_source_mode,
+            skill_decls_snapshot=skill_decls_snapshot,
+            skill_decls_fingerprint=skill_decls_fingerprint,
+            **({"refresh_basis": refresh_basis} if is_refresh else {}),
+        )
+    except (asyncio.CancelledError, Exception) as exc:
+        if is_refresh:
+            current = describe_webspace_rebuild_state(webspace_id)
+            if current.get("request_id") == request_id and current.get("pending"):
+                cancelled = isinstance(exc, asyncio.CancelledError)
+                _set_webspace_rebuild_status_if_current(
+                    webspace_id, request_id, status="cancelled" if cancelled else "failed",
+                    pending=False, finished_at=time.time(),
+                    error="runtime_refresh_cancelled" if cancelled else "runtime_refresh_failed",
+                )
+        raise
+    if is_refresh:
+        current = describe_webspace_rebuild_state(webspace_id)
+        if result.get("ok") and (
+            current.get("request_id") != request_id or current.get("status") != "ready"
+        ):
+            result = {**result, "ok": False, "accepted": False, "error": "runtime_refresh_superseded"}
+        if not result.get("ok") and current.get("request_id") == request_id and current.get("pending"):
+            _set_webspace_rebuild_status_if_current(
+                webspace_id, request_id, status="failed", pending=False, finished_at=time.time(),
+                error=str(result.get("error") or "runtime_refresh_failed")[:120],
+            )
+    return result
 
 
 async def _complete_scenario_switch_rebuild(

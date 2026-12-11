@@ -182,12 +182,91 @@ def test_rejected_navigation_allows_addressed_refresh_of_the_previous_view(tmp_p
     calls = []
 
     async def rebuild(room, **kwargs):
-        calls.append((room, kwargs['scenario_id'], kwargs['request_id']))
+        calls.append((room, kwargs['scenario_id'], kwargs['request_id'], kwargs['refresh_basis']))
         return {'ok': True, 'accepted': True}
 
     monkeypatch.setattr(webspace_runtime, 'rebuild_webspace_from_sources', rebuild)
     assert asyncio.run(materialization.reconcile_materializations(owner))[0]['status'] == 'completed'
-    assert calls == [(room, 'applications', 'nav:missing')]
+    assert len(calls) == 1
+    assert calls[0][:2] == (room, 'applications')
+    assert calls[0][2].startswith("refresh:")
+    assert calls[0][3]["navigation_fence"] == "nav:missing"
+
+
+def test_placement_only_changes_preserve_other_rooms_exact_materialization_receipts(tmp_path, monkeypatch):
+    from adaos.services import component_updates
+    from adaos.services.scenario import webspace_runtime
+    from dataclasses import replace
+
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    first = RuntimeSelection(webspace_id="left", application_id="sample", source="stable_installation",
+        release_digest="sha256:" + "a" * 64, runtime_root_ref="workspace", revision=1)
+    second = replace(first, webspace_id="right")
+    current = [RuntimeChannelSnapshot.from_legacy("sample", (first, second))]
+    store = SimpleNamespace(
+        read_application_runtime_channel=lambda _: current[0],
+        runtime_channel_catalog_snapshot=lambda **_: (tuple(current), ()),
+    )
+    monkeypatch.setattr(materialization, "ApplicationStore", lambda _: store)
+    monkeypatch.setattr(component_updates.ComponentUpdateService, "reconcile_local_trials", lambda *_, **__: None)
+    calls = []
+    async def rebuild(room, **kwargs):
+        calls.append(room)
+        return {"ok": True, "accepted": True}
+    monkeypatch.setattr(webspace_runtime, "rebuild_webspace_from_sources", rebuild)
+
+    materialization.request_materialization(owner, "sample")
+    assert asyncio.run(materialization.reconcile_materializations(owner))[0]["status"] == "completed"
+    assert set(calls) == {"left", "right"}
+    path = materialization.request_path(tmp_path, "sample")
+    receipt = json.loads(path.read_text())
+    # Migration can qualify an unchanged historical request without reopening.
+    legacy = dict(receipt)
+    legacy.pop("room_witnesses")
+    atomic_write_json(path, legacy)
+    assert asyncio.run(materialization.reconcile_materializations(owner)) == []
+    assert json.loads(path.read_text())["room_witnesses"] == receipt["room_witnesses"]
+
+    calls.clear()
+    third = replace(first, webspace_id="third")
+    current[0] = current[0].with_edition(current[0].selected_edition, (first, second, third))
+    assert asyncio.run(materialization.reconcile_materializations(owner))[0]["status"] == "completed"
+    assert calls == ["third"]
+    assert json.loads(path.read_text())["room_witnesses"]["left"] == receipt["room_witnesses"]["left"]
+
+    calls.clear()
+    current[0] = current[0].with_edition(current[0].selected_edition, (first, second))
+    assert asyncio.run(materialization.reconcile_materializations(owner))[0]["status"] == "completed"
+    assert calls == ["third"]  # only the removed placement needs settlement
+
+    calls.clear()
+    new_first = replace(first, release_digest="sha256:"+"b"*64, revision=2)
+    new_second = replace(new_first, webspace_id="right")
+    current[0] = current[0].with_edition(new_first, (new_first, new_second))
+    assert asyncio.run(materialization.reconcile_materializations(owner))[0]["status"] == "completed"
+    assert set(calls) == {"left", "right", "third"}  # a new logical edition changes every retained witness
+
+
+def test_refresh_that_loses_observed_navigation_during_trial_reconciliation_defers(tmp_path, monkeypatch):
+    from collections import OrderedDict
+    from adaos.services import component_updates
+    from adaos.services.scenario import webspace_runtime
+    from adaos.services.yjs import projection_convergence as convergence
+
+    for name in ("_projections", "_navigations", "_navigation_requests", "_browser_navigation_sequences"):
+        monkeypatch.setattr(convergence, name, OrderedDict())
+    owner, _ = setup_requests(tmp_path, monkeypatch, total=1)
+    room = "isolated-0"
+    convergence.publish(room, {"generation": "old", "scenario_id": "applications",
+        "payload_hash": "hash", "complete": True, "navigation_id": "nav:historical"})
+    def changed(*_, **__):
+        assert convergence.claim_navigation(room, "nav:new")
+    monkeypatch.setattr(component_updates.ComponentUpdateService, "reconcile_local_trials", changed)
+    monkeypatch.setattr(webspace_runtime, "rebuild_webspace_from_sources",
+                        lambda *_, **__: (_ for _ in ()).throw(AssertionError("stale refresh executed")))
+    assert asyncio.run(materialization.reconcile_materializations(owner))[0]["status"] == "pending"
+    receipt = json.loads(materialization.request_path(tmp_path, "app0").read_text())
+    assert receipt["observations"][0]["reason"] == "refresh_basis_changed"
 
 
 def test_completed_requests_use_one_off_loop_catalog_snapshot(tmp_path, monkeypatch):
@@ -221,12 +300,13 @@ def test_pending_rebuilds_keep_owner_affinity_and_bound_work(tmp_path, monkeypat
     rebuilds, metadata_threads = [], []
     monkeypatch.setattr(
         projection_convergence,
-        "current_navigation_projection",
+        "runtime_refresh_basis",
         lambda room: {
             "ready": True,
             "reason": "projected_navigation",
-            "request_id": f"nav:{room}:current",
+            "navigation_fence": f"nav:{room}:current",
             "scenario_id": f"scenario:{room}",
+            "generation": f"generation:{room}",
         },
     )
 
@@ -238,7 +318,8 @@ def test_pending_rebuilds_keep_owner_affinity_and_bound_work(tmp_path, monkeypat
             metadata_threads.append(threading.get_ident())
 
     async def rebuild(room, **_kwargs):
-        rebuilds.append((room, threading.get_ident(), _kwargs.get("request_id")))
+        rebuilds.append((room, threading.get_ident(), _kwargs.get("request_id"),
+                         _kwargs["refresh_basis"]["navigation_fence"]))
         return {"ok": True}
 
     original_write = materialization.atomic_write_json
@@ -254,8 +335,9 @@ def test_pending_rebuilds_keep_owner_affinity_and_bound_work(tmp_path, monkeypat
     assert len(results) == len(rebuilds) == 2
     assert all(item["status"] == "completed" for item in results)
     assert len(calls) == 1 and calls[0] != owner_thread
-    assert all(thread == owner_thread for _, thread, _fence in rebuilds)
-    assert all(fence == f"nav:{room}:current" for room, _thread, fence in rebuilds)
+    assert all(thread == owner_thread for _, thread, _, _ in rebuilds)
+    assert all(request.startswith("refresh:") and fence == f"nav:{room}:current"
+               for room, _thread, request, fence in rebuilds)
     assert metadata_threads and all(thread != owner_thread for thread in metadata_threads)
 
 
