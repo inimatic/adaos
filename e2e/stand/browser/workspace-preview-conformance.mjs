@@ -957,6 +957,10 @@ async function nativeActivityDelivery(){
       assert.equal(await step('build').isDisabled(),true)
       if(activityNativeCopy)await widget(root+'-prototype-heading')
         .getByText('Проверьте: Меню на неделю, Список покупок. Это прототип на тестовых данных.',{exact:true}).waitFor({timeout:15000})
+      if(activityNativeCopy){
+        await step('prototype').getByText('Прототип',{exact:true}).waitFor({timeout:15000})
+        await widget('sample-menu').getByText('Рис с овощами',{exact:true}).waitFor({timeout:15000})
+      }
       await widget('sample-menu').locator('[data-focus-ref="rice"]').click()
       await widget('sample-menu-inspection').getByText('sample:meal:rice',{exact:true}).waitFor({timeout:15000})
       await page.screenshot({path:path.join(output,`native-activity-${nativeCase}-prototype-${width}.png`),animations:'disabled'})
@@ -980,6 +984,8 @@ async function nativeActivityDelivery(){
       await page.screenshot({path:path.join(output,`native-activity-${nativeCase}-focus-${width}.png`),animations:'disabled'})
     }
     if(await peer('dialogue').isVisible())await peer('dialogue').click()
+    if(activityNativeCopy)await widget('builder-dialogue')
+      .getByText('Хочу планировать семейное меню на неделю и иметь один список покупок.',{exact:true}).waitFor({timeout:15000})
     await chat.fill('Неотправленное уточнение (образец)',{timeout:15000})
     await mode(builder?'pro':'presentation').click()
     if(builder){

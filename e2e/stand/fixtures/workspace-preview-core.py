@@ -351,9 +351,9 @@ if args.native_authority_case_dir:
             for item in row: localize_display(item,dictionaries)
         elif isinstance(row,dict):
             for field,item in row.items():
-                if field in {"dataSource","actions","initialState","params","dictionary"}: continue
+                if field in {"dataSource","actions","initialState","params","dataParams","dictionary"}: continue
                 if (field.endswith("_i18n") and isinstance(item,dict) and isinstance(item.get("key"),str)
-                        and set(item)<={"key","fallback","params","translations"}):
+                        and set(item)<={"key","fallback","params","dataParams","translations"}):
                     translations=dict(item.get("translations") or {})
                     for locale in ("en","ru"):
                         text=dictionaries.get(locale,{}).get(item["key"])
@@ -365,6 +365,13 @@ if args.native_authority_case_dir:
         localize_display(enriched,locales)
         application = enriched["ui"]["application"]
         page = application["desktop"]["pageSchema"]
+        experience = (page.get("meta") or {}).get("builder", {}).get("activity_experience")
+        if isinstance(experience, dict) and experience.get("observation") in {"fixture","none"}:
+            from adaos.services.ui_widget_inputs import flatten_widgets
+            for widget in flatten_widgets(page["widgets"]):
+                source=widget.get("dataSource")
+                if isinstance(source,dict) and source.get("kind")=="static" and source.get("literal") is True:
+                    localize_display(source,locales)
         assert page["widgets"], "Qualification needs an actual nonempty authored composition"
         page["title"] = f"proto:{revision} " + str(page.get("title") or SCENARIO).strip()
         markers = {"releaseStage":"ALPHA","releaseStageSource":"builder_materialization",

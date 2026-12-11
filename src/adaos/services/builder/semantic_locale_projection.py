@@ -45,9 +45,29 @@ def apply_display_localizations(value: Any, dictionaries: Mapping[str, Mapping[s
     """Enrich a detached JSON presentation, in place, only at typed text refs."""
     if not isinstance(dictionaries, Mapping):
         return
+    _apply_display_refs(value, dictionaries)
+    # In an admitted activity fixture, the compiler deliberately attaches
+    # display-only i18n refs to literal sample rows/messages. Retain the raw
+    # row identity and value; enrich only those exact presentation refs from
+    # the retained locale sidecars. Never enter live/bound data sources.
+    page = value
+    for field in ("ui", "application", "desktop", "pageSchema"):
+        page = page.get(field) if isinstance(page, Mapping) else None
+    experience = page
+    for field in ("meta", "builder", "activity_experience"):
+        experience = experience.get(field) if isinstance(experience, Mapping) else None
+    if isinstance(experience, Mapping) and experience.get("observation") in {"fixture", "none"}:
+        from adaos.services.ui_widget_inputs import flatten_widgets
+        for widget in flatten_widgets(page.get("widgets") or []):
+            source = widget.get("dataSource")
+            if isinstance(source, dict) and source.get("kind") == "static" and source.get("literal") is True:
+                _apply_display_refs(source, dictionaries)
+
+
+def _apply_display_refs(value: Any, dictionaries: Mapping[str, Mapping[str, str]]) -> None:
     if isinstance(value, list):
         for child in value:
-            apply_display_localizations(child, dictionaries)
+            _apply_display_refs(child, dictionaries)
     elif isinstance(value, dict):
         for field, child in value.items():
             if field in _INERT_BRANCHES:
@@ -65,4 +85,4 @@ def apply_display_localizations(value: Any, dictionaries: Mapping[str, Mapping[s
                 if translations:
                     child["translations"] = translations
                 continue
-            apply_display_localizations(child, dictionaries)
+            _apply_display_refs(child, dictionaries)
