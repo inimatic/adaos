@@ -751,6 +751,14 @@ def test_unplaced_selected_edition_rebuild_and_interrupted_owner_obligation(regi
         assert inventory.selected_editions == (unplaced.selected_edition,)
         assert inventory.selections == ()
         assert (r.app.application_id, r.beta.release_digest) in inventory.releases
+        # Both consumers use the same committed launcher basis. The pin
+        # profile must not hydrate unrelated materialization catalog data.
+        basis = r.nav.desktop_launcher_basis(space="workspace", webspace_id="unbound-room")
+        assert (basis.installations, basis.selections, basis.selected_editions,
+                basis.channel_application_ids, basis.pending_application_ids, basis.cut) == (
+            inventory.installations, inventory.selections, inventory.selected_editions,
+            inventory.channel_application_ids, inventory.pending_application_ids, inventory.cut)
+        assert not hasattr(basis, "workspace_projects") and not hasattr(basis, "releases")
         with r.nav._read() as con:
             row = con.execute("SELECT payload_json,local_beta FROM application_index WHERE application_id=?",
                               (r.app.application_id,)).fetchone()
@@ -763,6 +771,8 @@ def test_unplaced_selected_edition_rebuild_and_interrupted_owner_obligation(regi
     # unknown membership change.
     r.nav.begin_selection(unplaced, r.nav.prepare_selection_interface(unplaced))
     assert r.nav.selections_for_webspace("desktop") == ()
+    with pytest.raises(NavigationProjectionUnavailable, match="desktop_catalog_projection_pending"):
+        r.nav.desktop_launcher_basis(space="workspace", webspace_id="unbound-room")
     assert r.nav.recover_pending(r.store, older_than_seconds=0)["recovered"] == 1
 
 

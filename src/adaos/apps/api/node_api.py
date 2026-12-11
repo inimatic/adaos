@@ -7777,10 +7777,14 @@ async def node_yjs_set_pinned_widgets(
 
 @router.get("/yjs/webspaces/{webspace_id}/desktop/pinned-applications", dependencies=[Depends(require_desktop_caller)])
 async def node_yjs_application_pin_choices(webspace_id: str) -> dict[str, Any]:
-    from adaos.services.desktop_applications import desktop_application_choices
+    from adaos.services.desktop_applications import DesktopPinChoicesUnavailable, desktop_application_choices
     from adaos.services.desktop_access import DesktopAccessService
     principal = current_desktop_principal()
-    items = await asyncio.to_thread(desktop_application_choices, webspace_id, principal)
+    try:
+        items = await asyncio.to_thread(desktop_application_choices, webspace_id, principal)
+    except DesktopPinChoicesUnavailable as exc:
+        raise HTTPException(status_code=409, detail={"error": "desktop_pin_choices_unavailable",
+                                                     "retryable": True}) from exc
     can_edit = await asyncio.to_thread(DesktopAccessService().allowed, principal, webspace_id,
                                       capability='desktop.applications.pin')
     return {'ok': True, 'items': items, 'can_edit': can_edit}
@@ -7800,20 +7804,26 @@ async def node_yjs_set_pinned_applications(
             "webspace_id": target_webspace_id,
             "error": "hub_role_required",
         }
-    if payload.application_ids is not None:
-        from adaos.services.desktop_applications import set_desktop_application_pins
-        choices = await asyncio.to_thread(set_desktop_application_pins, target_webspace_id,
-                                           payload.application_ids, current_desktop_principal())
-        return {'ok': True, 'accepted': True, 'webspace_id': target_webspace_id, 'items': choices}
-    svc = WebDesktopService()
-    svc.set_pinned_applications_with_live_room(
-        [
-            str(item or "").strip()
-            for item in payload.pinnedApplications
-            if str(item or "").strip()
-        ],
-        target_webspace_id,
-    )
+    from adaos.services.desktop_applications import DesktopPinChoicesUnavailable, set_desktop_application_pins
+    try:
+        if payload.application_ids is not None:
+            choices = await asyncio.to_thread(set_desktop_application_pins, target_webspace_id,
+                                               payload.application_ids, current_desktop_principal())
+            return {'ok': True, 'accepted': True, 'webspace_id': target_webspace_id, 'items': choices}
+        svc = WebDesktopService()
+        svc.set_pinned_applications_with_live_room(
+            [
+                str(item or "").strip()
+                for item in payload.pinnedApplications
+                if str(item or "").strip()
+            ],
+            target_webspace_id,
+        )
+    except DesktopPinChoicesUnavailable as exc:
+        # The typed error is emitted only by the choice/access observation
+        # before the pin write. Never use it for an uncertain publication.
+        raise HTTPException(status_code=409, detail={"error": "desktop_pin_choices_unavailable",
+                                                     "retryable": True, "accepted": False}) from exc
     desktop = await svc.get_snapshot_async(target_webspace_id)
     return {
         "ok": True,

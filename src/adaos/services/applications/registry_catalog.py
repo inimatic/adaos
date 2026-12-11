@@ -57,18 +57,23 @@ class DesktopInstallationFact:
 
 
 @dataclass(frozen=True, slots=True)
-class DesktopInventory:
-    """One prepared launcher cut, not a replication of all placements."""
+class DesktopLauncherBasis:
+    """One prepared launcher cut, with only the addressed room placements."""
     installations: tuple[DesktopInstallationFact, ...]
     selections: tuple[RuntimeSelection, ...]
     selected_editions: tuple[SelectedRuntimeEdition, ...]
     channel_application_ids: tuple[str, ...]
     pending_application_ids: frozenset[str]
+    cut: str
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopInventory(DesktopLauncherBasis):
+    """The same launcher basis with materialization catalog content."""
     definitions: dict[str, DesktopDefinitionFact]
     releases: dict[tuple[str, str], dict[str, Any]]
     workspace_projects: tuple[dict[str, Any], ...]
     development_projects: tuple[dict[str, Any], ...]
-    cut: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -589,7 +594,10 @@ def _desktop_releases(con: sqlite3.Connection, refs: set[tuple[str, str]]) -> di
     return result
 
 
-def desktop_inventory(con: sqlite3.Connection, *, space: str, webspace_id: str, cut: str) -> DesktopInventory:
+def desktop_launcher_basis(
+    con: sqlite3.Connection, *, space: str, webspace_id: str, cut: str,
+) -> DesktopLauncherBasis:
+    """Discover installed/selected launcher identities without catalog payloads."""
     installations = tuple(DesktopInstallationFact(
         row["application_id"], row["release_digest"], row["revision"], row["status"],
     ) for row in con.execute("SELECT * FROM application_installation_index ORDER BY application_id"))
@@ -604,10 +612,18 @@ def desktop_inventory(con: sqlite3.Connection, *, space: str, webspace_id: str, 
     visible_editions = tuple(item for item in editions
                              if not webspace_id or (space != "dev" and item.source == "local_trial"))
     channel_ids = tuple(item.application_id for item in editions)
-    application_ids = ({item.application_id for item in installations}
-                       | {item.application_id for item in (*visible_editions, *selections)})
-    refs = {(item.application_id, item.installed_release_digest) for item in installations if item.status == "active"}
-    refs.update((item.application_id, item.release_digest) for item in (*visible_editions, *selections))
+    pending = frozenset(row[0] for row in con.execute(
+        "SELECT application_id FROM application_selected_edition_index WHERE transition_pending=1"
+    ))
+    return DesktopLauncherBasis(installations, selections, visible_editions, channel_ids, pending, cut)
+
+
+def desktop_inventory(con: sqlite3.Connection, *, space: str, webspace_id: str, cut: str) -> DesktopInventory:
+    basis = desktop_launcher_basis(con, space=space, webspace_id=webspace_id, cut=cut)
+    application_ids = ({item.application_id for item in basis.installations}
+                       | {item.application_id for item in (*basis.selected_editions, *basis.selections)})
+    refs = {(item.application_id, item.installed_release_digest) for item in basis.installations if item.status == "active"}
+    refs.update((item.application_id, item.release_digest) for item in (*basis.selected_editions, *basis.selections))
     workspace_projects = tuple(json.loads(row[0]) for row in con.execute(
         """SELECT payload_json FROM application_index WHERE source_kind=? AND validation_status='valid'
            AND visibility!='hidden' ORDER BY application_id COLLATE NOCASE LIMIT 5000""",
@@ -617,12 +633,10 @@ def desktop_inventory(con: sqlite3.Connection, *, space: str, webspace_id: str, 
            WHERE ai.source_kind=? AND ai.validation_status='valid'
            ORDER BY COALESCE(ps.mtime_ns,0) DESC,ai.application_id COLLATE NOCASE LIMIT 5000""",
         (DEVELOPMENT_PROJECT_SOURCE_KIND,))) if space == "dev" else ()
-    pending = frozenset(row[0] for row in con.execute(
-        "SELECT application_id FROM application_selected_edition_index WHERE transition_pending=1"
-    ))
-    return DesktopInventory(installations, selections, visible_editions, channel_ids, pending,
+    return DesktopInventory(basis.installations, basis.selections, basis.selected_editions,
+                            basis.channel_application_ids, basis.pending_application_ids, basis.cut,
                             _desktop_definitions(con, application_ids), _desktop_releases(con, refs),
-                            workspace_projects, development_projects, cut)
+                            workspace_projects, development_projects)
 
 
 def application_launcher_witness(con: sqlite3.Connection, application_id: str) -> tuple | None:

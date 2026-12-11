@@ -33,7 +33,8 @@ def pins(tmp_path, monkeypatch):
         return SimpleNamespace(application_id=name, slug=name, lifecycle='active', kind='application',
             display={'title': name}, entrypoints=({'entrypoint_id': 'main', 'presentation_ref': 'scenario:' + name},))
     releases = {name: SimpleNamespace(application_id=name, permission_profile=profile, application_roles=(role,),
-        project_release=SimpleNamespace(catalog={})) for name in ['allowed', 'private', 'removed']}
+        project_release=SimpleNamespace(catalog={}, components=(SimpleNamespace(key='scenario:' + name),)))
+        for name in ['allowed', 'private', 'removed']}
     grants = [ApplicationAccessGrant(grant_id='appgrant', subject_ref='user:visitor', application_id='allowed',
         application_roles=('viewer',), permission_ceiling=('workspace.read',), explicit_denies=(), constraints={},
         issuer_ref='user:owner', reviewed_permission_profile_digest=profile.digest)]
@@ -71,6 +72,7 @@ def test_choices_are_installed_and_authorized_for_the_current_subject(pins):
 def test_pin_aliases_and_title_follow_the_exact_release_not_the_dev_definition(pins):
     frozen = pins.store.get_release('allowed', 'allowed').project_release
     frozen.catalog['title'] = 'Frozen edition'
+    frozen.components = (SimpleNamespace(key='scenario:frozen_allowed'),)
     frozen.composition_lock = SimpleNamespace(
         members=(SimpleNamespace(ref='scenario:frozen_allowed'),),
         entrypoints=({'id': 'main', 'presentation': 'scenario:frozen_allowed'},),
@@ -198,6 +200,192 @@ def test_unplaced_native_beta_is_pinnable_without_fabricating_runtime_placement(
     assert pins.writes == before and channel.read_snapshot() == unplaced
 
 
+@pytest.fixture
+def prepared_pins(pins, monkeypatch):
+    from adaos.domain.application import RuntimeSelection
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications import ApplicationAccessService, ApplicationService, ApplicationStore
+    from adaos.services.applications import registry_catalog
+    from adaos.services.artifact_pipeline.trial_activation import TRIAL_ACTIVATION_SCHEMA, TrialActivationStore
+    from test_application_access_service import _application, _profile, _roles
+    from test_application_registry_navigation import application, installation, release
+
+    ctx = get_ctx()
+    state = Path(getattr(ctx, 'authority_state_dir', None) or ctx.paths.state_dir())
+    store = ApplicationStore(state)
+    service = ApplicationService(store)
+    app = service.register(_application())
+    profile = _profile()
+    base_release = release(app, 'family_tasks', declared=False)
+    project = replace(base_release.project_release, permissions=profile.flat_permissions,
+                      release_digest=None).seal()
+    beta = service.register_release(replace(base_release, project_release=project,
+        accepted_candidate_id='candidate-family-tasks', permission_profile=profile,
+        application_roles=_roles(profile), provenance_refs=(project.release_digest,), lifecycle='trial'))
+    digest = beta.release_digest
+    access = ApplicationAccessService(service)
+    grant = access.grant_access('family_tasks', release_digest=digest, subject_ref=pins.user.actor.ref(),
+        application_roles=('viewer',), permission_ceiling=('workspace.read',),
+        issuer_ref=pins.owner.actor.ref(), idempotency_key='pin-visitor')
+    assert store.get_release('family_tasks', digest) == beta
+    placement = store.save_runtime_selection(RuntimeSelection(
+        webspace_id='former', application_id=beta.application_id, source='local_trial', release_digest=digest,
+        runtime_root_ref='trial:' + beta.accepted_candidate_id, revision=1,
+    ), expected_revision=0)
+    assert store.detach_runtime_placement(placement) == 'detached'
+    native = store.read_application_runtime_channel(beta.application_id)
+    assert native.selected_edition is not None and native.placements == ()
+    activation = TrialActivationStore(state / 'artifact_pipeline/trial-activations')
+    fact = activation.save({'schema': TRIAL_ACTIVATION_SCHEMA, 'status': 'active',
+        'candidate_ref': {'candidate_id': beta.accepted_candidate_id, 'release_digest': digest},
+        'expires_at': (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat()})
+
+    stable_app = application('stable_pin', 'stable_screen')
+    stable = release(stable_app, 'stable_screen')
+    store.save_application(stable_app, expected_revision=0)
+    store.put_release(stable)
+    store.save_installation(installation(stable), expected_revision=0)
+    nav = ApplicationRegistryProjection(state).navigation
+    nav.rebuild(store)
+    assert nav.desktop_launcher_basis(space='workspace', webspace_id='desk') is not None
+    monkeypatch.setattr(desktop_applications, 'get_application_service', lambda _: service)
+    monkeypatch.setattr(store, 'runtime_channel_catalog_snapshot',
+                        lambda **_: pytest.fail('prepared pin choices must not scan native channels'))
+    monkeypatch.setattr(store, 'list_installations',
+                        lambda: pytest.fail('prepared pin choices must not scan all installations'))
+    monkeypatch.setattr(store, 'release_has_component',
+                        lambda *_, **__: pytest.fail('pin membership must reuse the just verified release'))
+    monkeypatch.setattr(registry_catalog, '_desktop_definitions',
+                        lambda *_: pytest.fail('pin basis must not hydrate materialization catalog definitions'))
+    monkeypatch.setattr(registry_catalog, '_desktop_releases',
+                        lambda *_: pytest.fail('pin basis must not hydrate materialization catalog releases'))
+    return SimpleNamespace(pins=pins, store=store, nav=nav, beta=beta, native=native, stable=stable,
+                           activation=activation, fact=fact, access=access, grant=grant)
+
+
+def test_prepared_pin_basis_uses_exact_release_access_and_unplaced_logical_trial(prepared_pins):
+    r = prepared_pins
+    choices = desktop_applications.desktop_application_choices('desk', r.pins.user)
+    assert [(item['application_id'], item['application_ref']) for item in choices] == [
+        ('family_tasks', 'scenario:family_tasks')]
+    assert {item['application_id'] for item in desktop_applications.desktop_application_choices('desk', r.pins.owner)} == {
+        'family_tasks', 'stable_pin'}
+    assert desktop_applications.set_desktop_application_pins('desk', ['family_tasks'], r.pins.user)[0]['pinned']
+    assert r.store.read_application_runtime_channel('family_tasks') == r.native
+    r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision, issuer_ref=r.pins.owner.actor.ref())
+    assert desktop_applications.desktop_application_choices('desk', r.pins.user) == []
+    r.activation.save({**r.fact, 'expires_at': (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()})
+    assert [item['application_id'] for item in desktop_applications.desktop_application_choices('desk', r.pins.owner)] == [
+        'stable_pin']
+    assert r.store.read_application_runtime_channel('family_tasks') == r.native
+
+
+def test_prepared_pin_basis_dirty_or_changed_refuses_before_effect(prepared_pins, monkeypatch):
+    r = prepared_pins
+    intent = r.nav.begin_selection(r.native, r.nav.prepare_selection_interface(r.native))
+    with pytest.raises(desktop_applications.DesktopPinChoicesUnavailable, match='desktop_catalog_projection_pending'):
+        desktop_applications.set_desktop_application_pins('desk', ['family_tasks'], r.pins.user)
+    assert r.pins.writes == []
+    r.nav.finish_selection(intent, r.native, r.nav.prepare_selection_interface(r.native), transition_pending=False)
+    assert r.nav.desktop_launcher_basis(space='workspace', webspace_id='desk') is not None
+    original_get_release = r.store.get_release
+    changed = False
+
+    def changed_definition(app_id, digest):
+        nonlocal changed
+        value = original_get_release(app_id, digest)
+        if app_id == 'family_tasks' and not changed:
+            changed = True
+            app = r.store.get_application(app_id)
+            r.store.save_application(replace(app, display={'title': 'Changed'}, revision=app.revision+1),
+                                     expected_revision=app.revision)
+        return value
+
+    monkeypatch.setattr(r.store, 'get_release', changed_definition)
+    with pytest.raises(desktop_applications.DesktopPinChoicesUnavailable, match='desktop_pin_basis_changed'):
+        desktop_applications.set_desktop_application_pins('desk', ['family_tasks'], r.pins.user)
+    assert changed and r.pins.writes == []
+    assert r.store.read_application_runtime_channel('family_tasks') == r.native
+
+
+def test_prepared_pin_basis_still_rechecks_actual_installation_and_desktop_access(prepared_pins, monkeypatch):
+    r = prepared_pins
+    original_installation = r.store.get_installation
+    with monkeypatch.context() as m:
+        m.setattr(r.store, 'get_installation', lambda app_id: replace(
+            value := original_installation(app_id), revision=value.revision+1))
+        with pytest.raises(desktop_applications.DesktopPinChoicesUnavailable, match='desktop_pin_installation_changed'):
+            desktop_applications.desktop_application_choices('desk', r.pins.owner)
+    original_get_release = r.store.get_release
+    revoked = False
+
+    def revoked_access(app_id, digest):
+        nonlocal revoked
+        value = original_get_release(app_id, digest)
+        if not revoked:
+            r.pins.policy.revoke(r.pins.owner, 'desk', r.pins.grant['grant_id'])
+            revoked = True
+        return value
+
+    monkeypatch.setattr(r.store, 'get_release', revoked_access)
+    with pytest.raises(CallerAccessDenied):
+        desktop_applications.set_desktop_application_pins('desk', ['family_tasks'], r.pins.user)
+    assert revoked and r.pins.writes == []
+
+
+@pytest.mark.parametrize('changed', ['launcher', 'capability', 'application_grant', 'trial_expiry'])
+def test_prepared_pin_command_rechecks_after_the_current_overlay_read(prepared_pins, monkeypatch, changed):
+    r = prepared_pins
+    fake_desktop = desktop.WebDesktopService()
+    original_snapshot = fake_desktop.get_snapshot
+
+    def changed_snapshot(room):
+        value = original_snapshot(room)
+        if changed == 'launcher':
+            app = r.store.get_application('family_tasks')
+            r.store.save_application(replace(app, display={'title': 'Changed'}, revision=app.revision+1),
+                                     expected_revision=app.revision)
+        elif changed == 'capability':
+            r.pins.policy.set_permissions(r.pins.owner, 'desk', r.pins.grant['grant_id'], [])
+        elif changed == 'application_grant':
+            r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision,
+                                   issuer_ref=r.pins.owner.actor.ref())
+        else:
+            r.activation.save({**r.fact, 'expires_at': (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()})
+        return value
+
+    monkeypatch.setattr(fake_desktop, 'get_snapshot', changed_snapshot)
+    if changed == 'launcher':
+        with pytest.raises(desktop_applications.DesktopPinChoicesUnavailable, match='desktop_pin_basis_changed'):
+            desktop_applications.set_desktop_application_pins('desk', ['family_tasks'], r.pins.user)
+    else:
+        with pytest.raises(CallerAccessDenied):
+            desktop_applications.set_desktop_application_pins('desk', ['family_tasks'], r.pins.user)
+    assert r.pins.writes == []
+    assert r.store.read_application_runtime_channel('family_tasks') == r.native
+
+
+def test_prepared_pin_missing_exact_release_is_unavailable_not_a_pin_effect(prepared_pins, monkeypatch):
+    r = prepared_pins
+    def missing(*_):
+        raise FileNotFoundError('private fixture path')
+    monkeypatch.setattr(r.store, 'get_release', missing)
+    with pytest.raises(desktop_applications.DesktopPinChoicesUnavailable, match='desktop_pin_native_fact_unavailable'):
+        desktop_applications.set_desktop_application_pins('desk', ['family_tasks'], r.pins.user)
+    assert r.pins.writes == []
+
+
+def test_active_unprepared_pin_basis_does_not_scan_the_native_catalog(prepared_pins):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    r = prepared_pins
+    ApplicationRegistryProjection(r.store.state_dir).start_epoch(runtime_instance_id='pin-preparing-fixture')
+    assert r.nav.interactive_navigation_readiness() == 'preparing'
+    with pytest.raises(desktop_applications.DesktopPinChoicesUnavailable, match='desktop_pin_basis_preparing'):
+        desktop_applications.set_desktop_application_pins('desk', ['family_tasks'], r.pins.user)
+    assert r.pins.writes == []
+
+
 def test_checklist_does_not_offer_a_scenario_missing_from_the_selected_release(pins):
-    pins.store.release_has_component = lambda *_, **__: False
+    pins.store.get_release('allowed', 'allowed').project_release.components = ()
     assert desktop_applications.desktop_application_choices('desk', pins.user) == []

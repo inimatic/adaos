@@ -190,3 +190,17 @@ def test_application_checklist_uses_the_authenticated_participant_and_pin_permis
     assert client.get(path, headers=guest).json()['can_edit'] is True
     assert client.post(path, headers=guest, json={'application_ids': ['available']}).status_code == 200
     assert writes == [('b', ['available'], 'session:visitor-session')]
+
+
+def test_unavailable_current_pin_choice_is_a_definitive_pre_effect_conflict(desktop_api, monkeypatch):
+    client, _, owner, _ = desktop_api
+    def unavailable(*_args):
+        raise desktop_applications.DesktopPinChoicesUnavailable('private owner diagnostic')
+    monkeypatch.setattr(desktop_applications, '_observe_desktop_application_choices', unavailable)
+    path = '/api/node/yjs/webspaces/b/desktop/pinned-applications'
+    observed = client.get(path, headers=owner)
+    assert observed.status_code == 409
+    assert observed.json()['detail'] == {'error': 'desktop_pin_choices_unavailable', 'retryable': True}
+    command = client.post(path, headers=owner, json={'application_ids': ['available']})
+    assert command.status_code == 409
+    assert command.json()['detail'] == {'error': 'desktop_pin_choices_unavailable', 'retryable': True, 'accepted': False}

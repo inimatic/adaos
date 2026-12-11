@@ -1272,9 +1272,10 @@ class ApplicationNavigationProjection:
         current = self.materialization_cut(space=space)
         return current is not None and cut.same_identity(current)
 
-    @observe_read("application_registry.desktop_inventory")
-    def desktop_inventory(self, *, space: str = "workspace", webspace_id: str = ""):
-        from .registry_catalog import desktop_catalog_cut, desktop_inventory, desktop_projection_pending
+    def _desktop_launcher_view(self, *, space: str, webspace_id: str, include_inventory: bool):
+        from .registry_catalog import (
+            desktop_catalog_cut, desktop_inventory, desktop_launcher_basis, desktop_projection_pending,
+        )
 
         try:
             with self._read() as con:
@@ -1283,10 +1284,20 @@ class ApplicationNavigationProjection:
                     return None
                 if desktop_projection_pending(con):
                     raise NavigationProjectionUnavailable("desktop_catalog_projection_pending")
-                return desktop_inventory(con, space=space, webspace_id=webspace_id,
+                read = desktop_inventory if include_inventory else desktop_launcher_basis
+                return read(con, space=space, webspace_id=webspace_id,
                     cut=desktop_catalog_cut(state, space=space, profile_version=NAVIGATION_PROFILE_VERSION))
         except (sqlite3.DatabaseError, ValueError, KeyError, TypeError) as exc:
             raise NavigationProjectionUnavailable("desktop_inventory_inconsistent") from exc
+
+    @observe_read("application_registry.desktop_inventory")
+    def desktop_inventory(self, *, space: str = "workspace", webspace_id: str = ""):
+        return self._desktop_launcher_view(space=space, webspace_id=webspace_id, include_inventory=True)
+
+    @observe_read("application_registry.desktop_launcher_basis")
+    def desktop_launcher_basis(self, *, space: str = "workspace", webspace_id: str = ""):
+        """Current candidate membership only; no authority grant or Project hydration."""
+        return self._desktop_launcher_view(space=space, webspace_id=webspace_id, include_inventory=False)
 
     @observe_read("application_registry.lifecycle_definition_facts")
     def lifecycle_definition_facts(self):

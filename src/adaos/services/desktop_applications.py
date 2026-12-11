@@ -1,9 +1,16 @@
 """Node-independent Home Application choices from subnet installation facts."""
+from __future__ import annotations
+
+from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
 from adaos.services.agent_context import get_ctx
 from adaos.services.applications import get_application_service
+
+if TYPE_CHECKING:
+    from adaos.domain.application import ApplicationRelease, RuntimeSelection, SelectedRuntimeEdition
 
 
 def home_applications() -> list[dict]:
@@ -78,46 +85,151 @@ def _application_available(store, release, principal, policy, webspace_id: str) 
     return False
 
 
+class DesktopPinChoicesUnavailable(RuntimeError):
+    """The current choice observation failed before any pin effect."""
+
+
+@dataclass(frozen=True, slots=True)
+class _PinCandidateObservation:
+    release: ApplicationRelease
+    selected: RuntimeSelection | SelectedRuntimeEdition | None
+
+
+@dataclass(frozen=True, slots=True)
+class _DesktopPinObservation:
+    choices: tuple[dict, ...]
+    candidates: tuple[_PinCandidateObservation, ...]
+    state_dir: Path
+    prepared_cut: str | None
+
+
+def _current_launcher_cut(observation: _DesktopPinObservation) -> None:
+    if observation.prepared_cut is None:
+        return
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+    try:
+        current = ApplicationRegistryProjection(observation.state_dir).navigation.desktop_catalog_cut(space='workspace')
+    except NavigationProjectionUnavailable as exc:
+        raise DesktopPinChoicesUnavailable(str(exc)) from exc
+    if current != observation.prepared_cut:
+        raise DesktopPinChoicesUnavailable('desktop_pin_basis_changed')
+
+
+def _require_current_pin_effect(observation: _DesktopPinObservation, principal, policy, webspace_id: str):
+    """Re-observe current edit and per-Application access before presentation writes."""
+    from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.applications.store import ApplicationStoreError
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    store = get_application_service(observation.state_dir).store
+    try:
+        with policy.access.read_batch():
+            policy.require(principal, webspace_id, capability='desktop.applications.pin')
+            row = policy.require_attachment_manifest(principal, webspace_id)
+            for candidate in observation.candidates:
+                # The chosen release is immutable and belongs to the same
+                # prepared launcher cut. Re-read *current* dynamic admission
+                # and grants rather than retaining a prior allow decision.
+                selected = candidate.selected
+                if (selected is not None and selected.source == 'local_trial'
+                        and trial_launcher_blocker(observe_runtime_admission(
+                            observation.state_dir, selected, store=store))):
+                    raise CallerAccessDenied('desktop_application_unavailable')
+                if not _application_available(store, candidate.release, principal, policy, webspace_id):
+                    raise CallerAccessDenied('desktop_application_unavailable')
+    except NavigationProjectionUnavailable as exc:
+        raise DesktopPinChoicesUnavailable(str(exc)) from exc
+    except (FileNotFoundError, ApplicationStoreError) as exc:
+        raise DesktopPinChoicesUnavailable('desktop_pin_native_fact_unavailable') from exc
+    _current_launcher_cut(observation)
+    return row
+
+
 def desktop_application_choices(webspace_id: str, principal) -> list[dict]:
+    return list(_current_pin_observation(webspace_id, principal).choices)
+
+
+def _current_pin_observation(webspace_id: str, principal) -> _DesktopPinObservation:
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.applications.store import ApplicationStoreError
+
+    try:
+        return _observe_desktop_application_choices(webspace_id, principal)
+    except NavigationProjectionUnavailable as exc:
+        # Preserve the definitive pre-effect distinction at HTTP/SDK ingress.
+        # The endpoint exposes a bounded public reason, not owner diagnostics.
+        raise DesktopPinChoicesUnavailable(str(exc)) from exc
+    except (FileNotFoundError, ApplicationStoreError) as exc:
+        raise DesktopPinChoicesUnavailable('desktop_pin_native_fact_unavailable') from exc
+
+
+def _observe_desktop_application_choices(webspace_id: str, principal) -> _DesktopPinObservation:
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
     from adaos.services.applications.presentation import effective_release_entrypoints, primary_scenario_entrypoint
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.applications.release_interface import declared_release_entrypoints
     from adaos.services.desktop_access import DesktopAccessService
-    from adaos.services.workspaces.index import get_workspace
+    from adaos.services.workspaces.index import observe_workspace_manifest
 
     policy = DesktopAccessService()
     policy.require(principal, webspace_id)
     ctx = get_ctx()
     state = Path(getattr(ctx, 'authority_state_dir', None) or ctx.paths.state_dir())
     store = get_application_service(state).store
-    row = get_workspace(webspace_id)
+    row = observe_workspace_manifest(webspace_id)
     if row is None:
         raise ValueError('desktop_not_found')
     pins = set(row.pinned_applications_overlay if row.has_pinned_applications_overlay
                else (row.installed_overlay or {}).get('apps', []))
-    snapshots, _ = store.runtime_channel_catalog_snapshot(include_pending=False)
-    channels = {snapshot.application_id: snapshot for snapshot in snapshots}
-    installed = {item.application_id: item for item in store.list_installations()
+    navigation = ApplicationRegistryProjection(state).navigation
+    basis = navigation.desktop_launcher_basis(space='workspace', webspace_id=row.workspace_id)
+    if basis is None:
+        # Startup of an active prepared profile is not permission to scan the
+        # entire authority catalog. Only standalone/migration compatibility
+        # may use the former native inventory.
+        if navigation.interactive_navigation_readiness() == 'preparing':
+            raise NavigationProjectionUnavailable('desktop_pin_basis_preparing')
+        snapshots, _ = store.runtime_channel_catalog_snapshot(include_pending=False)
+        placements = {s.application_id: value for s in snapshots
+                      if (value := s.placement(row.workspace_id)) is not None}
+        editions = tuple(s.selected_edition for s in snapshots if s.selected_edition is not None)
+        installations = store.list_installations()
+    else:
+        placements = {item.application_id: item for item in basis.selections}
+        editions = basis.selected_editions
+        installations = basis.installations
+    installed = {item.application_id: item for item in installations
                  if item.status in {'active', 'updating', 'degraded'}}
     # A first local Beta may not have a Stable installation at all. Its
     # selected immutable edition is already a normal application to pin,
     # even when there are no placements anywhere. Never use another
     # room's attachment as the representative selection.
-    application_ids = set(installed) | {
-        snapshot.application_id for snapshot in snapshots
-        if snapshot.selected_edition is not None and snapshot.selected_edition.source == 'local_trial'
-    }
+    trials = {item.application_id: item for item in editions if item.source == 'local_trial'}
+    application_ids = set(installed) | set(trials)
     items = []
+    candidates = []
     for application_id in sorted(application_ids):
         installation = installed.get(application_id)
+        if basis is not None and installation is not None:
+            # The prepared candidate read is not a permission or an
+            # installation lease. Retain the exact current native installed
+            # record at its addressed identity, without a catalog scan.
+            try:
+                current_installation = store.get_installation(application_id)
+            except FileNotFoundError as exc:
+                raise NavigationProjectionUnavailable('desktop_pin_installation_changed') from exc
+            if (current_installation.revision, current_installation.status, current_installation.installed_release_digest) != (
+                    installation.revision, installation.status, installation.installed_release_digest):
+                raise NavigationProjectionUnavailable('desktop_pin_installation_changed')
+            installation = current_installation
         app = store.get_application(application_id)
         if app.lifecycle != 'active' or app.kind != 'application':
             continue
-        channel = channels.get(application_id)
-        selected = channel.placement(webspace_id) if channel is not None else None
-        if (selected is None and channel is not None and channel.selected_edition is not None
-                and channel.selected_edition.source == 'local_trial'):
-            selected = channel.selected_edition
+        selected = placements.get(application_id) or trials.get(application_id)
         if selected is not None and selected.source == 'local_trial':
             admission = observe_runtime_admission(state, selected, store=store)
             if trial_launcher_blocker(admission):
@@ -137,8 +249,12 @@ def desktop_application_choices(webspace_id: str, principal) -> list[dict]:
         if primary is None:
             continue
         reference = primary['presentation_ref']
-        if reference.startswith('scenario:') and not store.release_has_component(
-                app.application_id, digest, kind='scenario', artifact_id=reference.split(':', 1)[1]):
+        # The release just read above is byte-verified and detached. Its
+        # member set belongs to the same release used for the access decision;
+        # there is no need to reopen the same immutable record for this
+        # presentation projection within the current owner cut.
+        if reference.startswith('scenario:') and not any(
+                item.key == reference for item in release.project_release.components):
             continue
         # Only presentations of the actually admitted edition are editable
         # aliases. A later DEV declaration must not redefine pin authority.
@@ -147,7 +263,23 @@ def desktop_application_choices(webspace_id: str, principal) -> list[dict]:
                       'title': str((release.project_release.catalog or {}).get('title') or app.display.get('title') or app.slug),
                       'icon': (release.project_release.catalog or {}).get('icon') or app.display.get('icon') or 'apps-outline',
                       'application_ref': reference, 'aliases': sorted(aliases), 'pinned': bool(pins & aliases)})
-    return sorted(items, key=lambda item: (item['title'].casefold(), item['application_id']))
+        candidates.append(_PinCandidateObservation(release, selected))
+    if basis is not None:
+        # The same owner cut covers installation/definition, selected edition,
+        # the actual placement set and pending projection effects. The grant
+        # decisions above still read the exact current application facts;
+        # neither this cut nor pin membership grants invocation.
+        current = policy.require_attachment_manifest(principal, webspace_id)
+        if navigation.desktop_catalog_cut(space='workspace') != basis.cut:
+            raise NavigationProjectionUnavailable('desktop_pin_basis_changed')
+        pins = set(current.pinned_applications_overlay if current.has_pinned_applications_overlay
+                   else (current.installed_overlay or {}).get('apps', []))
+        for item in items:
+            item['pinned'] = bool(pins.intersection(item['aliases']))
+    return _DesktopPinObservation(
+        tuple(sorted(items, key=lambda item: (item['title'].casefold(), item['application_id']))),
+        tuple(candidates), state, basis.cut if basis is not None else None,
+    )
 
 
 def set_desktop_application_pins(webspace_id: str, application_ids: list[str], principal) -> list[dict]:
@@ -155,8 +287,10 @@ def set_desktop_application_pins(webspace_id: str, application_ids: list[str], p
     from adaos.services.io_web.desktop import WebDesktopService, WebDesktopInstalled
     from adaos.services.policy.caller import CallerAccessDenied, verified_caller
 
-    DesktopAccessService().require(principal, webspace_id, capability='desktop.applications.pin')
-    choices = desktop_application_choices(webspace_id, principal)
+    policy = DesktopAccessService()
+    policy.require(principal, webspace_id, capability='desktop.applications.pin')
+    observation = _current_pin_observation(webspace_id, principal)
+    choices = observation.choices
     requested = set(application_ids)
     if requested - {item['application_id'] for item in choices}:
         raise CallerAccessDenied('desktop_application_unavailable')
@@ -166,6 +300,10 @@ def set_desktop_application_pins(webspace_id: str, application_ids: list[str], p
     pins = [item for item in snapshot.pinned_applications if item not in editable]
     selected = [item['application_ref'] for item in choices if item['application_id'] in requested]
     installed = list(dict.fromkeys([*snapshot.installed.apps, *selected]))
+    # Do not keep the initial edit decision or a prepared launcher cut across
+    # the potentially slow current overlay read. This remains a pre-effect
+    # observation, not an execution grant or a receipt for a pin already made.
+    _require_current_pin_effect(observation, principal, policy, webspace_id)
     # All identities and access were checked above. This is a presentation
     # reconciliation of already installed Applications, not an installation.
     with verified_caller(None):
@@ -181,16 +319,15 @@ def authorize_application_pin_refs(webspace_id: str, items: list[str]) -> None:
     """Keep legacy HTTP/SDK pin writes within the same delegated choices."""
     from adaos.services.desktop_access import DesktopAccessService, require_sdk_desktop
     from adaos.services.policy.caller import CallerAccessDenied, current_caller
-    from adaos.services.workspaces.index import get_workspace
-
     if current_caller() is None:
         return
     principal = require_sdk_desktop(webspace_id, capability='desktop.applications.pin')
-    if DesktopAccessService().allowed(principal, webspace_id, administer=True):
+    policy = DesktopAccessService()
+    if policy.allowed(principal, webspace_id, administer=True):
         return
-    choices = desktop_application_choices(webspace_id, principal)
-    editable = {alias for choice in choices for alias in choice['aliases']}
-    row = get_workspace(webspace_id)
+    observation = _current_pin_observation(webspace_id, principal)
+    editable = {alias for choice in observation.choices for alias in choice['aliases']}
+    row = _require_current_pin_effect(observation, principal, policy, webspace_id)
     current = set(row.pinned_applications_overlay if row.has_pinned_applications_overlay
                   else (row.installed_overlay or {}).get('apps', []))
     requested = set(items)
