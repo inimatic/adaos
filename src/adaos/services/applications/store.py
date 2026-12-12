@@ -859,12 +859,27 @@ class ApplicationStore:
     def observe_release_component(self, application_id: str, release_digest: str, *, kind: str, artifact_id: str,
                                   runtime_entrypoint: bool = False) -> ReleaseComponentObservation:
         """Read/verify immutable source once; expose no release or grant body."""
+        _, observed = self._observe_release_component(application_id, release_digest, kind=kind,
+                                                      artifact_id=artifact_id, runtime_entrypoint=runtime_entrypoint)
+        return observed
+
+    def get_release_with_component_observation(
+        self, application_id: str, release_digest: str, *, kind: str, artifact_id: str,
+    ) -> tuple[ApplicationRelease, ReleaseComponentObservation]:
+        """Return the detached release and component witness from the same verified source bytes."""
+        release, observed = self._observe_release_component(application_id, release_digest,
+                                                            kind=kind, artifact_id=artifact_id)
+        return copy.deepcopy(release), observed
+
+    def _observe_release_component(
+        self, application_id: str, release_digest: str, *, kind: str, artifact_id: str, runtime_entrypoint: bool = False,
+    ) -> tuple[ApplicationRelease, ReleaseComponentObservation]:
         release, source_digest = self._verified_release_record(application_id, release_digest)
         component_ref = f"{kind}:{artifact_id}"
         member = any(item.key == component_ref for item in release.project_release.components)
         entrypoint = self._release_has_runtime_entrypoint(release, component_ref) if runtime_entrypoint else None
-        return ReleaseComponentObservation(application_id, release_digest, component_ref, source_digest,
-                                           release.lifecycle, release.accepted_candidate_id, member, entrypoint)
+        return release, ReleaseComponentObservation(application_id, release_digest, component_ref, source_digest,
+                                                    release.lifecycle, release.accepted_candidate_id, member, entrypoint)
 
     def release_owns_source(self, application_id: str, release_digest: str, source_ref: str) -> bool:
         """Verified declared ownership, without copying a full release contract."""

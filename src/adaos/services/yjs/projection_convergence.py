@@ -756,6 +756,7 @@ class MaterializationLaunchObservation:
     application_id: str | None
     application_release_digest: str | None
     launcher: MaterializedLauncher | None
+    runtime_authority_digest: str | None = None
 
 
 def publish(
@@ -998,6 +999,7 @@ def invocation_surface(
             application_id=identity.get("application_id"),
             application_release_digest=identity.get("application_release_digest"),
             launcher=launcher,
+            runtime_authority_digest=identity.get("runtime_authority_digest"),
         )
 
 

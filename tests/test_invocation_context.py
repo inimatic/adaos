@@ -414,6 +414,137 @@ def test_native_room_incarnation_fences_existing_launch_reference(world):
         world.service.resolve(issued.ref, principal(), webspace_id="desktop")
 
 
+def publish_native_host(world, generation):
+    from adaos.services.applications.runtime_selection import selected_application
+
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: world.state))
+    observations = []
+    selected_application(
+        ctx, "desktop", "scenario", "web_desktop", workspace_is_dev=False, require_addressed=True,
+        authority_observation=observations,
+    )
+    (observed,) = observations
+    assert observed.admission(world.state, world.store)["admission"] == "admitted"
+    identity = canonical_materialization_identity(
+        webspace_id="desktop", scenario_id="web_desktop", user_id="guest",
+        application_id=world.host.application_id, application_release_digest=world.host_release.release_digest,
+        runtime_authority_digest=observed.digest,
+    )
+    convergence.publish(
+        "desktop", {**world.contract, "generation": generation, "identity": identity},
+        launch_surfaces=[world.surface.to_dict()],
+    )
+    return observed
+
+
+@pytest.mark.parametrize("surface", ["page", "modal"])
+def test_stale_materialized_runtime_cannot_issue_a_fresh_launch(world, surface):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+
+    def issue(generation):
+        return world.service.issue(
+            principal(), webspace_id="desktop", generation=generation, scenario_id="web_desktop", **(
+                {"modal_id": world.surface.modal_id, "launcher_id": world.surface.launcher_id}
+                if surface == "modal" else {}
+            ),
+        )
+
+    publish_native_host(world, "g1")
+    first = issue("g1")
+    expected_application = world.host if surface == "page" else world.app
+    assert first.launch.application.application_id == expected_application.application_id
+    channel = ApplicationRuntimeChannel(world.state, world.host.application_id)
+    initial = channel.read_snapshot()
+    placement = initial.placement("desktop")
+    channel.select(replace(placement, webspace_id="other-room"), expected_revision=0,
+                   join_existing=True, expected_edition_revision=initial.edition_revision)
+    assert issue("g1").launch.application == first.launch.application
+    before = channel.read_snapshot()
+    assert channel.detach_placement(placement, expected_channel=before.review_payload()) == "detached"
+    channel.select(placement, expected_revision=0, join_existing=True, expected_edition_revision=before.edition_revision)
+    after = channel.read_snapshot()
+    assert after.placement("desktop") == placement
+    assert after.placement_generation("desktop") > before.placement_generation("desktop")
+
+    with pytest.raises(InvocationAdmissionError, match="materialization_changed"):
+        issue("g1")
+    with pytest.raises(InvocationAdmissionError, match="materialization_changed"):
+        world.service.resolve(first.ref, principal(), webspace_id="desktop")
+
+    publish_native_host(world, "g2")
+    assert issue("g2").launch.application.application_id == expected_application.application_id
+
+
+def test_current_implicit_materialization_can_host_a_declared_modal(world):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from adaos.services.applications.runtime_selection import InstalledApplicationAuthority
+
+    channel = ApplicationRuntimeChannel(world.state, world.host.application_id)
+    stored = channel.read_snapshot()
+    placement = stored.placement("desktop")
+    assert channel.detach_placement(placement, expected_channel=stored.review_payload()) == "detached"
+    observation = publish_native_host(world, "g1")
+    assert isinstance(observation.authority, InstalledApplicationAuthority)
+    issued = issue_modal(world)
+    assert issued.launch.application.application_id == world.app.application_id
+    assert world.service.resolve(issued.ref, principal(), webspace_id="desktop")[0] == issued.launch
+
+
+@pytest.mark.parametrize("trial", [False, True])
+def test_page_runtime_qualification_reuses_the_launch_authority_reads(world, monkeypatch, trial):
+    from collections import Counter
+    from contextlib import contextmanager
+
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+
+    if trial:
+        from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
+
+        release = world.host_release
+        TrialActivationStore(world.state / "artifact_pipeline/trial-activations").save({
+            "schema": "adaos.trial.activation.v1", "status": "active", "data_mode": "empty",
+            "candidate_ref": {"candidate_id": release.accepted_candidate_id, "release_digest": release.release_digest},
+            "runtime_binding": {"authority": "immutable_candidate", "kind": "isolated_trial_workspace",
+                                "path": str(world.root), "workspace_lock_digest": digest("trial-workspace")},
+            "package_refs": [item.to_dict() for item in release.project_release.components],
+        })
+        world.store.save_runtime_selection(selection(release, trial=True, revision=2), expected_revision=1)
+
+    original_connection = ApplicationRuntimeChannel._connection
+    original_release = ApplicationStore._verified_release_record
+    counts = Counter()
+
+    @contextmanager
+    def channel_connection(owner):
+        counts["native_channel"] += 1
+        with original_connection(owner) as con:
+            yield con
+
+    def release_read(store, application_id, release_digest):
+        counts["immutable_release"] += 1
+        return original_release(store, application_id, release_digest)
+
+    monkeypatch.setattr(ApplicationRuntimeChannel, "_connection", channel_connection)
+    monkeypatch.setattr(ApplicationStore, "_verified_release_record", release_read)
+
+    def exercise_launch(generation):
+        counts.clear()
+        issued = world.service.issue(principal(), webspace_id="desktop", generation=generation, scenario_id="web_desktop")
+        issue_reads = dict(counts)
+        counts.clear()
+        resolved, _ = world.service.resolve(issued.ref, principal(), webspace_id="desktop")
+        assert resolved == issued.launch
+        resolve_reads = dict(counts)
+        return issue_reads, resolve_reads
+
+    baseline = exercise_launch("g1")
+    publish_native_host(world, "g2")
+    assert exercise_launch("g2") == baseline == (
+        {"native_channel": 4, "immutable_release": 2},
+        {"native_channel": 2, "immutable_release": 1},
+    )
+
+
 def test_first_reads_use_the_committed_navigation_while_rebuild_finishes(world, monkeypatch):
     from adaos.services.scenario import webspace_runtime
 

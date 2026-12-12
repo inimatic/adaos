@@ -21,7 +21,7 @@ from zipfile import BadZipFile, ZipFile
 
 from adaos.domain.artifact_release import sha256_digest
 from adaos.domain.invocation import (
-    InvocationAdmissionError, InvocationLaunch, InvocationOrigin, InvocationPrincipal,
+    ApplicationExecutionIdentity, InvocationAdmissionError, InvocationLaunch, InvocationOrigin, InvocationPrincipal,
     valid_invocation_context_ref,
 )
 from adaos.services.artifact_pipeline.packages import (
@@ -149,6 +149,22 @@ class InvocationContextService:
         if principal.subject.kind != "user" or observation.user_id != principal.subject.id:
             raise InvocationAdmissionError("not_authorized", "materialization_subject_mismatch")
 
+    def _recheck_launch_authority(
+        self, identity: ApplicationExecutionIdentity, observation: MaterializationLaunchObservation,
+    ) -> SelectedAuthority:
+        runtime_digest = observation.runtime_authority_digest
+        if runtime_digest is not None:
+            application_id = observation.application_id
+            release_digest = observation.application_release_digest
+            if not application_id or not release_digest:
+                raise InvocationAdmissionError("context_stale", "materialization_changed")
+            if (application_id, release_digest) == (identity.application_id, identity.release_digest):
+                return self.authority.recheck(identity, materialization=(observation.scenario_id, runtime_digest))
+            self.authority.require_materialized_scenario(
+                observation.webspace_id, observation.scenario_id, application_id, release_digest, runtime_digest,
+            )
+        return self.authority.recheck(identity)
+
     def _verify_launcher_package(self, selected: SelectedAuthority, launcher: MaterializedLauncher) -> None:
         # The logical launcher must be declared by the exact Application and
         # rendered by one of its *owned* packages, not some dependency that
@@ -231,7 +247,7 @@ class InvocationContextService:
         )
         if latest.materialization_digest != observation.materialization_digest:
             raise InvocationAdmissionError("context_stale", "materialization_changed")
-        self.authority.recheck(selected.identity)
+        self._recheck_launch_authority(selected.identity, latest)
         return self.references.issue(self.namespace, launch, expires_at=session_expires_at)
 
     @staticmethod
@@ -262,6 +278,6 @@ class InvocationContextService:
         self._check_subject(observed, principal)
         if observed.materialization_digest != origin.materialization_digest:
             raise InvocationAdmissionError("context_stale", "materialization_changed")
-        selected = self.authority.recheck(launch.application)
+        selected = self._recheck_launch_authority(launch.application, observed)
         self._check_claims(selected, claimed_application_id, claimed_release_digest)
         return launch, selected

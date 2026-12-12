@@ -19,8 +19,13 @@ from adaos.domain.invocation import (
 )
 from adaos.services.application_registry_projection import ApplicationRegistryProjectionError
 from .lifecycle import observe_runtime_admission, workspace_release_kind
-from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, RuntimeChannelSnapshot
+from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, RuntimeChannelObservation, RuntimeChannelSnapshot
+from .runtime_selection import (
+    InstalledApplicationAuthority, RuntimeAuthorityObservation, _observe_implicit_installation_channel,
+    _runtime_authority_observation,
+)
 from .store import ApplicationStore, ApplicationStoreError
+from .trial_runtime import TrialRuntimeUnavailable
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,17 +96,24 @@ class ApplicationInvocationAuthority:
 
     def selected(
         self, webspace_id: str, application_id: str, *, release_digest: str | None = None,
+        materialization: tuple[str, str] | None = None,
     ) -> SelectedAuthority:
         try:
             # A selected runtime must have a transaction-owning channel. The
             # migration-only JSON/installed fallback cannot provide this lease.
-            snapshot = ApplicationRuntimeChannel(self.state_dir, application_id).read_snapshot()
+            channel = ApplicationRuntimeChannel(self.state_dir, application_id).observe_snapshot(
+                include_pending=materialization is not None,
+            )
+            snapshot = channel.snapshot
             selection = snapshot.placement(webspace_id) if snapshot is not None else None
             if snapshot is None or selection is None:
                 raise InvocationAdmissionError("context_stale", "selection_missing")
             if release_digest is not None and selection.release_digest != release_digest:
                 raise InvocationAdmissionError("context_stale", "selection_release_changed")
-            return self._observe_placement_authority(selection, snapshot.placement_generation(webspace_id))
+            return self._observe_placement_authority(
+                selection, snapshot.placement_generation(webspace_id),
+                materialization=(channel, *materialization) if materialization is not None else None,
+            )
         except InvocationAdmissionError:
             raise
         except _OWNER_ERRORS as exc:
@@ -110,10 +122,13 @@ class ApplicationInvocationAuthority:
     def _observe_placement_authority(
         self, selection: RuntimeSelection, placement_generation: int | None, *,
         transition_pending: bool | None = None,
+        materialization: tuple[RuntimeChannelObservation, str, str] | None = None,
     ) -> SelectedAuthority:
         if placement_generation is None:
             raise InvocationAdmissionError("authority_invalid", "placement_generation_unavailable")
-        release, interface, facts = self._verified_release_facts(selection, transition_pending=transition_pending)
+        release, interface, facts = self._verified_release_facts(
+            selection, transition_pending=transition_pending, materialization=materialization,
+        )
         identity = ApplicationExecutionIdentity(
             **facts, webspace_id=selection.webspace_id, selection_revision=selection.revision,
             placement_generation=placement_generation,
@@ -129,6 +144,7 @@ class ApplicationInvocationAuthority:
 
     def _verified_release_facts(
         self, selection: RuntimeSelection | SelectedRuntimeEdition, *, transition_pending: bool | None = None,
+        materialization: tuple[RuntimeChannelObservation, str, str] | None = None,
     ):
         """The same exact release/admission law for scoped and logical owner identities."""
         application_id = selection.application_id
@@ -136,7 +152,13 @@ class ApplicationInvocationAuthority:
         # The Workspace channel-set read below validates the current definition.
         if not workspace and self.store.get_application(application_id).application_id != application_id:
             raise InvocationAdmissionError("authority_invalid", "application_identity_mismatch")
-        release = self.store.get_release(application_id, selection.release_digest)
+        if materialization is None:
+            release = self.store.get_release(application_id, selection.release_digest)
+        else:
+            channel, scenario_id, materialized_digest = materialization
+            release, component = self.store.get_release_with_component_observation(
+                application_id, selection.release_digest, kind="scenario", artifact_id=scenario_id,
+            )
         interface = self.navigation.release_interface(
             application_id, selection.release_digest, current_source=True, require_ready=True,
         )
@@ -175,6 +197,14 @@ class ApplicationInvocationAuthority:
             workspace_kind=workspace_kind, transition_pending=transition_pending,
         ).get("admission") not in {"admitted", "expiring"}:
             raise InvocationAdmissionError("authority_invalid", "runtime_admission_unavailable")
+        if materialization is not None:
+            if not isinstance(selection, RuntimeSelection):
+                raise InvocationAdmissionError("authority_invalid", "materialization_scope_mismatch")
+            observed = RuntimeAuthorityObservation(
+                selection, channel, component, installation if workspace else None, selection.webspace_id,
+            )
+            if not component.member or observed.digest != materialized_digest:
+                raise InvocationAdmissionError("context_stale", "materialization_changed")
         return release, interface, {
             "application_id": application_id, "release_digest": selection.release_digest,
             "permission_profile_digest": release.permission_profile_digest,
@@ -199,11 +229,50 @@ class ApplicationInvocationAuthority:
         except _OWNER_ERRORS as exc:
             raise InvocationAdmissionError("authority_invalid", "owner_read_unavailable") from exc
 
-    def recheck(self, identity: ApplicationExecutionIdentity) -> SelectedAuthority:
-        current = self.selected(identity.webspace_id, identity.application_id, release_digest=identity.release_digest)
+    def recheck(
+        self, identity: ApplicationExecutionIdentity, *, materialization: tuple[str, str] | None = None,
+    ) -> SelectedAuthority:
+        """Verify the expected caller and optionally its scenario and runtime authority digest."""
+        current = self.selected(
+            identity.webspace_id, identity.application_id, release_digest=identity.release_digest,
+            materialization=materialization,
+        )
         if current.identity != identity:
             raise InvocationAdmissionError("context_stale", "application_runtime_changed")
         return current
+
+    def require_materialized_scenario(
+        self, webspace_id: str, scenario_id: str, application_id: str, release_digest: str, runtime_digest: str,
+    ) -> None:
+        """Check the rendered host of a launcher whose declaring Application is separate."""
+        try:
+            owner = ApplicationRuntimeChannel(self.state_dir, application_id)
+            channel = owner.observe_snapshot()
+            snapshot = channel.snapshot
+            authority = snapshot.placement(webspace_id) if snapshot is not None else None
+            installation = None
+            if authority is None:
+                installation = self.store.get_installation(application_id)
+                if installation.status != "active" or installation.installed_release_digest != release_digest:
+                    raise InvocationAdmissionError("context_stale", "materialization_changed")
+                if snapshot is None:
+                    channel = _observe_implicit_installation_channel(self.store, installation, webspace_id)
+                authority = InstalledApplicationAuthority(application_id, release_digest, webspace_id)
+            if authority.release_digest != release_digest:
+                raise InvocationAdmissionError("context_stale", "materialization_changed")
+            component = self.store.observe_release_component(
+                application_id, release_digest, kind="scenario", artifact_id=scenario_id,
+            )
+            observed = _runtime_authority_observation(
+                self.store, authority, channel, component, webspace_id, installation=installation,
+            )
+            if (observed.digest != runtime_digest
+                    or observed.admission(self.state_dir, self.store).get("admission") not in {"admitted", "expiring"}):
+                raise InvocationAdmissionError("context_stale", "materialization_changed")
+        except (FileNotFoundError, TrialRuntimeUnavailable) as exc:
+            raise InvocationAdmissionError("context_stale", "materialization_changed") from exc
+        except _OWNER_ERRORS as exc:
+            raise InvocationAdmissionError("authority_invalid", "owner_read_unavailable") from exc
 
     def recheck_edition(self, identity: ApplicationEditionExecutionIdentity) -> SelectedEditionAuthority:
         current = self.selected_edition(identity.application_id, release_digest=identity.release_digest)
