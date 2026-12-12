@@ -24,34 +24,56 @@ class SyncReplayBudget:
         return {"full_replay_attempts": self.full_replays, **self.last_mismatch}
 
 
+def _read_uint(value: bytes, offset: int, field: str) -> tuple[int, int]:
+    result = 0
+    for shift in range(0, 56, 7):
+        if offset >= len(value):
+            raise ValueError(f"truncated_{field}")
+        byte = value[offset]
+        offset += 1
+        result |= (byte & 127) << shift
+        if not byte & 128:
+            return result, offset
+    raise ValueError(f"oversized_{field}_integer")
+
+
 def decode_state_vector(value: bytes) -> dict[int, int]:
-    offset = 0
-
-    def uint() -> int:
-        nonlocal offset
-        result = 0
-        for shift in range(0, 56, 7):
-            if offset >= len(value):
-                raise ValueError("truncated_state_vector")
-            byte = value[offset]
-            offset += 1
-            result |= (byte & 127) << shift
-            if not byte & 128:
-                return result
-        raise ValueError("oversized_state_vector_integer")
-
-    count = uint()
+    count, offset = _read_uint(value, 0, "state_vector")
     if count > 100_000 or count * 2 > len(value):
         raise ValueError("oversized_state_vector")
     result: dict[int, int] = {}
     for _ in range(count):
-        client, clock = uint(), uint()
+        client, offset = _read_uint(value, offset, "state_vector")
+        clock, offset = _read_uint(value, offset, "state_vector")
         if client in result:
             raise ValueError("duplicate_state_vector_client")
         result[client] = clock
     if offset != len(value):
         raise ValueError("trailing_state_vector_bytes")
     return result
+
+
+def _canonical_checkpoint_deletions(update: bytes) -> bytes:
+    """Order native V1 delete-set clients while retaining their exact clock ranges."""
+    structs, offset = _read_uint(update, 0, "checkpoint_delete_set")
+    if structs:
+        raise ValueError("checkpoint_delete_set_contains_structs")
+    count, offset = _read_uint(update, offset, "checkpoint_delete_set")
+    header = update[:offset]
+    entries: dict[int, bytes] = {}
+    for _ in range(count):
+        start = offset
+        client, offset = _read_uint(update, offset, "checkpoint_delete_set")
+        ranges, offset = _read_uint(update, offset, "checkpoint_delete_set")
+        if client in entries:
+            raise ValueError("duplicate_checkpoint_delete_set_client")
+        for _ in range(ranges):
+            _, offset = _read_uint(update, offset, "checkpoint_delete_set")  # range start
+            _, offset = _read_uint(update, offset, "checkpoint_delete_set")  # range length
+        entries[client] = update[start:offset]
+    if offset != len(update):
+        raise ValueError("trailing_checkpoint_delete_set_bytes")
+    return header + b"".join(entries[client] for client in sorted(entries))
 
 
 def document_checkpoint_fingerprint(ydoc: Any) -> str:
@@ -61,9 +83,10 @@ def document_checkpoint_fingerprint(ydoc: Any) -> str:
     vector = Y.encode_state_vector(ydoc)
     clocks = sorted(decode_state_vector(vector).items())
     # With its own state vector the document emits its delete set without the
-    # preceding structs. Clock parity alone would miss unapplied deletions.
-    deletes = Y.encode_state_as_update(ydoc, vector)
-    return hashlib.sha256(repr(clocks).encode("ascii") + b"\0" + bytes(deletes)).hexdigest()
+    # preceding structs. The native encoder emits clients in hash map order,
+    # which can change when a fresh document replays the same updates.
+    deletes = _canonical_checkpoint_deletions(Y.encode_state_as_update(ydoc, vector))
+    return hashlib.sha256(repr(clocks).encode("ascii") + b"\0" + deletes).hexdigest()
 
 
 def encode_server_sync_update(
