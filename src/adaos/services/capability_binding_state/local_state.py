@@ -260,6 +260,7 @@ def calculate_effective_guarantees(
     state_space: StateSpace,
     environment_profile: EnvironmentProfile,
     observations: Iterable[LocalRevisionObservation] = (),
+    port_access: str | None = None,
 ) -> dict[str, tuple[str, ...]]:
     state = state_contract.to_dict()
     definition = binding_definition.to_dict()
@@ -284,6 +285,8 @@ def calculate_effective_guarantees(
     ]
     if len(supports) != 1:
         raise StateAttachmentError("BindingDefinition has no exact compatible state support")
+    if port_access is not None and port_access not in supports[0]["access_modes"]:
+        raise StateAttachmentError("BindingDefinition does not support the state port access mode")
     binding_guarantees = supports[0]["guarantees"]
     result: dict[str, tuple[str, ...]] = {}
     for dimension in ("consistency", "durability", "isolation"):
@@ -344,10 +347,16 @@ def validate_state_attachment(
         state["version"], port["contract_range"]
     ):
         raise StateAttachmentError("state port contract range is not satisfied")
+    if relation_value["port_id"] != port_id:
+        raise StateAttachmentError("state relation targets a different port")
     if relation_value["access"] != port["access"]:
         raise StateAttachmentError("state access relation differs from port access")
+    if relation_value["binding_instance_ref"] != binding_instance.stable_ref:
+        raise StateAttachmentError("state relation targets a different BindingInstance")
     if relation_value["binding_instance_revision_digest"] != binding_instance.digest:
         raise StateAttachmentError("state relation pins a stale BindingInstance revision")
+    if relation_value["state_space_ref"] != state_space.stable_ref:
+        raise StateAttachmentError("state relation targets a different StateSpace")
     if relation_value["state_space_revision_digest"] != state_space.digest:
         raise StateAttachmentError("state relation pins a stale StateSpace revision")
     effective = calculate_effective_guarantees(
@@ -356,6 +365,7 @@ def validate_state_attachment(
         binding_instance=binding_instance,
         state_space=state_space,
         environment_profile=environment_profile,
+        port_access=port["access"],
     )
     requirements = port["requirements"]
     mapping = {
