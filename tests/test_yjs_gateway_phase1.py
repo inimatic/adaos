@@ -4626,27 +4626,34 @@ def test_room_bootstrap_reuses_matching_rebuild_payload_before_resolving(monkeyp
 
 
 @pytest.mark.parametrize("change", [None, "navigation", "release"])
-def test_cold_room_rebuild_preserves_the_retained_application_authority(monkeypatch, change) -> None:
+@pytest.mark.parametrize("reopen_view", [False, True])
+def test_cold_room_rebuild_preserves_the_retained_application_authority(monkeypatch, change, reopen_view) -> None:
     import y_py as Y
 
+    from adaos.domain.application import ApplicationReleaseExpectation
     from adaos.services.scenario import webspace_runtime as runtime
     from adaos.services.yjs import projection_convergence as convergence
 
-    webspace = f"cold-retained-app-{change}"
+    webspace = f"cold-retained-app-{change}-{reopen_view}"
     scenario = "management"
     original, reopen = "nav:cold-source", "nav:cold-reopen"
     identity = runtime.canonical_materialization_identity(
         webspace_id=webspace, scenario_id=scenario, application_id="management",
         application_release_digest="sha256:" + "a" * 64, runtime_authority_digest="sha256:" + "b" * 64,
     )
-    assert convergence.claim_navigation(webspace, original, target=convergence.NavigationTarget(scenario))
+    expected_release = ApplicationReleaseExpectation("management", identity["application_release_digest"])
+    assert convergence.claim_navigation(
+        webspace, original, target=convergence.NavigationTarget(scenario, release_expectation=expected_release),
+    )
     convergence.publish(webspace, {"identity": identity, "scenario_id": scenario, "complete": True,
                                    "generation": "previous", "payload_hash": "previous-hash", "navigation_id": original},
                         launch_surfaces=[])
     retained = convergence.retained_projection_contract(webspace, scenario)
     assert retained is not None
-    assert convergence.claim_navigation(webspace, reopen, target=convergence.NavigationTarget(scenario))
-    assert convergence.complete_retained_navigation(webspace, reopen, scenario, expected_projection=retained) is True
+    if reopen_view:
+        assert convergence.claim_navigation(webspace, reopen, target=convergence.NavigationTarget(scenario))
+        assert convergence.complete_retained_navigation(webspace, reopen, scenario, expected_projection=retained) is True
+    current_fence = reopen if reopen_view else original
     monkeypatch.setattr(runtime, "get_webspace_rebuild_materialized_payload", lambda _: {"scenario_id": scenario, "navigation_id": original})
 
     def observe(**claims):
@@ -4690,11 +4697,11 @@ def test_cold_room_rebuild_preserves_the_retained_application_authority(monkeypa
     if change:
         assert ready is False and not writes
         assert convergence.snapshot(webspace)["generation"] == "previous"
-        assert convergence.current_navigation_fence(webspace) == ("nav:newer" if change == "navigation" else reopen)
+        assert convergence.current_navigation_fence(webspace) == ("nav:newer" if change == "navigation" else current_fence)
         return
     assert ready is True and writes
     assert convergence.snapshot(webspace)["identity"]["application_release_digest"] == identity["application_release_digest"]
-    assert convergence.current_navigation_fence(webspace) == reopen
+    assert convergence.current_navigation_fence(webspace) == current_fence
 
 
 def test_room_bootstrap_stuck_incident_is_sticky_until_ready() -> None:

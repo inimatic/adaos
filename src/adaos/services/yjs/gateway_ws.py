@@ -9826,14 +9826,25 @@ async def _ensure_room_effective_materialized(
     # Re-running WebspaceScenarioRuntime during cold room bootstrap used to
     # spend 6-11 seconds rebuilding catalog sources (and could race an HTTP
     # first-paint snapshot over the same native document).
-    try:
-        from adaos.services.scenario.webspace_runtime import (  # pylint: disable=import-outside-toplevel
-            get_webspace_rebuild_materialized_payload,
-        )
+    from adaos.services.yjs.projection_convergence import retained_projection_contract
 
-        cached_payload = get_webspace_rebuild_materialized_payload(webspace_id)
-    except Exception:
-        cached_payload = None
+    basis = runtime_refresh_basis(webspace_id)
+    retained = None
+    if (basis["ready"] and basis["navigation_fence"] and basis["scenario_id"] == expected_scenario
+            and (seed_result or {}).get("space") == "workspace"):
+        retained = retained_projection_contract(webspace_id, expected_scenario)
+    previous_identity = (retained or {}).get("identity") or {}
+    retain_application = bool(previous_identity.get("application_id") and previous_identity.get("application_release_digest"))
+    cached_payload = None
+    if not retain_application:
+        try:
+            from adaos.services.scenario.webspace_runtime import (  # pylint: disable=import-outside-toplevel
+                get_webspace_rebuild_materialized_payload,
+            )
+
+            cached_payload = get_webspace_rebuild_materialized_payload(webspace_id)
+        except Exception:
+            pass
     cached_scenario = (
         str(cached_payload.get("scenario_id") or "").strip()
         if isinstance(cached_payload, Mapping)
@@ -9909,27 +9920,22 @@ async def _ensure_room_effective_materialized(
             WebspaceScenarioRuntime, _scenario_switch_materialization_identity,
         )
         from adaos.services.scenario.webspace_components.cache import materialized_payload_release_matches
-        from adaos.services.yjs.projection_convergence import retained_projection_contract
 
         identity = None
-        retained_basis = None
-        basis = runtime_refresh_basis(webspace_id)
-        if (basis["reason"] == "retained_projection" and basis["scenario_id"] == expected_scenario
-                and (seed_result or {}).get("space") == "workspace"):
-            retained = retained_projection_contract(webspace_id, expected_scenario)
-            previous = (retained or {}).get("identity") or {}
-            if previous.get("application_id") and previous.get("application_release_digest"):
-                from adaos.services.runtime_executor import run_runtime_interactive
+        if retain_application:
+            from adaos.services.runtime_executor import run_runtime_interactive
 
-                identity = await run_runtime_interactive(
-                    _scenario_switch_materialization_identity, webspace_id=webspace_id,
-                    scenario_id=expected_scenario, source_mode="workspace", require_addressed=True,
-                )
-                if identity is None or any(identity.get(key) != previous.get(key) for key in (
-                    "application_id", "application_release_digest", "runtime_authority_digest",
-                )):
-                    raise ApplicationReleaseChanged()
-                retained_basis = basis
+            # A passive attachment and a no-op reopen both reconstruct an
+            # existing view. Resolve its current edition through the owner
+            # and reuse its prepared payload without replaying the old Open.
+            identity = await run_runtime_interactive(
+                _scenario_switch_materialization_identity, webspace_id=webspace_id,
+                scenario_id=expected_scenario, source_mode="workspace", require_addressed=True,
+            )
+            if identity is None or any(identity.get(key) != previous_identity.get(key) for key in (
+                "application_id", "application_release_digest", "runtime_authority_digest",
+            )):
+                raise ApplicationReleaseChanged()
         runtime = WebspaceScenarioRuntime()
         await runtime.resolve_materialized_payload_async(
             webspace_id,
@@ -9955,8 +9961,8 @@ async def _ensure_room_effective_materialized(
             reason="room_bootstrap.resolve_apply",
             persist_repair=True,
             persist_before_observers=True,
-            **({"materialization_identity": identity, "retained_projection_basis": retained_basis}
-               if retained_basis is not None else {}),
+            **({"materialization_identity": identity, "retained_projection_basis": basis}
+               if identity is not None else {}),
         )
         if not bool(apply_result.get("ready")):
             raise RuntimeError(
