@@ -347,6 +347,61 @@ def test_bootstrap_trusts_nested_required_paths_from_ready_marker(monkeypatch) -
     assert store.write_calls == 1
 
 
+def test_bootstrap_reuses_native_application_checkpoint_with_a_stale_environment(monkeypatch) -> None:
+    from adaos.services.yjs.scenario_projection import commit_projection, open_projection, write_projection_branch
+
+    scenario = "selected-app"
+    materialization = {
+        "scenario_id": scenario,
+        "generation": "committed-generation",
+        "navigation_id": "nav:committed",
+        "payload_hash": "current-projection",
+        "complete": True,
+        "required_branches": ["ui.application", "data.catalog"],
+        "identity": {"application_id": "selected-app", "application_release_digest": "sha256:" + "a" * 64},
+    }
+
+    def apply_state(doc: Y.YDoc) -> None:
+        ui = doc.get_map("ui")
+        runtime = doc.get_map("runtime")
+        with doc.begin_transaction() as txn:
+            ui.set(txn, "current_scenario", scenario)
+            projections, node = open_projection(ui, txn, scenario, "workspace")
+            write_projection_branch(node, txn, "ui.application", {"desktop": {"pageSchema": {}}})
+            write_projection_branch(node, txn, "data.catalog", {"apps": [], "widgets": []})
+            commit_projection(doc, txn, scenario, projections, node, materialization["payload_hash"])
+            runtime.set(txn, "materialization", Y.YMap({
+                **materialization,
+                "required_branches": Y.YArray(materialization["required_branches"]),
+                "identity": Y.YMap(materialization["identity"]),
+            }))
+            runtime.set(txn, "environment", Y.YMap({
+                "mode": "prod", "materialization": {**materialization, "generation": "stale-generation"},
+            }))
+            runtime.set(txn, bootstrap_module.BOOTSTRAP_RUNTIME_KEY, Y.YMap({
+                "scenario_id": scenario, "state": "ready", "ready": True,
+            }))
+
+    def no_rebuild():
+        pytest.fail("a qualifying native checkpoint must not reseed the scenario")
+
+    store = _FakeStore(apply_state=apply_state)
+    monkeypatch.setattr(bootstrap_module, "_scenario_manager", no_rebuild)
+    monkeypatch.setattr(bootstrap_module, "runtime_environment_payload", lambda: {"mode": "prod"})
+    doc = Y.YDoc()
+    result = asyncio.run(bootstrap_module.ensure_webspace_seeded_from_scenario(
+        store, webspace_id="desktop", default_scenario_id=scenario, ydoc=doc,
+    ))
+
+    assert result["mode"] == "persisted_effective_state"
+    assert result["persisted_effective_state_ready"] is True
+    assert store.write_calls == 1
+    runtime = doc.get_map("runtime")
+    assert isinstance(runtime.get("materialization"), Y.YMap)
+    assert runtime.get("materialization").get("generation") == "committed-generation"
+    assert runtime.get("environment").get("materialization") == materialization
+
+
 def test_persisted_effective_state_status_reports_bounded_rejection_reason() -> None:
     ydoc = Y.YDoc()
     with ydoc.begin_transaction() as txn:
@@ -414,14 +469,22 @@ def test_bootstrap_restores_materialization_from_server_owned_register() -> None
     canonical = ydoc.get_map("runtime").get("materialization")
     assert canonical["scenario_id"] == "web_desktop"
 
-    # Reproduce a reconnecting browser winning the atomic environment LWW
-    # register with a locally cached object that predates materialization.
+    # A reconnecting browser may restore an older environment for the same
+    # scenario while the server-owned generation remains current.
     with ydoc.begin_transaction() as txn:
-        ydoc.get_map("runtime").set(txn, "environment", {"mode": "dev"})
+        runtime = ydoc.get_map("runtime")
+        runtime.set(txn, "environment", {"mode": "dev", "materialization": {
+            **canonical, "generation": "stale-generation",
+        }})
+    bootstrap_module.write_runtime_bootstrap_state(
+        ydoc, webspace_id="desktop", scenario_id="web_desktop", state="ready",
+        stage="room_bootstrap_ready", ready=True,
+    )
+    assert ydoc.get_map("runtime").get("materialization") == canonical
 
     assert bootstrap_module._project_runtime_environment(ydoc) is True
     restored = ydoc.get_map("runtime").get("environment")
-    assert restored["materialization"]["scenario_id"] == "web_desktop"
+    assert restored["materialization"] == canonical
     ready, reason, _details = bootstrap_module._persisted_effective_state_status(
         ydoc,
         scenario_id="web_desktop",
