@@ -25,7 +25,7 @@ def activity_message(words):
         {"name": "event", "surface_ref": "surface:readiness-summary", "field": "title"}]}
 
 
-def notice_input(project_ref, *, locale="en", optional=False, profile=PROFILE_V5, notice_statement=None):
+def notice_input(project_ref, *, locale="en", optional=False, profile=PROFILE_V5, notice_statement=None, source_ref=None):
     literal = OBLIGATIONS[locale]
     phrase = notice_statement or (f'Покажи пояснение «{literal}».' if locale == "ru" else f'Show a notice "{literal}".')
     if optional:
@@ -34,7 +34,8 @@ def notice_input(project_ref, *, locale="en", optional=False, profile=PROFILE_V5
                  "An illustrative conversation and a sample readiness summary.\n"
                  "No external effects.\n" + phrase)
     intent = capture_intent(statement, locale=locale, project_ref=project_ref,
-                            authority={"external_effects": "denied", "destructive_effects": "denied"})
+                            authority={"external_effects": "denied", "destructive_effects": "denied"},
+                            **({"source": {"kind": "chat", "ref": source_ref}} if source_ref else {}))
     task = admit_task_source(statement, metadata={"prototype_intent": intent,
         "prototype_brief": compile_prototype_brief(intent), "builder_activity_design_profile": profile})["task_spec"]
     rules = [("information", "runtime", "product"), ("ui", "layout", "product"), ("policy", "policy", "policy"),

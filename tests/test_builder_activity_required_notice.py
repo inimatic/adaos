@@ -139,6 +139,18 @@ def test_required_guidance_rechecks_the_frozen_source_and_candidate_not_the_proo
     assert [row["code"] for row in failure["findings"]] == ["task.disclosure_text_missing"]
 
 
+def test_required_notice_coverage_cannot_claim_an_unrelated_surface_for_the_exact_clause():
+    intent, task, proposal, literal, clause = activity_notice_source()
+    _, brief = admit_interpretation(task, proposal, intent)
+    candidate = notice_candidate(brief, clause, surface_title=tr(literal, literal))
+    [binding] = [row for row in candidate["requirement_bindings"] if row["semantic_refs"] == [{"kind": "moment", "id": "review"}]]
+    binding["semantic_refs"] = [{"kind": "surface", "id": "readiness-summary"}]
+    with pytest.raises(SemanticPrototypeValidationError) as refused:
+        compile_semantic_prototype_candidate(candidate, brief=brief, project_ref=task["scope"]["project_ref"])
+    [finding] = refused.value.findings
+    assert finding["code"] == "task.required_guidance_binding_mismatch" and finding["source_clause_ids"] == [clause]
+
+
 def test_closed_authoring_advances_to_the_candidate_only_with_essential_copy(tmp_path, monkeypatch):
     class ClosedProvider(Provider):
         def wait(self, job_id, **_options):

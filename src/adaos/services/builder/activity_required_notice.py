@@ -134,3 +134,23 @@ def verify_required_guidance_contract(context, contract):
 
 def covers_required_notice(constraint, value, atoms, source):
     return any(value in atom["values"] and _covers(constraint, atom, source) for atom in atoms)
+
+
+def required_notice_evidence_targets(context, contract, atoms):
+    """Only a pre-existing, pure notice requirement must address this moment.
+
+    Do not turn a generic task clause, corroborating source fact, or optional
+    copy into a new requirement or prescribe its unrelated evidence targets.
+    """
+    from .task_spec import source_clauses
+
+    source = contract["source"]
+    clauses = {row["id"]: row["text"].strip() for row in source_clauses(source["statement"])}
+    anchors = {row["source_ref"]: row["moment_ref"] for row in context["design_candidate"]["required_guidance"]}
+    by_clause = {tuple(atom["clause_ids"]): anchors[atom["source_expectation_ref"]] for atom in atoms}
+    for requirement in contract["requirements"]:
+        cited = tuple(requirement["clause_ids"])
+        if (cited in by_clause and len(cited) == 1 and requirement.get("status") == "active"
+                and requirement.get("source_digest") == source["digest"] and requirement.get("kind") == "ui"
+                and requirement.get("operation") is None and requirement["statement"].strip() == clauses.get(cited[0])):
+            yield requirement, by_clause[cited]

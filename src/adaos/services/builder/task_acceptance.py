@@ -217,7 +217,8 @@ def task_candidate_findings(document, brief, *, previous=None):
                  if str(record.get('id'))==subject]
         return exact[0] if not known and len(exact)==1 else (None,None)
 
-    essential_notices = None
+    from .activity_required_notice import covers_required_notice, observed_required_guidance, required_notice_evidence_targets
+    essential_notices = observed_required_guidance(document, brief, contract)
     for constraint in effective_constraints(contract):
         kind, expected = constraint["kind"], constraint["values"]
         if kind in KINDS:
@@ -313,9 +314,6 @@ def task_candidate_findings(document, brief, *, previous=None):
             missing = [value for value in expected if not _literal_text(value, names, whole=_DISPLAY_MATCH[kind])]
             if not missing:
                 continue
-            from .activity_required_notice import covers_required_notice, observed_required_guidance
-            if essential_notices is None:
-                essential_notices = observed_required_guidance(document, brief, contract)
             if any(not covers_required_notice(constraint, value, essential_notices, contract['source']) for value in missing):
                 add('task.disclosure_text_missing', 'Required explanatory text has no UI label surface: ' + repr(expected), constraint)
         elif kind == "locale":
@@ -336,6 +334,12 @@ def task_candidate_findings(document, brief, *, previous=None):
             actual = query.get("search_field_refs") or ([query["field_ref"]] if query.get("field_ref") else [])
             if any(field is None for field in fields) or set(actual) != {field["id"] for field in fields if field}:
                 add("task.query_scope_mismatch", f"Search must be restricted to source fields {expected!r}", constraint)
+    if essential_notices:
+        for requirement, target in required_notice_evidence_targets(brief["interface_context"], contract, essential_notices):
+            if target not in bindings.get(requirement["id"], set()):
+                add("task.required_guidance_binding_mismatch",
+                    "The existing notice requirement must point to its source-bound activity guidance, not an unrelated surface.",
+                    requirement)
     return findings
 
 
