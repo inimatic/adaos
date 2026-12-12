@@ -650,6 +650,7 @@ def test_confirmed_selection_retry_is_bound_to_actual_commit_not_newer_intent(mo
 
 @pytest.mark.parametrize("transition", [
     "restart", "reselection", "revoked", "placement_changed", "writer_still_locked", "already_applied",
+    "home_changed", "workspace_deleted",
 ])
 def test_deferred_selector_recovers_only_the_accepted_native_cut(monkeypatch, transition):
     from collections import OrderedDict
@@ -663,10 +664,13 @@ def test_deferred_selector_recovers_only_the_accepted_native_cut(monkeypatch, tr
 
     webspace = f"selector-recovery-{transition.replace('_', '-')}"
     ensure_workspace(webspace)
+    if transition == "home_changed":
+        set_workspace_manifest(webspace, home_scenario="media_center")
     previous = set_workspace_current_scenario_overlay(webspace, "applications")
     principal = DesktopPrincipal(SubjectRef("session", "original-session"), "original-session", time.time() + 120)
     binding = DesktopNavigationAccess(principal, (principal.actor, SubjectRef("user", "original-user")))
-    target = convergence.NavigationTarget("media_center", desktop_access=binding)
+    target = convergence.NavigationTarget("media_center", home_navigation=transition == "home_changed",
+                                          desktop_access=binding)
     request_id = "nav:selection-accepted"
     release_digest = "sha256:" + "a" * 64
     authority_digest = "sha256:" + "b" * 64
@@ -713,6 +717,11 @@ def test_deferred_selector_recovers_only_the_accepted_native_cut(monkeypatch, tr
         if transition == "reselection":
             reselected = set_workspace_current_scenario_overlay(webspace, "applications")
             assert reselected.selection_revision != previous.selection_revision
+        elif transition == "home_changed":
+            newer_home = set_workspace_manifest(webspace, home_scenario="web_desktop")
+            assert newer_home.selection_revision != previous.selection_revision
+        elif transition == "workspace_deleted":
+            workspace_index_module.delete_workspace(webspace)
         elif transition == "already_applied":
             workspace_index_module._set_workspace_current_scenario_overlay(
                 webspace, "media_center", require_existing=True,
@@ -725,13 +734,22 @@ def test_deferred_selector_recovers_only_the_accepted_native_cut(monkeypatch, tr
             assert read_deferred_selection(webspace) == recorded
             external.rollback()
 
+    if transition == "workspace_deleted":
+        with pytest.raises(workspace_index_module.WorkspaceDeletedError):
+            workspace_index_module.recover_workspace_selection(previous)
+        assert workspace_index_module.observe_workspace_manifest(webspace) is None
+        assert not checked
+        return
+
     result = workspace_index_module.recover_workspace_selection(previous)
     if transition in {"restart", "writer_still_locked", "already_applied"}:
         assert result.current_scenario_overlay == "media_center" and result.selection_revision == recorded.next_revision
         assert workspace_index_module.recover_workspace_selection(result).selection_revision == result.selection_revision
     else:
         assert result.current_scenario_overlay == "applications"
-    assert checked == ([] if transition in {"reselection", "already_applied"} else [release_digest])
+    if transition == "home_changed":
+        assert result.effective_home_scenario == "web_desktop"
+    assert checked == ([] if transition in {"reselection", "already_applied", "home_changed"} else [release_digest])
     assert read_deferred_selection(webspace) is None
     assert convergence.navigation_selector_persistence(webspace) is None
     assert not convergence.navigation_request_known(webspace, request_id)
