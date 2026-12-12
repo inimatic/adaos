@@ -304,11 +304,14 @@ class _WriteGate:
             process_deadline = time.monotonic() + process_timeout_s
             if deadline is not None:
                 process_deadline = min(process_deadline, deadline)
+            bounded_timeout = "database is locked: timed out waiting for the bounded AdaOS write gate"
             while True:
                 if deadline is not None and time.monotonic() >= process_deadline:
-                    raise sqlite3.OperationalError("database is locked: timed out waiting for the bounded AdaOS write gate")
+                    raise sqlite3.OperationalError(bounded_timeout)
                 first_waiter = self._first_live_waiter()
                 if first_waiter == waiter_path:
+                    if deadline is not None and time.monotonic() >= process_deadline:
+                        raise sqlite3.OperationalError(bounded_timeout)
                     try:
                         _try_lock_file(handle)
                     except (BlockingIOError, OSError):
@@ -322,6 +325,11 @@ class _WriteGate:
                         except OSError:
                             pass
                         waiter_path = None
+                        # The queue scan and kernel call can stall on a
+                        # loaded host. An expired contender retires its
+                        # handle through the same cleanup as a failed wait.
+                        if deadline is not None and time.monotonic() >= process_deadline:
+                            raise sqlite3.OperationalError(bounded_timeout)
                         self._owner_thread_id = thread_id
                         self._depth = 1
                         self._handle = handle

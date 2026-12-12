@@ -306,6 +306,46 @@ def test_secondary_persistence_write_gate_respects_explicit_wait_budget(tmp_path
         con.commit()
 
 
+@pytest.mark.parametrize("delayed_phase", ["waiter_observation", "kernel_acquisition"])
+def test_bounded_write_cannot_start_after_process_admission_consumes_budget(tmp_path: Path, monkeypatch, delayed_phase):
+    from adaos.adapters.db import sqlite_store
+
+    sql = SQLite(_FakePaths(tmp_path))
+    with sql.connect() as con:
+        con.execute("CREATE TABLE gate_probe(id INTEGER PRIMARY KEY)")
+        con.commit()
+        gate = con._adaos_write_gate
+        clock = [time.monotonic()]
+        first_waiter, try_lock = gate._first_live_waiter, sqlite_store._try_lock_file
+
+        def observe_waiter():
+            waiter = first_waiter()
+            if delayed_phase == "waiter_observation":
+                clock[0] += 0.1
+            return waiter
+
+        def acquire_kernel_lock(handle):
+            try_lock(handle)
+            if delayed_phase == "kernel_acquisition":
+                clock[0] += 0.1
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite_store.time, "monotonic", lambda: clock[0])
+            patch.setattr(gate, "_first_live_waiter", observe_waiter)
+            patch.setattr(sqlite_store, "_try_lock_file", acquire_kernel_lock)
+            con.set_write_gate_timeout(0.05)
+            with pytest.raises(sqlite3.OperationalError, match="bounded AdaOS write gate"):
+                con.execute("INSERT INTO gate_probe DEFAULT VALUES")
+        assert not con.in_transaction
+        assert not tuple(gate._waiter_dir.glob("*.waiter"))
+        assert con.execute("SELECT COUNT(*) FROM gate_probe").fetchone() == (0,)
+
+    with sql.connect() as con:
+        con.execute("INSERT INTO gate_probe DEFAULT VALUES")
+        con.commit()
+        assert con.execute("SELECT COUNT(*) FROM gate_probe").fetchone() == (1,)
+
+
 def test_sqlite_process_write_gate_serializes_separate_processes(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("ADAOS_SQLITE_TIMEOUT_S", "0.05")
     monkeypatch.setenv("ADAOS_SQLITE_PROCESS_WRITE_GATE_TIMEOUT_S", "2.0")
