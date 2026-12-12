@@ -206,6 +206,18 @@ _TURN_DECISIONS = {
                                               "ru": "Вариант порядка пока не готов к проверке. Прототип не изменён."},
     "activity_order_suggestion_no_effect": {"en": "No applicable order was proposed for those panels. You can describe which panel should come first.",
                                                "ru": "Подходящего нового порядка нет. Можно указать, какую панель вы хотите видеть первой."},
+    "activity_advice_exact_request": {"en": 'Name the stage, language and exact replacement. Example: Set the tip for "Review" in English to "Compare before choosing".',
+                                       "ru": "Укажите название этапа, язык и точный новый текст. Например: Измени подсказку этапа «Проверка» на русском: «Сравните варианты»."},
+    "activity_advice_exact_moment": {"en": "Name one existing stage of the current application using its visible name. The Prototype has not changed.",
+                                      "ru": "Укажите видимое название одного этапа текущего приложения. Прототип не изменён."},
+    "activity_advice_needs_prototype": {"en": "Open the current Prototype before editing an existing tip.",
+                                         "ru": "Сначала откройте текущую редакцию прототипа, чтобы изменить её подсказку."},
+    "activity_advice_unavailable": {"en": "There is no independently editable short tip in that language for this stage. Nothing changed.",
+                                     "ru": "На этом этапе нет короткой подсказки, которую можно заменить отдельно на выбранном языке. Прототип не изменён."},
+    "activity_advice_parameters": {"en": "Keep the exact existing variables in braces. A tip edit cannot add or remove a data binding.",
+                                    "ru": "Сохраните те же имена переменных в фигурных скобках. Замена подсказки не добавляет и не убирает данные."},
+    "activity_advice_exact_review": {"en": "Only the optional tip changes. Before: {before}. After: {after}. Existing data variables and required guidance stay the same.",
+                                      "ru": "Изменится только необязательная подсказка. Сейчас: {before}. После: {after}. Переменные данных и обязательные указания останутся прежними."},
 }
 
 

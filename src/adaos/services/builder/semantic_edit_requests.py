@@ -26,6 +26,10 @@ def parse_request(instruction: str) -> dict[str, Any] | None:
     order = parse_order_request(text)
     if order is not None:
         return order
+    from .activity_advice_revision import parse_advice_request
+    advice = parse_advice_request(text)
+    if advice is not None:
+        return advice
     undo = _UNDO.fullmatch(text)
     if undo:
         family = next(value for value in undo.groups() if value)
@@ -47,6 +51,9 @@ def plan(document: Mapping[str, Any], parsed: Mapping[str, Any]) -> dict[str, An
     if parsed['kind'] == 'moment_order':
         from .activity_order_revision import plan_order_request
         return plan_order_request(document, parsed)
+    if parsed['kind'] == 'moment_advice':
+        from .activity_advice_revision import plan_advice_request
+        return plan_advice_request(document, parsed)
     if parsed['kind'] != 'reorder':
         return labels.plan(document, parsed)
     matches = [(view, locale) for view in document['views'] for locale in ('en', 'ru')

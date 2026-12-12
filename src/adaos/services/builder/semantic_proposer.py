@@ -231,6 +231,8 @@ class SemanticProposer:
         record = _read(path)
         if record.get('verbatim_order_digest') is not None:
             raise BuilderWorkflowError('verbatim presentation order does not admit a model proposal')
+        if record.get('verbatim_advice_digest') is not None:
+            raise BuilderWorkflowError('verbatim advice copy does not admit a model proposal')
         model_order = record.get('model_order_scope') is not None
         if model_order and output_mode != 'bounded_ops':
             raise BuilderWorkflowError('one existing role admits only a bounded presentation order suggestion')

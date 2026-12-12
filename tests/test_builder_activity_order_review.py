@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import copy
 import json
+from pathlib import Path
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from adaos.services.builder.activity_order_revision import (
     derive_order_revision, exact_order_captions, parse_order_request, plan_order_request,
@@ -123,6 +125,8 @@ def test_an_exact_human_decision_and_reviewed_inverse_create_two_real_successors
     assert workflow.lifecycle_state("scenario", root.name)["delivery"] == before_process["delivery"]
     inspected = service.graph.inspect(project_ref=address["project_ref"])
     assert inspected["status"] == "verified" and inspected["write_count"] == 1
+    contract = Path(__file__).resolve().parents[1] / "src/adaos/abi/builder.semantic_inspector.v1.schema.json"
+    Draft202012Validator(json.loads(contract.read_text(encoding="utf-8"))).validate(inspected)
     assert inspected["transaction"]["design_revision"]["decision"]["response_id"] == adopted["response_id"]
     assert inspected["transaction"]["design_revision"]["brief_digest"] == next_value["brief"]["digest"]
     # An already observed effect must not require a working compiler or

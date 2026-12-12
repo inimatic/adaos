@@ -10,7 +10,7 @@ from adaos.services.artifact_pipeline.storage import atomic_write_json
 
 from .publication_edit_basis import PublicationEditBasis, canonical_document
 from .prototype_publications import PrototypePublications
-from .semantic_graph import JOURNAL_SCHEMA, _read, digest, reduce_graph
+from .semantic_graph import JOURNAL_SCHEMA, MOMENT_ADVICE_COPY, REVIEWED_ACTIVITY_OPERATIONS, _read, digest, reduce_graph
 from .semantic_ui import _operation_root
 from .workflow import BuilderWorkflowError, BuilderWorkflowService
 
@@ -57,50 +57,59 @@ def validate_prepared_result(workflow: BuilderWorkflowService, journal: Mapping[
             or prepared["webui_digest"] != result["artifact_digest"]
             or prepared["preparation_ref"] != result["preparation_ref"]):
         raise BuilderWorkflowError("Immutable semantic transaction differs from its prepared publication")
-    from .activity_order_revision import derive_order_revision, is_order_revision
-    if is_order_revision(request["ops"]):
+    if _reviewed_activity_edit(request["ops"]):
         prior = owner.load(request["base_publication_ref"])
         successor = owner.load(result["publication_ref"])
         before, after = canonical_document(prior), canonical_document(successor)
         # A committed effect can outlive the compiler that admitted it. Verify
         # the small derivation directly from immutable bytes, without replay,
         # normalizing a document under today's rules, or recompiling.
-        unsealed_order = {**after, "brief_ref": before["brief_ref"], "brief_digest": before["brief_digest"]}
-        derived = derive_order_revision(before, prior["brief"], request["ops"][0],
-                                        reduced={"semantic_document": unsealed_order})
-        design_revision = _order_decision_proof(workflow, request, derived.layout_receipt)
+        unsealed_layout = {**after, "brief_ref": before["brief_ref"], "brief_digest": before["brief_digest"]}
+        derived = _derive_activity_revision(before, prior["brief"], request["ops"][0],
+                                            reduced={"semantic_document": unsealed_layout})
+        design_revision = _activity_decision_proof(workflow, request, derived.layout_receipt)
         if (result.get("design_revision") != design_revision
                 or prior["seed"]["project_ref"] != request["project_ref"]
                 or digest(before) != request["base_hash"] or before["brief_ref"] != design_revision["previous_brief_ref"]
                 or result.get("semantic_digest") != design_revision["semantic_digest"]
                 or successor["document"] != derived.document or successor["brief"] != derived.brief
                 or after != derived.document):
-            raise BuilderWorkflowError("Prepared presentation order differs from its reviewed design/source")
+            raise BuilderWorkflowError("Prepared activity presentation differs from its reviewed design/source")
 
 
-def _order_decision_proof(workflow, request, receipt):
+def _reviewed_activity_edit(ops):
+    return len(ops) == 1 and ops[0]["kind"] in REVIEWED_ACTIVITY_OPERATIONS
+
+
+def _derive_activity_revision(document, brief, operation, *, reduced):
+    from .activity_advice_revision import derive_advice_revision
+    from .activity_order_revision import derive_order_revision
+
+    derive = derive_advice_revision if operation["kind"] == MOMENT_ADVICE_COPY else derive_order_revision
+    return derive(document, brief, operation, reduced=reduced)
+
+
+def _activity_decision_proof(workflow, request, receipt):
     from .semantic_admission import SemanticAdmissionService
     from .semantic_graph import SemanticGraphService
 
-    selected = SemanticAdmissionService(SemanticGraphService(workflow)).selected_order_decision(request)
+    selected = SemanticAdmissionService(SemanticGraphService(workflow)).selected_activity_decision(request)
     return {**{key: value for key, value in receipt.items() if key != "captions"}, "decision": selected}
 
 
 def _replay_source(workflow, request, document, brief):
     """Keep the one write and its mechanically derived source identity distinct."""
-    from .activity_order_revision import derive_order_revision, is_order_revision
-
     reduced = reduce_graph(document, request["ops"], write_refs=request["write_refs"])
-    if not is_order_revision(request["ops"]):
+    if not _reviewed_activity_edit(request["ops"]):
         return reduced, brief, None
     from .semantic_graph_model import semantic_document_to_graph, semantic_graph_diff, semantic_graph_receipt
 
-    derived = derive_order_revision(document, brief, request["ops"][0], reduced=reduced)
+    derived = _derive_activity_revision(document, brief, request["ops"][0], reduced=reduced)
     graph = semantic_document_to_graph(derived.document)
     # The canonical graph explains both the authored property and the two
     # derived Brief refs. The admitted property write set remains singular.
     actual_diff = semantic_graph_diff(semantic_document_to_graph(document), graph)
-    design_revision = _order_decision_proof(workflow, request, derived.layout_receipt)
+    design_revision = _activity_decision_proof(workflow, request, derived.layout_receipt)
     return {**reduced, "semantic_document": derived.document, "semantic_digest": design_revision["semantic_digest"],
             "semantic_graph_receipt": semantic_graph_receipt(graph), "graph_diff": actual_diff}, derived.brief, design_revision
 

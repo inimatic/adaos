@@ -33,10 +33,12 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
     literal = semantic_edit_requests.parse_request(turn["text"]) if refinement is None else None
     order_request = literal is not None and (literal["kind"] == "moment_order"
         or literal.get("reason") == "exact_panel_and_activity_names_required")
+    advice_request = literal is not None and (literal["kind"] == "moment_advice"
+        or literal.get("reason") == "activity_advice_exact_request")
     suggestion = parse_copy_suggestion(turn["text"]) if literal is None and refinement is None else None
     suggestion = suggestion or (parse_order_suggestion(turn["text"]) if literal is None and refinement is None else None)
     order_suggestion = suggestion is not None and suggestion.get("kind") == "order_suggestion"
-    if turn.get("addressed_projects") and refinement is None and not (order_suggestion or order_request):
+    if turn.get("addressed_projects") and refinement is None and not (order_suggestion or order_request or advice_request):
         return None
     if literal is None and suggestion is None and refinement is None:
         return None
@@ -67,6 +69,8 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
             return hint(refinement_family + "_refinement_expected")
     if turn.get("addressed_projects") and (order_suggestion or order_request):
         return hint("activity_order_suggestion_scope")
+    if turn.get("addressed_projects") and advice_request:
+        return hint("activity_advice_exact_moment")
     service = SemanticAdmissionService.from_context()
     try:
         head = service.graph.workflow._committed_prototype_publication("scenario", identity, include_snapshot=False)
@@ -75,6 +79,8 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
                 return hint(refinement_family + "_refinement_unavailable")
             if order_request or order_suggestion:
                 return hint("activity_order_needs_prototype")
+            if advice_request:
+                return hint("activity_advice_needs_prototype")
             return hint("copy_suggestion_needs_prototype") if suggestion is not None else None
         if cancelled is not None and cancelled.is_set():
             return cancelled_reply()
@@ -116,6 +122,8 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
                     if result.get("reason") == "panel_order_names_unavailable":
                         return hint("activity_order_names_unavailable")
                     return hint("activity_order_exact_names")
+                if advice_request:
+                    return hint(result.get("reason", "activity_advice_exact_request"))
                 if literal["kind"] == "undo":
                     return stop("explicit_inverse_required",
                         "У последнего изменения нет подходящего точного отменяющего действия. Опишите, что вернуть.",

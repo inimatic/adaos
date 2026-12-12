@@ -8,13 +8,14 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .semantic_graph import INSPECTION_SELECTION, MOMENT_MEMBER_ORDER, digest, operation_write_set
+from .semantic_graph import INSPECTION_SELECTION, MOMENT_ADVICE_COPY, MOMENT_MEMBER_ORDER, digest, operation_write_set
 from .workflow import BuilderWorkflowError
 
 
 SCHEMA = "adaos.pending_action.review_delta.v1"
 _KINDS = {
     "label.set": "localized_text",
+    MOMENT_ADVICE_COPY: "localized_text",
     INSPECTION_SELECTION: "initial_selection",
     "view.fields.reorder": "column_order",
     "view.scope.value.set": "filter_value",

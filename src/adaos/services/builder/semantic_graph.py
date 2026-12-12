@@ -30,9 +30,11 @@ BOUNDED_REDUCER = "semantic_graph.bounded.v1"
 INSPECTION_SELECTION = "surface.inspection.selection.set"
 INSPECTION_PROPERTY = "fixture.initial_selection_ref"
 MOMENT_MEMBER_ORDER = "activity.moment.members.reorder"
+MOMENT_ADVICE_COPY = "activity.moment.advice.set"
+REVIEWED_ACTIVITY_OPERATIONS = frozenset({MOMENT_MEMBER_ORDER, MOMENT_ADVICE_COPY})
 WORKSPACE_LAYOUT_OPERATIONS = frozenset({
     "workspace.group.members.reorder", "workspace.mode.regions.set", "workspace.initial_mode.set",
-    MOMENT_MEMBER_ORDER,
+    *REVIEWED_ACTIVITY_OPERATIONS,
 })
 _BASELINE_COMPILE_CACHE: dict[tuple[str, str, str, str], dict[str, Any]] = {}
 
@@ -153,6 +155,8 @@ def operation_property(operation: Mapping[str, Any]) -> str:
         return "mode_switcher.initial_mode"
     if kind == MOMENT_MEMBER_ORDER:
         return operation["role"] + "_refs"
+    if kind == MOMENT_ADVICE_COPY:
+        return "advice." + operation["locale"]
     return "field_refs"
 
 
@@ -161,7 +165,7 @@ def operation_write_set(ops: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]
     rows = []
     for item in ops:
         kind = item["kind"]
-        value_key = {"label.set": "text", "view.fields.reorder": "field_refs",
+        value_key = {"label.set": "text", MOMENT_ADVICE_COPY: "text", "view.fields.reorder": "field_refs",
                      "workspace.group.members.reorder": "member_refs", MOMENT_MEMBER_ORDER: "member_refs",
                      "workspace.mode.regions.set": "region_refs"}.get(kind, "value")
         row = {"seq": item["seq"], "kind": kind, "ref": item["ref"],
@@ -285,6 +289,12 @@ def reduce_semantic_graph(graph: Mapping[str, Any], ops: Sequence[Mapping[str, A
                     raise BuilderWorkflowError("moment reorder must preserve exactly the members of the same role")
                 inverse.append({**operation, "expected": list(operation["member_refs"]), "member_refs": order})
                 target[role] = list(operation["member_refs"])
+            elif kind == MOMENT_ADVICE_COPY:
+                from .activity_advice_revision import update_advice
+                if node["kind"] != "activity_moment":
+                    raise BuilderWorkflowError("tip edit requires an existing moment")
+                prior = update_advice(target, operation)
+                inverse.append({**operation, "expected": operation["text"], "text": prior})
             elif kind == "workspace.group.members.reorder":
                 if node["kind"] != "workspace_group":
                     raise BuilderWorkflowError("workspace edit requires an existing group")
@@ -690,9 +700,12 @@ class SemanticGraphService:
                     verified = {"request": request, "result": receipt, "status": journal["status"]}
                 if verified:
                     request, receipt = verified["request"], verified["result"]
-                    if all(op["kind"] == MOMENT_MEMBER_ORDER for op in request["ops"]):
+                    if len(request["ops"]) == 1 and request["ops"][0]["kind"] in REVIEWED_ACTIVITY_OPERATIONS:
+                        from .activity_advice_revision import advice_descriptor
                         from .activity_order_revision import order_descriptor
-                        descriptor = order_descriptor(document, request["ops"][0], visible_refs=packet["read_refs"])
+                        op = request["ops"][0]
+                        describe = order_descriptor if op["kind"] == MOMENT_MEMBER_ORDER else advice_descriptor
+                        descriptor = describe(document, op, visible_refs=packet["read_refs"])
                         refs.append(descriptor)
                         packet.update(ref_count=len(refs), read_refs=sorted([*packet["read_refs"], descriptor["ref"]]))
                     stage = "dependency_closure"
@@ -835,8 +848,8 @@ class SemanticGraphService:
         except ValidationError as exc:
             raise BuilderWorkflowError(f"invalid semantic transaction: {exc.message}") from exc
         if any(op["kind"] in WORKSPACE_LAYOUT_OPERATIONS for op in value["ops"]):
-            from .activity_order_revision import is_order_revision
-            if not (is_order_revision(value["ops"]) and "admission" in value and "base_publication_ref" in value):
+            if not (len(value["ops"]) == 1 and value["ops"][0]["kind"] in REVIEWED_ACTIVITY_OPERATIONS
+                    and "admission" in value and "base_publication_ref" in value):
                 raise BuilderWorkflowError("workspace composition changes require a reviewed accepted design")
         if any(op["ref"].startswith("surface:") for op in value["ops"]) and "admission" not in value:
             raise BuilderWorkflowError("fixture surface edits require an explicit Core-issued property admission")

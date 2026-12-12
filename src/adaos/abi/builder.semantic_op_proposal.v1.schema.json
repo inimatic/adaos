@@ -30,7 +30,11 @@
          "ref": {"type": "string", "pattern": "^moment:[a-z][a-z0-9_-]{0,63}$"},
          "role": {"enum": ["focal", "supporting"]},
          "member_refs": {"type": "array", "minItems": 2, "maxItems": 12, "uniqueItems": true,
-           "items": {"type": "string", "pattern": "^(surface|view|group):[a-z][a-z0-9_-]{0,63}$"}}}}
+           "items": {"type": "string", "pattern": "^(surface|view|group):[a-z][a-z0-9_-]{0,63}$"}}}},
+      {"type": "object", "additionalProperties": false, "required": ["kind", "ref", "locale", "text"],
+       "properties": {"kind": {"const": "activity.moment.advice.set"},
+         "ref": {"type": "string", "pattern": "^moment:[a-z][a-z0-9_-]{0,63}$"},
+         "locale": {"enum": ["en", "ru"]}, "text": {"type": "string", "minLength": 1, "maxLength": 240}}}
     ]}}
   }
 }

@@ -169,31 +169,36 @@ def is_order_revision(ops) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
-class ActivityOrderDerivation:
+class ActivityPresentationDerivation:
     document: dict[str, Any]
     brief: dict[str, Any]
     layout_receipt: dict[str, Any]
 
 
-def reviewable_order(document, brief, ref, role):
-    """Read one order from the exact published interface and its accepted Brief."""
+def require_exact_activity_brief(document, brief):
+    """A presentation edit derives only from the accepted immutable interface."""
     if not isinstance(brief, Mapping):
-        raise BuilderWorkflowError("presentation order needs the exact accepted interface Brief")
+        raise BuilderWorkflowError("presentation edit needs the exact accepted interface Brief")
     try:
         verify_identity(brief, id_key="brief_id", prefix="brief:")
     except (ValueError, KeyError) as error:
-        raise BuilderWorkflowError("presentation order needs the exact accepted interface Brief") from error
+        raise BuilderWorkflowError("presentation edit needs the exact accepted interface Brief") from error
     expected_layout = (brief.get("interface_context") or {}).get("layout")
     if (expected_layout != document.get("layout") or brief["brief_id"] != document.get("brief_ref")
             or brief["digest"] != document.get("brief_digest")):
-        raise BuilderWorkflowError("presentation order cannot replace a different or unapproved interface")
+        raise BuilderWorkflowError("presentation edit cannot replace a different or unapproved interface")
+
+
+def reviewable_order(document, brief, ref, role):
+    """Read one order from the exact published interface and its accepted Brief."""
+    require_exact_activity_brief(document, brief)
     before = current_order(document, ref, role)
     if not 2 <= len(before) <= 12:
         raise BuilderWorkflowError("presentation order requires two to twelve existing members")
     return before, exact_order_captions(document, before)
 
 
-def derive_order_revision(document, brief, operation, *, reduced=None) -> ActivityOrderDerivation:
+def derive_order_revision(document, brief, operation, *, reduced=None) -> ActivityPresentationDerivation:
     """Dry derive under the old Brief. This function confers no adoption authority."""
     if operation.get("kind") != MOMENT_MEMBER_ORDER:
         raise BuilderWorkflowError("presentation order needs its exact same-role operation")
@@ -218,4 +223,4 @@ def derive_order_revision(document, brief, operation, *, reduced=None) -> Activi
                "previous_brief_ref": brief["brief_id"], "previous_brief_digest": brief["digest"],
                "brief_ref": updated["brief_id"], "brief_digest": updated["digest"],
                "semantic_digest": digest(revised), "captions": captions}
-    return ActivityOrderDerivation(revised, updated, receipt)
+    return ActivityPresentationDerivation(revised, updated, receipt)

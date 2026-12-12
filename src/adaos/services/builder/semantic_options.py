@@ -49,10 +49,10 @@ def present_verbatim_review(admission: SemanticAdmissionService, *, project_ref:
     if result['status'] != 'review_ready':
         return result
     refinement = _refinement_origin(admission, result['option_set'], scopes, allow_chat_refinement)
-    order_prompt = _order_review_prompt(admission, result['option_set'], locale)
-    _require_order_topic(order_prompt, scopes, project_ref, thread_id, webspace_id)
+    activity_prompt = _activity_review_prompt(admission, result['option_set'], locale)
+    _require_activity_topic(activity_prompt, scopes, project_ref, thread_id, webspace_id)
     return {**result, **_present_frozen(result['option_set'], conversation_id, scopes, locale, webspace_id, thread_id,
-                                       refinement=refinement, extra_prompt=order_prompt)}
+                                       refinement=refinement, extra_prompt=activity_prompt)}
 
 
 def present_model_decision(admission: SemanticAdmissionService, *, project_ref: str, admission_id: str,
@@ -62,10 +62,10 @@ def present_model_decision(admission: SemanticAdmissionService, *, project_ref: 
     scopes = _review_principals(conversation_id, principal_scope)
     option_set = admission.read_model_decision(project_ref=project_ref, admission_id=admission_id)
     refinement = _refinement_origin(admission, option_set, scopes, allow_chat_refinement)
-    order_prompt = _order_review_prompt(admission, option_set, locale)
-    _require_order_topic(order_prompt, scopes, project_ref, thread_id, webspace_id)
+    activity_prompt = _activity_review_prompt(admission, option_set, locale)
+    _require_activity_topic(activity_prompt, scopes, project_ref, thread_id, webspace_id)
     return _present_frozen(option_set, conversation_id, scopes, locale, webspace_id, thread_id,
-                           refinement=refinement, extra_prompt=order_prompt)
+                           refinement=refinement, extra_prompt=activity_prompt)
 
 
 def _refinement_origin(admission, option_set, scopes, enabled):
@@ -75,7 +75,7 @@ def _refinement_origin(admission, option_set, scopes, enabled):
     return (target["kind"], target["source_message_id"]) if target else None
 
 
-def _order_review_prompt(admission, option_set, locale):
+def _activity_review_prompt(admission, option_set, locale):
     """Keep the exact localized evidence readable even by a legacy action renderer."""
     if not any(ref.startswith("moment:") for option in option_set["options"] for ref in option["write_refs"]):
         return None
@@ -87,9 +87,13 @@ def _order_review_prompt(admission, option_set, locale):
     validate_review(review)
     [alternative] = review["alternatives"]
     [effect] = alternative["facts"]
-    if effect["kind"] != "presentation_order":
-        raise BuilderWorkflowError("arrangement action requires complete presentation order evidence")
     language = normalize_builder_locale(locale)
+    if effect["kind"] == "localized_text" and effect["property"] == "advice." + effect["language"]:
+        return builder_turn_decision("activity_advice_exact_review", language).format(
+            before=effect["before"], after=effect["after"],
+        )
+    if effect["kind"] != "presentation_order":
+        raise BuilderWorkflowError("activity presentation action requires complete review evidence")
     captions = effect["captions"][language]
     return builder_turn_decision("activity_order_exact_review", language).format(
         before=" → ".join(captions[ref] for ref in effect["before"]),
@@ -97,10 +101,10 @@ def _order_review_prompt(admission, option_set, locale):
     )
 
 
-def _require_order_topic(prompt, scopes, project_ref, thread_id, webspace_id):
+def _require_activity_topic(prompt, scopes, project_ref, thread_id, webspace_id):
     if prompt and (len(scopes) != 1 or not scopes[0].startswith("user:")
                    or thread_id != "prompt-project:" + project_ref or not webspace_id):
-        raise BuilderWorkflowError("presentation order requires one authenticated Web project topic")
+        raise BuilderWorkflowError("activity presentation edit requires one authenticated Web project topic")
 
 
 def present_refinement(admission: SemanticAdmissionService, turn: Mapping[str, Any],
@@ -150,10 +154,10 @@ def present_refinement(admission: SemanticAdmissionService, turn: Mapping[str, A
     if result["status"] != "review_ready":
         return result
     locale = turn.get("locale") or "en"
-    order_prompt = _order_review_prompt(admission, result["option_set"], locale)
-    _require_order_topic(order_prompt, [actor], project, address["thread_id"], address["webspace_id"])
+    activity_prompt = _activity_review_prompt(admission, result["option_set"], locale)
+    _require_activity_topic(activity_prompt, [actor], project, address["thread_id"], address["webspace_id"])
     return {**result, **_present_frozen(result["option_set"], address["conversation_id"], [actor],
-        locale, address["webspace_id"], address["thread_id"], refinement=(kind, source_id), extra_prompt=order_prompt)}
+        locale, address["webspace_id"], address["thread_id"], refinement=(kind, source_id), extra_prompt=activity_prompt)}
 
 
 def _review_principals(conversation_id: str, principal_scope: Sequence[str]) -> list[str]:
@@ -239,8 +243,8 @@ def _present_frozen(option_set, conversation_id, scopes, locale, webspace_id, th
     return {"option_set": option_set, "interaction": interaction}
 
 
-def order_decision_evidence(*, project_ref, admission_id, option_set_id, option_id, response_id, operation_digest):
-    """Presentation order changes the Brief; it requires the actual trusted UI gesture."""
+def activity_decision_evidence(*, project_ref, admission_id, option_set_id, option_id, response_id, operation_digest):
+    """A presentation edit that derives the Brief requires the actual trusted UI gesture."""
     identifier = "interaction." + option_set_id
     interaction = conversation_store.get_interaction(identifier) or {}
     metadata = interaction.get("metadata") or {}
@@ -264,7 +268,7 @@ def order_decision_evidence(*, project_ref, admission_id, option_set_id, option_
             or effect != {"kind": "semantic_option", "id": option_id, "digest": operation_digest}
             or dispatch.get("response_id") != response_id or dispatch.get("command") != command
             or dispatch.get("status") not in {"dispatching", "succeeded"}):
-        raise BuilderWorkflowError("presentation order requires its exact trusted human decision")
+        raise BuilderWorkflowError("presentation edit requires its exact trusted human decision")
     return {"interaction_id": identifier, "presentation_id": response["presentation_id"],
             "response_id": response_id, "operation_digest": operation_digest}
 
