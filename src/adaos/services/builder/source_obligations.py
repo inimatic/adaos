@@ -41,6 +41,19 @@ def _fold(value):
     return re.sub(r'\s+', ' ', value).strip().casefold()
 
 
+def display_literal_matches(expected, values, *, whole=False):
+    wanted = _fold(str(expected))
+    return bool(wanted) and any(wanted == _fold(str(value)) if whole else bool(re.search(
+        r'(?<!\w)' + re.escape(wanted) + r'(?!\w)', _fold(str(value)))) for value in values)
+
+
+def display_evidence_locale(contract):
+    requested = {locale for row in contract['constraints'] if row['kind'] == 'locale'
+                 for locale in row.get('locale_codes', [])}
+    locale = next(iter(requested)) if len(requested) == 1 else (contract.get('source') or {}).get('locale')
+    return str(locale or '').split('-')[0]
+
+
 def association_heads(text):
     """Explicit ASCII identities and one EN/RU ownership qualifier only."""
     from .source_relations import _unquoted

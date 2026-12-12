@@ -292,6 +292,15 @@ def design_guidance(profile=PROFILE) -> dict[str, Any]:
             "fixed bilingual or the same typed contextual message referencing existing planned values; no new data/effect/requirement. "
             "Core and the renderer may disclose advice based on actual group capacity. Never put required behavior only in advice. "
             "A navigation-only unavailable moment has advice=null.")
+    if profile == PROFILE_V5:
+        guidance["required_notice"] = (
+            "An explicit, standalone, unscoped visible_text notice must appear literally in the initial moment's essential guidance "
+            "in the required display language (the one requested language, otherwise the source language). "
+            "In localized messages keep that literal outside any variable. Keep any explicitly named display scope; "
+            "do not use an empty subject to discard it. "
+            "Do not hide required copy in advice, step captions or another moment. Optional examples give you "
+            "design freedom, not a new notice requirement. Core verifies the source-to-guidance proof before the candidate call."
+        )
     if profile in RESOURCE_PROFILES:
         guidance.update(
             role="Design the person's actual focal work alongside ordinary grounded requirements, record facts and effects. These are reversible presentation choices, not approved business logic or human acceptance.",
@@ -401,6 +410,8 @@ def validate_design_source(context, intent):
             or (candidate.get("display_literals") or []) != _display_literals(
                 intent["statement"],intent["digest"],candidate["surface_plan"])):
         raise ValueError("Activity design proposal belongs to a different source or display evidence")
+    from .activity_required_notice import verify_required_guidance
+    verify_required_guidance(context, intent)
     if "view_plan" in candidate:
         from .task_spec import source_clauses
         clauses = {row["id"] for row in source_clauses(intent["statement"])}
@@ -460,6 +471,10 @@ def resolve_design_selection(task, proposal, contract, *, mutation):
     if mutation and profile not in RESOURCE_PROFILES:
         raise ValueError("Observation authoring cannot replace a requested mutation or unspecified operation")
     context, knowledge = compile_design(task, proposal)
+    if profile == PROFILE_V5:
+        from .activity_required_notice import plan_required_guidance
+        if guidance := plan_required_guidance(context, contract):
+            context["design_candidate"]["required_guidance"] = guidance
     if mutation and not any(row["role"] == "editor" for row in context["design_candidate"].get("view_plan", [])):
         raise ValueError("A source-required resource operation needs its exact planned editor context")
     return context, knowledge, selection

@@ -440,6 +440,14 @@ def compile_prototype_model_context(brief: Mapping[str, Any], *, compact: bool =
                 "Do not emit layout or recopy/refine its captions, geometry or membership. Fill the exact planned "
                 "functional surface IDs/ports and target existing activity/moment/group refs in evidence. "
                 "This is an unreviewed Prototype design proposal, not human approval.")
+            if value["interface_context"]["design_candidate"].get("required_guidance"):
+                from .activity_required_notice import verify_required_guidance_contract
+                verify_required_guidance_contract(value["interface_context"], value["task_contract"])
+                context["candidate_layout_policy"] += (
+                    " Here, design_candidate.required_guidance already addresses source-required visible text "
+                    "in the initial activity body's essential guidance. When the evidence grammar allows it, "
+                    "target the specified moment for those existing requirements. Do not copy the notice into "
+                    "a surface title, parameter value, optional tip or an invented view. This is not a new data port.")
             if value["interface_context"]["design_candidate"].get("view_plan") is not None:
                 context["candidate_layout_policy"] += (
                     " This is a resource-backed focus: preserve all and only the exact view_plan IDs, roles, inline/modal "

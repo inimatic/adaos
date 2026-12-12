@@ -27,6 +27,8 @@ def validator_digest():
         for name in (
             "task_interpretation.py",
             "activity_design_proposal.py",
+            "activity_required_notice.py",
+            "semantic_activity.py",
             "interpretation_boundary.py",
             "semantic_reaffirmation.py",
             "semantic_graph_model.py",

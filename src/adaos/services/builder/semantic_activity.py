@@ -157,6 +157,24 @@ def message_placeholders_match(translations, parameters):
         and "}" not in _PLACEHOLDER.sub("", text) for text in translations.values())
 
 
+def message_literal_segments(template):
+    """Only template-owned complete text; do not join around parameter values."""
+    slots = list(_PLACEHOLDER.finditer(template))
+    left = 0
+    parts = []
+    for index, slot in enumerate([*slots, None]):
+        part = template[left:slot.start() if slot else len(template)]
+        # A substituted value could join an adjacent word at this boundary.
+        # Do not let a split manufacture a new word boundary for source proof.
+        if index:
+            part = re.sub(r"^\w+", "", part)
+        if slot is not None:
+            part = re.sub(r"\w+$", "", part)
+            left = slot.end()
+        parts.append(part)
+    return parts
+
+
 def activity_copy_findings(activity, owners):
     findings = []
     for _, path, value in activity_text_slots(activity):

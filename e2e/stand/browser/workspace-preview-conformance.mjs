@@ -82,7 +82,7 @@ assert.ok(!activityNativeCopy||(activityNative&&nativeCase==='builder'))
 assert.ok(!activityNativeProposed||(activityNative&&!activityNativeCopy&&['builder','pm','workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase)))
 assert.ok(!['workshop','builder_content','builder_fields','loan_returns','loan_returns_context','independent_directories'].includes(nativeCase)||activityNativeProposed||installedEvolution)
 assert.ok(!(nativeResourceCase||nativeOrdinaryCase)||authorityNative)
-assert.ok(['','builder','pm'].includes(advisoryCase))
+assert.ok(['','builder','pm','required_notice'].includes(advisoryCase))
 assert.ok(!advisoryCase||(!nativeCase&&!installed&&!installedNative&&!decisionWitness&&!automationRetry))
 assert.ok(!untitledStructuralGroup||advisoryCase==='pm')
 const hostScenario = installed||installedNative||automationRetry?'builder':boundDecision?'pm_reference':'cw_preview_host'
@@ -1743,6 +1743,7 @@ async function advisoryCopyDelivery(){
   assert.equal(proof.synthetic_reviewed_reference,true)
   assert.equal(proof.native_model_called,false)
   assert.equal(!!proof.structural_group,untitledStructuralGroup)
+  assert.equal(!!proof.required_notice,advisoryCase==='required_notice')
   for(const width of [1100,390]){
     const compact=width===390,lang=compact?'ru':'en',expected=proof.expected[lang]
     const {context,page}=await openPage(width,compact?844:960,{lang,theme:compact?'dark':'light'})
@@ -1758,7 +1759,14 @@ async function advisoryCopyDelivery(){
     await heading.getByRole('heading',{name:expected.purpose,exact:true}).waitFor({timeout:15000})
     const checkEssential=async()=>{
       assert.equal(await essential.isVisible(),true)
-      assert.equal((await essential.innerText()).trim(),expected.guidance)
+      const actual=(await essential.innerText()).trim()
+      assert.equal(actual,expected.guidance)
+      if(proof.required_notice){
+        const {expected_literal,fixture_data,source_to_moment}=proof.required_notice
+        assert.equal(source_to_moment.moment_ref,'moment:'+proof.moment)
+        assert.ok(actual.includes(expected_literal[lang])&&actual.includes(fixture_data[lang]))
+        assert.ok(!expected.advice.includes(expected_literal[lang]))
+      }
     }
     await checkEssential()
     if(untitledStructuralGroup){
@@ -1822,7 +1830,8 @@ async function advisoryCopyDelivery(){
     checks.push({check:'advisory_copy_actual_capacity_essential_preserved',case:advisoryCase,width,lang,
       initialWidth,narrowedWidth,sameFrame:true,semanticDigest:proof.semantic_digest,authoredUiDigest:proof.authored_ui_digest,
       exactTarget:exact,essentialGuidanceVisible:true,keyboardDisclosure:true,localOpenStatePreserved:!compact,
-      noOwnerEffects:true,nativeModelCalled:false,fixtureOnly:true,humanAcceptance:false})
+      noOwnerEffects:true,nativeModelCalled:false,fixtureOnly:true,humanAcceptance:false,
+      ...(proof.required_notice?{requiredNotice:proof.required_notice.source_to_moment,exactEssentialText:expected.guidance}:{})})
     await context.close();active=undefined
   }
 }

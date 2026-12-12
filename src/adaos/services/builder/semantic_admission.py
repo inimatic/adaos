@@ -47,6 +47,7 @@ def compiler_digest():
         'source_field_bindings.py', 'deterministic_task.py', 'operation_contract.py', 'interpretation_boundary.py',
         'prototype_additive_evolution.py'))
     paths.extend(source / name for name in ('publication_edit_basis.py', 'publication_semantic_edits.py',
+                                            'activity_design_proposal.py', 'activity_required_notice.py',
                                             'activity_order_revision.py', 'activity_advice_revision.py'))
     paths.extend(abi / name for name in ('builder.prototype_brief.v1.schema.json', 'builder.task_interpretation.v1.schema.json',
         'builder.semantic_prototype_candidate.v1.schema.json', 'builder.semantic_prototype_candidate.v2.schema.json'))

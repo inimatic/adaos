@@ -9,6 +9,7 @@ import re
 from collections.abc import Mapping
 
 from adaos.services.builder_context import digest
+from .source_obligations import display_evidence_locale, display_literal_matches as _literal_text
 
 
 _DISPLAY_MATCH = {'section_title': True, 'visible_text': False}
@@ -74,13 +75,6 @@ def _same(actual, expected):
     return actual == expected
 
 
-def _literal_text(expected, values, *, whole=False):
-    normalized = lambda text: re.sub(r'\s+', ' ', str(text)).strip().casefold()
-    wanted = normalized(expected)
-    return bool(wanted) and any(wanted == normalized(value) if whole else bool(re.search(
-        r'(?<!\w)' + re.escape(wanted) + r'(?!\w)', normalized(value))) for value in values)
-
-
 def _field(resource, name):
     tokens = lambda text: re.findall(r"[^\W_]+", str(text).casefold(), re.UNICODE)
     wanted = tokens(name)
@@ -96,10 +90,7 @@ def _field(resource, name):
 
 
 def localized_display_names(contract):
-    requested = {locale for row in contract['constraints'] if row['kind'] == 'locale'
-        for locale in row.get('locale_codes', [])}
-    locale = next(iter(requested)) if len(requested) == 1 else (contract.get('source') or {}).get('locale')
-    locale = str(locale or '').split('-')[0]
+    locale = display_evidence_locale(contract)
     def shown(item):
         values=[]
         for key in ('title','label'):
@@ -226,6 +217,7 @@ def task_candidate_findings(document, brief, *, previous=None):
                  if str(record.get('id'))==subject]
         return exact[0] if not known and len(exact)==1 else (None,None)
 
+    essential_notices = None
     for constraint in effective_constraints(contract):
         kind, expected = constraint["kind"], constraint["values"]
         if kind in KINDS:
@@ -318,7 +310,13 @@ def task_candidate_findings(document, brief, *, previous=None):
             # Labels on actual views and sections are eligible; runtime checks
             # still own their initial visibility, contrast and readability.
             names = [text for view in eligible for text in shown(view) + shown(view.get('section') or {})]
-            if any(not _literal_text(value, names, whole=_DISPLAY_MATCH[kind]) for value in expected):
+            missing = [value for value in expected if not _literal_text(value, names, whole=_DISPLAY_MATCH[kind])]
+            if not missing:
+                continue
+            from .activity_required_notice import covers_required_notice, observed_required_guidance
+            if essential_notices is None:
+                essential_notices = observed_required_guidance(document, brief, contract)
+            if any(not covers_required_notice(constraint, value, essential_notices, contract['source']) for value in missing):
                 add('task.disclosure_text_missing', 'Required explanatory text has no UI label surface: ' + repr(expected), constraint)
         elif kind == "locale":
             if set(constraint.get('locale_codes', expected)) - set(document.get("title", {})):

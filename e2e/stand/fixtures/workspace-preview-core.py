@@ -84,7 +84,7 @@ parser.add_argument("--geometry-ticket-witness", action="store_true",
                     help="Admit normal Dev Ticket ingress exclusively in the isolated installed Builder")
 parser.add_argument("--cold-preview", action="store_true",
                     help="Let the installed Builder action select its first exact Preview, rather than preselecting one in the witness")
-parser.add_argument("--advisory-reference",choices=("builder","pm"),
+parser.add_argument("--advisory-reference",choices=("builder","pm","required_notice"),
                     help="Compile an independently reviewed synthetic semantic advice reference")
 parser.add_argument("--untitled-structural-group", action="store_true",
                     help="Use explicit title:null for the independent PM result grid without changing its owners")
@@ -385,11 +385,21 @@ if args.advisory_reference:
     from adaos.e2e.activity_experience_conformance import advisory_activity_reference, structural_advisory_reference
     from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
     from adaos.services.resources.prototype import prototype_webui_digest
-    candidate,brief,proof=(structural_advisory_reference(ROOT) if args.untitled_structural_group
-                          else advisory_activity_reference(ROOT,args.advisory_reference))
+    if args.advisory_reference == "required_notice":
+        from adaos.e2e.activity_required_notice_conformance import required_notice_reference
+        candidate, brief, proof = required_notice_reference("project:" + SCENARIO)
+    else:
+        candidate,brief,proof=(structural_advisory_reference(ROOT) if args.untitled_structural_group
+                              else advisory_activity_reference(ROOT,args.advisory_reference))
     compiled=compile_semantic_prototype_candidate(candidate,brief=brief,project_ref="project:"+SCENARIO)
     assert compiled["semantic_document"]["layout"]==brief["interface_context"]["layout"]
     assert not compiled["semantic_document"]["automation_requirements"]
+    if args.advisory_reference == "required_notice":
+        assert not compiled["semantic_document"]["views"] and not compiled["prototype_resources"]
+        assert compiled["task_acceptance"]["static_status"] == "passed"
+        assert compiled["task_acceptance"]["status"] == "runtime_acceptance_pending"
+        source = proof["required_notice"]["source_to_moment"]["moment_ref"]
+        assert any(proof["heading"] in path for path in compiled["source_map"][source])
     if args.untitled_structural_group:
         from adaos.services.ui_widget_inputs import flatten_widgets
         retained = proof["structural_group"]
