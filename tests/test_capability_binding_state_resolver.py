@@ -345,6 +345,58 @@ def test_resolution_pins_exact_package_delivery_state_and_evidence(tmp_path: Pat
     assert json.loads(json.dumps(payload))["resolution_digest"] == resolution.digest
 
 
+def test_shared_binding_requires_one_exact_attachment_per_state_port(tmp_path: Path) -> None:
+    fixture = _fixture(tmp_path)
+    resolver = SemanticResolver(now=lambda: datetime(2026, 9, 22, tzinfo=timezone.utc))
+    original_space = fixture["spaces"][0]
+    original_relation = fixture["relations"][0]
+    space = original_space.to_dict()
+    space.pop("schema")
+    space.pop("revision_digest")
+    space.setdefault("predecessor_digest", None)
+    space.setdefault("tenant_ref", None)
+    second_space = StateSpace.create(**{
+        **space,
+        "state_space_ref": "state-space:workspace-local/second-flowboard",
+        "logical_owner_ref": "application:second-flowboard",
+        "locator_ref": "local-resource-registry:second-flowboard",
+    })
+    relation = original_relation.to_dict()
+    relation.pop("schema")
+    relation.pop("relation_digest")
+    second_relation = StateAccessRelation.create(**{
+        **relation,
+        "relation_ref": "state-access:workspace-local/second-flowboard/records",
+        "state_space_ref": second_space.stable_ref,
+        "state_space_revision_digest": second_space.digest,
+    })
+
+    def reject_package_lookup(_candidate):
+        pytest.fail("ambiguous state must be rejected before exact package resolution")
+
+    for spaces, relations in (
+        ((original_space, second_space), (original_relation, second_relation)),
+        ((second_space, original_space), (second_relation, original_relation)),
+    ):
+        with pytest.raises(ResolutionFailure) as caught:
+            _resolve(
+                resolver, fixture, mode="production", state_spaces=spaces, relations=relations,
+                package_resolver=reject_package_lookup,
+            )
+        assert {item.code for item in caught.value.rejections} == {"ambiguous_state_attachment"}
+
+    # Each current lookup can supply its own exact relation. Inventory order
+    # and duplicate delivery of the same immutable fact do not change it.
+    for selected_space, selected_relation in (
+        (original_space, original_relation), (second_space, second_relation),
+    ):
+        resolved = _resolve(
+            resolver, fixture, mode="production", state_spaces=(original_space, second_space),
+            relations=(selected_relation, selected_relation),
+        ).to_dict()
+        assert resolved["state_attachments"][0]["revision_digest"] == selected_space.digest
+
+
 def test_candidate_report_is_deterministic_explainable_and_returns_pareto_alternatives(
     tmp_path: Path,
 ) -> None:

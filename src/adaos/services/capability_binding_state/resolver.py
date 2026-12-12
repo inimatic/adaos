@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Callable, Iterable, Mapping
+from typing import Callable, Iterable, Iterator, Mapping
 
 from packaging.version import Version
 
@@ -50,6 +50,44 @@ class ResolutionFailure(RuntimeError):
         self.rejections = tuple(rejections)
         message = "; ".join(f"{item.code}: {item.message}" for item in self.rejections)
         super().__init__(message or "no satisfying semantic candidate")
+
+
+def _eligible_state_attachments(
+    *,
+    capability: CapabilityContract,
+    port_id: str,
+    definition: BindingDefinition,
+    instance: BindingInstance,
+    profile: EnvironmentProfile,
+    state_contracts: Mapping[str, StateContract],
+    state_spaces: Mapping[str, StateSpace],
+    relations: tuple[StateAccessRelation, ...],
+) -> Iterator[tuple[StateContract, StateSpace, StateAccessRelation, Mapping[str, tuple[str, ...]]]]:
+    seen: set[str] = set()
+    for relation in relations:
+        value = relation.to_dict()
+        if (
+            value["port_id"] != port_id
+            or value["binding_instance_revision_digest"] != instance.digest
+            or relation.digest in seen
+        ):
+            continue
+        seen.add(relation.digest)
+        space = state_spaces.get(value["state_space_revision_digest"])
+        if space is None:
+            continue
+        contract = state_contracts.get(space.to_dict()["state_contract_digest"])
+        if contract is None:
+            continue
+        try:
+            effective = validate_state_attachment(
+                capability_contract=capability, port_id=port_id, state_contract=contract,
+                binding_definition=definition, binding_instance=instance, state_space=space,
+                environment_profile=profile, relation=relation,
+            )
+        except StateAttachmentError:
+            continue
+        yield contract, space, relation, effective
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,6 +398,8 @@ class SemanticResolver:
                 )
             )
             return ()
+        state_contracts_by_digest = {item.digest: item for item in state_contracts}
+        state_spaces_by_digest = {item.digest: item for item in state_spaces}
         result: list[SemanticCandidate] = []
         for contract in matching_contracts:
             contract_value = contract.to_dict()
@@ -465,79 +505,52 @@ class SemanticResolver:
                         selected_spaces: list[StateSpace] = []
                         selected_relations: list[StateAccessRelation] = []
                         guarantees: list[Mapping[str, tuple[str, ...]]] = []
-                        failed = False
                         for port in contract_value["state_ports"]:
-                            eligible_states = [
-                                item
-                                for item in state_contracts
-                                if item.state_contract_ref == port["contract_ref"]
-                                and version_satisfies(item.version, port["contract_range"])
-                            ]
-                            attached = False
-                            for state_contract in eligible_states:
-                                spaces = [
-                                    item
-                                    for item in state_spaces
-                                    if item.to_dict()["state_contract_digest"] == state_contract.digest
-                                    and item.to_dict()["custodian_binding_instance_ref"] == instance.stable_ref
-                                ]
-                                for space in spaces:
-                                    linked = [
-                                        item
-                                        for item in relations
-                                        if item.to_dict()["port_id"] == port["port_id"]
-                                        and item.to_dict()["binding_instance_revision_digest"] == instance.digest
-                                        and item.to_dict()["state_space_revision_digest"] == space.digest
-                                    ]
-                                    for relation in linked:
-                                        try:
-                                            effective = validate_state_attachment(
-                                                capability_contract=contract,
-                                                port_id=port["port_id"],
-                                                state_contract=state_contract,
-                                                binding_definition=definition,
-                                                binding_instance=instance,
-                                                state_space=space,
-                                                environment_profile=environment_profile,
-                                                relation=relation,
-                                            )
-                                        except StateAttachmentError:
-                                            continue
-                                        selected_states.append(state_contract)
-                                        selected_spaces.append(space)
-                                        selected_relations.append(relation)
-                                        guarantees.append(effective)
-                                        attached = True
-                                        break
-                                    if attached:
-                                        break
-                                if attached:
-                                    break
-                            if not attached:
+                            port_id = port["port_id"]
+                            eligible = _eligible_state_attachments(
+                                capability=contract, port_id=port_id, definition=definition,
+                                instance=instance, profile=environment_profile,
+                                state_contracts=state_contracts_by_digest,
+                                state_spaces=state_spaces_by_digest, relations=relations,
+                            )
+                            attachment = next(eligible, None)
+                            if attachment is None:
                                 rejections.append(
                                     ResolutionRejection(
                                         "insufficient_guarantee",
-                                        f"no compatible StateSpace satisfies port {port['port_id']}",
+                                        f"no compatible StateSpace satisfies port {port_id}",
                                         definition.binding_definition_ref,
                                     )
                                 )
-                                failed = True
                                 break
-                        if failed:
-                            continue
-                        result.append(
-                            SemanticCandidate(
-                                capability_contract=contract,
-                                supporting_contracts=tuple(supporting_contracts),
-                                state_contracts=tuple(selected_states),
-                                binding_definition=definition,
-                                delivery=delivery,
-                                binding_instance=instance,
-                                state_spaces=tuple(selected_spaces),
-                                relations=tuple(selected_relations),
-                                effective_guarantees=tuple(guarantees),
+                            if next(eligible, None) is not None:
+                                rejections.append(
+                                    ResolutionRejection(
+                                        "ambiguous_state_attachment",
+                                        f"more than one compatible attachment satisfies port {port_id}",
+                                        definition.binding_definition_ref,
+                                    )
+                                )
+                                break
+                            state_contract, space, relation, effective = attachment
+                            selected_states.append(state_contract)
+                            selected_spaces.append(space)
+                            selected_relations.append(relation)
+                            guarantees.append(effective)
+                        else:
+                            result.append(
+                                SemanticCandidate(
+                                    capability_contract=contract,
+                                    supporting_contracts=tuple(supporting_contracts),
+                                    state_contracts=tuple(selected_states),
+                                    binding_definition=definition,
+                                    delivery=delivery,
+                                    binding_instance=instance,
+                                    state_spaces=tuple(selected_spaces),
+                                    relations=tuple(selected_relations),
+                                    effective_guarantees=tuple(guarantees),
+                                )
                             )
-                        )
         return tuple(result)
 
     @staticmethod
