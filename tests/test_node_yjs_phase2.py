@@ -2058,11 +2058,22 @@ def test_node_yjs_webspace_materialization_state_endpoint_returns_lightweight_sn
     }
 
 
-def test_materialization_preflight_recovers_ready_persisted_snapshot_when_process_cache_is_empty(monkeypatch) -> None:
+@pytest.mark.parametrize("cache_state", ["empty", "previous_home", "checkpoint_behind"])
+def test_materialization_preflight_observes_ready_persisted_snapshot(monkeypatch, cache_state) -> None:
+    from adaos.services.yjs import projection_convergence
+
+    workspace = f"materialization-preflight-{cache_state.replace('_', '-')}"
+    rebuild = {"webspace_id": workspace, "status": "idle", "pending": False}
+    if cache_state != "empty":
+        rebuild = {"webspace_id": workspace, "status": "ready", "pending": False, "request_id": "nav:previous-home",
+                   "materialization": {"ready": True, "current_scenario": "applications"}}
+        projection_convergence.publish(workspace, {"scenario_id": "web_desktop", "complete": True,
+                                                   "generation": "current-home", "payload_hash": "current-home"})
+
     async def _persisted_snapshot(*_args, **_kwargs):
         return {
             "ui": {
-                "current_scenario": "web_desktop",
+                "current_scenario": "applications" if cache_state == "checkpoint_behind" else "web_desktop",
                 "application": {
                     "desktop": {
                         "pageSchema": {"id": "desktop", "widgets": []},
@@ -2090,19 +2101,18 @@ def test_materialization_preflight_recovers_ready_persisted_snapshot_when_proces
 
     result = asyncio.run(
         node_api_module._describe_yjs_materialization(
-            "desktop",
-            rebuild_state={
-                "webspace_id": "desktop",
-                "status": "idle",
-                "pending": False,
-            },
+            workspace,
+            rebuild_state=rebuild,
             recover_persisted=True,
         )
     )
 
-    assert result["ready"] is True
-    assert result["current_scenario"] == "web_desktop"
-    assert result["snapshot_source"] == "disk_snapshot_preflight"
+    if cache_state == "checkpoint_behind":
+        assert result["ready"] is False
+    else:
+        assert result["ready"] is True
+        assert result["current_scenario"] == "web_desktop"
+        assert result["snapshot_source"] == "disk_snapshot_preflight"
 
 
 @pytest.mark.parametrize("migrate", [False, True])

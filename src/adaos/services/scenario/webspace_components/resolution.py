@@ -1592,13 +1592,17 @@ class WebspaceResolutionService:
         previous_contract = operations.coerce_dict(runtime_map.get("materialization") or {})
         generation = (previous_contract.get("generation")
                       if previous_contract.get("payload_hash") == payload_hash else None)
+        navigation_id = expected_request_id
+        if refresh_request:
+            navigation_id = rebuild_status["refresh_navigation_fence"]
+        elif not navigation_id and not defer_publication:
+            navigation_id = materialization_contract.get("navigation_id")
+            if not navigation_id and previous_contract.get("scenario_id") == resolved.scenario_id:
+                navigation_id = previous_contract.get("navigation_id")
         materialization_contract = dict(materialization_contract) | {
             "generation": generation or uuid.uuid4().hex,
             "payload_hash": payload_hash,
-            "navigation_id": (
-                rebuild_status["refresh_navigation_fence"] if refresh_request
-                else expected_request_id or materialization_contract.get("navigation_id") or previous_contract.get("navigation_id")
-            ),
+            "navigation_id": navigation_id,
             "complete": True,
         }
         runtime_environment["materialization"] = materialization_contract

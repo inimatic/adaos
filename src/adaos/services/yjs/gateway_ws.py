@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import contextvars
 from collections import deque
+from dataclasses import dataclass
 import hashlib
 import inspect
 import json
@@ -25,6 +26,7 @@ from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from typing import Awaitable, Callable
+    from adaos.services.scenario.webspace_components.resolution import MaterializationPublication
 
 from fastapi import APIRouter, Header, HTTPException, Request, WebSocket
 from fastapi.websockets import WebSocketDisconnect
@@ -7473,6 +7475,8 @@ class WorkspaceWebsocketServer(WebsocketServer):
                                     seed_result=seed_result,
                                     selector_persisted_before_read=selector_persisted_before_read,
                                     workspace_selection_revision=workspace.get("selection_revision"),
+                                    workspace_manifest_scenario=(workspace.get("current_scenario_overlay")
+                                                                 or workspace.get("home_scenario")),
                                 ),
                                 cancel_on_timeout=False,
                             )
@@ -8418,6 +8422,44 @@ async def _republish_committed_navigation(
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _WorkspaceSelectionProjection:
+    revision: str
+    settled_request_id: str
+    previous_basis: Mapping[str, Any]
+
+
+def _publish_workspace_selection_projection(
+    webspace_id: str, selection: _WorkspaceSelectionProjection, publication: MaterializationPublication,
+) -> None:
+    from adaos.domain.application import ApplicationReleaseExpectation
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+    from adaos.services.scenario.webspace_runtime import _verify_expected_scenario_release
+    from adaos.services.workspaces.index import workspace_selection_publication_cut
+    from adaos.services.yjs.projection_convergence import publish_workspace_selection, runtime_refresh_status_write
+
+    if not runtime_shared_state_write_authorized():
+        raise NavigationSuperseded()
+    contract = publication.contract
+    identity = contract["identity"]
+    if identity.get("application_id"):
+        expectation = ApplicationReleaseExpectation(identity["application_id"], identity["application_release_digest"])
+        if not _verify_expected_scenario_release(
+            webspace_id, contract["scenario_id"], expectation, identity.get("runtime_authority_digest"),
+        ):
+            raise ApplicationReleaseChanged()
+    with runtime_refresh_status_write(webspace_id, selection.previous_basis["navigation_fence"]) as same_fence:
+        if not same_fence:
+            raise NavigationSuperseded()
+        with workspace_selection_publication_cut(webspace_id, selection.revision) as same_selection:
+            if not same_selection:
+                raise NavigationSuperseded()
+            publish_workspace_selection(
+                webspace_id, contract, launch_surfaces=publication.launch_surfaces,
+                previous_basis=selection.previous_basis, settled_request=selection.settled_request_id,
+            )
+
+
 async def _apply_room_materialized_payload(
     webspace_id: str,
     ystore: Any,
@@ -8430,6 +8472,7 @@ async def _apply_room_materialized_payload(
     force_full_state_update: bool = False,
     materialization_identity: Mapping[str, Any] | None = None,
     retained_projection_basis: Mapping[str, Any] | None = None,
+    workspace_selection: _WorkspaceSelectionProjection | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     total_started = time.perf_counter()
     phase_timings_ms: dict[str, float] = {}
@@ -8442,6 +8485,9 @@ async def _apply_room_materialized_payload(
         return b"", {"ok": False, "ready": False, "error": "missing_materialized_payload", "phase_timings_ms": phase_timings_ms}
     payload_scenario = str(payload.get("scenario_id") or "").strip()
     navigation_id = str(payload.get("navigation_id") or "").strip()
+    defer_publication = bool(navigation_id) or workspace_selection is not None
+    if workspace_selection is not None and (navigation_id or ystore is None or not persist_repair or not persist_before_observers):
+        raise ValueError("workspace_selection_projection_requires_passive_owner_write")
     if navigation_id and not persist_repair and reason == "client_materialization_repair":
         return await _republish_committed_navigation(
             webspace_id, room, navigation_id=navigation_id, scenario_id=payload_scenario,
@@ -8538,9 +8584,10 @@ async def _apply_room_materialized_payload(
             try:
                 # Cold reconstruction of a retained view has its own current
                 # fence. It must not replay the older completed navigation.
-                fence = navigation_id or (retained_projection_basis or {}).get("navigation_fence")
+                previous_basis = workspace_selection.previous_basis if workspace_selection is not None else retained_projection_basis
+                fence = navigation_id or (previous_basis or {}).get("navigation_fence")
                 async with navigation_commit_async(webspace_id, fence):
-                    if retained_projection_basis is not None and runtime_refresh_basis(webspace_id) != retained_projection_basis:
+                    if previous_basis is not None and runtime_refresh_basis(webspace_id) != previous_basis:
                         raise NavigationSuperseded()
                     with ystore_write_metadata_sync(
                         root_names=["ui", "data", "registry", "runtime"],
@@ -8559,6 +8606,7 @@ async def _apply_room_materialized_payload(
                         }
                         if navigation_id:
                             apply_kwargs["expected_request_id"] = navigation_id
+                        if defer_publication:
                             apply_kwargs["defer_publication"] = True
                         if prepared_projection is not None:
                             apply_kwargs["prepared_projection"] = prepared_projection
@@ -8591,7 +8639,7 @@ async def _apply_room_materialized_payload(
             phase_timings_ms["effective_snapshot_trusted"] = 0.0
         phase_timings_ms["effective_snapshot"] = _elapsed_ms_since(stage_started)
         publication = getattr(runtime, "_last_projection_publication", None)
-        ready = bool(snapshot.get("ready")) and (not navigation_id or publication is not None)
+        ready = bool(snapshot.get("ready")) and (publication is not None or not defer_publication)
         if not ready:
             restore_selector_lease_if_owned()
             phase_timings_ms["total"] = _elapsed_ms_since(total_started)
@@ -8741,6 +8789,10 @@ async def _apply_room_materialized_payload(
                 phase_timings_ms=phase_timings_ms,
             )
             phase_timings_ms["selector_persistence"] = _elapsed_ms_since(selector_started)
+        if workspace_selection is not None:
+            await run_runtime_attachment_control(
+                _publish_workspace_selection_projection, webspace_id, workspace_selection, publication,
+            )
         broadcast_marker: dict[str, Any] = {}
         if update:
             stage_started = time.perf_counter()
@@ -9755,6 +9807,7 @@ async def _ensure_room_effective_materialized(
     seed_result: dict[str, Any] | None = None,
     selector_persisted_before_read: str | None = None,
     workspace_selection_revision: str | None = None,
+    workspace_manifest_scenario: str | None = None,
 ) -> bool:
     """Resolve and apply missing effective branches before exposing a cold room."""
 
@@ -9777,6 +9830,16 @@ async def _ensure_room_effective_materialized(
         authoritative_scenario = seed_scenario
     current_scenario = _room_current_scenario(ydoc)
     expected_scenario = committed_scenario or authoritative_scenario or seed_scenario or current_scenario or "web_desktop"
+    workspace_selection = None
+    if (space == "workspace" and not committed_scenario and selector_persisted_before_read
+            and workspace_selection_revision and workspace_manifest_scenario == expected_scenario):
+        previous = runtime_refresh_basis(webspace_id)
+        if previous["scenario_id"] != expected_scenario and previous["navigation_fence"]:
+            if not previous["ready"] or previous["navigation_fence"] != selector_persisted_before_read:
+                raise BrowserControlBusy("workspace_selection_navigation_pending")
+            workspace_selection = _WorkspaceSelectionProjection(
+                workspace_selection_revision, selector_persisted_before_read, previous,
+            )
     projection_contract = _room_branch_get(ydoc.get_map("runtime"), "materialization")
     if not _room_branch_is_mapping(projection_contract):
         projection_contract = _room_branch_get(
@@ -9789,7 +9852,8 @@ async def _ensure_room_effective_materialized(
         and _room_branch_get(projection_contract, "scenario_id") == expected_scenario
     )
     if (
-        str((seed_result or {}).get("mode") or "").strip() == "persisted_effective_state"
+        workspace_selection is None
+        and str((seed_result or {}).get("mode") or "").strip() == "persisted_effective_state"
         and projection_generation_ready
         and bool((seed_result or {}).get("persisted_effective_state_ready"))
         and current_scenario == expected_scenario
@@ -9822,7 +9886,7 @@ async def _ensure_room_effective_materialized(
 
         publish(webspace_id, dict(_room_branch_items(projection_contract)))
         return False
-    if projection_generation_ready and _room_effective_branches_ready(ydoc) and (
+    if workspace_selection is None and projection_generation_ready and _room_effective_branches_ready(ydoc) and (
         not expected_scenario or current_scenario == expected_scenario
     ):
         ready_result = await _finalize_materialized_room_bootstrap(
@@ -9862,7 +9926,7 @@ async def _ensure_room_effective_materialized(
     previous_identity = (retained or {}).get("identity") or {}
     retain_application = bool(previous_identity.get("application_id") and previous_identity.get("application_release_digest"))
     cached_payload = None
-    if not retain_application:
+    if not retain_application and workspace_selection is None:
         try:
             from adaos.services.scenario.webspace_runtime import (  # pylint: disable=import-outside-toplevel
                 get_webspace_rebuild_materialized_payload,
@@ -9948,7 +10012,7 @@ async def _ensure_room_effective_materialized(
         from adaos.services.scenario.webspace_components.cache import materialized_payload_release_matches
 
         identity = None
-        if retain_application:
+        if retain_application or workspace_selection is not None:
             from adaos.services.runtime_executor import run_runtime_interactive
 
             # A passive attachment and a no-op reopen both reconstruct an
@@ -9958,7 +10022,7 @@ async def _ensure_room_effective_materialized(
                 _scenario_switch_materialization_identity, webspace_id=webspace_id,
                 scenario_id=expected_scenario, source_mode="workspace", require_addressed=True,
             )
-            if identity is None or any(identity.get(key) != previous_identity.get(key) for key in (
+            if identity is None or retain_application and any(identity.get(key) != previous_identity.get(key) for key in (
                 "application_id", "application_release_digest", "runtime_authority_digest",
             )):
                 raise ApplicationReleaseChanged()
@@ -9979,6 +10043,13 @@ async def _ensure_room_effective_materialized(
             raise RuntimeError("room_bootstrap_resolver_missing_payload")
         if identity is not None and (payload.get("navigation_id") or not materialized_payload_release_matches(identity, payload)):
             raise ApplicationReleaseChanged()
+        apply_options: dict[str, Any] = {}
+        if identity is not None:
+            apply_options["materialization_identity"] = identity
+            if workspace_selection is not None:
+                apply_options["workspace_selection"] = workspace_selection
+            else:
+                apply_options["retained_projection_basis"] = basis
         update, apply_result = await _apply_room_materialized_payload(
             webspace_id,
             ystore,
@@ -9987,8 +10058,7 @@ async def _ensure_room_effective_materialized(
             reason="room_bootstrap.resolve_apply",
             persist_repair=True,
             persist_before_observers=True,
-            **({"materialization_identity": identity, "retained_projection_basis": basis}
-               if identity is not None else {}),
+            **apply_options,
         )
         if not bool(apply_result.get("ready")):
             raise RuntimeError(
@@ -10042,6 +10112,8 @@ async def _ensure_room_effective_materialized(
             exc,
             exc_info=True,
         )
+        if workspace_selection is not None:
+            raise BrowserControlBusy("workspace_selection_projection_pending") from exc
         return False
 
 

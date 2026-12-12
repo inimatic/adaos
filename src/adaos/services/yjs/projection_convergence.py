@@ -759,9 +759,12 @@ class MaterializationLaunchObservation:
 def publish(
     webspace: str, contract: Mapping[str, Any], *,
     launch_surfaces: list[dict[str, str]] | None | object = _UNOBSERVED,
+    require_launch_surfaces: bool = False,
 ) -> None:
     generation = str(contract.get("generation") or "")
     if not generation:
+        if require_launch_surfaces:
+            raise ValueError("materialization_generation_missing")
         return
     identity = _identity_snapshot(contract.get("identity"))
     trusted_surfaces: tuple[MaterializedLauncher, ...] | None = None
@@ -779,6 +782,8 @@ def publish(
             # A malformed private receipt cannot be promoted into an
             # invocation authority. Ordinary projection publication remains.
             trusted_surfaces = None
+    if require_launch_surfaces and trusted_surfaces is None:
+        raise ValueError("materialization_origin_unqualified")
     with _lock:
         navigation_id = contract.get("navigation_id")
         bound = _navigation_requests.get((webspace, navigation_id)) if navigation_id else None
@@ -834,6 +839,27 @@ def publish(
         while len(_projections) > _MAX_WEBSPACES:
             evicted, _ = _projections.popitem(last=False)
             _origin_recoveries.pop(evicted, None)
+
+
+def publish_workspace_selection(
+    webspace: str, contract: Mapping[str, Any], *, launch_surfaces: list[dict[str, str]] | None,
+    previous_basis: Mapping[str, Any], settled_request: str,
+) -> None:
+    """Publish the native selection after the caller has reserved its owner cut."""
+    if (not previous_basis["ready"] or contract.get("navigation_id")
+            or contract.get("scenario_id") == previous_basis["scenario_id"]):
+        raise ValueError("invalid_workspace_selection_projection")
+    with _navigation_gate(webspace), _lock:
+        selector = _selector_commits.get(webspace)
+        if (runtime_refresh_basis(webspace) != previous_basis or _navigations.get(webspace) != settled_request
+                or selector is None or selector.state != "ready" or selector.receipt.request_id != settled_request
+                or selector.receipt.target.scenario_id != previous_basis["scenario_id"]):
+            raise NavigationSuperseded()
+        publish(webspace, contract, launch_surfaces=launch_surfaces, require_launch_surfaces=True)
+        # Retire the older active fence. Its completed request history remains
+        # available and the new Workspace projection has no Open request.
+        _navigations.pop(webspace)
+        _selector_commits.pop(webspace)
 
 
 def acknowledge(webspace: str, client: str, receipt: Mapping[str, Any]) -> dict[str, Any]:

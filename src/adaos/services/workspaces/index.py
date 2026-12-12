@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional, Iterable, List, Any, Callable, TYPE_CHECKING
@@ -1740,11 +1741,7 @@ def _set_workspace_current_scenario_overlay(
             observe("sqlite_connect", started)
             started = time.perf_counter()
             if busy_timeout_ms is not None:
-                bounded_timeout_ms = max(25, min(1_000, int(busy_timeout_ms)))
-                con.execute(f"PRAGMA busy_timeout={bounded_timeout_ms}")
-                set_gate_timeout = getattr(con, "set_write_gate_timeout", None)
-                if callable(set_gate_timeout):
-                    set_gate_timeout(bounded_timeout_ms / 1000.0)
+                _bound_workspace_writer(con, busy_timeout_ms)
             observe("connection_config", started)
             started = time.perf_counter()
             # A confirmed navigation receipt addresses an already admitted
@@ -1870,6 +1867,30 @@ def _scenario_overlay_busy_timeout_ms() -> int:
     except ValueError:
         value = 200
     return max(25, min(1_000, value))
+
+
+def _bound_workspace_writer(con, timeout_ms: int) -> None:
+    bounded_timeout_ms = max(25, min(1_000, int(timeout_ms)))
+    con.execute(f"PRAGMA busy_timeout={bounded_timeout_ms}")
+    set_gate_timeout = getattr(con, "set_write_gate_timeout", None)
+    if callable(set_gate_timeout):
+        set_gate_timeout(bounded_timeout_ms / 1000.0)
+
+
+@contextmanager
+def workspace_selection_publication_cut(workspace_id: str, selection_revision: str):
+    """Keep a reconstructed projection ordered with explicit Workspace writes."""
+    with get_ctx().sql.connect() as con:
+        _bound_workspace_writer(con, _scenario_overlay_busy_timeout_ms())
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            current = con.execute(
+                "SELECT 1 FROM y_workspaces WHERE workspace_id=? AND selection_revision=?",
+                (workspace_id, selection_revision),
+            ).fetchone()
+            yield current is not None
+        finally:
+            con.rollback()
 
 
 def _require_deferred_selection_authority(

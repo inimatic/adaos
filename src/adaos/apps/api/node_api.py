@@ -3311,8 +3311,16 @@ async def _describe_yjs_materialization(
 ) -> dict[str, Any]:
     target_webspace_id = _coerce_node_webspace_id(webspace_id)
     cached = _cached_materialization_from_rebuild(rebuild_state)
+    workspace_scenario = None
     if cached and not verify_live:
-        return cached
+        if recover_persisted and not (rebuild_state or {}).get("pending"):
+            from adaos.services.yjs.projection_convergence import current_navigation_projection
+
+            current = current_navigation_projection(target_webspace_id)
+            if current["ready"] and current["request_id"] is None:
+                workspace_scenario = current["scenario_id"]
+        if not workspace_scenario or cached.get("current_scenario") == workspace_scenario:
+            return cached
     if not verify_live and recover_persisted:
         # Rebuild status is intentionally process-local and is empty after a
         # core restart, while the authoritative YDoc snapshot remains durable.
@@ -3337,7 +3345,7 @@ async def _describe_yjs_materialization(
                 rebuild_state=rebuild_state,
                 source="disk_snapshot_preflight",
             )
-            if bool(persisted.get("ready")):
+            if persisted.get("ready") and (not workspace_scenario or persisted.get("current_scenario") == workspace_scenario):
                 return persisted
         except Exception:
             _log.debug(
