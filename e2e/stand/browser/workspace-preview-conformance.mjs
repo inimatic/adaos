@@ -39,6 +39,7 @@ const installedCopyRefinement = process.env.ADAOS_CW_INSTALLED_NATIVE_COPY_REFIN
 const installedActivityOrder = process.env.ADAOS_CW_INSTALLED_NATIVE_ACTIVITY_ORDER === '1'
 const installedActivityOrderSuggestion = process.env.ADAOS_CW_INSTALLED_NATIVE_ACTIVITY_ORDER_SUGGESTION === '1'
 const installedActivityOrderRefinement = process.env.ADAOS_CW_INSTALLED_NATIVE_ACTIVITY_ORDER_REFINEMENT === '1'
+const installedActivityAdvice = process.env.ADAOS_CW_INSTALLED_NATIVE_ACTIVITY_ADVICE_SUGGESTION === '1'
 const installedModelReview = process.env.ADAOS_CW_INSTALLED_NATIVE_MODEL_REVIEW === '1'
 const reviewEvidenceWitness = process.env.ADAOS_CW_OPTION_REVIEW_EVIDENCE === '1'
 const decisionOnly = process.env.ADAOS_CW_DECISION_ONLY === '1'
@@ -56,12 +57,14 @@ assert.ok(!activityLayoutInstalled||(activityLayoutExperiment&&installed&&!activ
 assert.ok(!installedNative||(!installed&&['builder','pm'].includes(nativeCase)))
 assert.ok(!activityWorkerWitness||automationRetry)
 assert.ok(!nativeOptionReview||(decisionWitness&&nativeCase==='pm'&&!installed&&!boundDecision))
-assert.ok(!installedEvolution||(installed&&nativeCase===(installedActivityOrder?'pm':'independent_directories')&&authorityNative&&!installedNative&&!decisionWitness))
+const pmEvolution=installedActivityOrder||installedActivityAdvice
+assert.ok(!installedEvolution||(installed&&nativeCase===(pmEvolution?'pm':'independent_directories')&&authorityNative&&!installedNative&&!decisionWitness))
 assert.ok(!installedActivityOrder||installedEvolution)
 assert.ok(!installedActivityOrderSuggestion||installedActivityOrder)
 assert.ok(!installedActivityOrderRefinement||installedActivityOrderSuggestion)
-assert.ok(!installedReversal||(installedEvolution&&!installedActivityOrder))
-assert.ok(!installedCopySuggestion||(installedEvolution&&!installedReversal&&!installedActivityOrder))
+assert.ok(!installedActivityAdvice||(installedEvolution&&!installedActivityOrder))
+assert.ok(!installedReversal||(installedEvolution&&!pmEvolution))
+assert.ok(!installedCopySuggestion||(installedEvolution&&!installedReversal&&!pmEvolution))
 assert.ok(!installedCopyRefinement||installedCopySuggestion)
 assert.ok(!installedModelReview||(installed&&nativeCase==='pm'&&authorityNative&&!installedNative&&!decisionWitness&&!installedEvolution))
 assert.ok(!reviewEvidenceWitness||nativeOptionReview)
@@ -2269,6 +2272,9 @@ try{
   }else if(installedCopySuggestion){
     const {installedNativeCopySuggestion}=await import('./installed-native-copy-suggestion.mjs')
     await installedNativeCopySuggestion({api,openPage,snapshot,output,checks,checkRefinement:installedCopyRefinement})
+  }else if(installedActivityAdvice){
+    const {installedNativeActivityAdvice}=await import('./installed-native-activity-advice.mjs')
+    await installedNativeActivityAdvice({api,openPage,snapshot,output,checks})
   }else if(installedActivityOrder){
     const {installedNativeActivityOrder}=await import('./installed-native-activity-order.mjs')
     await installedNativeActivityOrder({api,openPage,snapshot,output,checks,checkSuggestion:installedActivityOrderSuggestion,

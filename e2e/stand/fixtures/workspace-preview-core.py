@@ -47,6 +47,8 @@ parser.add_argument("--installed-native-activity-order", action="store_true",
                     help="Review one exact named panel permutation in the retained independent PM, without a model")
 parser.add_argument("--installed-native-activity-order-suggestion", action="store_true",
                     help="Use one closed synthetic model response for the same exact same-role review")
+parser.add_argument("--installed-native-activity-advice-suggestion", action="store_true",
+                    help="Review, refine and approve one localized optional tip from a closed synthetic response")
 parser.add_argument("--installed-native-model-review", type=Path,
                     help="Exercise installed Builder against the exact closed provider response and an independent Core replay receipt")
 parser.add_argument("--bound-decision-witness", action="store_true",
@@ -112,17 +114,20 @@ if args.bound_decision_witness:
         parser.error("Bound decision witness is a separate PM Desktop")
 if args.port in (8777, 8778, 3030):
     parser.error("Do not listen on the developer runtime/Client ports")
+pm_evolution = args.installed_native_activity_order or args.installed_native_activity_advice_suggestion
 if args.installed_native_evolution and not (
-        args.native_case == ("pm" if args.installed_native_activity_order else "independent_directories") and args.native_authority_case_dir
+        args.native_case == ("pm" if pm_evolution else "independent_directories") and args.native_authority_case_dir
         and args.builder_packages_dir and not args.decision_witness and not args.native_authoring_series
         and not args.activity_layout_experiment and not args.authorized_subscription and not args.automation_retry_witness):
     parser.error("Installed native evolution requires its exact retained application and isolated Builder, without inference")
-if args.installed_native_copy_suggestion and (not args.installed_native_evolution or args.installed_native_activity_order):
+if args.installed_native_copy_suggestion and (not args.installed_native_evolution or pm_evolution):
     parser.error("Closed copy suggestion needs the ordinary installed evolution witness")
 if args.installed_native_activity_order and not args.installed_native_evolution:
     parser.error("Activity order requires the ordinary installed evolution witness and its separate PM application")
 if args.installed_native_activity_order_suggestion and not args.installed_native_activity_order:
     parser.error("Closed order suggestion requires the separate PM activity order witness")
+if args.installed_native_activity_advice_suggestion and (not args.installed_native_evolution or args.installed_native_activity_order):
+    parser.error("Closed tip suggestion requires the separate model-free PM advice source")
 if args.installed_native_model_review and not (args.native_case == "pm" and args.native_authority_case_dir
         and args.builder_packages_dir and not args.decision_witness and not args.native_authoring_series
         and not args.activity_layout_experiment and not args.authorized_subscription and not args.installed_native_evolution
@@ -219,7 +224,8 @@ if args.automation_retry_witness or args.installed_native_evolution or args.nati
     no_model=base/"qualification-model-execution-forbidden.exe"
     assert not no_model.exists()
     os.environ["ADAOS_CODEX_EXECUTABLE"]=str(no_model)
-if args.installed_native_model_review or args.installed_native_copy_suggestion or args.installed_native_activity_order_suggestion:
+if (args.installed_native_model_review or args.installed_native_copy_suggestion or args.installed_native_activity_order_suggestion
+        or args.installed_native_activity_advice_suggestion):
     for key in ("ADAOS_AI_BRIDGE_URL", "ADAOS_AI_BRIDGE_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"):
         os.environ.pop(key, None)
 if args.native_authoring_series or args.installed_native_evolution or args.installed_native_model_review:
@@ -1220,6 +1226,11 @@ elif args.installed_native_copy_suggestion:
     from installed_native_copy_suggestion import InstalledNativeCopySuggestion
 
     evolution = InstalledNativeCopySuggestion(base, target_source, SCENARIO, authority_workflow, authority_projection, ctx)
+elif args.installed_native_activity_advice_suggestion:
+    from installed_native_activity_advice import InstalledNativeActivityAdvice
+
+    evolution = InstalledNativeActivityAdvice(base, target_source, SCENARIO, authority_workflow, authority_projection,
+        authority_case_dir, ctx)
 elif args.installed_native_activity_order:
     if args.installed_native_activity_order_suggestion:
         from installed_native_activity_order_suggestion import InstalledNativeActivityOrderSuggestion
