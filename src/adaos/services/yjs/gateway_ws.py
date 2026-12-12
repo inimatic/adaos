@@ -1286,13 +1286,19 @@ def _authoritative_current_scenario(webspace_id: str) -> str | None:
     return scenario
 
 
-def _committed_workspace_scenario(webspace_id: str, space: str) -> str | None:
+def _committed_workspace_scenario(
+    webspace_id: str, space: str, *, selector_persisted_before_read: str | None = None,
+) -> str | None:
     if space != "workspace":
         return None
-    # The selector receipt follows the committed room update. The Workspace
-    # row can still name the previous scenario while SQLite retries its write.
+    # A pending or newly settled receipt can be ahead of the Workspace read.
+    # Once the read follows settlement, it can also reflect a later Home edit.
     selector = navigation_selector_persistence(webspace_id)
-    return selector["scenario_id"] if selector and selector["state"] != "failed" else None
+    if selector and selector["state"] != "failed" and (
+        selector["pending"] or selector["request_id"] != selector_persisted_before_read
+    ):
+        return selector["scenario_id"]
+    return None
 
 
 def yjs_pressure_snapshot(webspace_id: str | None = None) -> dict[str, Any]:
@@ -7309,10 +7315,16 @@ class WorkspaceWebsocketServer(WebsocketServer):
                     room: DiagnosticYRoom | None = None
                     ystore = None
                     try:
+                        selector = navigation_selector_persistence(webspace_id)
+                        selector_persisted_before_read = (
+                            selector["request_id"] if selector and selector["state"] == "ready" else None
+                        )
                         workspace = await _workspace_bootstrap_snapshot(webspace_id)
                         ystore = get_ystore_for_webspace(webspace_id)
                         space = str(workspace.get("effective_source_mode") or "workspace")
-                        current_scenario = _committed_workspace_scenario(webspace_id, space) or str(
+                        current_scenario = _committed_workspace_scenario(
+                            webspace_id, space, selector_persisted_before_read=selector_persisted_before_read,
+                        ) or str(
                             workspace.get("current_scenario_overlay") or ""
                         )
                         target_scenario_id = (
@@ -7466,6 +7478,7 @@ class WorkspaceWebsocketServer(WebsocketServer):
                                     ystore,
                                     room,
                                     seed_result=seed_result,
+                                    selector_persisted_before_read=selector_persisted_before_read,
                                 ),
                                 cancel_on_timeout=False,
                             )
@@ -9746,6 +9759,7 @@ async def _ensure_room_effective_materialized(
     room: Any,
     *,
     seed_result: dict[str, Any] | None = None,
+    selector_persisted_before_read: str | None = None,
 ) -> bool:
     """Resolve and apply missing effective branches before exposing a cold room."""
 
@@ -9753,7 +9767,9 @@ async def _ensure_room_effective_materialized(
     if ydoc is None:
         return False
     space = str((seed_result or {}).get("space") or "workspace")
-    committed_scenario = _committed_workspace_scenario(webspace_id, space)
+    committed_scenario = _committed_workspace_scenario(
+        webspace_id, space, selector_persisted_before_read=selector_persisted_before_read,
+    )
     authoritative_scenario = _authoritative_current_scenario(webspace_id)
     seed_scenario = str((seed_result or {}).get("scenario_id") or "").strip()
     if not committed_scenario and seed_scenario and bool((seed_result or {}).get("current_scenario_overridden")):

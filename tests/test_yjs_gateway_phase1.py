@@ -2453,8 +2453,15 @@ def test_finalize_materialized_room_bootstrap_persists_ready_marker() -> None:
     assert restored_marker == marker
 
 
-@pytest.mark.parametrize("selector_state", ["manifest", "deferred", "newer_pending", "owner_override", "denied"])
+@pytest.mark.parametrize(
+    "selector_state",
+    [
+        "manifest", "deferred", "newer_pending", "owner_override", "denied",
+        "settled_then_home_changed", "settled_during_read",
+    ],
+)
 def test_get_room_uses_workspace_current_overlay_before_home(monkeypatch, selector_state) -> None:
+    from adaos.services.workspaces.index import apply_navigation_selector_receipt
     from adaos.services.yjs import projection_convergence as convergence
 
     webspace_id = f"gateway-room-current-overlay-{selector_state}"
@@ -2469,7 +2476,11 @@ def test_get_room_uses_workspace_current_overlay_before_home(monkeypatch, select
     set_workspace_current_scenario_overlay(webspace_id, "prompt_engineer_scenario")
     if selector_state != "manifest":
         request = "nav:committed-before-room-open"
-        assert convergence.claim_navigation(webspace_id, request, target=convergence.NavigationTarget("applications"))
+        target = convergence.NavigationTarget(
+            "applications", home_navigation=selector_state == "settled_then_home_changed",
+            set_home=selector_state == "settled_then_home_changed",
+        )
+        assert convergence.claim_navigation(webspace_id, request, target=target)
         receipt = convergence.confirm_navigation_selection(webspace_id, request, "applications")
         assert convergence.mark_navigation_selector_persistence(receipt, "deferred", reason="sqlite_locked")
         if selector_state == "newer_pending":
@@ -2480,12 +2491,25 @@ def test_get_room_uses_workspace_current_overlay_before_home(monkeypatch, select
             assert convergence.navigation_selector_persistence(webspace_id) is None
         elif selector_state == "denied":
             assert convergence.mark_navigation_selector_persistence(receipt, "failed", reason="desktop_access_denied")
+        elif selector_state == "settled_then_home_changed":
+            assert apply_navigation_selector_receipt(receipt)["state"] == "ready"
+            gateway_module.note_authoritative_current_scenario(webspace_id, "applications", reason="test_navigation")
+            set_workspace_manifest(webspace_id, home_scenario="prompt_engineer_scenario")
+        elif selector_state == "settled_during_read":
+            observe = gateway_module._workspace_bootstrap_snapshot
+
+            async def observe_then_commit(workspace_key):
+                manifest = await observe(workspace_key)
+                assert apply_navigation_selector_receipt(receipt)["state"] == "ready"
+                return manifest
+
+            monkeypatch.setattr(gateway_module, "_workspace_bootstrap_snapshot", observe_then_commit)
 
     captured: list[dict[str, object]] = []
     fake_store = _FakeYStore()
 
     async def _write_update(_update, **_kwargs):
-        pass
+        return True
 
     monkeypatch.setattr(fake_store, "write_update", _write_update, raising=False)
 
@@ -2510,6 +2534,7 @@ def test_get_room_uses_workspace_current_overlay_before_home(monkeypatch, select
         )
         return {
             "scenario_id": default_scenario_id,
+            "current_scenario_overridden": prefer_default_scenario,
             "used_provided_ydoc": bool(ydoc is not None),
             "mode": "scenario_projection",
             "persisted_via": "diff",
@@ -2535,10 +2560,11 @@ def test_get_room_uses_workspace_current_overlay_before_home(monkeypatch, select
         gateway_module.y_server.rooms.pop(webspace_id, None)
 
     assert room is server.rooms[webspace_id]
-    expected = "applications" if selector_state in {"deferred", "newer_pending"} else "prompt_engineer_scenario"
+    expected = "applications" if selector_state in {"deferred", "newer_pending", "settled_during_read"} else "prompt_engineer_scenario"
     assert captured[0]["default_scenario_id"] == expected
     assert captured[0]["space"] == "workspace"
     assert captured[0]["prefer_default_scenario"] is True
+    assert gateway_module._room_current_scenario(room.ydoc) == expected
     captured.clear()
     asyncio.run(gateway_module._release_room_refs(webspace_id, room))
     server.rooms.pop(webspace_id, None)
