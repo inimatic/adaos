@@ -13,6 +13,7 @@ import hashlib
 import inspect
 import json
 import math
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -8431,6 +8432,39 @@ class _WorkspaceSelectionProjection:
     previous_basis: Mapping[str, Any]
 
 
+def _publish_current_workspace_checkpoint(
+    webspace_id: str, selection: _WorkspaceSelectionProjection, contract: Mapping[str, Any],
+) -> bool:
+    from adaos.domain.application import ApplicationContractError, ApplicationReleaseExpectation
+    from adaos.services.scenario.webspace_runtime import _verify_expected_scenario_release
+    from adaos.services.yjs.projection_convergence import publish, runtime_refresh_status_write
+
+    identity = contract["identity"]
+    try:
+        expectation = ApplicationReleaseExpectation(
+            identity.get("application_id"), identity.get("application_release_digest"),
+            identity.get("runtime_authority_digest"),
+        )
+    except ApplicationContractError:
+        return False
+    if not expectation.runtime_authority_digest or not _verify_expected_scenario_release(
+        webspace_id, contract["scenario_id"], expectation, expectation.runtime_authority_digest,
+    ):
+        return False
+    with runtime_refresh_status_write(webspace_id, selection.previous_basis["navigation_fence"]) as same_fence:
+        if not same_fence or runtime_refresh_basis(webspace_id) != selection.previous_basis:
+            raise NavigationSuperseded()
+        # Reusing a checkpoint discloses a snapshot, with launch origin still
+        # qualified separately. The current native read stays available under
+        # an unrelated SQLite writer. A replacement has its own writer cut.
+        current = observe_workspace_manifest(webspace_id)
+        if (current is None or current.selection_revision != selection.revision
+                or current.effective_source_mode != "workspace"):
+            raise NavigationSuperseded()
+        publish(webspace_id, contract)
+    return True
+
+
 def _publish_workspace_selection_projection(
     webspace_id: str, selection: _WorkspaceSelectionProjection, publication: MaterializationPublication,
 ) -> None:
@@ -9860,30 +9894,46 @@ async def _ensure_room_effective_materialized(
         )
     checkpoint_identity = _room_branch_get(projection_contract, "identity")
     checkpoint_application = _room_branch_get(checkpoint_identity, "application_id")
-    qualify_workspace_checkpoint = False
-    if (manifest_revision is not None and not has_active_claim and checkpoint_application
-            and not _room_branch_get(projection_contract, "navigation_id")):
-        from adaos.services.runtime_identity import runtime_shared_state_write_authorized
-
-        # A previous process can append the branches before confirming the
-        # Workspace cut. Re-observe an unbound App checkpoint at the owner.
-        qualify_workspace_checkpoint = (runtime_shared_state_write_authorized()
-                                        and retained_projection_contract(webspace_id, expected_scenario) is None)
     projection_generation_ready = bool(
         _room_branch_get(projection_contract, "generation")
         and _room_branch_get(projection_contract, "payload_hash")
         and _room_branch_get(projection_contract, "complete") is True
         and _room_branch_get(projection_contract, "scenario_id") == expected_scenario
     )
-    if (
-        workspace_selection is None
-        and not qualify_workspace_checkpoint
-        and str((seed_result or {}).get("mode") or "").strip() == "persisted_effective_state"
+    persisted_checkpoint_ready = (
+        str((seed_result or {}).get("mode") or "").strip() == "persisted_effective_state"
         and projection_generation_ready
         and bool((seed_result or {}).get("persisted_effective_state_ready"))
         and current_scenario == expected_scenario
         and seed_scenario == expected_scenario
-    ):
+    )
+    checkpoint_published = False
+    if manifest_revision is not None and manifest_basis is not None and not has_active_claim and checkpoint_application:
+        from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+        if (runtime_shared_state_write_authorized()
+                and retained_projection_contract(webspace_id, expected_scenario) is None):
+            # A ready checkpoint only proves its own branches. The prior
+            # navigation can name the same scenario after the placement changed.
+            workspace_selection = _WorkspaceSelectionProjection(manifest_revision, None, manifest_basis)
+            if persisted_checkpoint_ready and _room_branch_get(projection_contract, "navigation_id"):
+                from adaos.services.runtime_executor import run_runtime_interactive
+                from adaos.services.yjs.projection_convergence import detach_projection_contract
+
+                try:
+                    contract = detach_projection_contract(dict(_room_branch_items(projection_contract)))
+                except (TypeError, ValueError):
+                    contract = None
+                if contract is not None:
+                    try:
+                        checkpoint_published = await run_runtime_interactive(
+                            _publish_current_workspace_checkpoint, webspace_id, workspace_selection, contract,
+                        )
+                    except (NavigationSuperseded, OSError, sqlite3.Error) as exc:
+                        raise BrowserControlBusy("workspace_selection_projection_pending") from exc
+                    if checkpoint_published:
+                        workspace_selection = None
+    if workspace_selection is None and persisted_checkpoint_ready:
         trusted_snapshot = {
             "ready": True,
             "mode": "persisted_effective_state",
@@ -9909,9 +9959,10 @@ async def _ensure_room_effective_materialized(
             )
         from adaos.services.yjs.projection_convergence import publish
 
-        publish(webspace_id, dict(_room_branch_items(projection_contract)))
+        if not checkpoint_published:
+            publish(webspace_id, dict(_room_branch_items(projection_contract)))
         return False
-    if (workspace_selection is None and not qualify_workspace_checkpoint and projection_generation_ready
+    if (workspace_selection is None and projection_generation_ready
             and _room_effective_branches_ready(ydoc) and (not expected_scenario or current_scenario == expected_scenario)
     ):
         ready_result = await _finalize_materialized_room_bootstrap(
@@ -9948,7 +9999,8 @@ async def _ensure_room_effective_materialized(
         retained = retained_projection_contract(webspace_id, expected_scenario)
     previous_identity = (retained or {}).get("identity") or {}
     retain_application = bool(previous_identity.get("application_id") and previous_identity.get("application_release_digest"))
-    if (manifest_revision is not None and not has_active_claim and basis["ready"] and not retain_application
+    if (workspace_selection is None and manifest_revision is not None and not has_active_claim
+            and basis["ready"] and not retain_application
             and (workspace_current_selector or expected_scenario != DEFAULT_HOME_SCENARIO or checkpoint_application)):
         from adaos.services.runtime_identity import runtime_shared_state_write_authorized
 

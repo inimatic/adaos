@@ -2590,6 +2590,8 @@ def test_get_room_uses_workspace_current_overlay_before_home(monkeypatch, select
     "home_edit", "previous_home_checkpoint", "newer_home", "newer_navigation", "placement_changed",
     "restart_old_checkpoint", "restart_empty_checkpoint", "restart_staged_checkpoint", "restart_newer_navigation",
     "restart_unprepared_registry", "restart_native_checkpoint", "failed_before_projection", "previous_navigation_finalizing",
+    "restart_native_bound_current", "restart_native_bound_stale", "restart_native_bound_new_release",
+    "restart_native_bound_newer_open", "restart_native_bound_newer_home", "restart_native_bound_writer_busy",
 ])
 def test_passive_room_qualifies_the_workspace_application_origin(monkeypatch, case) -> None:
     from collections import OrderedDict
@@ -2604,7 +2606,12 @@ def test_passive_room_qualifies_the_workspace_application_origin(monkeypatch, ca
     old_scenario, new_scenario = "applications", "prompt_engineer_scenario"
     old_request = "nav:previous-home"
     restarted = case.startswith("restart_")
-    native_checkpoint = case == "restart_native_checkpoint"
+    bound_checkpoint = case.startswith("restart_native_bound_")
+    current_checkpoint = case in {"restart_native_bound_current", "restart_native_bound_writer_busy"}
+    checkpoint_race = case in {"restart_native_bound_newer_open", "restart_native_bound_newer_home"}
+    native_checkpoint = case == "restart_native_checkpoint" or bound_checkpoint
+    if bound_checkpoint:
+        old_scenario = new_scenario
     previous_failed = case == "failed_before_projection"
     previous_finalizing = case == "previous_navigation_finalizing"
     identity = runtime.canonical_materialization_identity(
@@ -2625,7 +2632,7 @@ def test_passive_room_qualifies_the_workspace_application_origin(monkeypatch, ca
         applications.save_application(app, expected_revision=0)
         applications.put_release(package)
         applications.save_installation(installation(package), expected_revision=0)
-        applications.save_runtime_selection(selection(package, room=webspace, trial=False), expected_revision=0)
+        placed = applications.save_runtime_selection(selection(package, room=webspace, trial=False), expected_revision=0)
         ApplicationRegistryProjection(state).navigation.rebuild(applications)
         identity = runtime._scenario_switch_materialization_identity(
             webspace_id=webspace, scenario_id=new_scenario, source_mode="workspace", require_addressed=True,
@@ -2642,6 +2649,32 @@ def test_passive_room_qualifies_the_workspace_application_origin(monkeypatch, ca
         "generation": "previous", "payload_hash": "previous", "complete": True,
         "identity": runtime.canonical_materialization_identity(webspace_id=webspace, scenario_id=old_scenario),
     }
+    if bound_checkpoint:
+        old_projection["identity"] = identity
+        old_projection["required_branches"] = [
+            "ui.application", "data.catalog", "data.installed", "data.desktop",
+            "data.webio", "data.routing", "registry.merged",
+        ]
+    if case in {"restart_native_bound_stale", "restart_native_bound_new_release"}:
+        from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+
+        channel = ApplicationRuntimeChannel(state, app.application_id)
+        before = channel.read_snapshot()
+        selected_release = package
+        if case == "restart_native_bound_stale":
+            assert channel.detach_placement(placed, expected_channel=before.review_payload()) == "detached"
+            channel.select(placed, expected_revision=0, join_existing=True, expected_edition_revision=before.edition_revision)
+        else:
+            selected_release = release(app, new_scenario, version="2.0.0")
+            applications.put_release(selected_release)
+            applications.save_installation(installation(selected_release, revision=2), expected_revision=1)
+            channel.select(selection(selected_release, room=webspace, revision=2, trial=False),
+                           expected_revision=1, expected_channel=before.review_payload())
+        identity = runtime._scenario_switch_materialization_identity(
+            webspace_id=webspace, scenario_id=new_scenario, source_mode="workspace", require_addressed=True,
+        )
+        assert identity["application_release_digest"] == selected_release.release_digest
+        assert identity["runtime_authority_digest"] != old_projection["identity"]["runtime_authority_digest"]
     if previous_failed:
         assert convergence.fail_navigation_commit(webspace, old_request)
     else:
@@ -2657,8 +2690,8 @@ def test_passive_room_qualifies_the_workspace_application_origin(monkeypatch, ca
         convergence.bind_navigation_runtime_authority(webspace, request, new_scenario, identity["runtime_authority_digest"])
         receipt = convergence.confirm_navigation_selection(webspace, request, new_scenario, identity=identity)
         assert apply_navigation_selector_receipt(receipt)["state"] == "ready"
-        for state in ("_navigations", "_navigation_requests", "_selector_commits", "_projections"):
-            monkeypatch.setattr(convergence, state, OrderedDict())
+        for member in ("_navigations", "_navigation_requests", "_selector_commits", "_projections"):
+            monkeypatch.setattr(convergence, member, OrderedDict())
     else:
         status = "failed" if previous_failed else "running" if previous_finalizing else "ready"
         runtime._set_webspace_rebuild_status(
@@ -2743,6 +2776,19 @@ def test_passive_room_qualifies_the_workspace_application_origin(monkeypatch, ca
         monkeypatch.setattr(runtime, "_scenario_switch_materialization_identity",
                             lambda **_: None if case == "restart_unprepared_registry" else identity)
         monkeypatch.setattr(runtime, "_verify_expected_scenario_release", verify_release)
+    if checkpoint_race:
+        verify_native_release = runtime._verify_expected_scenario_release
+
+        def verify_before_later_selection(*args, **kwargs):
+            assert verify_native_release(*args, **kwargs)
+            if case == "restart_native_bound_newer_open":
+                assert convergence.claim_navigation(webspace, "nav:newer-intent",
+                                                    target=convergence.NavigationTarget("web_desktop"))
+            else:
+                set_workspace_manifest(webspace, home_scenario="web_desktop", ui_overlay_json={})
+            return True
+
+        monkeypatch.setattr(runtime, "_verify_expected_scenario_release", verify_before_later_selection)
     server = gateway_module.WorkspaceWebsocketServer(auto_clean_rooms=False)
     monkeypatch.setattr(server, "start_room", lambda _: asyncio.sleep(0))
 
@@ -2757,7 +2803,25 @@ def test_passive_room_qualifies_the_workspace_application_origin(monkeypatch, ca
                     new_scenario: {"application": {"desktop": {"pageSchema": {"id": new_scenario}}}},
                 })
                 prior.get_map("data").set(txn, "scenarios", {new_scenario: {"catalog": {"apps": [], "widgets": []}}})
-                prior.get_map("runtime").set(txn, "materialization", old_projection)
+                if bound_checkpoint:
+                    prior.get_map("runtime").set(txn, "materialization", y_py.YMap({
+                        **old_projection,
+                        "identity": y_py.YMap(old_projection["identity"]),
+                        "required_branches": y_py.YArray(old_projection["required_branches"]),
+                    }))
+                    prior.get_map("ui").set(txn, "application", {
+                        "desktop": {"pageSchema": {"id": old_scenario}},
+                        "modals": {"apps_catalog": {}, "widgets_catalog": {}},
+                    })
+                    data = prior.get_map("data")
+                    for branch in ("catalog", "installed", "desktop", "webio", "routing"):
+                        data.set(txn, branch, {})
+                    prior.get_map("registry").set(txn, "merged", {})
+                    prior.get_map("runtime").set(txn, "bootstrap", {
+                        "ready": True, "scenario_id": old_scenario, "stage": "room_bootstrap_ready",
+                    })
+                else:
+                    prior.get_map("runtime").set(txn, "materialization", old_projection)
             store = get_ystore_for_webspace(webspace)
             async with ystore_write_metadata(root_names=["ui", "runtime"], source="test.previous_home",
                                              owner="core:yjs_gateway", channel="core.yjs.gateway.bootstrap", governed=True):
@@ -2766,20 +2830,44 @@ def test_passive_room_qualifies_the_workspace_application_origin(monkeypatch, ca
                                                             persist_snapshot=True, notify=False)
             assert saved["ok"]
             await evict_ystore_for_webspace(webspace, store=store, persist_snapshot=False, compact_runtime=False)
-        if case in {"newer_home", "newer_navigation", "placement_changed", "restart_newer_navigation", "restart_unprepared_registry"}:
+        if checkpoint_race or case in {
+            "newer_home", "newer_navigation", "placement_changed", "restart_newer_navigation", "restart_unprepared_registry",
+        }:
             with pytest.raises(gateway_module.BrowserControlBusy, match="workspace_selection_projection_pending"):
                 await server.get_room(webspace)
             assert webspace not in server.rooms
             assert convergence.snapshot(webspace).get("generation") == (None if restarted else old_projection["generation"])
-            if case in {"newer_navigation", "restart_newer_navigation"}:
+            if case in {"newer_navigation", "restart_newer_navigation", "restart_native_bound_newer_open"}:
                 assert convergence.navigation_is_current(webspace, "nav:newer-intent")
+            elif case == "restart_native_bound_newer_home":
+                from adaos.services.workspaces.index import observe_workspace_manifest
+
+                current = observe_workspace_manifest(webspace)
+                assert current.effective_home_scenario == "web_desktop"
+                assert current.current_scenario_overlay is None
             elif not restarted:
                 assert convergence.navigation_is_current(webspace, old_request)
             return
-        room = await server.get_room(webspace)
+        if case == "restart_native_bound_writer_busy":
+            import sqlite3
+
+            with sqlite3.connect(state / "adaos.db", isolation_level=None) as external_writer:
+                external_writer.execute("BEGIN IMMEDIATE")
+                try:
+                    room = await server.get_room(webspace)
+                finally:
+                    external_writer.rollback()
+        else:
+            room = await server.get_room(webspace)
         try:
             assert gateway_module._room_current_scenario(room.ydoc) == new_scenario
             projected = convergence.snapshot(webspace)
+            if current_checkpoint:
+                assert projected["generation"] == old_projection["generation"]
+                assert projected["navigation_id"] == old_request
+                assert room._restored_scenario_for_origin == new_scenario
+                return
+            assert projected["identity"]["runtime_authority_digest"] == identity["runtime_authority_digest"]
             launch = runtime.observe_invocation_materialization(webspace, projected["generation"], new_scenario)
             assert launch.application_id == identity["application_id"]
             assert launch.application_release_digest == identity["application_release_digest"]
@@ -2812,7 +2900,7 @@ def test_passive_room_qualifies_the_workspace_application_origin(monkeypatch, ca
                 await evict_ystore_for_webspace(webspace, store=store, persist_snapshot=False, compact_runtime=False)
 
     asyncio.run(open_room())
-    assert actual_resolution == ([] if case == "restart_unprepared_registry" else [identity])
+    assert actual_resolution == ([] if current_checkpoint or checkpoint_race or case == "restart_unprepared_registry" else [identity])
     assert runtime.describe_webspace_rebuild_state(webspace).get("materialization") == old_materialization
 
 
