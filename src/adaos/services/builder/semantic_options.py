@@ -89,9 +89,14 @@ def _activity_review_prompt(admission, option_set, locale):
     [effect] = alternative["facts"]
     language = normalize_builder_locale(locale)
     if effect["kind"] == "localized_text" and effect["property"] == "advice." + effect["language"]:
-        return builder_turn_decision("activity_advice_exact_review", language).format(
-            before=effect["before"], after=effect["after"],
-        )
+        from .option_review import preserved_advice_placeholders
+
+        text = builder_turn_decision("activity_advice_exact_review", language).format(
+            before=effect["before"], after=effect["after"])
+        names = preserved_advice_placeholders(effect)
+        if names:
+            text += " " + builder_turn_decision("activity_advice_keep_placeholders", language).format(names=", ".join(names))
+        return text
     if effect["kind"] != "presentation_order":
         raise BuilderWorkflowError("activity presentation action requires complete review evidence")
     captions = effect["captions"][language]

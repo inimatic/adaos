@@ -40,6 +40,7 @@ const installedActivityOrder = process.env.ADAOS_CW_INSTALLED_NATIVE_ACTIVITY_OR
 const installedActivityOrderSuggestion = process.env.ADAOS_CW_INSTALLED_NATIVE_ACTIVITY_ORDER_SUGGESTION === '1'
 const installedActivityOrderRefinement = process.env.ADAOS_CW_INSTALLED_NATIVE_ACTIVITY_ORDER_REFINEMENT === '1'
 const installedActivityAdvice = process.env.ADAOS_CW_INSTALLED_NATIVE_ACTIVITY_ADVICE_SUGGESTION === '1'
+const installedActivityAdviceCoach = process.env.ADAOS_CW_INSTALLED_NATIVE_ACTIVITY_ADVICE_COACH === '1'
 const installedModelReview = process.env.ADAOS_CW_INSTALLED_NATIVE_MODEL_REVIEW === '1'
 const reviewEvidenceWitness = process.env.ADAOS_CW_OPTION_REVIEW_EVIDENCE === '1'
 const decisionOnly = process.env.ADAOS_CW_DECISION_ONLY === '1'
@@ -63,6 +64,7 @@ assert.ok(!installedActivityOrder||installedEvolution)
 assert.ok(!installedActivityOrderSuggestion||installedActivityOrder)
 assert.ok(!installedActivityOrderRefinement||installedActivityOrderSuggestion)
 assert.ok(!installedActivityAdvice||(installedEvolution&&!installedActivityOrder))
+assert.ok(!installedActivityAdviceCoach||installedActivityAdvice)
 assert.ok(!installedReversal||(installedEvolution&&!pmEvolution))
 assert.ok(!installedCopySuggestion||(installedEvolution&&!installedReversal&&!pmEvolution))
 assert.ok(!installedCopyRefinement||installedCopySuggestion)
@@ -2283,7 +2285,7 @@ try{
     await installedNativeCopySuggestion({api,openPage,snapshot,output,checks,checkRefinement:installedCopyRefinement})
   }else if(installedActivityAdvice){
     const {installedNativeActivityAdvice}=await import('./installed-native-activity-advice.mjs')
-    await installedNativeActivityAdvice({api,openPage,snapshot,output,checks})
+    await installedNativeActivityAdvice({api,openPage,snapshot,output,checks,checkCoach:installedActivityAdviceCoach})
   }else if(installedActivityOrder){
     const {installedNativeActivityOrder}=await import('./installed-native-activity-order.mjs')
     await installedNativeActivityOrder({api,openPage,snapshot,output,checks,checkSuggestion:installedActivityOrderSuggestion,

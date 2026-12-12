@@ -6,6 +6,7 @@ authority, or executor. It uses no application data/Preview reads.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import re
 from typing import Any
 
 from .semantic_graph import INSPECTION_SELECTION, MOMENT_ADVICE_COPY, MOMENT_MEMBER_ORDER, digest, operation_write_set
@@ -22,6 +23,24 @@ _KINDS = {
     "command.guard.value.set": "guard_value",
     MOMENT_MEMBER_ORDER: "presentation_order",
 }
+
+
+def preserved_advice_placeholders(fact: Mapping[str, Any]) -> tuple[str, ...]:
+    """Display names only from the typed, already admitted before/after pair."""
+    from .semantic_activity import _PLACEHOLDER, message_placeholders_match
+
+    language = fact.get("language")
+    before, after = fact.get("before"), fact.get("after")
+    if (fact.get("kind") != "localized_text" or language not in {"en", "ru"}
+            or fact.get("property") != "advice." + language
+            or not re.fullmatch(r"moment:[a-z][a-z0-9_-]{0,63}", str(fact.get("subject_ref", "")))
+            or not isinstance(before, str) or not isinstance(after, str)):
+        return ()
+    names = list(dict.fromkeys(_PLACEHOLDER.findall(before)))
+    parameters = [{"name": name} for name in names]
+    if not message_placeholders_match({"before": before, "after": after}, parameters):
+        return ()
+    return tuple("{" + name + "}" for name in names)
 
 
 def review_facts(operations: Sequence[Mapping[str, Any]], *, order_source=None) -> list[dict[str, Any]]:

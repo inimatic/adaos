@@ -12,6 +12,7 @@ from adaos.e2e.activity_experience_conformance import advisory_activity_referenc
 from adaos.services import conversation_store
 from adaos.services.builder import attended_semantic_edit as handler
 from adaos.services.builder.activity_advice_revision import derive_advice_revision, parse_advice_request, plan_advice_request
+from adaos.services.builder.option_review import preserved_advice_placeholders
 from adaos.services.builder.semantic_admission import PROPOSAL_SCHEMA, SemanticAdmissionService
 from adaos.services.builder.semantic_graph import MOMENT_ADVICE_COPY, SemanticGraphService, _read, reduce_graph
 from adaos.services.builder.semantic_proposer import SemanticProposer
@@ -111,6 +112,8 @@ def test_ordinary_signed_human_tip_edit_keeps_the_context_and_supports_exact_rev
     author = ledger_turn(turn, "m.advice.exact", instruction)
     pending = review(handler.maybe_review_native_edit(author, focus))
     assert "Изменится только необязательная подсказка." in pending["prompt"]
+    assert f"Если уточните текст, сохраните {{{parameter}}}." in pending["prompt"]
+    assert "Наблюдение за операцией" not in pending["prompt"]  # no values read into the review
     address = {key: pending["metadata"][key] for key in ("project_ref", "admission_id", "option_set_id")}
     projected = service.read_option_review(**address)
     validate_review(projected)
@@ -259,3 +262,15 @@ def test_closed_model_suggests_only_scoped_tip_text_and_cannot_approve_it(workfl
     assert edited["advice"] == {**moment["advice"], "translations": {**moment["advice"]["translations"], "ru": better}}
     assert {key: value for key, value in edited.items() if key != "advice"} == {
         key: value for key, value in moment.items() if key != "advice"}
+
+
+def test_contextual_review_discloses_only_existing_placeholder_names_of_a_valid_tip_pair():
+    fact = {"kind": "localized_text", "subject_ref": "moment:review", "property": "advice.ru", "language": "ru",
+            "before": "Сверьте {work} и {ready_at}.", "after": "До {ready_at} проверьте {work} (ещё раз {work})."}
+    assert preserved_advice_placeholders(fact) == ("{work}", "{ready_at}")
+    for wrong in ({**fact, "property": "title.ru"}, {**fact, "property": "advice.en"},
+                  {**fact, "subject_ref": "view:review"}, {**fact, "after": "Только {work}"},
+                  {**fact, "after": "{work}, {ready_at}, {unknown}"},
+                  {**fact, "after": "{work}, {ready_at}, {текст}"},
+                  {**fact, "before": "Обычная подсказка", "after": "Другая подсказка"}):
+        assert preserved_advice_placeholders(wrong) == ()

@@ -10,7 +10,7 @@ const refinement='Уточнение: '+authored
 const chat='[data-webui-widget-id="design-conversation-side-task"]'
 const toolbar='[data-webui-widget-id="design-preview-commands"]'
 
-export async function installedNativeActivityAdvice({api,openPage,snapshot,output,checks}) {
+export async function installedNativeActivityAdvice({api,openPage,snapshot,output,checks,checkCoach=false}) {
   const read=()=>api('/fixture/installed-native-evolution')
   const original=await read()
   assert.equal(original.revision,'001');assert.equal(original.decisions.length,0)
@@ -58,26 +58,40 @@ export async function installedNativeActivityAdvice({api,openPage,snapshot,outpu
   await initial.context.close()
 
   const compact=await openPage(390,844,ru)
-  async function review(option,text,name){
-    const trigger=compact.page.locator('ion-button.pending-actions-trigger')
+  async function review(witness,option,text,name,lang='ru'){
+    const trigger=witness.page.locator('ion-button.pending-actions-trigger')
     await trigger.waitFor({timeout:20000})
     if(await trigger.getAttribute('aria-expanded')!=='true')await trigger.click({timeout:15000})
-    const panel=compact.page.locator('.pending-actions-panel:visible').last()
+    const panel=witness.page.locator('.pending-actions-panel:visible').last()
     await panel.getByText(/Изменится только необязательная подсказка/i).first().waitFor({timeout:20000})
     const typed=panel.locator(`[data-review-choice="${option.choice_id}"] [data-review-property="advice.ru"]`)
     await typed.waitFor({timeout:20000})
     assert.equal(await typed.locator('.before dd').innerText(),prior)
     assert.equal(await typed.locator('.after dd').innerText(),text)
-    assert.equal(await typed.locator('.before dt').innerText(),'До')
-    assert.equal(await typed.locator('.after dt').innerText(),'После')
+    assert.equal(await typed.locator('.before dt').innerText(),lang==='ru'?'До':'Before')
+    assert.equal(await typed.locator('.after dt').innerText(),lang==='ru'?'После':'After')
+    if(checkCoach){
+      await panel.getByText(/Если уточните текст, сохраните \{work\}/i).first().waitFor({timeout:15000})
+      assert.equal(await typed.locator('.fact-label').innerText(),lang==='ru'?'Необязательная подсказка · русский':'Optional tip · Russian')
+      const note=typed.getByRole('note')
+      assert.deepEqual(await note.locator('code').allTextContents(),['{work}'])
+      assert.ok((await note.innerText()).includes(lang==='ru'?'Переменные из данных':'Data variables'))
+      assert.ok(!(await note.innerText()).includes('Наблюдение за операцией'))
+    }
     unchanged(await read())
-    await compact.page.screenshot({path:path.join(output,`${name}.png`),animations:'disabled'})
+    await witness.page.screenshot({path:path.join(output,`${name}.png`),animations:'disabled'})
     return panel
   }
-  const originalPanel=await review(first,suggested,'native-tip-model-review')
+  if(checkCoach){
+    const wide=await openPage(1440,960,en)
+    await review(wide,first,suggested,'native-tip-model-review-en','en')
+    await wide.context.close()
+  }
+  const originalPanel=await review(compact,first,suggested,'native-tip-model-review')
   checks.push({check:'ordinary_model_tip_suggestion_is_one_localized_template_without_context_records',
     typedEffect:fact,source:proposed.row.source,admittedScope:proposed.state.admitted_model_requests[0],
-    unknownStageNoEffect:true,realInferenceCalls:0})
+    unknownStageNoEffect:true,realInferenceCalls:0,
+    ...(checkCoach?{separateVariablesVisible:[['en',1440],['ru',390]],rawDataNotDisclosed:true}:{})})
   await originalPanel.getByText(/Хотите предложить свой текст/i).first().waitFor({timeout:15000})
   await originalPanel.getByRole('button',{name:/Уточнить запрос/i}).press('Enter',{timeout:15000})
   const declined=await observe(state=>state.decisions.find(row=>row.interaction_id===proposed.row.interaction_id&&row.dispatch?.status==='cancelled'),
@@ -103,7 +117,7 @@ export async function installedNativeActivityAdvice({api,openPage,snapshot,outpu
   assert.deepEqual(replacement.facts,[{...fact,after:authored}])
   assert.notEqual(replacement.effect_digest,first.effect_digest)
   await topic.context.close()
-  const replacementPanel=await review(replacement,authored,'native-tip-human-refinement')
+  const replacementPanel=await review(compact,replacement,authored,'native-tip-human-refinement')
   checks.push({check:'supplemental_copy_refinement_keeps_typed_variables_and_requires_a_new_decision',
     originalRefused:declined.row.source,humanTurn:next.row.source,typedEffect:replacement.facts[0],missingVariableRefused:true,newModelRequests:0})
   await replacementPanel.getByRole('button',{name:'Применить изменение'}).press('Enter',{timeout:15000})

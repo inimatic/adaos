@@ -220,6 +220,8 @@ _TURN_DECISIONS = {
                                     "ru": "Сохраните те же имена переменных в фигурных скобках. Замена подсказки не добавляет и не убирает данные."},
     "activity_advice_exact_review": {"en": "Only the optional tip changes. Before: {before}. After: {after}. Existing data variables and required guidance stay the same.",
                                       "ru": "Изменится только необязательная подсказка. Сейчас: {before}. После: {after}. Переменные данных и обязательные указания останутся прежними."},
+    "activity_advice_keep_placeholders": {"en": "If you refine the wording, keep {names}. The app replaces those placeholders with existing data.",
+                                           "ru": "Если уточните текст, сохраните {names}. Приложение подставляет вместо них данные."},
     "activity_advice_suggestion_scope": {"en": 'Name the stage and language. For example: Suggest a shorter tip for "Review" in English.',
                                           "ru": "Укажите название этапа и язык. Например: Предложи короткую подсказку для этапа «Проверка» на русском."},
     "activity_advice_suggestion_select_chatgpt": {"en": "Select your connected ChatGPT model in Development to suggest a new version of this tip.",
