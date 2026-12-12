@@ -97,22 +97,26 @@ class ApplicationInvocationAuthority:
             # migration-only JSON/installed fallback cannot provide this lease.
             snapshot = ApplicationRuntimeChannel(self.state_dir, application_id).read_snapshot()
             selection = snapshot.placement(webspace_id) if snapshot is not None else None
-            if selection is None:
+            if snapshot is None or selection is None:
                 raise InvocationAdmissionError("context_stale", "selection_missing")
             if release_digest is not None and selection.release_digest != release_digest:
                 raise InvocationAdmissionError("context_stale", "selection_release_changed")
-            return self._observe_placement_authority(selection)
+            return self._observe_placement_authority(selection, snapshot.placement_generation(webspace_id))
         except InvocationAdmissionError:
             raise
         except _OWNER_ERRORS as exc:
             raise InvocationAdmissionError("authority_invalid", "owner_read_unavailable") from exc
 
     def _observe_placement_authority(
-        self, selection: RuntimeSelection, *, transition_pending: bool | None = None,
+        self, selection: RuntimeSelection, placement_generation: int | None, *,
+        transition_pending: bool | None = None,
     ) -> SelectedAuthority:
+        if placement_generation is None:
+            raise InvocationAdmissionError("authority_invalid", "placement_generation_unavailable")
         release, interface, facts = self._verified_release_facts(selection, transition_pending=transition_pending)
         identity = ApplicationExecutionIdentity(
             **facts, webspace_id=selection.webspace_id, selection_revision=selection.revision,
+            placement_generation=placement_generation,
         )
         return SelectedAuthority(identity, selection, release, interface)
 
@@ -228,7 +232,9 @@ class ApplicationInvocationAuthority:
                 selection = leased_snapshot.placement(identity.webspace_id)
                 if selection is None:
                     raise InvocationAdmissionError("context_stale", "selection_missing")
-                current = self._observe_placement_authority(selection, transition_pending=False)
+                current = self._observe_placement_authority(
+                    selection, leased_snapshot.placement_generation(identity.webspace_id), transition_pending=False,
+                )
                 stale_reason = "application_runtime_changed"
             if current.identity != identity:
                 raise InvocationAdmissionError("context_stale", stale_reason)

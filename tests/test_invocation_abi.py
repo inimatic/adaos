@@ -79,6 +79,29 @@ def test_all_local_invocation_abi_examples_are_strict_and_canonical():
     validate("result", EXAMPLES["result"])
 
 
+def test_scoped_placement_generation_roundtrips_with_private_envelope():
+    record = deepcopy(EXAMPLES["envelopes"][0]["record"])
+    record["authority"]["placement_generation"] = 20
+    record["binding"]["provider"]["placement_generation"] = 12
+    validate("envelope", record)
+    envelope = InvocationEnvelope.from_mapping(record)
+    assert envelope.to_dict() == record
+    assert envelope.digest == canonical_payload_digest(record)
+    assert envelope.application.placement_generation == 20
+    assert envelope.binding.provider.placement_generation == 12
+    assert envelope.projection() == EXAMPLES["envelopes"][0]["projection"]
+
+
+@pytest.mark.parametrize("generation", [None, 0, "2", True])
+def test_private_envelope_rejects_an_invalid_placement_generation(generation):
+    record = deepcopy(EXAMPLES["envelopes"][0]["record"])
+    record["authority"]["placement_generation"] = generation
+    with pytest.raises(jsonschema.ValidationError):
+        validate("envelope", record)
+    with pytest.raises(InvocationContractError, match="placement generation"):
+        InvocationEnvelope.from_mapping(record)
+
+
 def test_private_and_public_invocation_contracts_are_not_interchangeable():
     envelope = deepcopy(EXAMPLES["envelopes"][0]["record"])
     envelope["arguments"] = {"raw": "must stay in its data plane"}

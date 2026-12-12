@@ -253,17 +253,35 @@ class ApplicationExecutionIdentity:
     selection_revision: int
     installation_id: str | None = None
     installation_revision: int | None = None
+    placement_generation: int | None = None
 
     def __post_init__(self) -> None:
         _validate_application_execution_edition(self)
         _text(self.webspace_id, "webspace_id", 200)
         _revision(self.selection_revision, "selection")
+        _revision(self.placement_generation, "placement generation")
         if self.selection_revision is None:
             raise InvocationContractError("exact selection required")
 
     @property
     def application_ref(self) -> str:
         return f"application:{self.application_id}"
+
+    def to_dict(self) -> dict[str, Any]:
+        value = asdict(self)
+        if self.placement_generation is None:
+            # Retained envelopes keep their original wire shape and digest.
+            value.pop("placement_generation")
+        return value
+
+    @classmethod
+    def _wire_keys(cls, value: Any) -> set[str]:
+        names = {item.name for item in fields(cls)}
+        if not isinstance(value, Mapping) or "placement_generation" not in value:
+            names.remove("placement_generation")
+        elif value["placement_generation"] is None:
+            raise InvocationContractError("invalid placement generation")
+        return names
 
 
 @dataclass(frozen=True, slots=True)
@@ -590,6 +608,10 @@ class InvocationEnvelope:
 
     def to_dict(self) -> dict[str, Any]:
         """Private evidence profile. Public consumers use projection()."""
+        binding = asdict(self.binding)
+        if (isinstance(self.binding.provider, ApplicationExecutionIdentity)
+                and self.binding.provider.placement_generation is None):
+            binding["provider"].pop("placement_generation")
         return {
             "schema": ENVELOPE_SCHEMA,
             "invocation_id": self.invocation_id,
@@ -598,7 +620,7 @@ class InvocationEnvelope:
             "created_at": self.created_at,
             "principal": asdict(self.principal),
             "authority": {
-                "kind": "application", **asdict(self.application),
+                "kind": "application", **self.application.to_dict(),
                 "effective_scope": self.effective_scope.to_dict(),
                 "permission_id": self.permission_id,
                 "app_capability": self.app_capability,
@@ -611,7 +633,7 @@ class InvocationEnvelope:
             "origin": asdict(self.origin),
             "target": {"operation_ref": self.binding.entry_point, "input_digest": self.input_digest,
                        "effect": self.effect},
-            "binding": asdict(self.binding),
+            "binding": binding,
             "control": asdict(self.control),
             "admission": {"admitted_by": self.admitted_by},
             **({"logical_target": self.logical_target.to_dict()} if self.logical_target is not None else {}),
@@ -633,15 +655,16 @@ class InvocationEnvelope:
             principal = _dataclass_fields(document["principal"], InvocationPrincipal, "principal")
             for name in ("actor", "subject"):
                 principal[name] = SubjectRef(**_dataclass_fields(principal[name], SubjectRef, name))
+            application_keys = ApplicationExecutionIdentity._wire_keys(document["authority"])
             authority = _wire_fields(document["authority"], {
-                "kind", *[item.name for item in fields(ApplicationExecutionIdentity)],
+                "kind", *application_keys,
                 "effective_scope", "permission_id", "app_capability", "decision_digest",
                 "grant_ref", "grant_revision", "grant_set_digest", "approval_ref",
             }, "authority")
             if authority["kind"] != "application":
                 raise InvocationContractError("unsupported local authority kind")
             app = ApplicationExecutionIdentity(**{
-                item.name: authority[item.name] for item in fields(ApplicationExecutionIdentity)
+                name: authority[name] for name in application_keys
             })
             origin = InvocationOrigin(**_dataclass_fields(document["origin"], InvocationOrigin, "origin"))
             binding = _dataclass_fields(document["binding"], ComponentBinding, "binding")
@@ -655,8 +678,8 @@ class InvocationEnvelope:
                     provider, ApplicationEditionExecutionIdentity, "selected edition provider",
                 ))
             else:
-                binding["provider"] = ApplicationExecutionIdentity(**_dataclass_fields(
-                    provider, ApplicationExecutionIdentity, "selected provider",
+                binding["provider"] = ApplicationExecutionIdentity(**_wire_fields(
+                    provider, ApplicationExecutionIdentity._wire_keys(provider), "selected provider",
                 ))
             bound = ComponentBinding(**binding)
             target = _wire_fields(document["target"], {"operation_ref", "input_digest", "effect"}, "target")

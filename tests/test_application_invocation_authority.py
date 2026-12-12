@@ -394,6 +394,39 @@ def test_owned_tool_reuses_the_current_channel_under_its_execution_lease(
                 pytest.fail("the leased placement does not replace current installation admission")
 
 
+@pytest.mark.parametrize("case", ["later_incarnation", "historical_identity"])
+def test_worker_requires_the_admitted_native_placement(graph, tmp_path, case):
+    from types import SimpleNamespace
+
+    from adaos.services.applications.runtime_selection import application_execution
+
+    store, _, app, *_ = graph
+    envelope = envelope_for(graph)
+    if case == "later_incarnation":
+        channel = ApplicationRuntimeChannel(store.state_dir, app.application_id)
+        before = channel.read_snapshot()
+        placement = before.placement("desktop")
+        assert channel.detach_placement(placement, expected_channel=before.review_payload()) == "detached"
+        channel.select(placement, expected_revision=0, join_existing=True, expected_edition_revision=before.edition_revision)
+        assert channel.read_snapshot().placement("desktop") == placement
+    else:
+        retained = envelope.to_dict()
+        retained["authority"].pop("placement_generation", None)
+        envelope = InvocationEnvelope.from_mapping(retained)
+        assert envelope.to_dict() == retained
+    ctx = SimpleNamespace(paths=SimpleNamespace(
+        state_dir=lambda: store.state_dir,
+        workspace_dir=lambda: tmp_path / "workspace",
+        runtime_channel_ref="workspace",
+    ))
+    with verified_caller(envelope.principal.actor), verified_invocation(
+        request_id="request:1", idempotency_key="idempotency:1", webspace_id="desktop",
+    ), admitted_invocation(envelope):
+        with pytest.raises(InvocationAdmissionError, match="application_runtime_changed"):
+            with application_execution(ctx, "worker"):
+                pytest.fail("the old scoped identity reached the worker")
+
+
 def test_existing_policy_stack_projects_and_resets_admitted_identity(graph):
     envelope = envelope_for(graph)
     actor = envelope.principal.actor

@@ -392,6 +392,28 @@ def test_navigation_fence_and_current_installation_invalidate_reference(world):
         world.service.resolve(issued.ref, principal(), webspace_id="desktop")
 
 
+def test_native_room_incarnation_fences_existing_launch_reference(world):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+
+    issued = issue_modal(world)
+    channel = ApplicationRuntimeChannel(world.state, world.app.application_id)
+    initial = channel.read_snapshot()
+    placement = initial.placement("desktop")
+    channel.select(replace(placement, webspace_id="other-room"), expected_revision=0,
+                   join_existing=True, expected_edition_revision=initial.edition_revision)
+    before = channel.read_snapshot()
+    assert before.placement_generation("desktop") == initial.placement_generation("desktop")
+    assert world.service.resolve(issued.ref, principal(), webspace_id="desktop")[0] == issued.launch
+
+    assert channel.detach_placement(placement, expected_channel=before.review_payload()) == "detached"
+    channel.select(placement, expected_revision=0, join_existing=True, expected_edition_revision=before.edition_revision)
+    after = channel.read_snapshot()
+    assert after.placement("desktop") == placement
+    assert after.placement_generation("desktop") > before.placement_generation("desktop")
+    with pytest.raises(InvocationAdmissionError, match="application_runtime_changed"):
+        world.service.resolve(issued.ref, principal(), webspace_id="desktop")
+
+
 def test_first_reads_use_the_committed_navigation_while_rebuild_finishes(world, monkeypatch):
     from adaos.services.scenario import webspace_runtime
 
