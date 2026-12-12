@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -31,6 +32,55 @@ from test_builder_generation_runs import generation_rows
 from test_builder_interpretation_runs import planned
 from test_builder_workflow import workflow_project  # noqa: F401
 from test_semantic_advice import widgets
+
+
+def assert_worker_only_receives_approved_copy_dependencies(workflow, root, *, publication, state, tmp_path):
+    from adaos.services.builder.automation_sources import capture_automation_sources
+    from adaos.services.skill_factory_sources import materialize_source_snapshot
+    from adaos.services.skill_factory_worker import LocalSkillFactoryWorker
+
+    # Separate synthetic approval for this boundary test. It is not part of
+    # automatic preparation, not a customer's verdict or a browser receipt.
+    approval = workflow.accept_prototype("scenario", "recipes", reviewer={"kind": "human", "id": "user:synthetic-reviewer"},
+        behavior_checks=[{"id": "render.ready", "status": "passed", "evidence_refs": ["test:readiness-render"]}],
+        visual_checks=[{"breakpoint": part, "viewport": {"width": width, "height": height}, "status": "passed",
+                        "evidence_ref": "test:readiness-" + part}
+                       for part, width, height in (("wide", 1440, 960), ("compact", 390, 844))],
+        expected_generation=state["generation"])["acceptance"]
+    assert approval["admitted_meaning"]["publication_ref"] == publication["publication_ref"]
+    assert approval["automation_requirements"] == []
+    assert not (root / "semantic.webui.json").exists()
+    approval_origin = workflow.lifecycle_state("scenario", "recipes")
+    reference = capture_automation_sources(workflow=workflow, object_type="scenario", object_id="recipes",
+        acceptance=approval, state_dir=workflow.state_dir, artifacts=[("scenario", "recipes", root)],
+        attachments=[], created_at="2026-12-12T00:00:00Z")
+    isolation = tmp_path / "worker-source"
+    materialize_source_snapshot(state_dir=workflow.state_dir, reference=reference, workspace=isolation)
+    source = isolation / "scenarios" / "recipes"
+    assert json.loads((source / "semantic.webui.json").read_text("utf-8")) == publication["document"]
+    assert json.loads((source / "webui.json").read_text("utf-8")) == publication["compiled"]["webui"]
+    assert not (root / "semantic.webui.json").exists()
+
+    worker = LocalSkillFactoryWorker(state_dir=tmp_path / "worker-state", repo_root=Path(__file__).resolve().parents[1],
+        dev_skills_root=tmp_path / "worker-dev-skills", dev_scenarios_root=tmp_path / "worker-dev-scenarios")
+    assignment = {"task_id": "task.readiness-copy-conformance", "target": {"type": "scenario", "id": "recipes"},
+        "forge": {"sparse_paths": ["scenarios/recipes/"]},
+        "realize_request": {"artifacts": {"implementation_brief": "Preserve the accepted presentation.",
+                                          "prototype_acceptance": approval}}}
+    inputs = tmp_path / "worker-inputs"
+    packet = worker._build_packet(assignment, isolation, inputs)
+    stored = Path(packet["presentation_copy_handoff_ref"])
+    assert stored.parent == inputs.resolve()
+    handoff = json.loads(stored.read_text("utf-8"))
+    assert handoff["publication_ref"] == publication["publication_ref"]
+    assert handoff["semantic_digest"] == publication["compiled"]["semantic_digest"]
+    assert handoff["automation_requirement_refs"] == []
+    sources = {row["path"].rsplit(".", 1)[-1]: row for row in handoff["message_sources"] if row["owner_ref"] == "moment:review"}
+    assert set(sources) == {"guidance", "advice"}
+    for row in sources.values():
+        assert row["parameters"] == [{"name": "event", "surface_ref": "surface:readiness-summary", "field": "title", "binding_mode": "fixture"}]
+    assert "A fixture parameter is not an obligation" in (inputs / "task.md").read_text("utf-8")
+    assert workflow.lifecycle_state("scenario", "recipes") == approval_origin
 
 
 @pytest.mark.parametrize("later_change", [False, True])
@@ -174,3 +224,4 @@ def test_closed_builder_authoring_has_an_exact_working_edition_or_a_stale_stop(w
     last = workflow.lifecycle_state("scenario", "recipes")
     assert last["automation"] == after["automation"] and last["delivery"] == after["delivery"]
     assert authored_source() == frozen_tree and len(provider_calls) == 2
+    assert_worker_only_receives_approved_copy_dependencies(workflow, root, publication=new, state=last, tmp_path=tmp_path)
