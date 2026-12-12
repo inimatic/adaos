@@ -6183,6 +6183,7 @@ def observe_invocation_materialization(
 
     current = _RUNTIME.tasks.get_record(_RUNTIME.tasks.WEBSPACE_REBUILD_STATUS, webspace_id)
     committed_navigation_id = None
+    superseded_rebuild_id = None
     if isinstance(current, Mapping) and (
         current.get("pending") or current.get("status") not in {None, "ready"}
     ):
@@ -6191,19 +6192,19 @@ def observe_invocation_materialization(
         # Those trailing phases must not reject the new page's first reads.
         # Invalidation, reseed, failure and uncommitted navigation still fence
         # invocations. The projection owner checks this request under its lock.
-        if (
-            current.get("status") == "running"
-            and current.get("action") == "scenario_switch_rebuild"
-            and current.get("scenario_id") == scenario_id
-            and isinstance(current.get("request_id"), str)
-            and current["request_id"]
-        ):
-            committed_navigation_id = current["request_id"]
-        else:
+        request_id = current.get("request_id")
+        status = current.get("status")
+        if current.get("action") == "scenario_switch_rebuild" and isinstance(request_id, str) and request_id:
+            if status == "running" and current.get("scenario_id") == scenario_id:
+                committed_navigation_id = request_id
+            elif status in {"running", "failed", "cancelled"}:
+                superseded_rebuild_id = request_id
+        if committed_navigation_id is None and superseded_rebuild_id is None:
             raise InvocationAdmissionError("context_stale", "materialization_rebuilding")
     return invocation_surface(
         webspace_id, generation, scenario_id, modal_id=modal_id, launcher_id=launcher_id,
         committed_navigation_id=committed_navigation_id,
+        **({"superseded_rebuild_id": superseded_rebuild_id} if superseded_rebuild_id is not None else {}),
     )
 
 

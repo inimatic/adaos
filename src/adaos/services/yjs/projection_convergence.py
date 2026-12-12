@@ -492,7 +492,9 @@ def navigation_selector_override(webspace: str):
     with _navigation_gate(webspace):
         yield
         with _lock:
-            _selector_commits.pop(webspace, None)
+            previous = _selector_commits.pop(webspace, None)
+            if previous is not None and _navigations.get(webspace) == previous.receipt.request_id:
+                _navigations.pop(webspace, None)
 
 
 @contextmanager
@@ -800,6 +802,7 @@ def publish(
         previous = _projections.get(webspace, {})
         clients = previous.get("clients", {}) if previous.get("generation") == generation else {}
         prior_surfaces = previous.get("_launch_surfaces")
+        superseded_navigation_id = None
         # A persisted room may re-observe the exact receipt. The private
         # identity stays intact so existing launch references keep their digest.
         if (
@@ -814,6 +817,7 @@ def publish(
         ):
             identity = previous["identity"]
             trusted_surfaces = prior_surfaces
+            superseded_navigation_id = previous.get("_superseded_navigation_id")
         _projections[webspace] = {
             "generation": generation,
             "scenario_id": contract.get("scenario_id"),
@@ -824,6 +828,7 @@ def publish(
             "published_at": previous.get("published_at", time.time()) if previous.get("generation") == generation else time.time(),
             "clients": clients,
             "_launch_surfaces": trusted_surfaces,
+            "_superseded_navigation_id": superseded_navigation_id,
         }
         _projections.move_to_end(webspace)
         navigation_id = contract.get("navigation_id")
@@ -841,25 +846,50 @@ def publish(
             _origin_recoveries.pop(evicted, None)
 
 
+def workspace_selection_can_retire_navigation(webspace: str, request_id: str) -> bool:
+    """A refused selector or a terminal confirmed request cannot still publish."""
+    with _lock:
+        selector = _selector_commits.get(webspace)
+        if (_navigations.get(webspace) != request_id or selector is None
+                or selector.receipt.request_id != request_id):
+            return False
+        record = _navigation_requests.get((webspace, request_id))
+        return selector.state == "failed" or (
+            selector.state == "ready" and record is not None
+            and (record.projected or record.settlement is not None)
+        )
+
+
 def publish_workspace_selection(
     webspace: str, contract: Mapping[str, Any], *, launch_surfaces: list[dict[str, str]] | None,
-    previous_basis: Mapping[str, Any], settled_request: str,
+    previous_basis: Mapping[str, Any], settled_request: str | None,
 ) -> None:
     """Publish the native selection after the caller has reserved its owner cut."""
-    if (not previous_basis["ready"] or contract.get("navigation_id")
-            or contract.get("scenario_id") == previous_basis["scenario_id"]):
+    if contract.get("navigation_id"):
         raise ValueError("invalid_workspace_selection_projection")
     with _navigation_gate(webspace), _lock:
-        selector = _selector_commits.get(webspace)
-        if (runtime_refresh_basis(webspace) != previous_basis or _navigations.get(webspace) != settled_request
-                or selector is None or selector.state != "ready" or selector.receipt.request_id != settled_request
-                or selector.receipt.target.scenario_id != previous_basis["scenario_id"]):
+        if runtime_refresh_basis(webspace) != previous_basis or _navigations.get(webspace) != settled_request:
             raise NavigationSuperseded()
+        selector = _selector_commits.get(webspace)
+        if settled_request is None:
+            if not previous_basis["ready"] or (selector is not None and selector.state in {"awaiting_write", "deferred"}):
+                raise NavigationSuperseded()
+        elif not workspace_selection_can_retire_navigation(webspace, settled_request):
+            raise NavigationSuperseded()
+        superseded_navigation = settled_request or (_projections.get(webspace) or {}).get("_superseded_navigation_id")
         publish(webspace, contract, launch_surfaces=launch_surfaces, require_launch_surfaces=True)
+        _projections[webspace]["_superseded_navigation_id"] = superseded_navigation
         # Retire the older active fence. Its completed request history remains
         # available and the new Workspace projection has no Open request.
-        _navigations.pop(webspace)
-        _selector_commits.pop(webspace)
+        _navigations.pop(webspace, None)
+        _selector_commits.pop(webspace, None)
+
+
+def workspace_selection_replaced_navigation(webspace: str, request_id: str) -> bool:
+    with _lock:
+        current = _projections.get(webspace) or {}
+        return bool(request_id and _navigations.get(webspace) is None and current.get("complete") is True
+                    and current.get("_superseded_navigation_id") == request_id)
 
 
 def acknowledge(webspace: str, client: str, receipt: Mapping[str, Any]) -> dict[str, Any]:
@@ -883,7 +913,7 @@ def snapshot(webspace: str) -> dict[str, Any]:
     with _lock:
         value = copy.deepcopy({
             key: item for key, item in _projections.get(webspace, {}).items()
-            if key != "_launch_surfaces"
+            if key not in {"_launch_surfaces", "_superseded_navigation_id"}
         })
     value["state"] = "applied" if value.get("clients") else "awaiting_client" if value else "unpublished"
     return value
@@ -893,6 +923,7 @@ def invocation_surface(
     webspace: str, generation: str, scenario_id: str, *,
     modal_id: str | None = None, launcher_id: str | None = None,
     committed_navigation_id: str | None = None,
+    superseded_rebuild_id: str | None = None,
 ) -> MaterializationLaunchObservation:
     """Read one actual resolver publication, never browser/room metadata.
 
@@ -929,6 +960,8 @@ def invocation_surface(
             # A scenario switch may still be doing post-publication work.
             # Only its own committed resolver receipt qualifies, not the
             # previous retained scenario or an earlier navigation.
+            raise InvocationAdmissionError("context_stale", "materialization_rebuilding")
+        if superseded_rebuild_id is not None and not workspace_selection_replaced_navigation(webspace, superseded_rebuild_id):
             raise InvocationAdmissionError("context_stale", "materialization_rebuilding")
         surfaces = current.get("_launch_surfaces")
         if surfaces is None:

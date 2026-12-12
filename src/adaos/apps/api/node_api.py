@@ -3313,12 +3313,19 @@ async def _describe_yjs_materialization(
     cached = _cached_materialization_from_rebuild(rebuild_state)
     workspace_scenario = None
     if cached and not verify_live:
-        if recover_persisted and not (rebuild_state or {}).get("pending"):
-            from adaos.services.yjs.projection_convergence import current_navigation_projection
+        if recover_persisted:
+            from adaos.services.yjs.projection_convergence import (
+                current_navigation_projection, workspace_selection_replaced_navigation,
+            )
 
             current = current_navigation_projection(target_webspace_id)
             if current["ready"] and current["request_id"] is None:
-                workspace_scenario = current["scenario_id"]
+                rebuild = rebuild_state or {}
+                replaced = (rebuild.get("action") == "scenario_switch_rebuild"
+                            and rebuild.get("status") in {"running", "failed", "cancelled"}
+                            and workspace_selection_replaced_navigation(target_webspace_id, rebuild.get("request_id")))
+                if not rebuild.get("pending") or replaced:
+                    workspace_scenario = current["scenario_id"]
         if not workspace_scenario or cached.get("current_scenario") == workspace_scenario:
             return cached
     if not verify_live and recover_persisted:

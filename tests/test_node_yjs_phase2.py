@@ -2058,17 +2058,33 @@ def test_node_yjs_webspace_materialization_state_endpoint_returns_lightweight_sn
     }
 
 
-@pytest.mark.parametrize("cache_state", ["empty", "previous_home", "checkpoint_behind"])
+@pytest.mark.parametrize("cache_state", ["empty", "previous_home", "checkpoint_behind", "previous_home_finalizing"])
 def test_materialization_preflight_observes_ready_persisted_snapshot(monkeypatch, cache_state) -> None:
     from adaos.services.yjs import projection_convergence
 
     workspace = f"materialization-preflight-{cache_state.replace('_', '-')}"
     rebuild = {"webspace_id": workspace, "status": "idle", "pending": False}
     if cache_state != "empty":
-        rebuild = {"webspace_id": workspace, "status": "ready", "pending": False, "request_id": "nav:previous-home",
+        previous = "nav:previous-home"
+        rebuild = {"webspace_id": workspace, "status": "ready", "pending": False, "request_id": previous,
                    "materialization": {"ready": True, "current_scenario": "applications"}}
-        projection_convergence.publish(workspace, {"scenario_id": "web_desktop", "complete": True,
-                                                   "generation": "current-home", "payload_hash": "current-home"})
+        projection = {"scenario_id": "web_desktop", "complete": True,
+                      "generation": "current-home", "payload_hash": "current-home"}
+        if cache_state == "previous_home_finalizing":
+            rebuild.update(status="running", pending=True, action="scenario_switch_rebuild")
+            convergence = projection_convergence
+            assert convergence.claim_navigation(workspace, previous, target=convergence.NavigationTarget("applications"))
+            selector = convergence.confirm_navigation_selection(workspace, previous, "applications")
+            assert convergence.mark_navigation_selector_persistence(selector, "ready")
+            convergence.publish(workspace, {"scenario_id": "applications", "complete": True,
+                                            "generation": "old-home", "payload_hash": "old-home", "navigation_id": previous})
+            projection["identity"] = {"schema": "adaos.materialization.identity.v1", "webspace_id": workspace,
+                                      "scenario_id": "web_desktop"}
+            convergence.publish_workspace_selection(workspace, projection, launch_surfaces=[],
+                                                     previous_basis=convergence.runtime_refresh_basis(workspace),
+                                                     settled_request=previous)
+        else:
+            projection_convergence.publish(workspace, projection)
 
     async def _persisted_snapshot(*_args, **_kwargs):
         return {
