@@ -8258,10 +8258,31 @@ def test_unknown_preview_url_does_not_recreate_deleted_workspace(monkeypatch) ->
     import pytest
     from adaos.services.yjs import gateway_ws as gateway_module
 
-    monkeypatch.setattr(gateway_module, "get_workspace", lambda _: None)
+    monkeypatch.setattr(gateway_module, "observe_workspace_manifest", lambda _: None)
     monkeypatch.setattr(gateway_module, "ensure_workspace", lambda _: pytest.fail("must not create"))
     with pytest.raises(ValueError, match="Webspace not found"):
         gateway_module._workspace_bootstrap_snapshot_sync("deleted-preview")
+
+
+def test_existing_workspace_bootstrap_uses_one_read_only_owner_observation(monkeypatch) -> None:
+    from adaos.services.agent_context import get_ctx
+
+    webspace_id = "existing-application-bootstrap"
+    ensure_workspace(webspace_id)
+    set_workspace_current_scenario_overlay(webspace_id, "applications")
+    sql = get_ctx().sql
+    native_connect = sql.connect
+    connections: list[bool] = []
+
+    def observe_connect(*, read_only=False):
+        connections.append(read_only)
+        return native_connect(read_only=read_only)
+
+    monkeypatch.setattr(sql, "connect", observe_connect)
+    snapshot = gateway_module._workspace_bootstrap_snapshot_sync(webspace_id)
+
+    assert snapshot["current_scenario_overlay"] == "applications"
+    assert connections == [True]
 
 
 def test_routed_development_webspace_requires_root_admission(monkeypatch) -> None:
@@ -8294,10 +8315,6 @@ def test_workspace_bootstrap_snapshot_keeps_sqlite_work_off_event_loop(monkeypat
     started = threading.Event()
     release = threading.Event()
 
-    def _slow_ensure(_webspace_id: str) -> None:
-        started.set()
-        assert release.wait(timeout=2.0)
-
     row = SimpleNamespace(
         effective_source_mode="workspace",
         current_scenario_overlay="web_desktop",
@@ -8306,11 +8323,16 @@ def test_workspace_bootstrap_snapshot_keeps_sqlite_work_off_event_loop(monkeypat
         effective_home_scenario="web_desktop",
         is_dev=False,
     )
-    monkeypatch.setattr(gateway_module, "ensure_workspace", _slow_ensure)
-    monkeypatch.setattr(gateway_module, "get_workspace", lambda _webspace_id: row)
+
+    def observe(_webspace_id: str):
+        started.set()
+        assert release.wait(timeout=2.0)
+        return row
+
+    monkeypatch.setattr(gateway_module, "observe_workspace_manifest", observe)
 
     async def _run() -> None:
-        task = asyncio.create_task(gateway_module._workspace_bootstrap_snapshot("desktop"))
+        task = asyncio.create_task(gateway_module._workspace_bootstrap_snapshot("existing-workspace"))
         assert await asyncio.to_thread(started.wait, 1.0)
         loop_advanced = False
 

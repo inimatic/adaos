@@ -57,6 +57,7 @@ if YSyncMessageType is None:
         SYNC_UPDATE = 2
 
 from adaos.services.workspaces import ensure_workspace, get_workspace, workspace_catalog_version
+from adaos.services.workspaces.index import observe_workspace_manifest
 from adaos.services.yjs.bootstrap import ensure_webspace_seeded_from_scenario, write_runtime_bootstrap_state
 from adaos.services.yjs.doc import invalidate_live_map_value_cache
 from adaos.services.yjs.observers import attach_room_observers, forget_room_observers
@@ -10304,18 +10305,14 @@ async def stop_y_server() -> None:
 
 
 def _workspace_bootstrap_snapshot_sync(webspace_id: str) -> dict[str, Any]:
-    if get_workspace(webspace_id) is None and webspace_id != default_webspace_id():
-        raise ValueError("Webspace not found; open preview through its Builder host")
-    ensure_workspace(webspace_id)
-    row = get_workspace(webspace_id)
+    # Keep lazy creation of the reserved default room. Other rooms already
+    # have a Workspace owner and attachment only observes its current row.
+    row = (
+        ensure_workspace(webspace_id) if webspace_id == default_webspace_id()
+        else observe_workspace_manifest(webspace_id)
+    )
     if row is None:
-        return {
-            "effective_source_mode": "workspace",
-            "current_scenario_overlay": "",
-            "home_scenario": "",
-            "effective_home_scenario": "web_desktop",
-            "is_dev": False,
-        }
+        raise ValueError("Webspace not found; open preview through its Builder host")
     current_scenario_overlay = (
         str(getattr(row, "current_scenario_overlay", "") or "").strip()
         if bool(getattr(row, "has_current_scenario_overlay", False))
