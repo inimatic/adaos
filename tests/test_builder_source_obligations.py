@@ -273,6 +273,29 @@ def test_prior_sealed_notice_remains_an_accepted_assertion_not_an_automatic_migr
     assert effective_constraints(sealed) == [old_claim]
 
 
+def test_candidate_replay_preserves_a_prior_sealed_display_assertion_but_not_its_missing_realization():
+    from adaos.services.builder.task_acceptance import task_acceptance_receipt
+    from adaos.services.builder.task_spec import seal
+
+    phrase = 'Optionally show a notice "Sample data only".'
+    intent, task, proposal = notice_example(phrase)
+    _, basis = admit_interpretation(task, proposal, intent)
+    old_claim = {"kind": "visible_text", "subject": "", "values": ["Sample data only"], "clause_ids": ["clause:002"]}
+    legacy = seal({**basis, "task_contract": {**basis["task_contract"], "constraints": [old_claim]}},
+                  id_key="brief_id", prefix="brief:")
+    exact = {"title": {"en": "Directory"}, "views": [
+        {"id": "directory", "title": {"en": "Directory — Sample data only"}}]}
+    snapshot = copy.deepcopy(legacy)
+    assert task_acceptance_receipt(exact, legacy)["static_status"] == "passed"
+    missing = {**exact, "views": [{**exact["views"][0], "title": {"en": "Directory"}}]}
+    failures = task_acceptance_receipt(missing, legacy)["findings"]
+    assert [row["code"] for row in failures] == ["task.disclosure_text_missing"]
+    assert legacy == snapshot
+    with pytest.raises(TaskInterpretationRejected) as caught:
+        admit_interpretation(task, {**proposal, "constraints": [old_claim]}, intent)
+    assert [row["code"] for row in caught.value.findings] == ["task.illustrative_notice_not_an_obligation"]
+
+
 def test_closed_two_stage_intake_passes_illustration_as_context_not_candidate_acceptance(tmp_path, monkeypatch):
     import json
     from jsonschema import Draft202012Validator

@@ -133,9 +133,10 @@ def task_candidate_findings(document, brief, *, previous=None):
         contract['source']['statement'],contract.get('requirements',[]),source_digest=contract['source']['digest'])]
     from .source_relations import contract_relation_findings
     findings += [{**row,'path':'$.task_contract.transitions'} for row in contract_relation_findings(contract)[0]]
-    from .source_obligations import interpretation_findings, effective_constraints
-    findings += [{**row,'path':'$.task_contract.constraints'} for row in interpretation_findings(
-        contract['source']['statement'],contract['source']['digest'],contract)]
+    from .source_obligations import contract_obligation_findings, effective_constraints
+    # Apply fresh notice-context rules at G3 only. An already sealed display
+    # assertion still has to be realized, but must not be reinterpreted here.
+    findings += [{**row,'path':'$.task_contract.constraints'} for row in contract_obligation_findings(contract)]
     from .semantic_ui_constraints import interpretation_findings as display_findings, candidate_issue, KINDS
     findings += [{**row,'path':'$.task_contract.constraints'} for row in display_findings(contract['source']['statement'],contract)]
     resources = {row["id"]: row for row in document.get("resources", [])}
