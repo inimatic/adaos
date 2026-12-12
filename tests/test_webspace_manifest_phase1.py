@@ -183,6 +183,39 @@ def _pair_preview(source):
     return relation.target_webspace_id
 
 
+@pytest.mark.parametrize("operation", ["rename", "pin"])
+def test_workspace_metadata_writes_preserve_newer_selection_and_desktop_fields(monkeypatch, operation):
+    webspace = f"workspace-owner-merge-{operation}"
+    ensure_workspace(webspace)
+    set_workspace_current_scenario_overlay(webspace, "applications")
+    observe = workspace_index_module.ensure_workspace
+    intervened = False
+
+    def observe_then_commit(workspace_id):
+        nonlocal intervened
+        row = observe(workspace_id)
+        if workspace_id == webspace and not intervened:
+            intervened = True
+            set_workspace_current_scenario_overlay(webspace, "media_center")
+            set_workspace_icon_order_overlay(webspace, ["notes"])
+        return row
+
+    monkeypatch.setattr(workspace_index_module, "ensure_workspace", observe_then_commit)
+    if operation == "rename":
+        set_workspace_manifest(webspace, display_name="Retitled")
+    else:
+        set_workspace_pinned_applications_overlay(webspace, ["mail"])
+
+    current = get_workspace(webspace)
+    assert intervened
+    assert current.current_scenario_overlay == "media_center"
+    assert current.icon_order_overlay == ["notes"]
+    if operation == "rename":
+        assert current.display_name == "Retitled"
+    else:
+        assert current.pinned_applications_overlay == ["mail"]
+
+
 def test_webspace_service_create_persists_manifest(monkeypatch) -> None:
     preview = _pair_preview("prompt-lab")
     async def _fake_seed(_webspace_id: str, _scenario_id: str, *, dev: bool | None = None) -> None:

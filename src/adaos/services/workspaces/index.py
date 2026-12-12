@@ -1336,39 +1336,50 @@ def set_workspace_manifest(
     profile_scope: Any = _UNSET,
     device_binding: Any = _UNSET,
     ui_overlay_json: Any = _UNSET,
+    _patch_ui_overlay: Callable[[dict[str, Any]], None] | None = None,
 ) -> WebspaceManifest:
     workspace_id = _require_concrete_workspace_id(workspace_id)
     if kind is not _UNSET and _normalize_kind(kind) == KIND_DEV:
         from adaos.services.workspaces.relations import WebspaceRelationshipRegistry
 
         WebspaceRelationshipRegistry().require_preview_target(workspace_id)
-    current = ensure_workspace(workspace_id)
-    next_display_name = current.display_name if display_name is _UNSET else _normalize_optional_text(display_name)
-    next_kind_raw = current.kind if kind is _UNSET else _normalize_kind(kind)
-    resolved_kind = _infer_kind(workspace_id, next_display_name, next_kind_raw)
-    next_source_mode_raw = current.source_mode if source_mode is _UNSET else _normalize_source_mode(source_mode)
-    resolved_source_mode = _infer_source_mode(next_source_mode_raw, kind=resolved_kind)
-    next_home_scenario = current.home_scenario if home_scenario is _UNSET else _normalize_optional_text(home_scenario)
-    next_owner_scope = current.owner_scope if owner_scope is _UNSET else _normalize_optional_text(owner_scope)
-    next_profile_scope = current.profile_scope if profile_scope is _UNSET else _normalize_optional_text(profile_scope)
-    next_device_binding = current.device_binding if device_binding is _UNSET else _normalize_optional_text(device_binding)
-    next_ui_overlay_json = current.ui_overlay_json if ui_overlay_json is _UNSET else _encode_ui_overlay_json(ui_overlay_json)
-
-    if (
-        next_display_name == current.display_name
-        and resolved_kind == current.kind
-        and next_home_scenario == current.home_scenario
-        and resolved_source_mode == current.source_mode
-        and next_owner_scope == current.owner_scope
-        and next_profile_scope == current.profile_scope
-        and next_device_binding == current.device_binding
-        and next_ui_overlay_json == current.ui_overlay_json
-    ):
-        return current
-
+    ensure_workspace(workspace_id)
     sql = get_ctx().sql
     with sql.connect() as con:
         _ensure_schema(con)
+        con.execute("BEGIN IMMEDIATE")
+        # Merge at the native writer cut. A selection or another Desktop
+        # field can be committed after the caller first observes the row.
+        native = con.execute(
+            f"SELECT {_ROW_SELECT} FROM y_workspaces WHERE workspace_id=?", (workspace_id,),
+        ).fetchone()
+        if native is None:
+            raise KeyError(f"workspace {workspace_id} not found")
+        current = _row_from_db(native)
+        title = current.display_name if display_name is _UNSET else _normalize_optional_text(display_name)
+        resolved_kind = _infer_kind(workspace_id, title, current.kind if kind is _UNSET else _normalize_kind(kind))
+        source = current.source_mode if source_mode is _UNSET else _normalize_source_mode(source_mode)
+        next_overlay = current.ui_overlay_json
+        if _patch_ui_overlay is not None:
+            overlay = current.ui_overlay
+            _patch_ui_overlay(overlay)
+            next_overlay = _encode_ui_overlay_json(overlay)
+        elif ui_overlay_json is not _UNSET:
+            next_overlay = _encode_ui_overlay_json(ui_overlay_json)
+        updated = replace(
+            current,
+            display_name=title or _default_display_name(workspace_id, kind=resolved_kind),
+            kind=resolved_kind,
+            home_scenario=current.home_scenario if home_scenario is _UNSET else _normalize_optional_text(home_scenario),
+            source_mode=_infer_source_mode(source, kind=resolved_kind),
+            owner_scope=current.owner_scope if owner_scope is _UNSET else _normalize_optional_text(owner_scope),
+            profile_scope=current.profile_scope if profile_scope is _UNSET else _normalize_optional_text(profile_scope),
+            device_binding=current.device_binding if device_binding is _UNSET else _normalize_optional_text(device_binding),
+            ui_overlay_json=next_overlay,
+        )
+        if updated == current:
+            con.commit()
+            return current
         con.execute(
             """
             UPDATE y_workspaces
@@ -1377,24 +1388,21 @@ def set_workspace_manifest(
             WHERE workspace_id=?
             """,
             (
-                next_display_name,
-                resolved_kind,
-                next_home_scenario,
-                resolved_source_mode,
-                next_owner_scope,
-                next_profile_scope,
-                next_device_binding,
-                next_ui_overlay_json,
+                updated.display_name,
+                updated.kind,
+                updated.home_scenario,
+                updated.source_mode,
+                updated.owner_scope,
+                updated.profile_scope,
+                updated.device_binding,
+                updated.ui_overlay_json,
                 workspace_id,
             ),
         )
-        _bump_workspace_catalog_version(con)
+        catalog_version = _bump_workspace_catalog_version(con)
         con.commit()
-    row = get_workspace(workspace_id)
-    if not row:
-        raise KeyError(f"workspace {workspace_id} not found")
-    _emit_workspace_event("workspace.manifest.changed", row)
-    return row
+    _emit_workspace_event("workspace.manifest.changed", updated, catalog_version=catalog_version)
+    return updated
 
 
 def set_display_name(workspace_id: str, display_name: Optional[str]) -> WebspaceManifest:
@@ -1598,27 +1606,23 @@ def set_workspace_overlay(workspace_id: str, overlay: Any) -> WebspaceManifest:
 
 
 def set_workspace_desktop_overlay(workspace_id: str, desktop: Any) -> WebspaceManifest:
-    current = get_workspace_overlay(workspace_id)
-    overlay = dict(current) if isinstance(current, dict) else {}
-    overlay["desktop"] = desktop
-    return set_workspace_overlay(workspace_id, overlay)
+    def patch(overlay: dict[str, Any]) -> None:
+        overlay["desktop"] = desktop
+
+    return set_workspace_manifest(workspace_id, _patch_ui_overlay=patch)
 
 
 def set_workspace_home_scenario_ref_overlay(workspace_id: str, scenario_ref: Any) -> WebspaceManifest:
-    current = get_workspace_overlay(workspace_id)
-    overlay = dict(current) if isinstance(current, dict) else {}
-    workspace = dict(overlay.get("workspace")) if isinstance(overlay.get("workspace"), dict) else {}
     normalized = _normalize_home_scenario_ref(scenario_ref)
-    if normalized:
-        workspace["homeScenarioRef"] = normalized
-        overlay["workspace"] = workspace
-    else:
-        workspace.pop("homeScenarioRef", None)
-        if workspace:
-            overlay["workspace"] = workspace
+
+    def patch(overlay: dict[str, Any]) -> None:
+        workspace = overlay.setdefault("workspace", {})
+        if normalized:
+            workspace["homeScenarioRef"] = normalized
         else:
-            overlay.pop("workspace", None)
-    return set_workspace_overlay(workspace_id, overlay)
+            workspace.pop("homeScenarioRef", None)
+
+    return set_workspace_manifest(workspace_id, _patch_ui_overlay=patch)
 
 
 def set_workspace_current_scenario_overlay(
@@ -2013,64 +2017,48 @@ def _enqueue_current_scenario_overlay(token: str, pending: _PendingScenarioOverl
     }
 
 
+def _set_workspace_desktop_field(workspace_id: str, field: str, value: Any) -> WebspaceManifest:
+    def patch(overlay: dict[str, Any]) -> None:
+        overlay.setdefault("desktop", {})[field] = value
+
+    return set_workspace_manifest(workspace_id, _patch_ui_overlay=patch)
+
+
 def set_workspace_installed_overlay(workspace_id: str, installed: Any) -> WebspaceManifest:
-    current = get_workspace_desktop_overlay(workspace_id)
-    desktop = dict(current) if isinstance(current, dict) else {}
-    desktop["installed"] = {
+    value = {
         "apps": _dedupe_text_list((installed or {}).get("apps") if isinstance(installed, dict) else []),
         "widgets": _dedupe_text_list((installed or {}).get("widgets") if isinstance(installed, dict) else []),
         "removedApps": _dedupe_text_list((installed or {}).get("removedApps") if isinstance(installed, dict) else []),
         "removedWidgets": _dedupe_text_list((installed or {}).get("removedWidgets") if isinstance(installed, dict) else []),
     }
-    return set_workspace_desktop_overlay(workspace_id, desktop)
+    return _set_workspace_desktop_field(workspace_id, "installed", value)
 
 
 def set_workspace_pinned_widgets_overlay(workspace_id: str, pinned_widgets: Any) -> WebspaceManifest:
-    current = get_workspace_desktop_overlay(workspace_id)
-    desktop = dict(current) if isinstance(current, dict) else {}
-    desktop["pinnedWidgets"] = _normalize_overlay_widget_list(pinned_widgets)
-    return set_workspace_desktop_overlay(workspace_id, desktop)
+    return _set_workspace_desktop_field(workspace_id, "pinnedWidgets", _normalize_overlay_widget_list(pinned_widgets))
 
 
 def set_workspace_pinned_applications_overlay(
     workspace_id: str, pinned_applications: Any
 ) -> WebspaceManifest:
-    current = get_workspace_desktop_overlay(workspace_id)
-    desktop = dict(current) if isinstance(current, dict) else {}
-    desktop["pinnedApplications"] = _clone_overlay_text_list(pinned_applications)
-    return set_workspace_desktop_overlay(workspace_id, desktop)
+    return _set_workspace_desktop_field(workspace_id, "pinnedApplications", _clone_overlay_text_list(pinned_applications))
 
 
 def set_workspace_topbar_overlay(workspace_id: str, topbar: Any) -> WebspaceManifest:
-    current = get_workspace_desktop_overlay(workspace_id)
-    desktop = dict(current) if isinstance(current, dict) else {}
-    desktop["topbar"] = _clone_overlay_json_list(topbar)
-    return set_workspace_desktop_overlay(workspace_id, desktop)
+    return _set_workspace_desktop_field(workspace_id, "topbar", _clone_overlay_json_list(topbar))
 
 
 def set_workspace_page_schema_overlay(workspace_id: str, page_schema: Any) -> WebspaceManifest:
-    current = get_workspace_desktop_overlay(workspace_id)
-    desktop = dict(current) if isinstance(current, dict) else {}
-    desktop["pageSchema"] = _clone_overlay_json_dict(page_schema)
-    return set_workspace_desktop_overlay(workspace_id, desktop)
+    return _set_workspace_desktop_field(workspace_id, "pageSchema", _clone_overlay_json_dict(page_schema))
 
 
 def set_workspace_icon_order_overlay(workspace_id: str, icon_order: Any) -> WebspaceManifest:
-    current = get_workspace_desktop_overlay(workspace_id)
-    desktop = dict(current) if isinstance(current, dict) else {}
-    desktop["iconOrder"] = _clone_overlay_text_list(icon_order)
-    return set_workspace_desktop_overlay(workspace_id, desktop)
+    return _set_workspace_desktop_field(workspace_id, "iconOrder", _clone_overlay_text_list(icon_order))
 
 
 def set_workspace_widget_order_overlay(workspace_id: str, widget_order: Any) -> WebspaceManifest:
-    current = get_workspace_desktop_overlay(workspace_id)
-    desktop = dict(current) if isinstance(current, dict) else {}
-    desktop["widgetOrder"] = _clone_overlay_text_list(widget_order)
-    return set_workspace_desktop_overlay(workspace_id, desktop)
+    return _set_workspace_desktop_field(workspace_id, "widgetOrder", _clone_overlay_text_list(widget_order))
 
 
 def set_workspace_hidden_sections_overlay(workspace_id: str, hidden_sections: Any) -> WebspaceManifest:
-    current = get_workspace_desktop_overlay(workspace_id)
-    desktop = dict(current) if isinstance(current, dict) else {}
-    desktop["hiddenSections"] = _clone_overlay_text_list(hidden_sections)
-    return set_workspace_desktop_overlay(workspace_id, desktop)
+    return _set_workspace_desktop_field(workspace_id, "hiddenSections", _clone_overlay_text_list(hidden_sections))
