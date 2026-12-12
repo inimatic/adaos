@@ -61,7 +61,8 @@ from adaos.services.yjs.bootstrap import ensure_webspace_seeded_from_scenario, w
 from adaos.services.yjs.doc import invalidate_live_map_value_cache
 from adaos.services.yjs.observers import attach_room_observers, forget_room_observers
 from adaos.services.yjs.projection_convergence import (
-    NavigationSuperseded, navigation_can_commit, navigation_commit_async, runtime_refresh_basis,
+    NavigationSuperseded, navigation_can_commit, navigation_commit_async, navigation_selector_persistence,
+    runtime_refresh_basis,
 )
 from adaos.services.yjs.scenario_projection import active_projection, effective_branch, has_effective_branch
 from adaos.services.yjs.store import (
@@ -1283,6 +1284,15 @@ def _authoritative_current_scenario(webspace_id: str) -> str | None:
         _AUTHORITATIVE_SCENARIO_LEASES.pop(key, None)
         return None
     return scenario
+
+
+def _committed_workspace_scenario(webspace_id: str, space: str) -> str | None:
+    if space != "workspace":
+        return None
+    # The selector receipt follows the committed room update. The Workspace
+    # row can still name the previous scenario while SQLite retries its write.
+    selector = navigation_selector_persistence(webspace_id)
+    return selector["scenario_id"] if selector and selector["state"] != "failed" else None
 
 
 def yjs_pressure_snapshot(webspace_id: str | None = None) -> dict[str, Any]:
@@ -7302,12 +7312,14 @@ class WorkspaceWebsocketServer(WebsocketServer):
                         workspace = await _workspace_bootstrap_snapshot(webspace_id)
                         ystore = get_ystore_for_webspace(webspace_id)
                         space = str(workspace.get("effective_source_mode") or "workspace")
-                        row_current_scenario = str(workspace.get("current_scenario_overlay") or "")
+                        current_scenario = _committed_workspace_scenario(webspace_id, space) or str(
+                            workspace.get("current_scenario_overlay") or ""
+                        )
                         target_scenario_id = (
-                            row_current_scenario
+                            current_scenario
                             or str(workspace.get("effective_home_scenario") or "web_desktop")
                         )
-                        prefer_manifest_home = bool(row_current_scenario or workspace.get("home_scenario"))
+                        prefer_selected_scenario = bool(current_scenario or workspace.get("home_scenario"))
                         # Loading and materialization happen before the room is
                         # observable. Attaching y_py's transaction observer at
                         # construction would enqueue the entire replay as a
@@ -7343,7 +7355,7 @@ class WorkspaceWebsocketServer(WebsocketServer):
                             "default_scenario_id": target_scenario_id,
                             "space": space,
                             "ydoc": room.ydoc,
-                            "prefer_default_scenario": prefer_manifest_home,
+                            "prefer_default_scenario": prefer_selected_scenario,
                         }
                         if bootstrap_materialization is not None:
                             # The scenario switch already produced the authoritative
@@ -7476,7 +7488,7 @@ class WorkspaceWebsocketServer(WebsocketServer):
                                 "items": [row for row in rows if isinstance(row, dict) and row.get("id") == webspace_id]})
                         room.ready = self.rooms_ready
                         if space == "workspace" and (seed_result or {}).get("room_effective_reused"):
-                            room._restored_scenario_for_origin = target_scenario_id
+                            room._restored_scenario_for_origin = _room_current_scenario(room.ydoc)
                         self.rooms[name] = room
                         _mark_room_created(webspace_id, room)
                         _mark_room_bootstrap_finished(webspace_id, bootstrap_attempt_id, state="ready")
@@ -9740,9 +9752,11 @@ async def _ensure_room_effective_materialized(
     ydoc = getattr(room, "ydoc", None)
     if ydoc is None:
         return False
+    space = str((seed_result or {}).get("space") or "workspace")
+    committed_scenario = _committed_workspace_scenario(webspace_id, space)
     authoritative_scenario = _authoritative_current_scenario(webspace_id)
     seed_scenario = str((seed_result or {}).get("scenario_id") or "").strip()
-    if seed_scenario and bool((seed_result or {}).get("current_scenario_overridden")):
+    if not committed_scenario and seed_scenario and bool((seed_result or {}).get("current_scenario_overridden")):
         if authoritative_scenario and authoritative_scenario != seed_scenario:
             _clear_authoritative_current_scenario(
                 webspace_id,
@@ -9750,7 +9764,7 @@ async def _ensure_room_effective_materialized(
             )
         authoritative_scenario = seed_scenario
     current_scenario = _room_current_scenario(ydoc)
-    expected_scenario = authoritative_scenario or seed_scenario or current_scenario or "web_desktop"
+    expected_scenario = committed_scenario or authoritative_scenario or seed_scenario or current_scenario or "web_desktop"
     projection_contract = _room_branch_get(ydoc.get_map("runtime"), "materialization")
     if not _room_branch_is_mapping(projection_contract):
         projection_contract = _room_branch_get(

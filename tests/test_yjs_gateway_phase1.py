@@ -2453,8 +2453,11 @@ def test_finalize_materialized_room_bootstrap_persists_ready_marker() -> None:
     assert restored_marker == marker
 
 
-def test_get_room_uses_workspace_current_overlay_before_home(monkeypatch) -> None:
-    webspace_id = "gateway-room-current-overlay"
+@pytest.mark.parametrize("selector_state", ["manifest", "deferred", "newer_pending", "owner_override", "denied"])
+def test_get_room_uses_workspace_current_overlay_before_home(monkeypatch, selector_state) -> None:
+    from adaos.services.yjs import projection_convergence as convergence
+
+    webspace_id = f"gateway-room-current-overlay-{selector_state}"
     ensure_workspace(webspace_id)
     set_workspace_manifest(
         webspace_id,
@@ -2464,6 +2467,19 @@ def test_get_room_uses_workspace_current_overlay_before_home(monkeypatch) -> Non
         home_scenario="web_desktop",
     )
     set_workspace_current_scenario_overlay(webspace_id, "prompt_engineer_scenario")
+    if selector_state != "manifest":
+        request = "nav:committed-before-room-open"
+        assert convergence.claim_navigation(webspace_id, request, target=convergence.NavigationTarget("applications"))
+        receipt = convergence.confirm_navigation_selection(webspace_id, request, "applications")
+        assert convergence.mark_navigation_selector_persistence(receipt, "deferred", reason="sqlite_locked")
+        if selector_state == "newer_pending":
+            assert convergence.claim_navigation(webspace_id, "nav:newer-pending",
+                                                target=convergence.NavigationTarget("web_desktop"))
+        elif selector_state == "owner_override":
+            set_workspace_current_scenario_overlay(webspace_id, "prompt_engineer_scenario")
+            assert convergence.navigation_selector_persistence(webspace_id) is None
+        elif selector_state == "denied":
+            assert convergence.mark_navigation_selector_persistence(receipt, "failed", reason="desktop_access_denied")
 
     captured: list[dict[str, object]] = []
     fake_store = _FakeYStore()
@@ -2519,7 +2535,8 @@ def test_get_room_uses_workspace_current_overlay_before_home(monkeypatch) -> Non
         gateway_module.y_server.rooms.pop(webspace_id, None)
 
     assert room is server.rooms[webspace_id]
-    assert captured[0]["default_scenario_id"] == "prompt_engineer_scenario"
+    expected = "applications" if selector_state in {"deferred", "newer_pending"} else "prompt_engineer_scenario"
+    assert captured[0]["default_scenario_id"] == expected
     assert captured[0]["space"] == "workspace"
     assert captured[0]["prefer_default_scenario"] is True
     captured.clear()
@@ -4197,17 +4214,26 @@ def test_materialized_payload_force_full_state_replaces_ystore_snapshot(monkeypa
     reset_backend_room_update_markers()
 
 
-def test_room_bootstrap_seed_override_beats_stale_authoritative_lease(monkeypatch) -> None:
+@pytest.mark.parametrize("space", ["dev", "workspace"])
+def test_room_bootstrap_selects_current_owner_after_seed(monkeypatch, space) -> None:
     import y_py as Y
 
     from adaos.services.scenario import webspace_runtime as webspace_runtime_module
+    from adaos.services.yjs import projection_convergence as convergence
 
+    webspace_id = f"bootstrap-lease-{space}"
     gateway_module._AUTHORITATIVE_SCENARIO_LEASES.clear()
     gateway_module.note_authoritative_current_scenario(
-        "bootstrap-lease-ws",
+        webspace_id,
         "old_prompt_scenario",
-        reason="unit_stale_switch",
+        reason="test_owner_commit",
     )
+    if space == "workspace":
+        request = "nav:committed-during-seed"
+        assert convergence.claim_navigation(webspace_id, request,
+                                            target=convergence.NavigationTarget("old_prompt_scenario"))
+        receipt = convergence.confirm_navigation_selection(webspace_id, request, "old_prompt_scenario")
+        assert convergence.mark_navigation_selector_persistence(receipt, "deferred", reason="sqlite_locked")
 
     ydoc = Y.YDoc()
     with ydoc.begin_transaction() as txn:
@@ -4255,7 +4281,7 @@ def test_room_bootstrap_seed_override_beats_stale_authoritative_lease(monkeypatc
         seen_current.append(current)
         self._last_materialized_payload = {
             "scenario_id": current,
-            "source_mode": "dev",
+            "source_mode": space,
             "application": {
                 "desktop": {"pageSchema": {"id": current}},
                 "modals": {"apps_catalog": {}, "widgets_catalog": {}},
@@ -4281,21 +4307,22 @@ def test_room_bootstrap_seed_override_beats_stale_authoritative_lease(monkeypatc
 
     result = asyncio.run(
         gateway_module._ensure_room_effective_materialized(
-            "bootstrap-lease-ws",
+            webspace_id,
             store,
             room,
             seed_result={
                 "scenario_id": "todo_list_5b9319fa",
                 "current_scenario_overridden": True,
                 "mode": "projected_seed_reuse",
-                "space": "dev",
+                "space": space,
             },
         )
     )
 
     assert result is True
-    assert seen_current == ["todo_list_5b9319fa"]
-    assert gateway_module._authoritative_current_scenario("bootstrap-lease-ws") == "todo_list_5b9319fa"
+    expected = "old_prompt_scenario" if space == "workspace" else "todo_list_5b9319fa"
+    assert seen_current == [expected]
+    assert gateway_module._authoritative_current_scenario(webspace_id) == expected
     assert room._diag_effective_branch_snapshot["ready"] is True
     assert store.writes
     gateway_module._AUTHORITATIVE_SCENARIO_LEASES.clear()
