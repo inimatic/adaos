@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional, Iterable, List, Any, Callable, TYPE_CHECKING
 import copy
@@ -11,6 +11,7 @@ import sqlite3
 import sys
 import threading
 import time
+from uuid import uuid4
 
 from adaos.services.agent_context import get_ctx
 from adaos.services.eventbus import emit
@@ -18,6 +19,7 @@ from adaos.services.yjs.store import ystore_path_for_webspace
 from adaos.services.yjs.webspace import coerce_webspace_id, default_webspace_id, dev_webspace_id
 
 if TYPE_CHECKING:
+    from adaos.services.workspaces.selection_recovery import DeferredWorkspaceSelection
     from adaos.services.yjs.projection_convergence import NavigationSelectorReceipt
 
 DEFAULT_HOME_SCENARIO = "web_desktop"
@@ -28,13 +30,13 @@ SOURCE_MODE_DEV = "dev"
 
 _ROW_SELECT = (
     "workspace_id, path, created_at, display_name, "
-    "kind, home_scenario, source_mode, owner_scope, profile_scope, device_binding, ui_overlay_json"
+    "kind, home_scenario, source_mode, owner_scope, profile_scope, device_binding, ui_overlay_json, selection_revision"
 )
 
 _UNSET = object()
 
 _log = logging.getLogger("adaos.workspaces.index")
-_WORKSPACE_SCHEMA_REVISION = "2026-11-08.1"
+_WORKSPACE_SCHEMA_REVISION = "2026-12-12.1"
 _WORKSPACE_SCHEMA_LOCK = threading.RLock()
 _ENSURED_WORKSPACE_SCHEMA_REVISIONS: set[tuple[str, str]] = set()
 _WARNED_UNRESOLVED_WORKSPACE_IDS: set[str] = set()
@@ -44,7 +46,7 @@ class _PendingScenarioOverlay:
     requested_at: float
     reason: str
     navigation_id: str | None = None
-    selector_receipt: NavigationSelectorReceipt | None = None
+    deferred_selection: DeferredWorkspaceSelection | None = None
 
 
 _PENDING_CURRENT_SCENARIO_OVERLAYS: dict[str, _PendingScenarioOverlay] = {}
@@ -496,6 +498,7 @@ class WebspaceManifest:
     profile_scope: Optional[str] = None
     device_binding: Optional[str] = None
     ui_overlay_json: Optional[str] = None
+    selection_revision: Optional[str] = field(default=None, compare=False, repr=False)
 
     @property
     def effective_kind(self) -> str:
@@ -542,6 +545,7 @@ class WebspaceManifest:
             profile_scope=_normalize_optional_text(self.profile_scope),
             device_binding=_normalize_optional_text(self.device_binding),
             ui_overlay_json=canonical_json,
+            selection_revision=self.selection_revision,
         )
 
     @property
@@ -662,6 +666,7 @@ def _row_from_db(row: tuple[Any, ...], *, apply_defaults: bool = True) -> Webspa
         profile_scope=_normalize_optional_text(row[8]),
         device_binding=_normalize_optional_text(row[9]),
         ui_overlay_json=_encode_normalized_ui_overlay_json(_decode_ui_overlay_json(row[10])),
+        selection_revision=_normalize_optional_text(row[11]),
     )
     return manifest._with_normalized_overlay_defaults(manifest.ui_overlay_json) if apply_defaults else manifest
 
@@ -670,11 +675,23 @@ def _persist_manifest_defaults(
     con,
     manifest: WebspaceManifest,
     *,
-    normalized: WebspaceManifest | None = None,
+    normalized: WebspaceManifest,
+    observed_row: tuple[Any, ...],
 ) -> WebspaceManifest:
-    normalized = normalized or manifest.with_defaults()
     if not _manifest_differs_from_normalized(manifest, normalized):
         return normalized
+    if not con.in_transaction:
+        con.execute("BEGIN IMMEDIATE")
+    row = con.execute(
+        f"SELECT {_ROW_SELECT} FROM y_workspaces WHERE workspace_id=?", (manifest.workspace_id,),
+    ).fetchone()
+    if row is None:
+        raise WorkspaceDeletedError(f"workspace_deleted:{manifest.workspace_id}")
+    if row != observed_row:
+        manifest = _row_from_db(row, apply_defaults=False)
+        normalized = manifest._with_normalized_overlay_defaults(manifest.ui_overlay_json)
+        if not _manifest_differs_from_normalized(manifest, normalized):
+            return normalized
     con.execute(
         """
         UPDATE y_workspaces
@@ -695,7 +712,9 @@ def _persist_manifest_defaults(
             manifest.workspace_id,
         ),
     )
-    return normalized
+    revision = con.execute("SELECT selection_revision FROM y_workspaces WHERE workspace_id=?",
+                           (manifest.workspace_id,)).fetchone()[0]
+    return replace(normalized, selection_revision=revision)
 
 
 def _manifest_differs_from_normalized(
@@ -789,7 +808,8 @@ def _apply_workspace_schema(con: sqlite3.Connection) -> None:
             owner_scope TEXT,
             profile_scope TEXT,
             device_binding TEXT,
-            ui_overlay_json TEXT
+            ui_overlay_json TEXT,
+            selection_revision TEXT
         )
         """
     )
@@ -818,6 +838,43 @@ def _apply_workspace_schema(con: sqlite3.Connection) -> None:
             con.execute(f"ALTER TABLE y_workspaces ADD COLUMN {name} {ddl}")
         except sqlite3.OperationalError:
             pass
+    if "selection_revision" not in cols:
+        try:
+            con.execute("ALTER TABLE y_workspaces ADD COLUMN selection_revision TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
+    # Keep the owner revision valid across old binaries and native updates.
+    # Legacy overlay aliases are part of the selection. Desktop presentation
+    # fields such as pins and icon order do not advance this revision.
+    selector_overlay = (
+        "json_extract(CASE WHEN json_valid({row}.ui_overlay_json) "
+        "THEN {row}.ui_overlay_json ELSE json_object() END, "
+        "'$.workspace', '$.currentScenario', '$.current_scenario', '$.homeScenarioRef')"
+    )
+    con.execute("""
+        CREATE TRIGGER IF NOT EXISTS workspace_selection_revision_on_insert
+        AFTER INSERT ON y_workspaces WHEN NEW.selection_revision IS NULL
+        BEGIN
+            UPDATE y_workspaces SET selection_revision=lower(hex(randomblob(16))) WHERE workspace_id=NEW.workspace_id;
+        END
+    """)
+    con.execute(f"""
+        CREATE TRIGGER IF NOT EXISTS workspace_selection_revision_on_update
+        AFTER UPDATE OF home_scenario, ui_overlay_json, kind, source_mode,
+            owner_scope, profile_scope, device_binding ON y_workspaces
+        WHEN NEW.selection_revision IS OLD.selection_revision AND (
+            NEW.home_scenario IS NOT OLD.home_scenario OR NEW.kind IS NOT OLD.kind OR
+            NEW.source_mode IS NOT OLD.source_mode OR NEW.owner_scope IS NOT OLD.owner_scope OR
+            NEW.profile_scope IS NOT OLD.profile_scope OR NEW.device_binding IS NOT OLD.device_binding OR
+            {selector_overlay.format(row='NEW')} IS NOT {selector_overlay.format(row='OLD')}
+        )
+        BEGIN
+            UPDATE y_workspaces SET selection_revision=lower(hex(randomblob(16))) WHERE workspace_id=NEW.workspace_id;
+        END
+    """)
+    if con.execute("SELECT 1 FROM y_workspaces WHERE selection_revision IS NULL LIMIT 1").fetchone():
+        con.execute("UPDATE y_workspaces SET selection_revision=lower(hex(randomblob(16))) WHERE selection_revision IS NULL")
     con.execute(
         """
         CREATE TABLE IF NOT EXISTS workspace_catalog_state(
@@ -1034,6 +1091,7 @@ def get_workspace(workspace_id: str) -> Optional[WebspaceManifest]:
                 con,
                 raw_manifest,
                 normalized=normalized,
+                observed_row=row,
             )
             if dirty:
                 _bump_workspace_catalog_version(con)
@@ -1058,7 +1116,7 @@ def list_workspaces() -> List[WebspaceManifest]:
             if _manifest_differs_from_normalized(manifest, normalized):
                 dirty = True
             rows.append(
-                _persist_manifest_defaults(con, manifest, normalized=normalized)
+                _persist_manifest_defaults(con, manifest, normalized=normalized, observed_row=db_row)
             )
         if dirty:
             _bump_workspace_catalog_version(con)
@@ -1180,7 +1238,8 @@ def observe_catalog_descriptors(workspace_ids: tuple[str, ...] | None, *,
         # helpers, but none of the excluded owner fields are read from SQL.
         rows = _catalog_rows_in_cut(
             con, "workspace_id,'' AS path,created_at,display_name,kind,home_scenario,source_mode,"
-                 "NULL AS owner_scope,NULL AS profile_scope,NULL AS device_binding,NULL AS ui_overlay_json",
+                 "NULL AS owner_scope,NULL AS profile_scope,NULL AS device_binding,NULL AS ui_overlay_json,"
+                 "NULL AS selection_revision",
             ids, max_records=max_records,
         )
         manifests = _discoverable_catalog_rows(con, (_row_from_db(row, apply_defaults=False) for row in rows))
@@ -1207,7 +1266,7 @@ def normalize_workspaces() -> int:
             normalized = manifest._with_normalized_overlay_defaults(manifest.ui_overlay_json)
             if not _manifest_differs_from_normalized(manifest, normalized):
                 continue
-            _persist_manifest_defaults(con, manifest, normalized=normalized)
+            _persist_manifest_defaults(con, manifest, normalized=normalized, observed_row=db_row)
             updated += 1
         if updated:
             _bump_workspace_catalog_version(con)
@@ -1217,6 +1276,14 @@ def normalize_workspaces() -> int:
 
 class WorkspaceDeletedError(ValueError):
     """A retired identity cannot be recreated by stale runtime work."""
+
+
+class WorkspaceSelectionRecoveryUnavailable(RuntimeError):
+    """The Workspace selection has an unresolved durable receipt."""
+
+
+class _WorkspaceSelectionChanged(RuntimeError):
+    """The recorded selection has been superseded at an owner boundary."""
 
 
 def ensure_workspace(workspace_id: str, *, _preview_reopen: tuple[str, int] | None = None) -> WebspaceManifest:
@@ -1251,6 +1318,7 @@ def ensure_workspace(workspace_id: str, *, _preview_reopen: tuple[str, int] | No
                 con,
                 raw_manifest,
                 normalized=normalized,
+                observed_row=row,
             )
             if dirty:
                 _bump_workspace_catalog_version(con)
@@ -1285,12 +1353,13 @@ def ensure_workspace(workspace_id: str, *, _preview_reopen: tuple[str, int] | No
 
             WebspaceRelationshipRegistry(sql).require_preview_target(workspace_id)
         display_name = _default_display_name(workspace_id, kind=inferred_kind)
+        selection_revision = uuid4().hex
         con.execute(
             """
             INSERT INTO y_workspaces(
                 workspace_id, path, created_at, display_name,
-                kind, home_scenario, source_mode, owner_scope, profile_scope, device_binding, ui_overlay_json
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                kind, home_scenario, source_mode, owner_scope, profile_scope, device_binding, ui_overlay_json, selection_revision
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 workspace_id,
@@ -1304,6 +1373,7 @@ def ensure_workspace(workspace_id: str, *, _preview_reopen: tuple[str, int] | No
                 None,
                 None,
                 None,
+                selection_revision,
             ),
         )
         _bump_workspace_catalog_version(con)
@@ -1320,6 +1390,7 @@ def ensure_workspace(workspace_id: str, *, _preview_reopen: tuple[str, int] | No
             profile_scope=None,
             device_binding=None,
             ui_overlay_json=None,
+            selection_revision=selection_revision,
         )
         _emit_workspace_event("workspace.created", manifest)
         return manifest
@@ -1399,6 +1470,8 @@ def set_workspace_manifest(
                 workspace_id,
             ),
         )
+        revision = con.execute("SELECT selection_revision FROM y_workspaces WHERE workspace_id=?", (workspace_id,)).fetchone()[0]
+        updated = replace(updated, selection_revision=revision)
         catalog_version = _bump_workspace_catalog_version(con)
         con.commit()
     _emit_workspace_event("workspace.manifest.changed", updated, catalog_version=catalog_version)
@@ -1644,7 +1717,9 @@ def _set_workspace_current_scenario_overlay(
     home_scenario: Any = _UNSET,
     require_existing: bool = False,
     timing_sink: dict[str, float] | None = None,
-    authorize: Callable[[], None] | None = None,
+    authorize: Callable[[WebspaceManifest], None] | None = None,
+    expected_selection_revision: str | None = None,
+    next_selection_revision: str | None = None,
 ) -> WebspaceManifest:
     fast_write_started = time.perf_counter() if busy_timeout_ms is not None else None
     fast_write_locked = False
@@ -1702,17 +1777,19 @@ def _set_workspace_current_scenario_overlay(
                 if type(catalog_version_before) is not int or catalog_version_before < 0:
                     raise sqlite3.OperationalError("workspace_catalog_state_unavailable")
                 row = row[:-1]
+            current = _row_from_db(row)
+            if expected_selection_revision is not None and current.selection_revision != expected_selection_revision:
+                raise _WorkspaceSelectionChanged("workspace_selection_revision_changed")
             if authorize is not None:
                 # This transaction has observed the actual existing Workspace
                 # and acquired its bounded writer. Recheck policy here, not
                 # before a potentially delayed writer admission.
                 started = time.perf_counter()
                 try:
-                    authorize()
+                    authorize(current)
                 finally:
                     observe("desktop_access", started)
             started = time.perf_counter()
-            current = _row_from_db(row)
             overlay = current.ui_overlay
             workspace = dict(overlay.get("workspace")) if isinstance(overlay.get("workspace"), dict) else {}
             normalized = _normalize_current_scenario(scenario_id)
@@ -1728,16 +1805,18 @@ def _set_workspace_current_scenario_overlay(
                     overlay.pop("workspace", None)
             encoded_overlay = _encode_ui_overlay_json(overlay)
             next_home = current.home_scenario if home_scenario is _UNSET else _normalize_optional_text(home_scenario)
+            revision = next_selection_revision or uuid4().hex
             observe("overlay_merge", started)
             if encoded_overlay == current.ui_overlay_json and next_home == current.home_scenario:
+                con.execute("UPDATE y_workspaces SET selection_revision=? WHERE workspace_id=?", (revision, workspace_id))
                 started = time.perf_counter()
                 con.commit()
                 observe("commit", started)
-                return current
+                return replace(current, selection_revision=revision)
             started = time.perf_counter()
             con.execute(
-                "UPDATE y_workspaces SET ui_overlay_json=?, home_scenario=? WHERE workspace_id=?",
-                (encoded_overlay, next_home, workspace_id),
+                "UPDATE y_workspaces SET ui_overlay_json=?, home_scenario=?, selection_revision=? WHERE workspace_id=?",
+                (encoded_overlay, next_home, revision, workspace_id),
             )
             observe("manifest_update", started)
             started = time.perf_counter()
@@ -1773,7 +1852,7 @@ def _set_workspace_current_scenario_overlay(
                     elapsed_ms,
                 )
 
-    updated = replace(current, ui_overlay_json=encoded_overlay, home_scenario=next_home)
+    updated = replace(current, ui_overlay_json=encoded_overlay, home_scenario=next_home, selection_revision=revision)
     started = time.perf_counter()
     _emit_workspace_event(
         "workspace.manifest.changed",
@@ -1793,7 +1872,138 @@ def _scenario_overlay_busy_timeout_ms() -> int:
     return max(25, min(1_000, value))
 
 
-def _persist_navigation_selector(receipt: NavigationSelectorReceipt) -> None:
+def _require_deferred_selection_authority(
+    receipt: NavigationSelectorReceipt, row: WebspaceManifest, *, restoring: bool,
+) -> None:
+    from adaos.services.applications.lifecycle import trial_launcher_blocker
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.applications.runtime_channel import RuntimeChannelConflict
+    from adaos.services.applications.runtime_selection import addressed_scenario_release_observation
+    from adaos.services.applications.store import ApplicationStoreError
+    from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
+
+    if receipt.application_id is not None or (restoring and row.effective_source_mode == "workspace"):
+        try:
+            observed = addressed_scenario_release_observation(
+                get_ctx(), row.workspace_id, receipt.target.scenario_id,
+                workspace_is_dev=row.is_dev or row.effective_source_mode != "workspace", observe_admission=True,
+            )
+        except (NavigationProjectionUnavailable, RuntimeChannelConflict, TrialRuntimeUnavailable, ApplicationStoreError,
+                OSError, ValueError) as exc:
+            raise WorkspaceSelectionRecoveryUnavailable("workspace_selection_authority_unavailable") from exc
+        if receipt.application_id is None:
+            if observed is not None:
+                raise _WorkspaceSelectionChanged("workspace_selection_authority_changed")
+        elif (observed is None or observed.authority.application_id != receipt.application_id
+                or observed.authority.release_digest != receipt.application_release_digest
+                or observed.digest != receipt.runtime_authority_digest):
+            raise _WorkspaceSelectionChanged("workspace_selection_authority_changed")
+        elif observed.admission_fact is None or trial_launcher_blocker(observed.admission_fact) is not None:
+            raise WorkspaceSelectionRecoveryUnavailable("workspace_selection_admission_unavailable")
+
+    if restoring and receipt.application_id is None:
+        from adaos.services.scenario.webspace_runtime import _scenario_exists_for_source_mode
+
+        if not _scenario_exists_for_source_mode(receipt.target.scenario_id, source_mode=row.effective_source_mode,
+                                                webspace_id=row.workspace_id):
+            raise WorkspaceSelectionRecoveryUnavailable("workspace_selection_scenario_unavailable")
+
+
+def _write_navigation_selector(
+    receipt: NavigationSelectorReceipt, *, deferred: DeferredWorkspaceSelection | None = None,
+    restoring: bool = False, timing_sink: dict[str, float] | None = None,
+) -> WebspaceManifest:
+    target = receipt.target
+    access = target.desktop_access
+
+    def authorize(row: WebspaceManifest) -> None:
+        if target.home_navigation and not target.set_home and row.effective_home_scenario != target.scenario_id:
+            raise _WorkspaceSelectionChanged("workspace_home_changed")
+        if access is not None:
+            from adaos.services.desktop_applications import require_desktop_navigation_policy
+
+            require_desktop_navigation_policy(
+                receipt.webspace_id, access.principal, bound=access,
+                application_id=receipt.application_id, release_digest=receipt.application_release_digest,
+                administer=target.set_home,
+            )
+        if deferred is not None:
+            _require_deferred_selection_authority(receipt, row, restoring=restoring)
+
+    return _set_workspace_current_scenario_overlay(
+        receipt.webspace_id, receipt.overlay_scenario_id,
+        home_scenario=target.scenario_id if target.set_home else _UNSET,
+        busy_timeout_ms=_scenario_overlay_busy_timeout_ms(), require_existing=True, timing_sink=timing_sink,
+        expected_selection_revision=deferred.expected_revision if deferred is not None else None,
+        next_selection_revision=deferred.next_revision if deferred is not None else None,
+        authorize=authorize if access is not None or deferred is not None or target.home_navigation else None,
+    )
+
+
+def _discard_deferred_selection(selection: DeferredWorkspaceSelection) -> None:
+    from adaos.services.workspaces.selection_recovery import clear_deferred_selection
+    from adaos.services.yjs.projection_convergence import navigation_selector_recovery
+
+    try:
+        with navigation_selector_recovery(selection.receipt.webspace_id):
+            clear_deferred_selection(selection)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        # A committed row advanced the comparison cut even when the file
+        # cannot yet be cleared. The old receipt cannot apply twice.
+        _log.warning("Workspace selector cleanup failed webspace=%s error_type=%s",
+                     selection.receipt.webspace_id, type(exc).__name__)
+
+
+def recover_workspace_selection(row: WebspaceManifest) -> WebspaceManifest:
+    """Settle a previously confirmed selector before the first active room opens."""
+    from adaos.services.personalization_access import PersonalizationAccessError
+    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+    from adaos.services.workspaces.selection_recovery import read_deferred_selection
+    from adaos.services.yjs.projection_convergence import navigation_selector_recovery
+
+    if not runtime_shared_state_write_authorized():
+        return row
+    with navigation_selector_recovery(row.workspace_id) as should_recover:
+        if not should_recover:
+            return row
+        try:
+            pending = read_deferred_selection(row.workspace_id)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise WorkspaceSelectionRecoveryUnavailable("workspace_selection_receipt_invalid") from exc
+        if pending is None:
+            return row
+        try:
+            if row.selection_revision != pending.expected_revision:
+                # The supplied row may predate the durable receipt. Re-observe
+                # the current row before retiring a different revision.
+                current = observe_workspace_manifest(row.workspace_id)
+                if current is None:
+                    raise WorkspaceDeletedError(f"workspace_deleted:{row.workspace_id}")
+                if current.selection_revision != pending.expected_revision:
+                    _discard_deferred_selection(pending)
+                    return current
+            applied = _write_navigation_selector(
+                pending.receipt, deferred=pending, restoring=True,
+            )
+        except (_WorkspaceSelectionChanged, CallerAccessDenied) as exc:
+            _discard_deferred_selection(pending)
+            _log.info("Workspace selector recovery retired webspace=%s error_type=%s",
+                      row.workspace_id, type(exc).__name__)
+            current = observe_workspace_manifest(row.workspace_id)
+            if current is None:
+                raise WorkspaceDeletedError(f"workspace_deleted:{row.workspace_id}") from exc
+            return current
+        except (sqlite3.Error, OSError, PersonalizationAccessError) as exc:
+            raise WorkspaceSelectionRecoveryUnavailable("workspace_selection_recovery_pending") from exc
+        _discard_deferred_selection(pending)
+        _log.info("Workspace selector recovered webspace=%s request_id=%s", row.workspace_id, pending.receipt.request_id)
+        return applied
+
+
+def _persist_navigation_selector(
+    receipt: NavigationSelectorReceipt, *, deferred: DeferredWorkspaceSelection | None = None,
+) -> None:
     from adaos.services.yjs.projection_convergence import (
         mark_navigation_selector_persistence, navigation_selector_write,
     )
@@ -1802,30 +2012,12 @@ def _persist_navigation_selector(receipt: NavigationSelectorReceipt) -> None:
     phases: dict[str, float] = {}
     failed = True
     try:
-        access = receipt.target.desktop_access
-        authorize = None
-        if access is not None:
-            from adaos.services.desktop_applications import require_desktop_navigation_policy
-
-            def authorize() -> None:
-                require_desktop_navigation_policy(
-                    receipt.webspace_id, access.principal, bound=access,
-                    application_id=receipt.application_id,
-                    release_digest=receipt.application_release_digest,
-                    administer=receipt.target.set_home,
-                )
         fence_started = time.perf_counter()
         with navigation_selector_write(receipt):
             phases["navigation_fence"] = round((time.perf_counter() - fence_started) * 1000, 3)
-            _set_workspace_current_scenario_overlay(
-                receipt.webspace_id,
-                receipt.overlay_scenario_id,
-                home_scenario=receipt.target.scenario_id if receipt.target.set_home else _UNSET,
-                busy_timeout_ms=_scenario_overlay_busy_timeout_ms(),
-                require_existing=True,
-                timing_sink=phases,
-                **({"authorize": authorize} if authorize is not None else {}),
-            )
+            _write_navigation_selector(receipt, deferred=deferred, timing_sink=phases)
+            if deferred is not None:
+                _discard_deferred_selection(deferred)
             receipt_started = time.perf_counter()
             mark_navigation_selector_persistence(receipt, "ready")
             phases["receipt_mark"] = round((time.perf_counter() - receipt_started) * 1000, 3)
@@ -1845,30 +2037,49 @@ def apply_navigation_selector_receipt(receipt: NavigationSelectorReceipt) -> dic
     )
     from adaos.services.policy.caller import CallerAccessDenied
     from adaos.services.personalization_access import PersonalizationAccessError
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+    from adaos.services.workspaces.selection_recovery import stage_deferred_selection
 
     try:
-        _persist_navigation_selector(receipt)
-    except NavigationSuperseded:
-        raise
-    except (CallerAccessDenied, PersonalizationAccessError) as exc:
-        mark_navigation_selector_persistence(receipt, "failed", reason=(
-            "desktop_access_denied" if isinstance(exc, CallerAccessDenied) else "desktop_access_unavailable"
-        ))
-    except sqlite3.OperationalError as exc:
-        if "locked" in str(exc).lower():
-            with navigation_selector_write(receipt):
-                mark_navigation_selector_persistence(receipt, "deferred", reason="sqlite_locked")
+        with navigation_selector_write(receipt):
+            observation = navigation_selector_persistence(receipt.webspace_id, receipt.request_id)
+            if observation is not None and observation["state"] != "awaiting_write":
+                return observation
+            try:
+                _persist_navigation_selector(receipt)
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower():
+                    raise
+                row = observe_workspace_manifest(receipt.webspace_id)
+                if row is None:
+                    raise WorkspaceDeletedError(f"workspace_deleted:{receipt.webspace_id}") from exc
+                if not runtime_shared_state_write_authorized() or row.selection_revision is None:
+                    raise WorkspaceSelectionRecoveryUnavailable("workspace_selection_receipt_unavailable") from exc
+                if (receipt.target.home_navigation and not receipt.target.set_home
+                        and row.effective_home_scenario != receipt.target.scenario_id):
+                    raise _WorkspaceSelectionChanged("workspace_home_changed") from exc
+                stage_started = time.perf_counter()
+                pending = stage_deferred_selection(receipt, row.selection_revision)
+                _log.info("Workspace selector deferred durably webspace=%s request_id=%s elapsed_ms=%.3f",
+                          receipt.webspace_id, receipt.request_id, (time.perf_counter() - stage_started) * 1000)
+                mark_navigation_selector_persistence(
+                    receipt, "deferred", reason="sqlite_locked", expected_selection_revision=pending.expected_revision,
+                )
                 _enqueue_current_scenario_overlay(
                     receipt.webspace_id,
                     _PendingScenarioOverlay(
                         receipt.overlay_scenario_id, time.time(), "scenario_switch.sqlite_locked",
-                        selector_receipt=receipt,
+                        deferred_selection=pending,
                     ),
                 )
-        else:
-            mark_navigation_selector_persistence(receipt, "failed", reason="selector_storage_error")
-            _log.warning("confirmed navigation selector persistence failed webspace=%s error_type=%s",
-                         receipt.webspace_id, type(exc).__name__)
+    except NavigationSuperseded:
+        raise
+    except _WorkspaceSelectionChanged:
+        mark_navigation_selector_persistence(receipt, "failed", reason="workspace_selection_changed")
+    except (CallerAccessDenied, PersonalizationAccessError) as exc:
+        mark_navigation_selector_persistence(receipt, "failed", reason=(
+            "desktop_access_denied" if isinstance(exc, CallerAccessDenied) else "desktop_access_unavailable"
+        ))
     except Exception as exc:
         mark_navigation_selector_persistence(receipt, "failed", reason="selector_storage_error")
         _log.warning("confirmed navigation selector persistence failed webspace=%s error_type=%s",
@@ -1896,9 +2107,10 @@ def _current_scenario_overlay_retry_worker() -> None:
             webspace_id = next(iter(_PENDING_CURRENT_SCENARIO_OVERLAYS))
             pending = _PENDING_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id)
             _INFLIGHT_CURRENT_SCENARIO_OVERLAYS[webspace_id] = pending
+        deferred = pending.deferred_selection
         try:
-            if pending.selector_receipt is not None:
-                _persist_navigation_selector(pending.selector_receipt)
+            if deferred is not None:
+                _persist_navigation_selector(deferred.receipt, deferred=deferred)
             elif pending.navigation_id:
                 set_workspace_current_scenario_overlay(webspace_id, pending.scenario_id, navigation_id=pending.navigation_id)
             else:
@@ -1908,10 +2120,18 @@ def _current_scenario_overlay_retry_worker() -> None:
                 _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
                 _WORKSPACE_PERSISTENCE_DIAGNOSTICS["overlay_superseded_total"] += 1
             continue
-        except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc).lower():
-                if pending.selector_receipt is not None:
-                    mark_navigation_selector_persistence(pending.selector_receipt, "failed", reason="selector_storage_error")
+        except (_WorkspaceSelectionChanged, WorkspaceDeletedError, CallerAccessDenied):
+            if deferred is not None:
+                _discard_deferred_selection(deferred)
+                mark_navigation_selector_persistence(deferred.receipt, "failed", reason="workspace_selection_changed")
+            with _WORKSPACE_SCHEMA_LOCK:
+                _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
+                _WORKSPACE_PERSISTENCE_DIAGNOSTICS["overlay_superseded_total"] += 1
+            continue
+        except (sqlite3.OperationalError, WorkspaceSelectionRecoveryUnavailable) as exc:
+            if isinstance(exc, sqlite3.OperationalError) and "locked" not in str(exc).lower():
+                if deferred is not None:
+                    mark_navigation_selector_persistence(deferred.receipt, "failed", reason="selector_storage_error")
                 with _WORKSPACE_SCHEMA_LOCK:
                     _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
                     diagnostics = _WORKSPACE_PERSISTENCE_DIAGNOSTICS
@@ -1939,11 +2159,11 @@ def _current_scenario_overlay_retry_worker() -> None:
             retry_delay_s = min(2.0, retry_delay_s * 2.0)
             continue
         except Exception as exc:
-            if pending.selector_receipt is not None:
+            if deferred is not None:
                 reason = ("desktop_access_denied" if isinstance(exc, CallerAccessDenied)
                           else "desktop_access_unavailable" if isinstance(exc, PersonalizationAccessError)
                           else "selector_storage_error")
-                mark_navigation_selector_persistence(pending.selector_receipt, "failed", reason=reason)
+                mark_navigation_selector_persistence(deferred.receipt, "failed", reason=reason)
             with _WORKSPACE_SCHEMA_LOCK:
                 _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
                 diagnostics = _WORKSPACE_PERSISTENCE_DIAGNOSTICS

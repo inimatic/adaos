@@ -100,6 +100,7 @@ class NavigationSelectorReceipt:
     # It is not a grant and is not emitted as a public selector status.
     application_id: str | None = None
     application_release_digest: str | None = None
+    runtime_authority_digest: str | None = None
 
     @property
     def overlay_scenario_id(self) -> str | None:
@@ -111,6 +112,7 @@ class _SelectorCommitState:
     receipt: NavigationSelectorReceipt
     state: str = "awaiting_write"
     reason: str | None = None
+    expected_selection_revision: str | None = None
 
 
 def _navigation_gate(webspace: str):
@@ -420,6 +422,7 @@ def confirm_navigation_selection(
             raise ApplicationReleaseChanged()
         receipt = NavigationSelectorReceipt(
             webspace, request_id, record.target, application_id, release_digest,
+            (identity or {}).get("runtime_authority_digest") or record.runtime_authority_digest,
         )
         existing = _selector_commits.get(webspace)
         if existing is None or existing.receipt != receipt:
@@ -447,6 +450,7 @@ def navigation_selector_write(receipt: NavigationSelectorReceipt):
 
 def mark_navigation_selector_persistence(
     receipt: NavigationSelectorReceipt, state: str, *, reason: str | None = None,
+    expected_selection_revision: str | None = None,
 ) -> bool:
     if state not in {"ready", "deferred", "failed"}:
         raise ValueError("invalid navigation selector persistence state")
@@ -454,14 +458,21 @@ def mark_navigation_selector_persistence(
         current = _selector_commits.get(receipt.webspace_id)
         if current is None or current.receipt != receipt:
             return False
-        _selector_commits[receipt.webspace_id] = replace(current, state=state, reason=reason)
+        _selector_commits[receipt.webspace_id] = replace(
+            current, state=state, reason=reason, expected_selection_revision=expected_selection_revision,
+        )
         return True
 
 
-def navigation_selector_persistence(webspace: str, request_id: str | None = None) -> dict[str, Any] | None:
+def navigation_selector_persistence(
+    webspace: str, request_id: str | None = None, *, workspace_selection_revision: str | None = None,
+) -> dict[str, Any] | None:
     with _lock:
         current = _selector_commits.get(webspace)
         if current is None or (request_id is not None and current.receipt.request_id != request_id):
+            return None
+        if (workspace_selection_revision is not None and current.expected_selection_revision is not None
+                and current.expected_selection_revision != workspace_selection_revision):
             return None
         receipt = current.receipt
         return {
@@ -482,6 +493,16 @@ def navigation_selector_override(webspace: str):
         yield
         with _lock:
             _selector_commits.pop(webspace, None)
+
+
+@contextmanager
+def navigation_selector_recovery(webspace: str):
+    """Reserve addressed recovery before a newer local selector can commit."""
+    with _navigation_gate(webspace):
+        with _lock:
+            current = _selector_commits.get(webspace)
+            available = current is None or current.state == "failed"
+        yield available
 
 
 def retained_projection_contract(webspace: str, scenario_id: str) -> dict[str, Any] | None:

@@ -2482,7 +2482,8 @@ def test_get_room_uses_workspace_current_overlay_before_home(monkeypatch, select
         )
         assert convergence.claim_navigation(webspace_id, request, target=target)
         receipt = convergence.confirm_navigation_selection(webspace_id, request, "applications")
-        assert convergence.mark_navigation_selector_persistence(receipt, "deferred", reason="sqlite_locked")
+        if selector_state in {"deferred", "newer_pending", "owner_override", "denied"}:
+            assert convergence.mark_navigation_selector_persistence(receipt, "deferred", reason="sqlite_locked")
         if selector_state == "newer_pending":
             assert convergence.claim_navigation(webspace_id, "nav:newer-pending",
                                                 target=convergence.NavigationTarget("web_desktop"))
@@ -8309,6 +8310,8 @@ def test_workspace_bootstrap_snapshot_keeps_sqlite_work_off_event_loop(monkeypat
     release = threading.Event()
 
     row = SimpleNamespace(
+        workspace_id="existing-workspace",
+        selection_revision="a" * 32,
         effective_source_mode="workspace",
         current_scenario_overlay="web_desktop",
         has_current_scenario_overlay=True,

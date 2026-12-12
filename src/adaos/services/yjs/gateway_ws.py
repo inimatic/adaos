@@ -57,7 +57,9 @@ if YSyncMessageType is None:
         SYNC_UPDATE = 2
 
 from adaos.services.workspaces import ensure_workspace, get_workspace, workspace_catalog_version
-from adaos.services.workspaces.index import observe_workspace_manifest
+from adaos.services.workspaces.index import (
+    WorkspaceSelectionRecoveryUnavailable, observe_workspace_manifest, recover_workspace_selection,
+)
 from adaos.services.yjs.bootstrap import ensure_webspace_seeded_from_scenario, write_runtime_bootstrap_state
 from adaos.services.yjs.doc import invalidate_live_map_value_cache
 from adaos.services.yjs.observers import attach_room_observers, forget_room_observers
@@ -1289,12 +1291,13 @@ def _authoritative_current_scenario(webspace_id: str) -> str | None:
 
 def _committed_workspace_scenario(
     webspace_id: str, space: str, *, selector_persisted_before_read: str | None = None,
+    workspace_selection_revision: str | None = None,
 ) -> str | None:
     if space != "workspace":
         return None
     # A pending or newly settled receipt can be ahead of the Workspace read.
     # Once the read follows settlement, it can also reflect a later Home edit.
-    selector = navigation_selector_persistence(webspace_id)
+    selector = navigation_selector_persistence(webspace_id, workspace_selection_revision=workspace_selection_revision)
     if selector and selector["state"] != "failed" and (
         selector["pending"] or selector["request_id"] != selector_persisted_before_read
     ):
@@ -7313,6 +7316,7 @@ class WorkspaceWebsocketServer(WebsocketServer):
                         space = str(workspace.get("effective_source_mode") or "workspace")
                         current_scenario = _committed_workspace_scenario(
                             webspace_id, space, selector_persisted_before_read=selector_persisted_before_read,
+                            workspace_selection_revision=workspace.get("selection_revision"),
                         ) or str(
                             workspace.get("current_scenario_overlay") or ""
                         )
@@ -7468,6 +7472,7 @@ class WorkspaceWebsocketServer(WebsocketServer):
                                     room,
                                     seed_result=seed_result,
                                     selector_persisted_before_read=selector_persisted_before_read,
+                                    workspace_selection_revision=workspace.get("selection_revision"),
                                 ),
                                 cancel_on_timeout=False,
                             )
@@ -9749,6 +9754,7 @@ async def _ensure_room_effective_materialized(
     *,
     seed_result: dict[str, Any] | None = None,
     selector_persisted_before_read: str | None = None,
+    workspace_selection_revision: str | None = None,
 ) -> bool:
     """Resolve and apply missing effective branches before exposing a cold room."""
 
@@ -9758,6 +9764,7 @@ async def _ensure_room_effective_materialized(
     space = str((seed_result or {}).get("space") or "workspace")
     committed_scenario = _committed_workspace_scenario(
         webspace_id, space, selector_persisted_before_read=selector_persisted_before_read,
+        workspace_selection_revision=workspace_selection_revision,
     )
     authoritative_scenario = _authoritative_current_scenario(webspace_id)
     seed_scenario = str((seed_result or {}).get("scenario_id") or "").strip()
@@ -10301,6 +10308,10 @@ def _workspace_bootstrap_snapshot_sync(webspace_id: str) -> dict[str, Any]:
     )
     if row is None:
         raise ValueError("Webspace not found; open preview through its Builder host")
+    try:
+        row = recover_workspace_selection(row)
+    except WorkspaceSelectionRecoveryUnavailable as exc:
+        raise BrowserControlBusy(str(exc)) from exc
     current_scenario_overlay = (
         str(getattr(row, "current_scenario_overlay", "") or "").strip()
         if bool(getattr(row, "has_current_scenario_overlay", False))
@@ -10312,6 +10323,7 @@ def _workspace_bootstrap_snapshot_sync(webspace_id: str) -> dict[str, Any]:
         "home_scenario": str(getattr(row, "home_scenario", "") or ""),
         "effective_home_scenario": str(getattr(row, "effective_home_scenario", "") or "web_desktop"),
         "is_dev": bool(getattr(row, "is_dev", False)),
+        "selection_revision": row.selection_revision,
     }
 
 
