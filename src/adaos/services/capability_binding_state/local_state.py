@@ -269,10 +269,19 @@ def calculate_effective_guarantees(
     profile = environment_profile.to_dict()
     if instance["binding_definition_digest"] != binding_definition.digest:
         raise StateAttachmentError("BindingInstance pins another BindingDefinition digest")
+    if instance["binding_definition_ref"] != binding_definition.binding_definition_ref:
+        raise StateAttachmentError("BindingInstance BindingDefinition identity does not match the pinned record")
     if instance["environment_profile_digest"] != environment_profile.digest:
         raise StateAttachmentError("BindingInstance pins another EnvironmentProfile digest")
+    if instance["environment_profile_ref"] != environment_profile.profile_ref:
+        raise StateAttachmentError("BindingInstance EnvironmentProfile identity does not match the pinned record")
     if space["state_contract_digest"] != state_contract.digest:
         raise StateAttachmentError("StateSpace pins another StateContract digest")
+    if (
+        space["state_contract_ref"] != state_contract.state_contract_ref
+        or space["state_contract_version"] != state_contract.version
+    ):
+        raise StateAttachmentError("StateSpace StateContract identity does not match the pinned record")
     if space["custodian_binding_instance_ref"] != instance["binding_instance_ref"]:
         raise StateAttachmentError("StateSpace custodian does not match BindingInstance")
     if space["portability_class"] != state["portability_class"]:

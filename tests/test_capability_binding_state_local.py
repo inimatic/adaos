@@ -345,6 +345,40 @@ def test_state_attachment_requires_binding_support_for_port_access(tmp_path: Pat
         )
 
 
+@pytest.mark.parametrize("field,value", [
+    ("binding_definition_ref", "binding-definition:other.provider"),
+    ("environment_profile_ref", "profile:other"),
+    ("state_contract_ref", "state-contract:other.records"),
+    ("state_contract_version", "9.0.0"),
+])
+def test_state_attachment_checks_address_as_well_as_digest(tmp_path: Path, field: str, value: str) -> None:
+    _resource, _store, _projector, projected, capability, state, definition, profile = _projection(tmp_path)
+    instance, space = projected.binding_instance, projected.state_space
+    record = instance if field in {"binding_definition_ref", "environment_profile_ref"} else space
+    body = record.to_dict()
+    body.pop("schema")
+    body.pop("revision_digest")
+    body.setdefault("predecessor_digest", None)
+    body.setdefault("tenant_ref", None)
+    invalid = type(record).create(**{**body, field: value})
+    if isinstance(invalid, BindingInstance):
+        instance = invalid
+    else:
+        space = invalid
+    relation = StateAccessRelation.create(
+        relation_ref=projected.relations[0].stable_ref, binding_instance_ref=instance.stable_ref,
+        binding_instance_revision_digest=instance.digest, state_space_ref=space.stable_ref,
+        state_space_revision_digest=space.digest, port_id="records", access="writes",
+    )
+
+    with pytest.raises(StateAttachmentError, match="identity"):
+        validate_state_attachment(
+            capability_contract=capability, port_id="records", state_contract=state,
+            binding_definition=definition, binding_instance=instance, state_space=space,
+            environment_profile=profile, relation=relation,
+        )
+
+
 def test_local_revision_store_rejects_stale_predecessor_and_epoch(tmp_path: Path) -> None:
     _resource, store, _projector, projected, _capability, _state, definition, profile = _projection(tmp_path)
     stale = BindingInstance.create(
