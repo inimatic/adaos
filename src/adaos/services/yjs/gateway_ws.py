@@ -60,7 +60,9 @@ from adaos.services.workspaces import ensure_workspace, get_workspace, workspace
 from adaos.services.yjs.bootstrap import ensure_webspace_seeded_from_scenario, write_runtime_bootstrap_state
 from adaos.services.yjs.doc import invalidate_live_map_value_cache
 from adaos.services.yjs.observers import attach_room_observers, forget_room_observers
-from adaos.services.yjs.projection_convergence import NavigationSuperseded, navigation_can_commit, navigation_commit_async
+from adaos.services.yjs.projection_convergence import (
+    NavigationSuperseded, navigation_can_commit, navigation_commit_async, runtime_refresh_basis,
+)
 from adaos.services.yjs.scenario_projection import active_projection, effective_branch, has_effective_branch
 from adaos.services.yjs.store import (
     YStoreSnapshotValidationDeferred,
@@ -8408,6 +8410,7 @@ async def _apply_room_materialized_payload(
     persist_before_observers: bool = False,
     force_full_state_update: bool = False,
     materialization_identity: Mapping[str, Any] | None = None,
+    retained_projection_basis: Mapping[str, Any] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     total_started = time.perf_counter()
     phase_timings_ms: dict[str, float] = {}
@@ -8514,7 +8517,12 @@ async def _apply_room_materialized_payload(
         try:
             stage_started = time.perf_counter()
             try:
-                async with navigation_commit_async(webspace_id, navigation_id or None):
+                # Cold reconstruction of a retained view has its own current
+                # fence. It must not replay the older completed navigation.
+                fence = navigation_id or (retained_projection_basis or {}).get("navigation_fence")
+                async with navigation_commit_async(webspace_id, fence):
+                    if retained_projection_basis is not None and runtime_refresh_basis(webspace_id) != retained_projection_basis:
+                        raise NavigationSuperseded()
                     with ystore_write_metadata_sync(
                         root_names=["ui", "data", "registry", "runtime"],
                         source=f"yjs.gateway_ws.{reason}.materialized_payload",
@@ -9897,13 +9905,37 @@ async def _ensure_room_effective_materialized(
             )
 
     try:
-        from adaos.services.scenario.webspace_runtime import WebspaceScenarioRuntime  # pylint: disable=import-outside-toplevel
+        from adaos.services.scenario.webspace_runtime import (
+            WebspaceScenarioRuntime, _scenario_switch_materialization_identity,
+        )
+        from adaos.services.scenario.webspace_components.cache import materialized_payload_release_matches
+        from adaos.services.yjs.projection_convergence import retained_projection_contract
 
+        identity = None
+        retained_basis = None
+        basis = runtime_refresh_basis(webspace_id)
+        if (basis["reason"] == "retained_projection" and basis["scenario_id"] == expected_scenario
+                and (seed_result or {}).get("space") == "workspace"):
+            retained = retained_projection_contract(webspace_id, expected_scenario)
+            previous = (retained or {}).get("identity") or {}
+            if previous.get("application_id") and previous.get("application_release_digest"):
+                from adaos.services.runtime_executor import run_runtime_interactive
+
+                identity = await run_runtime_interactive(
+                    _scenario_switch_materialization_identity, webspace_id=webspace_id,
+                    scenario_id=expected_scenario, source_mode="workspace", require_addressed=True,
+                )
+                if identity is None or any(identity.get(key) != previous.get(key) for key in (
+                    "application_id", "application_release_digest", "runtime_authority_digest",
+                )):
+                    raise ApplicationReleaseChanged()
+                retained_basis = basis
         runtime = WebspaceScenarioRuntime()
         await runtime.resolve_materialized_payload_async(
             webspace_id,
             scenario_id=expected_scenario,
             isolate_process=True,
+            **({"materialization_identity": identity} if identity is not None else {}),
             # The cold room has already replayed its YStore into this owner-
             # thread document.  Borrow it for semantic resolution instead of
             # opening a detached read session and replaying the same multi-MB
@@ -9913,6 +9945,8 @@ async def _ensure_room_effective_materialized(
         payload = getattr(runtime, "_last_materialized_payload", None)
         if not isinstance(payload, Mapping) or not payload:
             raise RuntimeError("room_bootstrap_resolver_missing_payload")
+        if identity is not None and (payload.get("navigation_id") or not materialized_payload_release_matches(identity, payload)):
+            raise ApplicationReleaseChanged()
         update, apply_result = await _apply_room_materialized_payload(
             webspace_id,
             ystore,
@@ -9921,6 +9955,8 @@ async def _ensure_room_effective_materialized(
             reason="room_bootstrap.resolve_apply",
             persist_repair=True,
             persist_before_observers=True,
+            **({"materialization_identity": identity, "retained_projection_basis": retained_basis}
+               if retained_basis is not None else {}),
         )
         if not bool(apply_result.get("ready")):
             raise RuntimeError(

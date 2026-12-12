@@ -4625,6 +4625,78 @@ def test_room_bootstrap_reuses_matching_rebuild_payload_before_resolving(monkeyp
     assert gateway_module.effective_branch(ydoc, "ui", "application")["desktop"]["pageSchema"]["id"] == "management"
 
 
+@pytest.mark.parametrize("change", [None, "navigation", "release"])
+def test_cold_room_rebuild_preserves_the_retained_application_authority(monkeypatch, change) -> None:
+    import y_py as Y
+
+    from adaos.services.scenario import webspace_runtime as runtime
+    from adaos.services.yjs import projection_convergence as convergence
+
+    webspace = f"cold-retained-app-{change}"
+    scenario = "management"
+    original, reopen = "nav:cold-source", "nav:cold-reopen"
+    identity = runtime.canonical_materialization_identity(
+        webspace_id=webspace, scenario_id=scenario, application_id="management",
+        application_release_digest="sha256:" + "a" * 64, runtime_authority_digest="sha256:" + "b" * 64,
+    )
+    assert convergence.claim_navigation(webspace, original, target=convergence.NavigationTarget(scenario))
+    convergence.publish(webspace, {"identity": identity, "scenario_id": scenario, "complete": True,
+                                   "generation": "previous", "payload_hash": "previous-hash", "navigation_id": original},
+                        launch_surfaces=[])
+    retained = convergence.retained_projection_contract(webspace, scenario)
+    assert retained is not None
+    assert convergence.claim_navigation(webspace, reopen, target=convergence.NavigationTarget(scenario))
+    assert convergence.complete_retained_navigation(webspace, reopen, scenario, expected_projection=retained) is True
+    monkeypatch.setattr(runtime, "get_webspace_rebuild_materialized_payload", lambda _: {"scenario_id": scenario, "navigation_id": original})
+
+    def observe(**claims):
+        assert claims == {"webspace_id": webspace, "scenario_id": scenario, "source_mode": "workspace", "require_addressed": True}
+        if change == "release":
+            return {**identity, "application_release_digest": "sha256:" + "c" * 64}
+        return identity
+
+    monkeypatch.setattr(runtime, "_scenario_switch_materialization_identity", observe)
+    seen = []
+
+    async def resolve(self, _webspace, *, materialization_identity=None, **_kwargs):
+        seen.append(materialization_identity)
+        supplied_identity = materialization_identity or {}
+        if change == "navigation":
+            assert convergence.claim_navigation(webspace, "nav:newer", target=convergence.NavigationTarget("applications"))
+        resolved = runtime.WebspaceResolverOutputs(
+            webspace_id=webspace, scenario_id=scenario, source_mode="workspace",
+            application={"desktop": {"pageSchema": {"id": scenario, "widgets": []}},
+                         "modals": {"apps_catalog": {}, "widgets_catalog": {}}},
+            catalog={"apps": [], "widgets": []}, registry={"modals": [], "widgets": []},
+            installed={"apps": [], "widgets": []}, desktop={}, webio={}, routing={}, skill_decls=[],
+        )
+        self._last_materialized_payload = runtime._resolved_outputs_to_materialized_payload(resolved) | {
+            "metadata": {"materialization": {"identity": supplied_identity},
+                         "application": {"id": "management", "release_digest": identity["application_release_digest"]}},
+        }
+
+    monkeypatch.setattr(runtime.WebspaceScenarioRuntime, "resolve_materialized_payload_async", resolve)
+    writes = []
+
+    async def write_update(update, **_kwargs):
+        writes.append(bytes(update))
+        return True
+
+    store = SimpleNamespace(write_update=write_update)
+    room = SimpleNamespace(ydoc=Y.YDoc())
+    seed = {"mode": "projected_seed_reuse", "scenario_id": scenario, "space": "workspace"}
+    ready = asyncio.run(gateway_module._ensure_room_effective_materialized(webspace, store, room, seed_result=seed))
+    assert seen == ([] if change == "release" else [identity])
+    if change:
+        assert ready is False and not writes
+        assert convergence.snapshot(webspace)["generation"] == "previous"
+        assert convergence.current_navigation_fence(webspace) == ("nav:newer" if change == "navigation" else reopen)
+        return
+    assert ready is True and writes
+    assert convergence.snapshot(webspace)["identity"]["application_release_digest"] == identity["application_release_digest"]
+    assert convergence.current_navigation_fence(webspace) == reopen
+
+
 def test_room_bootstrap_stuck_incident_is_sticky_until_ready() -> None:
     key = "gateway-room-stuck"
     gateway_module._YROOM_LIFECYCLE.clear()
