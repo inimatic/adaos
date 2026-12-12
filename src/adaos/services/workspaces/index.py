@@ -2029,7 +2029,9 @@ def _persist_navigation_selector(
             receipt.webspace_id, receipt.request_id, elapsed, failed, phases)
 
 
-def apply_navigation_selector_receipt(receipt: NavigationSelectorReceipt) -> dict[str, Any]:
+def apply_navigation_selector_receipt(
+    receipt: NavigationSelectorReceipt, *, unchanged_revision: str | None = None,
+) -> dict[str, Any]:
     """Persist one confirmed owner selection, or enqueue its exact retry."""
     from adaos.services.yjs.projection_convergence import (
         NavigationSuperseded, mark_navigation_selector_persistence,
@@ -2038,7 +2040,7 @@ def apply_navigation_selector_receipt(receipt: NavigationSelectorReceipt) -> dic
     from adaos.services.policy.caller import CallerAccessDenied
     from adaos.services.personalization_access import PersonalizationAccessError
     from adaos.services.runtime_identity import runtime_shared_state_write_authorized
-    from adaos.services.workspaces.selection_recovery import stage_deferred_selection
+    from adaos.services.workspaces.selection_recovery import read_deferred_selection, stage_deferred_selection
 
     try:
         with navigation_selector_write(receipt):
@@ -2046,7 +2048,15 @@ def apply_navigation_selector_receipt(receipt: NavigationSelectorReceipt) -> dic
             if observation is not None and observation["state"] != "awaiting_write":
                 return observation
             try:
-                _persist_navigation_selector(receipt)
+                previous = read_deferred_selection(receipt.webspace_id) if unchanged_revision is not None else None
+                if unchanged_revision is not None and (previous is None or previous.expected_revision != unchanged_revision):
+                    # Preserve the no-op when no deferred write can apply to
+                    # the observed Workspace selection.
+                    mark_navigation_selector_persistence(receipt, "ready")
+                else:
+                    _persist_navigation_selector(receipt)
+                    if previous is not None:
+                        _discard_deferred_selection(previous)
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc).lower():
                     raise

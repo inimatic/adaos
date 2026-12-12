@@ -365,7 +365,7 @@ def test_scenario_switching_service_deduplicates_ready_target() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("origin", ["persisted", "qualified", "changed_during_recheck"])
+@pytest.mark.parametrize("origin", ["persisted", "qualified", "changed_during_recheck", "supersedes_deferred"])
 async def test_desktop_reopen_retains_only_the_current_resolver_projection(monkeypatch, origin):
     from adaos.services import desktop_applications
     from adaos.services.yjs import projection_convergence as convergence
@@ -402,6 +402,26 @@ async def test_desktop_reopen_retains_only_the_current_resolver_projection(monke
     row = SimpleNamespace(effective_kind="workspace", effective_source_mode="workspace",
                           effective_home_scenario="web_desktop", current_scenario_overlay=scenario)
     read_marker, schedule, persist = Mock(), Mock(), Mock()
+    if origin == "supersedes_deferred":
+        import sqlite3
+
+        from adaos.services.agent_context import get_ctx
+        from adaos.services.workspaces import index
+        from adaos.services.workspaces.selection_recovery import read_deferred_selection
+
+        row = index.set_workspace_current_scenario_overlay(webspace, scenario)
+        prior = "nav:earlier-deferred"
+        assert convergence.claim_navigation(webspace, prior, target=convergence.NavigationTarget("other"))
+        pending = convergence.confirm_navigation_selection(webspace, prior, "other")
+        monkeypatch.setattr(index, "_enqueue_current_scenario_overlay", Mock())
+        monkeypatch.setattr(desktop_applications, "require_desktop_navigation_policy", Mock())
+        monkeypatch.setenv("ADAOS_SCENARIO_OVERLAY_BUSY_TIMEOUT_MS", "25")
+        with sqlite3.connect(get_ctx().paths.state_dir() / "adaos.db", isolation_level=None) as external:
+            external.execute("BEGIN IMMEDIATE")
+            assert index.apply_navigation_selector_receipt(pending)["state"] == "deferred"
+            external.rollback()
+        assert read_deferred_selection(webspace).expected_revision == row.selection_revision
+        persist = Mock(wraps=index.apply_navigation_selector_receipt)
     read_marker.side_effect = lambda _: asyncio.sleep(0, result=scenario)
     operations = ScenarioSwitchOperations(
         task_state=WebspaceTaskState(), log=Mock(),
@@ -422,7 +442,7 @@ async def test_desktop_reopen_retains_only_the_current_resolver_projection(monke
     )
 
     assert result["accepted"] is True
-    if origin == "qualified":
+    if origin in {"qualified", "supersedes_deferred"}:
         assert result["skip_reason"] == "already_current_ready"
         schedule.assert_not_called()
         assert convergence.current_navigation_projection(webspace)["reason"] == "retained_projection"
@@ -436,7 +456,15 @@ async def test_desktop_reopen_retains_only_the_current_resolver_projection(monke
         assert not rechecks
     else:
         assert rechecks == [(application_id, release_digest)]
-    persist.assert_not_called()
+    if origin == "supersedes_deferred":
+        assert result["overlay_persistence"]["state"] == "ready"
+        current = index.observe_workspace_manifest(webspace)
+        assert current.current_scenario_overlay == scenario
+        assert current.selection_revision != row.selection_revision
+        assert read_deferred_selection(webspace) is None
+        persist.assert_called_once()
+    else:
+        persist.assert_not_called()
 
 
 def test_scenario_switching_service_trusts_persisted_materialization_after_restart() -> None:

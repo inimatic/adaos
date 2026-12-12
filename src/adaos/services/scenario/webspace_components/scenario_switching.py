@@ -756,17 +756,18 @@ class WebspaceScenarioSwitchingService:
                     needs_write = home_navigation or home_changed or (
                         getattr(row, "current_scenario_overlay", scenario_id) != scenario_id
                     )
-                    if needs_write:
+                    unchanged_revision = None if needs_write else getattr(row, "selection_revision", None)
+                    if needs_write or unchanged_revision is not None:
                         stage_started = time.perf_counter()
                         overlay_persistence = await run_runtime_interactive(
                             operations.workspace_index.apply_navigation_selector_receipt, receipt,
+                            **({"unchanged_revision": unchanged_revision} if unchanged_revision is not None else {}),
                         )
                         operations.record_timing(timings_ms, "persist_current_scenario", stage_started)
                         assert_current_navigation()
                     else:
-                        # This addressed manifest already contains the exact
-                        # unchanged selection. A no-op need not enter SQLite's
-                        # writer queue merely to reassert it.
+                        # A selector with no native revision predates durable
+                        # deferral and cannot have a revision-bound repair.
                         await navigation_fenced_call(webspace_id, mark_navigation_selector_persistence, receipt, "ready")
                         overlay_persistence = navigation_selector_persistence(webspace_id, request_id) or overlay_persistence
                     if overlay_persistence.get("state") == "failed":
