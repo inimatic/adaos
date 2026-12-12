@@ -2134,12 +2134,11 @@ class DiagnosticYRoom(YRoom):
         if not runtime_shared_state_write_authorized():
             return
         webspace_id = self._diag_room_id()
-        committed_request: str | None = None
         try:
             with restore_projection_origin(webspace_id, scenario_id) as basis:
                 if basis is not None:
                     async with asyncio.timeout(_YWS_ROOM_BOOTSTRAP_STEP_TIMEOUT_S or None):
-                        result = await rebuild_webspace_from_sources(
+                        await rebuild_webspace_from_sources(
                             webspace_id,
                             action="runtime_selection_refresh",
                             source_of_truth="restored_room",
@@ -2147,22 +2146,11 @@ class DiagnosticYRoom(YRoom):
                             scenario_resolution="active_projection",
                             refresh_basis=basis,
                         )
-                    if result.get("ok"):
-                        committed_request = result.get("request_id")
         except Exception:
             _ylog.warning("restored room origin refresh failed webspace=%s", webspace_id, exc_info=True)
         restored = retained_projection_contract(webspace_id, scenario_id)
         if restored is not None:
             self._restored_scenario_for_origin = None
-            if committed_request and restored.get("generation"):
-                # This invalidates an advisory observation after the owner
-                # has committed the restored projection. Event delivery still
-                # checks the recipient's current Desktop access.
-                _publish_runtime_event("desktop.materialization.restored", {
-                    "webspace_id": webspace_id,
-                    "request_id": committed_request,
-                    "generation": restored["generation"],
-                })
 
     async def serve(self, websocket: YWebsocket):
         if sync is None or process_sync_message is None or read_sync_message is None:

@@ -9872,7 +9872,7 @@ async def rebuild_webspace_from_sources(
     is_refresh = str(action).strip().lower() == "runtime_selection_refresh"
     if is_refresh:
         from uuid import uuid4
-        from adaos.services.yjs.projection_convergence import runtime_refresh_basis
+        from adaos.services.yjs.projection_convergence import retained_projection_contract, runtime_refresh_basis
 
         current = runtime_refresh_basis(webspace_id)
         if (not current["ready"] or refresh_basis is not None and dict(refresh_basis) != current
@@ -9883,6 +9883,11 @@ async def rebuild_webspace_from_sources(
         # a projection fence, not a request that can be executed again.
         request_id = request_id if str(request_id or "").startswith("refresh:") else "refresh:" + uuid4().hex
         refresh_basis = current
+        previous_scenario = current["scenario_id"]
+        restoration_scenario = (
+            previous_scenario if (previous_scenario and current["generation"]
+                                 and retained_projection_contract(webspace_id, previous_scenario) is None) else None
+        )
     elif refresh_basis is not None:
         raise ValueError("refresh basis requires runtime_selection_refresh")
     try:
@@ -9927,6 +9932,23 @@ async def rebuild_webspace_from_sources(
                 webspace_id, request_id, status="failed", pending=False, finished_at=time.time(),
                 error=str(result.get("error") or "runtime_refresh_failed")[:120],
             )
+        if result.get("ok") and restoration_scenario:
+            from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+            observed = runtime_refresh_basis(webspace_id)
+            if (runtime_shared_state_write_authorized() and observed["ready"]
+                    and observed["scenario_id"] == restoration_scenario
+                    and observed["navigation_fence"] == refresh_basis["navigation_fence"]):
+                restored = retained_projection_contract(webspace_id, restoration_scenario)
+                if restored and restored.get("generation") == observed["generation"]:
+                    from adaos.services.yjs.gateway_ws import _publish_runtime_event
+
+                    # The committing refresh owns the advisory, including a
+                    # lifecycle refresh that wins over the room's attempt.
+                    _publish_runtime_event("desktop.materialization.restored", {
+                        "webspace_id": webspace_id, "request_id": request_id,
+                        "generation": restored["generation"],
+                    }, source="scenario.webspace_runtime")
     return result
 
 
