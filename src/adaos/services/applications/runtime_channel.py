@@ -609,7 +609,8 @@ class ApplicationRuntimeChannel:
     def execution(self, runtime_root_ref: str, release_digest: str, *,
                   legacy: Sequence[RuntimeSelection] = (), unplaced_home_read: str = "",
                   expected_selection: tuple[str, int, str] | None = None,
-                  expected_edition: tuple[int, str] | None = None) -> Iterator[None]:
+                  expected_edition: tuple[int, str] | None = None) -> Iterator[RuntimeChannelSnapshot | None]:
+        """Hold execution and expose the observed cut when the reader blocks writers."""
         strict = expected_selection is not None or expected_edition is not None
         if strict and not self.path.is_file():
             raise RuntimeChannelConflict("Admitted runtime channel is missing")
@@ -644,7 +645,12 @@ class ApplicationRuntimeChannel:
                          and snapshot.placement(unplaced_home_read) is None)
             if not selected and (strict or not home_read):
                 raise RuntimeChannelConflict("This Application runtime is inactive; reopen the selected channel")
-            yield
+            # A rollback-journal reader holds its native cut until this
+            # scope exits. A WAL reader alone cannot fence a committing writer.
+            can_reuse = strict and connection.execute("PRAGMA journal_mode").fetchone()[0] in {
+                "delete", "truncate", "persist",
+            }
+            yield snapshot if can_reuse else None
             connection.rollback()
 
     @staticmethod

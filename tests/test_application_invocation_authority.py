@@ -345,6 +345,55 @@ def test_execution_holds_logical_provider_lease_without_creating_placement(graph
     assert channel.read_edition() == snapshot.selected_edition
 
 
+@pytest.mark.parametrize("journal_mode, expected_connections", [("delete", 1), ("wal", 3)])
+def test_owned_tool_reuses_the_current_channel_under_its_execution_lease(
+    graph, tmp_path, monkeypatch, journal_mode, expected_connections,
+):
+    from contextlib import closing, contextmanager
+    import sqlite3
+    from types import SimpleNamespace
+
+    from adaos.services.applications.runtime_selection import application_execution
+
+    store, authority, app, value, *_ = graph
+    host = authority.selected("desktop", app.application_id)
+    local = authority.component(host, "skill:local")
+    channel = ApplicationRuntimeChannel(store.state_dir, app.application_id)
+    with closing(sqlite3.connect(channel.path, isolation_level=None)) as con:
+        assert con.execute(f"PRAGMA journal_mode={journal_mode}").fetchone()[0] == journal_mode
+    envelope = envelope_for(graph)
+    envelope = replace(envelope, binding=replace(
+        envelope.binding, component_ref=local.component_ref, package_digest=local.package_digest,
+        package_version=local.version, package_manifest_digest=local.package.manifest_digest,
+        entry_point="local.read", provider=host.identity,
+    ))
+    ctx = SimpleNamespace(paths=SimpleNamespace(
+        state_dir=lambda: store.state_dir,
+        workspace_dir=lambda: tmp_path / "workspace",
+        runtime_channel_ref="workspace",
+    ))
+    connections = []
+    connection = ApplicationRuntimeChannel._connection
+
+    @contextmanager
+    def observe_connection(owner):
+        connections.append(owner.application_id)
+        with connection(owner) as con:
+            yield con
+
+    monkeypatch.setattr(ApplicationRuntimeChannel, "_connection", observe_connection)
+    with verified_caller(envelope.principal.actor), verified_invocation(
+        request_id="request:1", idempotency_key="idempotency:1", webspace_id="desktop",
+    ):
+        with admitted_invocation(envelope), application_execution(ctx, "local"):
+            assert current_envelope() is envelope
+            assert connections == [app.application_id] * expected_connections
+        store.save_installation(installation(value, revision=2), expected_revision=1)
+        with admitted_invocation(envelope), pytest.raises(InvocationAdmissionError, match="application_runtime_changed"):
+            with application_execution(ctx, "local"):
+                pytest.fail("the leased placement does not replace current installation admission")
+
+
 def test_existing_policy_stack_projects_and_resets_admitted_identity(graph):
     envelope = envelope_for(graph)
     actor = envelope.principal.actor

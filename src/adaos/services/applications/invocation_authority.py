@@ -19,7 +19,7 @@ from adaos.domain.invocation import (
 )
 from adaos.services.application_registry_projection import ApplicationRegistryProjectionError
 from .lifecycle import observe_runtime_admission, workspace_release_kind
-from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
+from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, RuntimeChannelSnapshot
 from .store import ApplicationStore, ApplicationStoreError
 
 
@@ -101,19 +101,31 @@ class ApplicationInvocationAuthority:
                 raise InvocationAdmissionError("context_stale", "selection_missing")
             if release_digest is not None and selection.release_digest != release_digest:
                 raise InvocationAdmissionError("context_stale", "selection_release_changed")
-            release, interface, facts = self._verified_release_facts(selection)
-            identity = ApplicationExecutionIdentity(
-                **facts,
-                webspace_id=selection.webspace_id,
-                selection_revision=selection.revision,
-            )
-            return SelectedAuthority(identity, selection, release, interface)
+            return self._observe_placement_authority(selection)
         except InvocationAdmissionError:
             raise
         except _OWNER_ERRORS as exc:
             raise InvocationAdmissionError("authority_invalid", "owner_read_unavailable") from exc
 
-    def _verified_release_facts(self, selection: RuntimeSelection | SelectedRuntimeEdition):
+    def _observe_placement_authority(
+        self, selection: RuntimeSelection, *, transition_pending: bool | None = None,
+    ) -> SelectedAuthority:
+        release, interface, facts = self._verified_release_facts(selection, transition_pending=transition_pending)
+        identity = ApplicationExecutionIdentity(
+            **facts, webspace_id=selection.webspace_id, selection_revision=selection.revision,
+        )
+        return SelectedAuthority(identity, selection, release, interface)
+
+    def _observe_edition_authority(
+        self, edition: SelectedRuntimeEdition, *, transition_pending: bool | None = None,
+    ) -> SelectedEditionAuthority:
+        release, interface, facts = self._verified_release_facts(edition, transition_pending=transition_pending)
+        identity = ApplicationEditionExecutionIdentity(**facts, edition_revision=edition.revision)
+        return SelectedEditionAuthority(identity, edition, release, interface)
+
+    def _verified_release_facts(
+        self, selection: RuntimeSelection | SelectedRuntimeEdition, *, transition_pending: bool | None = None,
+    ):
         """The same exact release/admission law for scoped and logical owner identities."""
         application_id = selection.application_id
         workspace = selection.runtime_root_ref == "workspace"
@@ -156,7 +168,7 @@ class ApplicationInvocationAuthority:
         )
         if observe_runtime_admission(
             self.state_dir, selection, store=self.store, installation=installation,
-            workspace_kind=workspace_kind,
+            workspace_kind=workspace_kind, transition_pending=transition_pending,
         ).get("admission") not in {"admitted", "expiring"}:
             raise InvocationAdmissionError("authority_invalid", "runtime_admission_unavailable")
         return release, interface, {
@@ -177,9 +189,7 @@ class ApplicationInvocationAuthority:
                 raise InvocationAdmissionError("binding_unavailable", "selected_edition_missing")
             if release_digest is not None and edition.release_digest != release_digest:
                 raise InvocationAdmissionError("context_stale", "edition_release_changed")
-            release, interface, facts = self._verified_release_facts(edition)
-            identity = ApplicationEditionExecutionIdentity(**facts, edition_revision=edition.revision)
-            return SelectedEditionAuthority(identity, edition, release, interface)
+            return self._observe_edition_authority(edition)
         except InvocationAdmissionError:
             raise
         except _OWNER_ERRORS as exc:
@@ -196,6 +206,37 @@ class ApplicationInvocationAuthority:
         if current.identity != identity:
             raise InvocationAdmissionError("context_stale", "application_edition_changed")
         return current
+
+    def _recheck_for_execution(
+        self, identity: ApplicationExecutionIdentity | ApplicationEditionExecutionIdentity,
+        leased_snapshot: RuntimeChannelSnapshot | None,
+    ) -> SelectedAuthority | SelectedEditionAuthority:
+        """Recheck release and dynamic admission while the channel lease is held."""
+        is_edition = isinstance(identity, ApplicationEditionExecutionIdentity)
+        if leased_snapshot is None:
+            return self.recheck_edition(identity) if is_edition else self.recheck(identity)
+        try:
+            if leased_snapshot.application_id != identity.application_id:
+                raise InvocationAdmissionError("authority_invalid", "leased_application_mismatch")
+            if is_edition:
+                edition = leased_snapshot.selected_edition
+                if edition is None:
+                    raise InvocationAdmissionError("binding_unavailable", "selected_edition_missing")
+                current = self._observe_edition_authority(edition, transition_pending=False)
+                stale_reason = "application_edition_changed"
+            else:
+                selection = leased_snapshot.placement(identity.webspace_id)
+                if selection is None:
+                    raise InvocationAdmissionError("context_stale", "selection_missing")
+                current = self._observe_placement_authority(selection, transition_pending=False)
+                stale_reason = "application_runtime_changed"
+            if current.identity != identity:
+                raise InvocationAdmissionError("context_stale", stale_reason)
+            return current
+        except InvocationAdmissionError:
+            raise
+        except _OWNER_ERRORS as exc:
+            raise InvocationAdmissionError("authority_invalid", "owner_read_unavailable") from exc
 
     @staticmethod
     def presents(selected: SelectedAuthority, presentation_ref: str) -> bool:

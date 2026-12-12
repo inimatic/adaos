@@ -1356,21 +1356,20 @@ def application_execution(ctx: AgentContext, skill_name: str, *, timings: dict[s
         authority = ApplicationInvocationAuthority(state_dir)
         try:
             with ExitStack() as stack:
+                leased_channels = {}
                 for application_id, identity in sorted(identities.items()):
                     fence = (
                         {"expected_edition": (identity.edition_revision, identity.runtime_source)}
                         if isinstance(identity, ApplicationEditionExecutionIdentity)
                         else {"expected_selection": (identity.webspace_id, identity.selection_revision, identity.runtime_source)}
                     )
-                    stack.enter_context(ApplicationRuntimeChannel(state_dir, application_id).execution(
-                        identity.runtime_root_ref, identity.release_digest,
-                        **fence,
-                    ))
+                    channel = ApplicationRuntimeChannel(state_dir, application_id)
+                    leased_channels[application_id] = stack.enter_context(
+                        channel.execution(identity.runtime_root_ref, identity.release_digest, **fence)
+                    )
                 current = {
-                    identity.application_id: (
-                        authority.recheck_edition(identity) if isinstance(identity, ApplicationEditionExecutionIdentity)
-                        else authority.recheck(identity)
-                    ) for identity in identities.values()
+                    application_id: authority._recheck_for_execution(identity, leased_channels[application_id])
+                    for application_id, identity in identities.items()
                 }
                 mark_phase("application_channel_fence_ms")
                 if isinstance(provider, RuntimeClosureProviderIdentity):
