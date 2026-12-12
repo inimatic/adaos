@@ -176,6 +176,8 @@ _TURN_DECISIONS = {
                                         "ru": "Вы уже предложили новый текст. Проверьте его в ожидающих действиях или снова выберите «Уточнить»."},
     "copy_refinement_answer_too_early": {"en": "This reply arrived before Refine was ready. Send the same replacement again now.",
                                            "ru": "Ответ пришёл до завершения действия «Уточнить». Отправьте тот же текст ещё раз."},
+    "copy_refinement_parameters": {"en": "Keep the exact existing variables in braces when refining the tip. Nothing changed.",
+                                    "ru": "В уточнении подсказки сохраните те же переменные в фигурных скобках. Прототип не изменён."},
     "activity_order_needs_prototype": {"en": "Open the current Prototype before changing the order of its panels.",
                                         "ru": "Сначала откройте текущую редакцию прототипа, чтобы изменить порядок её панелей."},
     "activity_order_exact_names": {"en": 'Name two existing panels in the same part of one activity. Example: Move panel "Results" before "Notes" in "Review". Nothing has been changed.',
@@ -218,6 +220,14 @@ _TURN_DECISIONS = {
                                     "ru": "Сохраните те же имена переменных в фигурных скобках. Замена подсказки не добавляет и не убирает данные."},
     "activity_advice_exact_review": {"en": "Only the optional tip changes. Before: {before}. After: {after}. Existing data variables and required guidance stay the same.",
                                       "ru": "Изменится только необязательная подсказка. Сейчас: {before}. После: {after}. Переменные данных и обязательные указания останутся прежними."},
+    "activity_advice_suggestion_scope": {"en": 'Name the stage and language. For example: Suggest a shorter tip for "Review" in English.',
+                                          "ru": "Укажите название этапа и язык. Например: Предложи короткую подсказку для этапа «Проверка» на русском."},
+    "activity_advice_suggestion_select_chatgpt": {"en": "Select your connected ChatGPT model in Development to suggest a new version of this tip.",
+                                                  "ru": "Чтобы получить вариант подсказки, выберите подключённую модель ChatGPT в настройках разработки."},
+    "activity_advice_suggestion_no_effect": {"en": "No applicable wording was proposed. The existing tip and its variables are unchanged.",
+                                             "ru": "Подходящая формулировка не предложена. Подсказка и её переменные не изменились."},
+    "activity_advice_suggestion_not_ready": {"en": "The wording proposal is not ready to review. The Prototype has not changed.",
+                                              "ru": "Вариант подсказки пока не готов к проверке. Прототип не изменён."},
 }
 
 

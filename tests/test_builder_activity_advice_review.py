@@ -9,9 +9,10 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from adaos.e2e.activity_experience_conformance import advisory_activity_reference
+from adaos.services import conversation_store
 from adaos.services.builder import attended_semantic_edit as handler
 from adaos.services.builder.activity_advice_revision import derive_advice_revision, parse_advice_request, plan_advice_request
-from adaos.services.builder.semantic_admission import SemanticAdmissionService
+from adaos.services.builder.semantic_admission import PROPOSAL_SCHEMA, SemanticAdmissionService
 from adaos.services.builder.semantic_graph import MOMENT_ADVICE_COPY, SemanticGraphService, _read, reduce_graph
 from adaos.services.builder.semantic_proposer import SemanticProposer
 from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
@@ -166,3 +167,95 @@ def test_ordinary_signed_human_tip_edit_keeps_the_context_and_supports_exact_rev
     assert latest["document"] == actual and latest["brief"] == original["brief"]
     assert store.load(original["publication_ref"]) == original and records(latest) == original_records
     assert all(workflow.lifecycle_state("scenario", root.name)[key] == process[key] for key in ("delivery", "automation"))
+
+
+@pytest.mark.parametrize("reply_kind", ["proposed", "missing_variable", "no_change"])
+def test_closed_model_suggests_only_scoped_tip_text_and_cannot_approve_it(workflow_target, monkeypatch, reply_kind):
+    from adaos.sdk import access
+    from adaos.sdk.builder import conversation
+    from adaos.services.builder.personal_prototype import PersonalPrototypeJobs
+
+    before, brief, proof = source("pm")
+    workflow, root, planned = workflow_target
+    store, original = prepare_for_workflow(workflow, before["semantic_document"], brief=brief)
+    workflow.commit_prepared_prototype("scenario", root.name, original["publication_ref"], expected_generation=planned["generation"])
+    document = original["compiled"]["semantic_document"]
+    moment = next(row for row in document["layout"]["activity"]["moments"] if row["id"] == proof["moment"])
+    project = "scenario:" + root.name
+    ref = "moment:" + proof["moment"]
+    prior = moment["advice"]["translations"]["ru"]
+    parameter = moment["advice"]["parameters"][0]["name"]
+    request = f'Предложи короткую подсказку для этапа «{moment["label"]["ru"]}» на русском: проще и короче.'
+    proposal = (f"Сверьте {{{parameter}}} перед выбором." if reply_kind == "proposed" else
+                "Сверьте новый источник." if reply_kind == "missing_variable" else prior)
+    answer = {"schema": PROPOSAL_SCHEMA, "status": "proposed", "message": "",
+              "ops": [{"kind": MOMENT_ADVICE_COPY, "ref": ref, "locale": "ru", "text": proposal}]}
+    calls = []
+
+    def submit(self, **job):
+        assert job["tools"] == [] and job["provider_max_attempts"] == 1
+        assert job["ai_expected_binding"] == "closed-advice-model"
+        assert "Never fill them in" in job["messages"][0]["content"]
+        [contents] = [json.loads(row["content"]) for row in job["messages"] if row["role"] == "user"]
+        limits = {"write_masks": [{"ref": ref, "properties": ["advice.ru"]}],
+                  "max_ops": 1, "operation_kinds": [MOMENT_ADVICE_COPY]}
+        assert contents == {"request": request, "context": {"ref": ref, "values": {"advice.ru": prior},
+                                                             "template_parameters": [parameter]},
+                            "admitted_scope": limits}
+        grammar = Draft202012Validator(job["text"]["format"]["schema"])
+        grammar.validate(answer)
+        assert not grammar.is_valid({**answer, "ops": [{**answer["ops"][0], "locale": "en"}]})
+        calls.append(job["request_id"])
+        return {"job_id": "job.closed-tip-suggestion"}
+
+    graph = SemanticGraphService(workflow)
+    service = SemanticAdmissionService(graph)
+    monkeypatch.setattr(SemanticAdmissionService, "from_context", lambda: service)
+    monkeypatch.setattr(access, "require", lambda permission: permission == "workspace.write")
+    monkeypatch.setattr(handler, "router_topic_context", lambda **_: nullcontext())
+    monkeypatch.setattr(conversation, "_dialog_model", lambda *_: ("gpt-5", {
+        "resource_ref": "ai-resource:personal-chatgpt", "binding_ref": "closed-advice-model",
+        "subscription_output_policy": "provider_default",
+    }, "user"))
+    monkeypatch.setattr(PersonalPrototypeJobs, "submit", submit)
+    monkeypatch.setattr(PersonalPrototypeJobs, "wait", lambda self, job_id, **_kw: {
+        "job_id": job_id, "status": "completed", "output_text": json.dumps(answer, ensure_ascii=False)})
+
+    focus = {"project_ref": project, "prototype_revision": original["seed"]["revision"]}
+    turn = {"scope": "application", "status": "ready", "actor_ref": "user:author", "user_ref": "user:author",
+            "project_ref": project, "thread_id": "prompt-project:" + project, "webspace_id": "desktop",
+            "conversation_id": "native.advice.suggestion", "ingress_route_id": "voice_chat", "locale": "ru"}
+    unknown = ledger_turn(turn, "m.tip.unknown", request.replace(moment["label"]["ru"], "Несуществующий этап"))
+    assert handler.maybe_review_native_edit(unknown, focus)["reason"] == "activity_advice_exact_moment"
+    assert not calls
+    initial = ledger_turn(turn, "m.tip.model", request)
+    outcome = handler.maybe_review_native_edit(initial, focus)
+    assert len(calls) == 1 and outcome["model_calls"] == 1
+    assert workflow._committed_prototype_publication("scenario", root.name) == original
+    if reply_kind != "proposed":
+        assert outcome["disposition"] == "input_required" and not outcome["effects"]
+        assert not conversation_store.list_interactions(conversation_id=turn["conversation_id"])
+        assert handler.maybe_review_native_edit(initial, focus)["disposition"] == "input_required"
+        assert len(calls) == 1
+        return
+    assert outcome["disposition"] == "semantic_review_ready" and not outcome["response_envelope"]["actions"]
+    pending = conversation_store.get_interaction(outcome["response_envelope"]["interaction"]["interaction_id"])
+    review_keys = ("project_ref", "admission_id", "option_set_id")
+    [original_choice] = service.read_option_review(**{key: pending["metadata"][key] for key in review_keys})["alternatives"]
+    assert original_choice["facts"][0]["after"] == proposal and original_choice["facts"][0]["property"] == "advice.ru"
+    assert choose(service, pending, "refine")["status"] == "cancelled"
+    invalid = ledger_turn(turn, "m.tip.refinement.bad", "Уточнение: Посторонняя надпись")
+    assert handler.maybe_review_native_edit(invalid, focus)["reason"] == "copy_refinement_parameters"
+    better = f"Можно проверить {{{parameter}}} без приёмки."
+    human = ledger_turn(turn, "m.tip.refinement.good", "Уточнение: " + better)
+    next_review = review(handler.maybe_review_native_edit(human, focus))
+    [choice] = service.read_option_review(**{key: next_review["metadata"][key] for key in review_keys})["alternatives"]
+    assert choice["facts"] == [{**original_choice["facts"][0], "after": better}]
+    assert workflow._committed_prototype_publication("scenario", root.name) == original and len(calls) == 1
+    accepted = choose(service, next_review, choice["choice_id"])
+    assert accepted["status"] == "succeeded"
+    latest = store.load(accepted["outcome"]["publication_ref"])
+    edited = next(row for row in latest["document"]["layout"]["activity"]["moments"] if row["id"] == moment["id"])
+    assert edited["advice"] == {**moment["advice"], "translations": {**moment["advice"]["translations"], "ru": better}}
+    assert {key: value for key, value in edited.items() if key != "advice"} == {
+        key: value for key, value in moment.items() if key != "advice"}

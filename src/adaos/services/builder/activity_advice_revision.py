@@ -18,6 +18,11 @@ _LANGUAGES = {"in english": "en", "in russian": "ru", "на английском
 _PREFIX = re.compile(rf"^{_COMMAND}\b", re.I)
 _REQUEST = re.compile(rf"^{_COMMAND}\s+{_QUOTED}\s+({'|'.join(_LANGUAGES)})"
                       rf"(?:\s*:\s*|\s+(?:to|на)\s+){_QUOTED}\s*[.!]?$", re.I)
+_SUGGEST = (r"(?:suggest (?:a (?:shorter|clearer|better) |a )?tip for|"
+            r"предложи (?:(?:короткую|краткую|понятную|новую) )?подсказку (?:для этапа|этапа))")
+_SUGGEST_PREFIX = re.compile(rf"^{_SUGGEST}\b", re.I)
+_SUGGEST_REQUEST = re.compile(rf"^{_SUGGEST}\s+{_QUOTED}\s+({'|'.join(_LANGUAGES)})"
+                              r"(?:\s*:\s*[^\r\n]+|\s*[.!]?)$", re.I)
 
 
 def _literal(text, max_length=240):
@@ -40,6 +45,18 @@ def parse_advice_request(instruction: str):
     return {"kind": "moment_advice", "moment": moment, "locale": _LANGUAGES[values[4].casefold()], "text": text}
 
 
+def parse_advice_suggestion(instruction: str):
+    statement = instruction.strip()
+    if not _SUGGEST_PREFIX.match(statement):
+        return None
+    match = _SUGGEST_REQUEST.fullmatch(statement) if len(statement) <= 1000 else None
+    moment = next((value for value in match.groups()[:4] if value is not None), None) if match else None
+    if not _literal(moment, 160):
+        return {"kind": "advice_suggestion", "status": "clarification_required", "reason": "activity_advice_suggestion_scope"}
+    return {"kind": "advice_suggestion", "status": "parsed", "moment": moment,
+            "locale": _LANGUAGES[match[5].casefold()], "output_mode": "bounded_ops"}
+
+
 def _moments(document):
     return ((document.get("layout") or {}).get("activity") or {}).get("moments") or []
 
@@ -57,6 +74,13 @@ def _translations(maybe_message):
     return maybe_message["translations"] if maybe_message.get("kind") == "message" else maybe_message
 
 
+def _named_moments(document, name):
+    # Do not resolve a raw label template as if it were the label displayed
+    # to this author. This bounded name route accepts exact static captions.
+    return [row for row in _moments(document) if row["label"].get("kind") != "message"
+            and name in {row["label"].get("en"), row["label"].get("ru")}]
+
+
 def advice_value(moment, locale):
     advice = moment.get("advice")
     current = _translations(advice).get(locale)
@@ -65,6 +89,26 @@ def advice_value(moment, locale):
         raise BuilderWorkflowError("tip edit requires existing short localized advice with its exact parameters")
     return current
 
+
+def advice_scope_values(document, brief, ref, locale):
+    require_exact_activity_brief(document, brief)
+    moment = _moment(document, ref)
+    return advice_value(moment, locale), [row["name"] for row in moment["advice"].get("parameters", [])]
+
+
+def discover_advice_suggestion_scope(document, parsed):
+    matches = _named_moments(document, parsed["moment"])
+    if len(matches) != 1:
+        return {"status": "clarification_required", "reason": "activity_advice_exact_moment"}
+    [moment] = matches
+    locale = parsed["locale"]
+    try:
+        advice_value(moment, locale)
+    except BuilderWorkflowError:
+        return {"status": "clarification_required", "reason": "activity_advice_unavailable"}
+    ref = "moment:" + moment["id"]
+    return {"status": "scoped", "write_refs": [ref], "write_properties": {ref: ["advice." + locale]},
+            "advice_scope": {"ref": ref, "locale": locale}}
 
 def update_advice(moment, operation):
     """Keep the absence flag, other locale, key, required guidance and data ports untouched."""
@@ -80,8 +124,7 @@ def update_advice(moment, operation):
 
 
 def plan_advice_request(document, parsed):
-    matches = [row for row in _moments(document) if parsed["moment"] in {
-        _translations(row["label"]).get("en"), _translations(row["label"]).get("ru")}]
+    matches = _named_moments(document, parsed["moment"])
     if len(matches) != 1:
         return {"status": "clarification_required", "reason": "activity_advice_exact_moment", "candidates": []}
     [moment] = matches

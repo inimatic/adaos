@@ -8,7 +8,7 @@ from typing import Any
 
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from .semantic_admission import SemanticAdmissionService, PROPOSAL_SCHEMA, proposal_contract, compiler_digest
-from .semantic_graph import INSPECTION_PROPERTY, INSPECTION_SELECTION, MOMENT_MEMBER_ORDER, _read, digest
+from .semantic_graph import INSPECTION_PROPERTY, INSPECTION_SELECTION, MOMENT_ADVICE_COPY, MOMENT_MEMBER_ORDER, _read, digest
 from .run_observability import execution_metrics_from_llm
 from .workflow import BuilderWorkflowError
 
@@ -58,6 +58,18 @@ def provider_contract(admission: Mapping[str, Any]) -> dict[str, Any]:
                     members = target['values'][prop]
                     fields['member_refs'] = {'type': 'array', 'minItems': len(members), 'maxItems': len(members),
                                              'items': {'type': 'string', 'enum': members}}
+                    admitted.append(selected)
+            continue
+        if kind == MOMENT_ADVICE_COPY:
+            for mask in admission['write_masks']:
+                for prop in mask['properties']:
+                    if prop not in {'advice.en', 'advice.ru'}:
+                        continue
+                    selected = copy.deepcopy(variant)
+                    fields = selected['properties']
+                    fields['ref'] = {'type': 'string', 'enum': [mask['ref']]}
+                    fields['locale'] = {'type': 'string', 'enum': [prop.partition('.')[2]]}
+                    fields['text'] = {'type': 'string'}
                     admitted.append(selected)
             continue
         if kind == INSPECTION_SELECTION:
@@ -234,8 +246,11 @@ class SemanticProposer:
         if record.get('verbatim_advice_digest') is not None:
             raise BuilderWorkflowError('verbatim advice copy does not admit a model proposal')
         model_order = record.get('model_order_scope') is not None
+        model_advice = record.get('model_advice_scope') is not None
         if model_order and output_mode != 'bounded_ops':
             raise BuilderWorkflowError('one existing role admits only a bounded presentation order suggestion')
+        if model_advice and output_mode != 'bounded_ops':
+            raise BuilderWorkflowError('one existing tip locale admits only a bounded wording suggestion')
         model_path = path.with_suffix('.model.json')
         observed_request = _read(model_path) if model_path.is_file() else {}
         submit, wait = self.submit, self.wait
@@ -260,6 +275,12 @@ class SemanticProposer:
             'authoring_discovery': packet['authoring_discovery'],
             'admitted_scope': {'write_masks': packet['write_masks'], 'max_ops': packet['max_ops'],
                                'operation_kinds': packet['operation_kinds']}}
+        if model_advice:
+            [target] = packet['context']['targets']
+            # A translated template can be revised with its existing token
+            # names; neither bound values nor app/dependency drafts are input.
+            user_input['context'] = {key: target[key] for key in ('ref', 'values', 'template_parameters')}
+            user_input.pop('authoring_discovery')
         contract = provider_contract(packet)
         instructions = RULES
         if model_order:
@@ -269,6 +290,13 @@ class SemanticProposer:
                 'Never move a member across roles, rename a panel, or change executor sequence, data, requirements '
                 'or authority. If a change needs any of those, return unsupported with no operations. '
                 'Return one useful proposal or none; separate human review is required.'
+            )
+        if model_advice:
+            instructions += (
+                '\nThe only writable value is one existing optional tip template in the admitted locale. '
+                'Keep the same named tokens in braces as listed in template_parameters. Never fill them in, '
+                'drop them, add another data source, change required guidance, or imply a new workflow effect. '
+                'Return one useful wording or none; separate human review is required.'
             )
         if output_mode == 'full_document':
             frozen = observed_request.get('request')

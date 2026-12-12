@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from . import semantic_edit_requests, semantic_options
+from .activity_advice_revision import discover_advice_suggestion_scope, parse_advice_suggestion
 from .activity_order_revision import parse_order_refinement
 from .attended_activity_order_scope import discover_order_suggestion_scope, parse_order_suggestion
 from .attended_copy_refinement import parse_copy_refinement
@@ -37,8 +38,11 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
         or literal.get("reason") == "activity_advice_exact_request")
     suggestion = parse_copy_suggestion(turn["text"]) if literal is None and refinement is None else None
     suggestion = suggestion or (parse_order_suggestion(turn["text"]) if literal is None and refinement is None else None)
+    suggestion = suggestion or (parse_advice_suggestion(turn["text"]) if literal is None and refinement is None else None)
     order_suggestion = suggestion is not None and suggestion.get("kind") == "order_suggestion"
-    if turn.get("addressed_projects") and refinement is None and not (order_suggestion or order_request or advice_request):
+    advice_suggestion = suggestion is not None and suggestion.get("kind") == "advice_suggestion"
+    if turn.get("addressed_projects") and refinement is None and not (
+            order_suggestion or order_request or advice_request or advice_suggestion):
         return None
     if literal is None and suggestion is None and refinement is None:
         return None
@@ -69,7 +73,7 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
             return hint(refinement_family + "_refinement_expected")
     if turn.get("addressed_projects") and (order_suggestion or order_request):
         return hint("activity_order_suggestion_scope")
-    if turn.get("addressed_projects") and advice_request:
+    if turn.get("addressed_projects") and (advice_request or advice_suggestion):
         return hint("activity_advice_exact_moment")
     service = SemanticAdmissionService.from_context()
     try:
@@ -79,7 +83,7 @@ def maybe_review_native_edit(turn: Mapping, focus: Mapping, *, cancelled=None) -
                 return hint(refinement_family + "_refinement_unavailable")
             if order_request or order_suggestion:
                 return hint("activity_order_needs_prototype")
-            if advice_request:
+            if advice_request or advice_suggestion:
                 return hint("activity_advice_needs_prototype")
             return hint("copy_suggestion_needs_prototype") if suggestion is not None else None
         if cancelled is not None and cancelled.is_set():
@@ -160,19 +164,28 @@ def _propose_scoped_review(service, turn, head, parsed, *, cancelled):
     from adaos.services.root.client import RootHttpError
 
     from .publication_edit_basis import PublicationEditBasis
-    from .semantic_graph import MOMENT_MEMBER_ORDER
+    from .semantic_graph import MOMENT_ADVICE_COPY, MOMENT_MEMBER_ORDER
     from .semantic_proposer import SemanticProposer
 
     if parsed["status"] != "parsed":
         return parsed
     authored_order = parsed.get("kind") == "order_suggestion"
-    reason_prefix = "activity_order_suggestion_" if authored_order else "copy_suggestion_"
+    authored_advice = parsed.get("kind") == "advice_suggestion"
+    if authored_order:
+        discover_scope, operation = discover_order_suggestion_scope, MOMENT_MEMBER_ORDER
+        reason_prefix = "activity_order_suggestion_"
+    elif authored_advice:
+        discover_scope, operation = discover_advice_suggestion_scope, MOMENT_ADVICE_COPY
+        reason_prefix = "activity_advice_suggestion_"
+    else:
+        discover_scope, operation = discover_copy_scope, "label.set"
+        reason_prefix = "copy_suggestion_"
     project = turn["project_ref"]
     identity = project.removeprefix("scenario:")
     base = PublicationEditBasis.current(service.graph.workflow, identity)
     if not base or base.publication_ref != head["publication_ref"]:
         return {"status": "unavailable", "reason": reason_prefix + "not_ready"}
-    scope = (discover_order_suggestion_scope if authored_order else discover_copy_scope)(base.document, parsed)
+    scope = discover_scope(base.document, parsed)
     if scope["status"] != "scoped":
         return scope
     try:
@@ -186,9 +199,9 @@ def _propose_scoped_review(service, turn, head, parsed, *, cancelled):
         return {"status": "cancelled"}
     admission = service.begin(project_ref=project, instruction=turn["text"], source_message_id=turn["source_message_id"],
         write_refs=scope["write_refs"], write_properties=scope["write_properties"],
-        operation_kinds=[MOMENT_MEMBER_ORDER] if authored_order else ["label.set"],
+        operation_kinds=[operation],
         expected_publication_ref=base.publication_ref, expected_revision=base.revision,
-        require_human_decision=True, _model_order_scope=scope.get("order_scope"))
+        require_human_decision=True, _model_order_scope=scope.get("order_scope"), _model_advice_scope=scope.get("advice_scope"))
     try:
         prepared = SemanticProposer(service).propose(project_ref=project, admission_id=admission["admission_id"], model=model,
             max_tokens=1024, timeout_s=150, reasoning_effort="low", output_mode=parsed["output_mode"],

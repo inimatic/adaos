@@ -120,7 +120,8 @@ class SemanticAdmissionService:
               _refines: Mapping[str, Any] | None = None,
               _verbatim_order: Mapping[str, Any] | None = None,
               _verbatim_advice: Mapping[str, Any] | None = None,
-              _model_order_scope: Mapping[str, str] | None = None) -> dict[str, Any]:
+              _model_order_scope: Mapping[str, str] | None = None,
+              _model_advice_scope: Mapping[str, str] | None = None) -> dict[str, Any]:
         if (not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 1000
                 or not isinstance(source_message_id, str) or not source_message_id.strip() or len(source_message_id) > 240):
             raise BuilderWorkflowError('admission requires bounded verbatim user evidence')
@@ -145,12 +146,16 @@ class SemanticAdmissionService:
                 and write_properties == {order_intake['ref']: [order_intake['role'] + '_refs']}):
             raise BuilderWorkflowError('moment order requires one exact, human-reviewed arrangement')
         order_digest = digest(_verbatim_order) if _verbatim_order is not None else None
-        if (MOMENT_ADVICE_COPY in kinds or _verbatim_advice is not None) and not (
+        if _model_advice_scope is not None and (_verbatim_advice is not None or not isinstance(_model_advice_scope, Mapping)
+                or set(_model_advice_scope) != {'ref', 'locale'}):
+            raise BuilderWorkflowError('model tip copy requires an exclusive exact moment and locale')
+        advice_intake = _verbatim_advice if _verbatim_advice is not None else _model_advice_scope
+        if (MOMENT_ADVICE_COPY in kinds or advice_intake is not None) and not (
                 kinds == [MOMENT_ADVICE_COPY] and require_human_decision and max_ops == 1
-                and isinstance(_verbatim_advice, Mapping) and _verbatim_advice.get('kind') == MOMENT_ADVICE_COPY
-                and _verbatim_advice.get('locale') in {'en', 'ru'}
-                and write_refs == [_verbatim_advice.get('ref')]
-                and write_properties == {_verbatim_advice.get('ref'): ['advice.' + _verbatim_advice['locale']]}):
+                and isinstance(advice_intake, Mapping) and advice_intake.get('locale') in {'en', 'ru'}
+                and (_verbatim_advice is None or _verbatim_advice.get('kind') == MOMENT_ADVICE_COPY)
+                and write_refs == [advice_intake.get('ref')]
+                and write_properties == {advice_intake.get('ref'): ['advice.' + advice_intake['locale']]}):
             raise BuilderWorkflowError('tip copy requires one exact, human-reviewed supplemental locale')
         advice_digest = digest(_verbatim_advice) if _verbatim_advice is not None else None
         origin = {'instruction': instruction.strip(), 'source_message_id': source_message_id}
@@ -180,6 +185,7 @@ class SemanticAdmissionService:
                         or retained.get('verbatim_order_digest') != order_digest
                         or retained.get('verbatim_advice_digest') != advice_digest
                         or retained.get('model_order_scope') != _model_order_scope
+                        or retained.get('model_advice_scope') != _model_advice_scope
                         or retained.get('require_human_decision', False) != require_human_decision):
                     raise BuilderWorkflowError('source message identity conflicts with retained semantic admission')
                 if retained['change_id'] != gate['change']['change_id']:
@@ -199,12 +205,16 @@ class SemanticAdmissionService:
                 else:
                     _, order_captions = reviewable_order(document, publication.brief, order_intake['ref'], order_intake['role'])
                 nodes.append(order_descriptor(document, order_intake, visible_refs=[node['ref'] for node in nodes]))
-            if _verbatim_advice is not None:
-                from .activity_advice_revision import advice_descriptor, derive_advice_revision
+            advice_before, advice_parameters = None, None
+            if advice_intake is not None:
+                from .activity_advice_revision import advice_descriptor, advice_scope_values, derive_advice_revision
                 if publication is None:
                     raise BuilderWorkflowError('tip edit requires a selected immutable Prototype')
-                derive_advice_revision(document, publication.brief, _verbatim_advice)
-                nodes.append(advice_descriptor(document, _verbatim_advice, visible_refs=[node['ref'] for node in nodes]))
+                advice_before, advice_parameters = advice_scope_values(
+                    document, publication.brief, advice_intake['ref'], advice_intake['locale'])
+                if _verbatim_advice is not None:
+                    derive_advice_revision(document, publication.brief, _verbatim_advice)
+                nodes.append(advice_descriptor(document, advice_intake, visible_refs=[node['ref'] for node in nodes]))
             masks = []
             descriptors = []
             for node in nodes:
@@ -243,7 +253,7 @@ class SemanticAdmissionService:
                         from .activity_order_revision import current_order
                         values[prop] = current_order(document, node['ref'], prop.removesuffix('_refs'))
                     elif prop.startswith('advice.'):
-                        values[prop] = _verbatim_advice['expected']  # Already independently reduced above.
+                        values[prop] = advice_before
                     else:
                         values[prop] = _label(document, node['ref'])[prop.partition('.')[2]]
                 masks.append({'ref': node['ref'], 'properties': properties})
@@ -254,7 +264,8 @@ class SemanticAdmissionService:
                 if INSPECTION_PROPERTY in properties:
                     allowed_values[INSPECTION_PROPERTY] = inspection_values(document, node['ref'])
                 descriptors.append({**node, 'values': values, **({'allowed_values': allowed_values} if allowed_values else {}),
-                                    **({'captions': order_captions} if order_captions is not None else {})})
+                                    **({'captions': order_captions} if order_captions is not None else {}),
+                                    **({'template_parameters': advice_parameters} if advice_parameters is not None else {})})
             if not masks or (requested_refs is not None and {row['ref'] for row in masks} != set(requested_refs)):
                 raise BuilderWorkflowError('requested write scope includes unsupported or unknown semantic refs')
             refs = [row['ref'] for row in masks]
@@ -285,15 +296,17 @@ class SemanticAdmissionService:
                 record['verbatim_advice_digest'] = advice_digest
             if _model_order_scope is not None:
                 record['model_order_scope'] = copy.deepcopy(dict(_model_order_scope))
+            if _model_advice_scope is not None:
+                record['model_advice_scope'] = copy.deepcopy(dict(_model_advice_scope))
             record['admission_digest'] = digest(record)
             from adaos.services.ui_component_contracts import component_family_snapshot, project_component_contract
             surface_edit = (any(mask['ref'].startswith('surface:') for mask in masks)
-                            or order_intake is not None or advice_digest is not None)
+                            or order_intake is not None or advice_intake is not None)
             if surface_edit:
                 record['context']['read_scope'] = 'descriptors_for_admitted_fixture_surface_and_existing_properties'
             if order_intake is not None:
                 record['context']['read_scope'] = 'one_existing_presentation_role_order_and_visible_captions'
-            if advice_digest is not None:
+            if advice_intake is not None:
                 record['context']['read_scope'] = 'one_existing_supplemental_locale_and_unchanged_typed_parameters'
             from .semantic_surfaces import document_workspace_contract
             record['component_snapshot'] = component_family_snapshot(document_workspace_contract(document)['version']) if surface_edit else project_component_contract()
@@ -492,6 +505,8 @@ class SemanticAdmissionService:
             target = {'ref': op['ref'], 'property': operation_property(op), 'before': op['expected']}
             if op['kind'] == 'label.set':
                 target.update(kind='copy', locale=op['locale'])
+            elif op['kind'] == MOMENT_ADVICE_COPY:
+                target.update(kind='copy', locale=op['locale'], operation_kind=MOMENT_ADVICE_COPY)
             elif op['kind'] == MOMENT_MEMBER_ORDER:
                 target.update(kind='order', role=op['role'])
             else:
@@ -534,8 +549,14 @@ class SemanticAdmissionService:
             if kind == 'copy':
                 if parsed['text'] == target['before']:
                     return {'status': 'no_change'}
-                operation = {'seq': 1, 'kind': 'label.set', 'ref': ref, 'locale': target['locale'],
+                operation = {'seq': 1, 'kind': target.get('operation_kind', 'label.set'), 'ref': ref, 'locale': target['locale'],
                              'expected': target['before'], 'text': parsed['text']}
+                if operation['kind'] == MOMENT_ADVICE_COPY:
+                    from .activity_advice_revision import _moment, update_advice
+                    try:
+                        update_advice(copy.deepcopy(_moment(document, ref)), operation)
+                    except BuilderWorkflowError:
+                        return {'status': 'refinement_parameters'}
             else:
                 published = gate['publication_edit_basis']
                 order = plan_order_refinement(document, published.brief, target, parsed)
@@ -560,7 +581,8 @@ class SemanticAdmissionService:
         packet = self.begin(project_ref=project_ref, instruction=instruction, source_message_id=source_message_id,
             write_refs=[ref], write_properties={ref: [target['property']]}, operation_kinds=[operation['kind']],
             expected_publication_ref=retained['base_publication_ref'], expected_revision=expected_revision,
-            require_human_decision=True, _refines=proof, _verbatim_order=operation if kind == 'order' else None)
+            require_human_decision=True, _refines=proof, _verbatim_order=operation if kind == 'order' else None,
+            _verbatim_advice=operation if operation['kind'] == MOMENT_ADVICE_COPY else None)
         proposal = {'schema': PROPOSAL_SCHEMA, 'status': 'proposed', 'message': '',
                     'ops': [{key: value for key, value in exact['ops'][0].items() if key not in ('seq', 'expected')}]}
         review = self._frozen_options(project_ref, packet['admission_id'], [proposal], verbatim=exact)
@@ -591,6 +613,9 @@ class SemanticAdmissionService:
             model_order = retained.get('model_order_scope')
             if model_order is not None and (not model_review or verbatim is not None or len(proposals) != 1):
                 raise BuilderWorkflowError('model order may prepare only a single exact human review')
+            model_advice = retained.get('model_advice_scope')
+            if model_advice is not None and (not model_review or verbatim is not None or len(proposals) != 1):
+                raise BuilderWorkflowError('model tip copy may prepare only a single exact human review')
             if model_review and not retained.get('require_human_decision'):
                 raise BuilderWorkflowError('model review was not selected at admission')
             existing = retained.get('option_set')
@@ -630,8 +655,10 @@ class SemanticAdmissionService:
                         continue
                     layout = derive_order_revision(document, published.brief, request['ops'][0])
                     candidate, review_brief = layout.document, layout.brief
-                if advice_digest is not None:
+                if advice_digest is not None or model_advice is not None:
                     from .activity_advice_revision import derive_advice_revision
+                    if candidate == document:
+                        continue
                     layout = derive_advice_revision(document, published.brief, request['ops'][0])
                     candidate, review_brief = layout.document, layout.brief
                 candidate_digest = digest(candidate)
@@ -710,13 +737,13 @@ class SemanticAdmissionService:
             existing = retained.get('option_selection')
             is_order = retained.get('verbatim_order_digest') is not None or retained.get('model_order_scope') is not None
             review_key = ('verified_order_decision' if is_order else 'verified_advice_decision'
-                          if retained.get('verbatim_advice_digest') is not None else None)
+                          if retained.get('verbatim_advice_digest') is not None or retained.get('model_advice_scope') is not None else None)
             if review_key is not None:
                 # Keep the canonical decision address with the selection.
                 # Reconciliation can prove the settled effect even after the
                 # original dispatch or its UI is no longer available.
                 if existing is None:
-                    if retained.get('model_order_scope') is not None:
+                    if retained.get('model_order_scope') is not None or retained.get('model_advice_scope') is not None:
                         self.read_model_decision(project_ref=project_ref, admission_id=admission_id)
                     from .semantic_options import activity_decision_evidence
                     selection[review_key] = activity_decision_evidence(
@@ -904,8 +931,9 @@ class SemanticAdmissionService:
         proof = selection.get('verified_order_decision' if is_order else 'verified_advice_decision') or {}
         verbatim = (descriptor.get('review_mode') == 'verbatim_edit'
                     and retained.get('verbatim_order_digest' if is_order else 'verbatim_advice_digest') == digest(op))
-        proposed = (is_order and descriptor.get('review_mode') == 'model_proposal'
-                    and retained.get('model_order_scope') == {'ref': op['ref'], 'role': op.get('role')})
+        proposed = (descriptor.get('review_mode') == 'model_proposal' and (
+            retained.get('model_order_scope') == {'ref': op['ref'], 'role': op.get('role')} if is_order else
+            retained.get('model_advice_scope') == {'ref': op['ref'], 'locale': op.get('locale')}))
         if (not retained.get('require_human_decision') or not (verbatim or proposed)
                 or proof.get('interaction_id') != 'interaction.' + str(descriptor.get('option_set_id'))
                 or proof.get('response_id') != selection.get('response_id')
