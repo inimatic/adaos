@@ -1448,8 +1448,8 @@ def _retained_selected_prototype_materialization(
 
     A still pending selected operation is not a new apply opportunity. This
     path observes the current live room, its completed rebuild and dependency
-    cut. An explicit reopen can replace a completed operation whose live room
-    has drifted. A lost response only allows observation.
+    cut. An explicit reopen can replace a completed operation whose current
+    materialization has drifted. A lost response only allows observation.
     Unqualified/override-bearing requests retain their original write path.
     """
     from requests import RequestException
@@ -1492,9 +1492,9 @@ def _retained_selected_prototype_materialization(
 
     def confirmed_drift(current: Mapping[str, Any]) -> bool:
         return (current.get("operation_id") == identity and current.get("status") == "drifted"
-                and (current.get("drift") or {}).get("reason") == "owner_live_identity_changed")
+                and (current.get("drift") or {}).get("reason") == "owner_materialization_identity_changed")
 
-    drifted = {**pending, "status": "drifted", "reason": "owner_live_identity_changed"}
+    drifted = {**pending, "status": "drifted", "reason": "owner_materialization_identity_changed"}
     if timeout_s <= 0:
         return pending
     if operation.get("status") == "drifted":

@@ -7610,7 +7610,7 @@ async def node_yjs_builder_materialization_observe(
     """Reobserve a completed exact Preview and optionally prewarm its room.
 
     Confirm completion against the current pin and the owner's rebuild receipt.
-    A ready room with a different identity can invalidate retained evidence.
+    An authoritative room or committed rebuild can invalidate retained evidence.
     This endpoint does not apply or retry materialization.
     """
     from adaos.sdk.builder.preview import match_retained_preview_materialization
@@ -7680,13 +7680,21 @@ async def node_yjs_builder_materialization_observe(
         from adaos.services.yjs.gateway_ws import live_webspace_materialization_identity
 
         active = live_webspace_materialization_identity(target)
-        if active is not None:
+        if active is None and rebuild.get("status") == "ready":
+            # A completed rebuild can replace the selected revision before a
+            # browser has opened this room. Use the committed resolver payload,
+            # never a cached or possibly incomplete disk snapshot.
+            committed = get_webspace_rebuild_materialized_payload(target) or {}
+            if committed.get("scenario_id") == scenario:
+                metadata = _coerce_dict(committed.get("metadata"))
+                active = _coerce_dict(_coerce_dict(metadata.get("materialization")).get("identity"))
+        if active:
             current = await asyncio.to_thread(
                 workbench.reconciler.observe_exact_prototype_drift, source, operation_id, active,
             )
             if (current.get("operation_id") == operation_id and current.get("status") == "drifted"
-                    and (current.get("drift") or {}).get("reason") == "owner_live_identity_changed"):
-                return {**absent, "status": "drifted", "reason": "owner_live_identity_changed",
+                    and (current.get("drift") or {}).get("reason") == "owner_materialization_identity_changed"):
+                return {**absent, "status": "drifted", "reason": "owner_materialization_identity_changed",
                         "preview_operation_id": operation_id}
     if (
         rebuild.get("status") != "ready"

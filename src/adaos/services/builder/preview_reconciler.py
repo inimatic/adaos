@@ -154,7 +154,7 @@ class BuilderPreviewReconciler:
                 not same_request
                 or current.get("operation_id") != recover_operation_id
                 or current.get("status") != "drifted"
-                or (current.get("drift") or {}).get("reason") != "owner_live_identity_changed"
+                or (current.get("drift") or {}).get("reason") != "owner_materialization_identity_changed"
             ):
                 raise ValueError("Exact Preview operation changed before recovery")
             if (
@@ -241,7 +241,7 @@ class BuilderPreviewReconciler:
     def observe_exact_prototype_drift(
         self, source_webspace_id: str, operation_id: str, identity: Mapping[str, Any],
     ) -> dict[str, Any]:
-        """Invalidate a completed review using the ready owner's live room identity."""
+        """Invalidate a completed review using the owner's committed materialization identity."""
         with _source_lock(_STATE_LOCKS, source_webspace_id, threading.RLock):
             current = self.describe(source_webspace_id)
             exact = current.get("exact_target") or {}
@@ -261,7 +261,7 @@ class BuilderPreviewReconciler:
             record, _ = self._update_if_current(
                 source_webspace_id, current["generation"], status="drifted", review_evidence=None,
                 observed_at=now, observed_version=identity.get("revision"),
-                drift={"reason": "owner_live_identity_changed", "desired_scenario": current["desired_scenario"],
+                drift={"reason": "owner_materialization_identity_changed", "desired_scenario": current["desired_scenario"],
                        "observed_scenario": identity["scenario_id"], "observed_revision": identity.get("revision"),
                        "detected_at": now, "reconcile_required": True},
             )
