@@ -987,7 +987,7 @@ def test_exact_prototype_owner_observation_restores_lost_notification_without_ap
     monkeypatch.setattr(node_api_module, "node_yjs_webspace_materialization_snapshot", read)
     monkeypatch.setattr(node_api_module, "apply_builder_revision_materialization", forbidden)
     monkeypatch.setattr("adaos.services.yjs.gateway_ws.live_webspace_room_ready",
-                        lambda _webspace, *, require_transport: require_transport and condition == "room_already_live")
+                        lambda _webspace, *, require_transport=False: not require_transport and condition == "room_already_live")
     monkeypatch.setattr("adaos.services.yjs.gateway_ws.prewarm_live_webspace_room", prewarm)
     result = asyncio.run(node_api_module.node_yjs_builder_materialization_observe("desktop-dev",
         node_api_module.BuilderRevisionMaterializationRequest(scenario_id="builder", revision="013", preview_stage="prototype",
@@ -1125,7 +1125,8 @@ def test_ready_prototype_reopens_after_core_restart_using_the_owner_checkpoint(m
 
     monkeypatch.setattr(node_api_module, "node_yjs_webspace_materialization_snapshot", read)
     monkeypatch.setattr("adaos.services.yjs.gateway_ws.live_webspace_materialization_identity", lambda _: None)
-    monkeypatch.setattr("adaos.services.yjs.gateway_ws.live_webspace_room_ready", lambda *_args, **_kwargs: bool(prewarmed))
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.live_webspace_room_ready",
+                        lambda _webspace, *, require_transport=False: bool(prewarmed) and not require_transport)
     monkeypatch.setattr("adaos.services.yjs.gateway_ws.prewarm_live_webspace_room", prewarm)
     result = asyncio.run(node_api_module.node_yjs_builder_materialization_observe("desktop-dev",
         node_api_module.BuilderRevisionMaterializationRequest(scenario_id="builder", revision="014", preview_stage="prototype",

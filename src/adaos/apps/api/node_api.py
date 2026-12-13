@@ -7504,7 +7504,7 @@ async def node_yjs_reload(webspace_id: str, payload: WebspaceYjsActionRequest, r
 async def _prewarm_committed_prototype_room(webspace_id: str) -> dict[str, Any] | None:
     from adaos.services.yjs.gateway_ws import live_webspace_room_ready, prewarm_live_webspace_room
 
-    if live_webspace_room_ready(webspace_id, require_transport=True):
+    if live_webspace_room_ready(webspace_id):
         return None
     # A committed Prototype may exist only in the detached snapshot. Open
     # the owner's current transport room so a cold exact Preview can sync.
@@ -7779,7 +7779,9 @@ async def node_yjs_builder_materialization_observe(
         live = observed_room_projection(target, scenario) or {}
         live_identity = _coerce_dict(live.get("identity"))
         expected = result["materialization_identity"]
-        if (not live_webspace_room_ready(target, require_transport=True)
+        # The owner issues the address before a browser attaches. The
+        # browser checks its own live transport against this projection.
+        if (not live_webspace_room_ready(target)
                 or live.get("complete") is not True
                 or live.get("generation") != checkpoint["generation"]
                 or live.get("payload_hash") != checkpoint["payload_hash"]
