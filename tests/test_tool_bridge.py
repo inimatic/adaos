@@ -632,7 +632,7 @@ def test_trial_admission_uses_exact_candidate_not_same_version(tmp_path, monkeyp
         "stage": "trial", "object_id": "example", "revision": "0.1.0", "candidate_id": "candidate-1",
     })
     def lookup(self, **kwargs):
-        assert kwargs == {"scenario_id": "example", "revision": "candidate-1"}
+        assert kwargs == {"scenario_id": "example", "candidate_id": "candidate-1"}
         return None
     monkeypatch.setattr(TrialActivationStore, "find_for_target", lookup)
     with pytest.raises(HTTPException) as error:

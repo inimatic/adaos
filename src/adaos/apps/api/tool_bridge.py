@@ -4167,9 +4167,14 @@ def _reject_unavailable_trial_execution(body: ToolCall, ctx: AgentContext) -> No
     from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
 
     state_dir = Path(ctx.paths.state_dir())
-    activation = TrialActivationStore(state_dir / "artifact_pipeline/trial-activations").find_for_target(
-        scenario_id=str(target.get("object_id") or ""),
-        revision=target.get("candidate_id") or target.get("revision"))
+    scenario = str(target.get("scenario_id") or target.get("object_id") or "").strip()
+    candidate = str(target.get("candidate_id") or "").strip()
+    selector = {"candidate_id": candidate} if candidate else {"revision": target.get("revision")}
+    activation = None
+    if scenario:
+        activation = TrialActivationStore(state_dir / "artifact_pipeline/trial-activations").find_for_target(
+            scenario_id=scenario, **selector,
+        )
     skill = body.tool.partition(":")[0]
     if activation and not any(item.get("kind") == "skill" and item.get("artifact_id") == skill
                               for item in activation.get("package_refs", [])):

@@ -1127,10 +1127,42 @@ class TrialActivationStore:
         scenario_id: str,
         revision: str | None = None,
         webspace_id: str | None = None,
+        candidate_id: str | None = None,
     ) -> dict[str, Any] | None:
         scenario = _text(scenario_id, "scenario_id")
         expected_revision = str(revision or "").strip()
         expected_webspace = str(webspace_id or "").strip()
+
+        def matches_target(payload: Mapping[str, Any]) -> bool:
+            if str(payload.get("status") or "") not in {"active", "completed"}:
+                return False
+            target = payload.get("target") if isinstance(payload.get("target"), Mapping) else {}
+            release = (
+                payload.get("release_ref")
+                if isinstance(payload.get("release_ref"), Mapping)
+                else {}
+            )
+            candidate = payload.get("candidate_ref") if isinstance(payload.get("candidate_ref"), Mapping) else {}
+            revisions = {
+                str(release.get("version") or ""), str(candidate.get("candidate_id") or "")
+            }
+            return (str(target.get("scenario_id") or "") == scenario
+                    and (not expected_webspace or str(target.get("webspace_id") or "") == expected_webspace)
+                    and (not expected_revision or expected_revision in revisions))
+
+        if candidate_id is not None:
+            try:
+                exact = _safe_candidate_id(candidate_id)
+                record = self.load(exact)
+            except (OSError, TrialActivationError):
+                return None
+            if record is None:
+                return None
+            candidate = record.get("candidate_ref")
+            if isinstance(candidate, Mapping) and candidate.get("candidate_id") == exact and matches_target(record):
+                return record
+            return None
+
         matches: list[dict[str, Any]] = []
         if not self.root.is_dir():
             return None
@@ -1139,26 +1171,8 @@ class TrialActivationStore:
                 payload = json.loads(path.read_text(encoding="utf-8-sig"))
             except Exception:
                 continue
-            if not isinstance(payload, Mapping) or payload.get("schema") != TRIAL_ACTIVATION_SCHEMA:
-                continue
-            if str(payload.get("status") or "") not in {"active", "completed"}:
-                continue
-            target = payload.get("target") if isinstance(payload.get("target"), Mapping) else {}
-            release = (
-                payload.get("release_ref")
-                if isinstance(payload.get("release_ref"), Mapping)
-                else {}
-            )
-            if str(target.get("scenario_id") or "") != scenario:
-                continue
-            candidate = payload.get("candidate_ref") if isinstance(payload.get("candidate_ref"), Mapping) else {}
-            if expected_revision and expected_revision not in {
-                str(release.get("version") or ""), str(candidate.get("candidate_id") or "")
-            }:
-                continue
-            if expected_webspace and str(target.get("webspace_id") or "") != expected_webspace:
-                continue
-            matches.append(copy.deepcopy(dict(payload)))
+            if isinstance(payload, Mapping) and payload.get("schema") == TRIAL_ACTIVATION_SCHEMA and matches_target(payload):
+                matches.append(copy.deepcopy(dict(payload)))
         if not matches:
             return None
         matches.sort(key=lambda item: str(item.get("updated_at") or ""))
