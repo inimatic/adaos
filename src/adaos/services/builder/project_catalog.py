@@ -6,6 +6,7 @@ import threading
 import time
 import hashlib
 import logging
+from stat import S_ISREG
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -20,7 +21,9 @@ from adaos.services.agent_context import get_ctx
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
 from adaos.services.builder.workbench import safe_source_webspace_id
 from adaos.services.runtime_paths import current_state_dir
-from adaos.services.builder.catalog_file_metadata import CatalogFileMetadata, file_key
+from adaos.services.builder.catalog_file_metadata import (
+    CatalogFileMetadata, compact_summary, file_key, prompt_source_signature,
+)
 
 _log = logging.getLogger(__name__)
 _METADATA_READY: OrderedDict[str, bool] = OrderedDict()
@@ -61,7 +64,7 @@ _CATALOG_MANIFEST_BOUNDARIES = {
 _MANIFEST_HEADER_CACHE_LIMIT = 1024
 _MANIFEST_HEADER_CACHE: OrderedDict[str, tuple[tuple[int, int], dict[str, Any]]] = OrderedDict()
 _MANIFEST_HEADER_CACHE_LOCK = threading.RLock()
-_PROMPT_SUMMARY_CACHE: OrderedDict[str, tuple[tuple[int, int, int] | None, dict[str, Any]]] = OrderedDict()
+_PROMPT_SUMMARY_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int, int], dict[str, Any]]] = OrderedDict()
 def _kind(value: Any) -> str:
     token = str(value or "").strip().lower().rstrip("s")
     if token not in {"", "project", "scenario", "skill"}:
@@ -181,30 +184,40 @@ def _manifest(root: Path, kind: str) -> tuple[Path | None, dict[str, Any]]:
     return None, {}
 
 
-def _prompt_summary(root: Path) -> dict[str, Any]:
-    path = root / "prompt_state.json"
-    try:
-        stat = path.stat()
-        signature = (int(stat.st_mtime_ns), int(stat.st_ctime_ns), int(stat.st_size))
-    except FileNotFoundError:
-        signature = None
+def _observe_prompt_summary(path: Path) -> tuple[dict[str, Any], tuple[int, int, int, int, int] | None]:
     key = str(path)
+    try:
+        metadata = path.stat()
+    except FileNotFoundError:
+        metadata = None
+    if metadata is None or not S_ISREG(metadata.st_mode):
+        with _MANIFEST_HEADER_CACHE_LOCK:
+            _PROMPT_SUMMARY_CACHE.pop(key, None)
+        return compact_summary({}), None
+
+    signature = prompt_source_signature(metadata)
     with _MANIFEST_HEADER_CACHE_LOCK:
         cached = _PROMPT_SUMMARY_CACHE.get(key)
         if cached is not None and cached[0] == signature:
             _PROMPT_SUMMARY_CACHE.move_to_end(key)
-            return copy.deepcopy(cached[1])
-    state = _read_mapping(path) if signature is not None else {}
-    summary = {
-        "archived": bool(state.get("archived")),
-        "updated_at": str(state.get("updated_at") or "").strip() or None,
-        "builder_llm_model": state.get("builder_llm_model"),
-    }
+            return copy.deepcopy(cached[1]), signature
+
+    try:
+        state = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return compact_summary({}), None
+    if not isinstance(state, Mapping):
+        return compact_summary({}), None
+    summary = compact_summary(state)
     with _MANIFEST_HEADER_CACHE_LOCK:
         _PROMPT_SUMMARY_CACHE[key] = (signature, summary)
         while len(_PROMPT_SUMMARY_CACHE) > 4096:
             _PROMPT_SUMMARY_CACHE.popitem(last=False)
-    return copy.deepcopy(summary)
+    return copy.deepcopy(summary), signature
+
+
+def _prompt_summary(root: Path) -> dict[str, Any]:
+    return _observe_prompt_summary(root / "prompt_state.json")[0]
 
 
 def _latest_activity(values: list[Any]) -> str | None:
@@ -293,12 +306,8 @@ class BuilderProjectCatalogService:
         records = []
         for root in sources:
             path = root / "prompt_state.json"
-            try:
-                stat = path.stat()
-                signature = [stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size]
-            except FileNotFoundError:
-                signature = None
-            records.append((file_key(path), _prompt_summary(root), signature))
+            summary, signature = _observe_prompt_summary(path)
+            records.append((file_key(path), summary, signature))
         store.replace_snapshot(scope, roots, records, started_at=started)
         key = self._metadata_key()
         with _MANIFEST_HEADER_CACHE_LOCK:

@@ -19,6 +19,10 @@ def file_key(path: Path) -> str:
     return os.path.normcase(str(path))
 
 
+def prompt_source_signature(observed: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (observed.st_dev, observed.st_ino, observed.st_mtime_ns, observed.st_ctime_ns, observed.st_size)
+
+
 def compact_summary(payload: Mapping[str, Any]) -> dict[str, Any]:
     return {"archived": bool(payload.get("archived")),
             "updated_at": str(payload.get("updated_at") or "").strip() or None,
@@ -92,14 +96,12 @@ class CatalogFileMetadata:
                       if scope in known or parent in json.loads(roots)]
             if not scopes:
                 return 0
-            stat = path.stat()
+            signature = prompt_source_signature(path.stat())
             payload = json.loads(path.read_text(encoding="utf-8-sig"))
-            after = path.stat()
-            if (stat.st_ino, stat.st_mtime_ns, stat.st_size) != (after.st_ino, after.st_mtime_ns, after.st_size):
+            if signature != prompt_source_signature(path.stat()):
                 return 0
             if not isinstance(payload, Mapping):
                 raise ValueError("catalog metadata source must be an object")
-            signature = [stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size]
             connection.executemany("""INSERT INTO files VALUES(?,?,?,?,?) ON CONFLICT(scope,path) DO UPDATE SET
                 summary_json=excluded.summary_json, signature_json=excluded.signature_json,
                 observed_at=excluded.observed_at WHERE files.observed_at<=excluded.observed_at""",

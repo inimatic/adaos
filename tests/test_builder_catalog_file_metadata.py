@@ -40,6 +40,21 @@ def test_warmed_sql_catalog_does_not_stat_or_read_each_project_file(tmp_path, mo
     assert CatalogFileMetadata(service.state_dir).diagnostics()["scopes"][0]["file_total"] == 2
 
 
+def test_catalog_preparation_uses_one_source_stat_per_summary(tmp_path, monkeypatch):
+    service, project, component = catalog(tmp_path, monkeypatch)
+    original = Path.stat
+    observed = []
+
+    def observe_stat(path, *args, **kwargs):
+        if path.name == "prompt_state.json":
+            observed.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", observe_stat)
+    assert service.refresh_file_metadata()["file_total"] == 2
+    assert sorted(observed) == sorted([project / "prompt_state.json", component / "prompt_state.json"])
+
+
 def test_sdk_write_updates_owned_activity_and_archive_without_full_revalidation(tmp_path, monkeypatch):
     service, project, component = catalog(tmp_path, monkeypatch)
     service.refresh_file_metadata()

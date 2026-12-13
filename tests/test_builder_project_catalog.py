@@ -248,6 +248,45 @@ def test_catalog_summary_cache_tracks_source_changes_and_does_not_share_mutable_
     assert len(reads) == 2
 
 
+def test_catalog_prompt_summary_checks_one_file_instance_and_retries_unreadable_source(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import adaos.services.builder.project_catalog as module
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+
+    path = tmp_path / "prompt_state.json"
+    atomic_write_json(path, {"builder_llm_model": "first"})
+    first = path.stat()
+    real_stat, real_read = Path.stat, Path.read_text
+    observations = []
+    temporarily_unreadable = False
+
+    def stat_file(target, *args, **kwargs):
+        value = real_stat(target, *args, **kwargs)
+        if target != path:
+            return value
+        observations.append(value.st_ino)
+        return SimpleNamespace(st_dev=value.st_dev, st_ino=value.st_ino, st_size=value.st_size, st_mode=value.st_mode,
+                               st_mtime_ns=first.st_mtime_ns, st_ctime_ns=first.st_ctime_ns)
+
+    def read_file(target, *args, **kwargs):
+        if target == path and temporarily_unreadable:
+            raise PermissionError("fixture file is briefly unavailable")
+        return real_read(target, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat_file)
+    monkeypatch.setattr(Path, "read_text", read_file)
+    assert module._prompt_summary(tmp_path)["builder_llm_model"] == "first"
+    assert len(observations) == 1
+
+    atomic_write_json(path, {"builder_llm_model": "other"})
+    assert real_stat(path).st_ino != first.st_ino
+    temporarily_unreadable = True
+    assert module._prompt_summary(tmp_path)["builder_llm_model"] is None
+    temporarily_unreadable = False
+    assert module._prompt_summary(tmp_path)["builder_llm_model"] == "other"
+
+
 def test_project_catalog_api_forwards_bounded_query() -> None:
     calls: list[dict] = []
 
