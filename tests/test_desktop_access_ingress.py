@@ -157,6 +157,43 @@ def test_switch_observation_uses_current_owner_subject(authority, monkeypatch, c
         assert not response.json()["entries"]
 
 
+def test_paired_owner_can_read_compact_reliability_for_the_current_workspace(authority, monkeypatch):
+    from fastapi.responses import JSONResponse
+    from adaos.apps.api import node_api
+    from adaos.services.workspaces import index
+
+    owner = authority.access.owner
+    guest = SubjectRef("user", "reliability-guest")
+    authority.share(DesktopPrincipal(owner), "a", guest)
+    monkeypatch.setattr(index, "workspace_exists", lambda target: target == "a")
+    observed = []
+    revoke_after_snapshot = False
+
+    async def beacon(_read, **options):
+        observed.append(options["webspace_id"])
+        if revoke_after_snapshot:
+            authority.access.revoke_session("session-" + owner.id, actor=owner)
+        return JSONResponse({"webspaceId": options["webspace_id"], "available": True})
+
+    monkeypatch.setattr(node_api, "run_reliability_runtime_beacon", beacon)
+    app = FastAPI()
+    app.include_router(node_api.router, prefix="/api/node")
+    endpoint = "/api/node/reliability/runtime"
+    owner_headers = {"X-AdaOS-Desktop-Credential": credential(authority, owner)}
+    guest_headers = {"X-AdaOS-Desktop-Credential": credential(authority, guest)}
+    with TestClient(app) as client:
+        response = client.get(endpoint, params={"webspace_id": "a"}, headers=owner_headers)
+        assert response.status_code == 200 and response.json() == {"webspaceId": "a", "available": True}
+        assert client.get(endpoint, params={"webspace_id": "missing"}, headers=owner_headers).status_code == 403
+        assert client.get(endpoint, params={"webspace_id": "a"}, headers=guest_headers).status_code == 403
+        assert client.get("/api/node/reliability/details", params={"webspace_id": "a"}, headers=owner_headers).status_code == 403
+        assert client.get(endpoint, params={"webspace_id": "a"}, headers={"X-AdaOS-Token": "owner-node-secret"}).status_code == 200
+        revoke_after_snapshot = True
+        revoked = client.get(endpoint, params={"webspace_id": "a"}, headers=owner_headers)
+        assert revoked.status_code == 403 and revoked.json()["detail"] == "desktop_session_inactive"
+    assert observed == ["a", "a", "a"]
+
+
 def test_addressed_launcher_observation_uses_verified_desktop_ingress(authority, monkeypatch):
     from adaos.apps.api import node_api
     from adaos.services.scenario import application_switch_observation

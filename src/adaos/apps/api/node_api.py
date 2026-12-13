@@ -5123,9 +5123,27 @@ def _node_reliability_supervisor_channel_payload() -> dict[str, Any]:
 async def node_reliability_runtime(
     webspace_id: str | None = None,
     if_none_match: str | None = Header(default=None, alias="If-None-Match"),
+    request: Request = None,
 ) -> Response:
     started_at = time.time()
-    return await run_reliability_runtime_beacon(
+    principal = getattr(request.state, "adaos_desktop_principal", None) if request is not None else None
+    if principal is not None:
+        from adaos.services.personalization_access import PersonalizationAccessError
+        from adaos.services.policy.caller import CallerAccessDenied
+
+        webspace_id = _coerce_node_webspace_id(webspace_id)
+        policy = DesktopAccessService()
+
+        def require_scope():
+            try:
+                policy.require_owner_session_attachment(principal, webspace_id)
+            except CallerAccessDenied as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except PersonalizationAccessError as exc:
+                raise HTTPException(status_code=503, detail="desktop_access_unavailable") from exc
+
+        await asyncio.to_thread(require_scope)
+    response = await run_reliability_runtime_beacon(
         _thin_runtime_reliability_response,
         timeout_fallback=_runtime_beacon_unavailable_response,
         webspace_id=webspace_id,
@@ -5135,6 +5153,9 @@ async def node_reliability_runtime(
         endpoint="/api/node/reliability/runtime",
         include_status_registry=False,
     )
+    if principal is not None:
+        await asyncio.to_thread(require_scope)
+    return response
 
 
 @router.get("/reliability/details", dependencies=[Depends(require_token)])

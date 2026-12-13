@@ -67,6 +67,8 @@ async def require_token(
         # Desktop credentials are purpose-bound. A forwarded node token must
         # never silently elevate them on an unrelated administrative API.
         allowed_reads = {"/api/node/status", "/api/node/summary", "/api/node/runtime-status", "/api/ping",
+                         # The compact beacon verifies the current owner session and exact Workspace.
+                         "/api/node/reliability/runtime",
                          # This exact read performs its own source and target
                          # Desktop owner checks in the Preview endpoint.
                          "/api/builder/workbench/review-preview"}
