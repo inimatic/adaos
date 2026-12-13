@@ -11382,6 +11382,8 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
         desktop_access_watch = asyncio.create_task(watch_desktop_access(
             desktop_principal, webspace_id, _close_revoked_desktop,
             close_busy=lambda: adapter.close(1013, BROWSER_CONTROL_BUSY_CLOSE_REASON),
+            yws_attempt_id=attempt_id,
+            client_attempt_id=client_attempt_id or None,
         ))
         attachment_projection_task = asyncio.create_task(
             _project_admitted_attachment(), name=f"yws-attach-projection:{attempt_id}",

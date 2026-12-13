@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import time
 from types import SimpleNamespace
 
@@ -190,7 +191,7 @@ def test_runtime_status_stays_workspace_bound_and_roster_requires_admin(authorit
     assert client.get(path).status_code == 401
 
 
-def test_idle_attachment_policy_pressure_closes_retryably_not_as_revoked(monkeypatch):
+def test_idle_attachment_policy_pressure_closes_retryably_not_as_revoked(monkeypatch, caplog):
     from adaos.services import runtime_executor
     from adaos.services.desktop_access import watch_desktop_access
 
@@ -211,11 +212,18 @@ def test_idle_attachment_policy_pressure_closes_retryably_not_as_revoked(monkeyp
     async def run():
         await asyncio.wait_for(watch_desktop_access(
             DesktopPrincipal(SubjectRef("user", "owner")), "b", denied, close_busy=retryable,
+            yws_attempt_id="yws-core-1", client_attempt_id="cyws-browser-1",
         ), timeout=4.5)
 
-    asyncio.run(run())
+    logger = logging.getLogger("adaos.services.desktop_access")
+    monkeypatch.setattr(logger, "handlers", [*logger.handlers, caplog.handler])
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        asyncio.run(run())
     assert closed == ["busy"]
     assert len(attempts) > 1
+    observed = next(row for row in caplog.records if row.msg.startswith("yws access observation expired"))
+    assert observed.args[2:4] == ("yws-core-1", "cyws-browser-1")
+    assert {"enqueued", "dispatched", "result_delivered"} <= observed.args[-1].keys()
 
 
 def test_admitted_attachment_rechecks_transient_busy_without_delaying_explicit_revocation(monkeypatch):

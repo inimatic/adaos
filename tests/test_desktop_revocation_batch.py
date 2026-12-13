@@ -68,8 +68,10 @@ def test_revocation_phase_observation_separates_native_work_from_delivery(policy
     monkeypatch.setattr(desktop._DesktopRevocationCoordinator, "_record_batch",
                         lambda self, **row: observations.append(row))
 
+    timing = desktop._DesktopAccessObservationTiming()
+
     async def run():
-        await desktop.observe_desktop_access(owner, "desktop")
+        await desktop.observe_desktop_access(owner, "desktop", timing=timing)
         coordinator = asyncio.get_running_loop()._adaos_desktop_revocation
         assert coordinator.waiter_count == 0 and not coordinator._waiter_times
 
@@ -83,6 +85,10 @@ def test_revocation_phase_observation_separates_native_work_from_delivery(policy
     assert phases["completion_delivery_ms"] >= 30
     assert phases["native_execution_ms"] >= 0
     assert phases["enqueue_to_delivery_max_ms"] >= phases["native_queue_ms"] + phases["completion_delivery_ms"]
+    timeline = timing.offsets_ms(timing.enqueued_at)
+    assert timeline["enqueued"] == 0
+    assert timeline["native_finished"] - timeline["submitted"] >= 20
+    assert timeline["result_delivered"] - timeline["native_finished"] >= 30
 
 
 def test_native_access_phases_distinguish_policy_snapshot_from_workspace_read(policy, monkeypatch, caplog):

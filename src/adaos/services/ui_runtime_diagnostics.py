@@ -115,6 +115,7 @@ def _should_persist_event(event: Mapping[str, Any]) -> bool:
     if code in {
         "control_ws.closed",
         "yjs.provider.connection_close",
+        "yjs.provider.recovery_timing",
         "yjs.materialization.degraded",
         "yjs.materialization.empty_ui",
     }:

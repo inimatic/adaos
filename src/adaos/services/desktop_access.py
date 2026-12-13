@@ -12,6 +12,7 @@ import math
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from typing import Any, Iterable, Mapping, TYPE_CHECKING
 
@@ -495,6 +496,19 @@ def _check_desktop_frame_access_batch(checks: tuple[_DesktopAccessCheck, ...]) -
     return _check_desktop_access_batch(checks, require_existing=False)
 
 
+@dataclass(slots=True)
+class _DesktopAccessObservationTiming:
+    enqueued_at: float = 0.0
+    native: dict[str, float] | None = None
+    result_at: float | None = None
+
+    def offsets_ms(self, started: float) -> dict[str, float]:
+        marks = {"enqueued": self.enqueued_at, **(self.native or {})}
+        if self.result_at is not None:
+            marks["result_delivered"] = self.result_at
+        return {name: round((at - started) * 1000, 3) for name, at in marks.items() if at}
+
+
 class _DesktopAccessObservationCoordinator:
     """Loop-owned bounded batching with independent waiter deadlines.
 
@@ -512,8 +526,9 @@ class _DesktopAccessObservationCoordinator:
         self.worker: asyncio.Task | None = None
         self.waiter_count = 0
         self._waiter_times: dict[asyncio.Future, list[float | None]] = {}
+        self._timed_waiters: dict[asyncio.Future, _DesktopAccessObservationTiming] = {}
 
-    async def observe(self, check: _DesktopAccessCheck) -> None:
+    async def observe(self, check: _DesktopAccessCheck, timing: _DesktopAccessObservationTiming | None = None) -> None:
         from adaos.services.runtime_executor import BrowserControlBusy
 
         if (self.waiter_count >= self._MAX_WAITERS
@@ -521,7 +536,11 @@ class _DesktopAccessObservationCoordinator:
             raise BrowserControlBusy(self._PRESSURE_REASON)
         future = asyncio.get_running_loop().create_future()
         self.pending.setdefault(check, []).append(future)
-        self._waiter_times[future] = [time.perf_counter(), None]
+        enqueued = time.perf_counter()
+        self._waiter_times[future] = [enqueued, None]
+        if timing is not None:
+            timing.enqueued_at = enqueued
+            self._timed_waiters[future] = timing
         self.waiter_count += 1
         if self.worker is None or self.worker.done():
             self.worker = asyncio.create_task(self._drain(), name=self._WORKER_NAME)
@@ -529,6 +548,7 @@ class _DesktopAccessObservationCoordinator:
             await future
         finally:
             self.waiter_count -= 1
+            self._timed_waiters.pop(future, None)
             observed = self._waiter_times.pop(future, None)
             if observed is not None and observed[1] is not None:
                 now = time.perf_counter()
@@ -567,7 +587,11 @@ class _DesktopAccessObservationCoordinator:
                     continue
                 started = time.perf_counter()
                 oldest = min(self._waiter_times[future][0] for futures in batch.values() for future in futures)
-                stamps = {}
+                stamps = {"dispatched": started}
+                timed = [self._timed_waiters[future] for futures in batch.values() for future in futures
+                         if future in self._timed_waiters] if self._timed_waiters else []
+                for timing in timed:
+                    timing.native = stamps
                 failed = False
                 try:
                     results = await self._observe_native(tuple(batch), stamps)
@@ -583,6 +607,8 @@ class _DesktopAccessObservationCoordinator:
                     failed = True
                     results = dict.fromkeys(batch, RuntimeError("desktop_revocation_observation_invalid"))
                 delivered = time.perf_counter()
+                for timing in timed:
+                    timing.result_at = delivered
                 phases = {
                     "enqueue_to_dispatch_max_ms": round((started - oldest) * 1000, 3),
                     "enqueue_to_delivery_max_ms": round((delivered - oldest) * 1000, 3),
@@ -718,17 +744,18 @@ async def observe_desktop_frame_access(principal: DesktopPrincipal, desktop_id: 
 
 
 async def observe_desktop_access(principal: DesktopPrincipal, desktop_id: str | None,
-                                 *, administer: bool = False) -> None:
+                                 *, administer: bool = False, timing: _DesktopAccessObservationTiming | None = None) -> None:
     loop = asyncio.get_running_loop()
     coordinator = getattr(loop, "_adaos_desktop_revocation", None)
     if coordinator is None:
         coordinator = _DesktopRevocationCoordinator()
         setattr(loop, "_adaos_desktop_revocation", coordinator)
-    await coordinator.observe(_DesktopAccessCheck(principal, desktop_id, administer))
+    await coordinator.observe(_DesktopAccessCheck(principal, desktop_id, administer), timing)
 
 
 async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | None, close,
-                               *, administer: bool = False, close_busy=None) -> None:
+                               *, administer: bool = False, close_busy=None,
+                               yws_attempt_id: str | None = None, client_attempt_id: str | None = None) -> None:
     """Expire idle attachments as well as checking access on every data frame."""
     from adaos.services.runtime_executor import BrowserControlBusy
 
@@ -741,15 +768,19 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
         # never extend the lease, cache permission, or delay an explicit
         # revocation. The coordinator coalesces concurrent observers.
         started = loop.time()
+        started_counter = time.perf_counter()
+        started_cpu = time.thread_time() if yws_attempt_id else 0.0
         deadline = started + 2.0
         attempts = 0
         last_failure = "observation_timeout"
         checked = False
+        timing = None
         while loop.time() < deadline:
             attempts += 1
+            timing = _DesktopAccessObservationTiming() if yws_attempt_id else None
             try:
                 await asyncio.wait_for(
-                    observe_desktop_access(principal, desktop_id, administer=administer),
+                    observe_desktop_access(principal, desktop_id, administer=administer, timing=timing),
                     timeout=max(0, deadline - loop.time()),
                 )
                 checked = True
@@ -778,6 +809,16 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
                 "desktop access observation deadline exhausted reason=%s attempts=%d webspace=%s elapsed_ms=%.3f overrun_ms=%.3f",
                 last_failure, attempts, desktop_id, (finished - started) * 1000, max(0.0, finished - deadline) * 1000,
             )
+            if yws_attempt_id:
+                from adaos.services.runtime_identity import runtime_instance_id
+
+                log.info(
+                    "yws access observation expired webspace=%s runtime=%s attempt=%s client_attempt=%s "
+                    "reason=%s owner_thread=%d owner_cpu_ms=%.3f offsets_ms=%s",
+                    desktop_id, runtime_instance_id(), yws_attempt_id, client_attempt_id, last_failure,
+                    threading.get_native_id(), (time.thread_time() - started_cpu) * 1000,
+                    timing.offsets_ms(started_counter) if timing is not None else {},
+                )
             await (close_busy or close)()
             return
 
