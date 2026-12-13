@@ -115,6 +115,48 @@ def test_switch_observation_records_actual_ingress_and_handler_phases(authority,
     assert phases["authenticated_core_total"] >= phases["ingress.total"]
 
 
+@pytest.mark.parametrize("caller", ["paired_owner", "desktop_guest", "rebound_owner", "revoked_owner"])
+def test_switch_observation_uses_current_owner_subject(authority, monkeypatch, caller):
+    from adaos.apps.api import node_api
+    from adaos.services.scenario import application_switch_observation
+
+    owner = authority.access.owner
+    guest = SubjectRef("user", "switch-guest")
+    authority.share(DesktopPrincipal(owner), "a", guest)
+    subject = guest if caller == "desktop_guest" else owner
+    headers = {"X-AdaOS-Desktop-Credential": credential(authority, subject)}
+    observations = []
+
+    def observe(webspace_id, *, timing_sink, workspace_row):
+        observations.append(workspace_row.workspace_id)
+        if caller == "rebound_owner":
+            authority.access.store.update_session("session-" + owner.id, {"subject": guest.to_dict()})
+        elif caller == "revoked_owner":
+            authority.access.revoke_session("session-" + owner.id, actor=owner)
+        return {"state": "ready", "entries": [{"scenario_id": "owner-visible-scenario"}]}
+
+    monkeypatch.setattr(application_switch_observation, "observe_application_switches", observe)
+    monkeypatch.setattr(node_api, "load_config", lambda: SimpleNamespace(role="hub"))
+    app = FastAPI()
+    app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/application-switches",
+                      node_api.node_yjs_application_switches, dependencies=[Depends(require_desktop_caller)])
+    with TestClient(app) as client:
+        response = client.get("/api/node/yjs/webspaces/a/application-switches", headers=headers)
+
+    assert observations == ([] if caller == "desktop_guest" else ["a"])
+    if caller == "paired_owner":
+        assert response.status_code == 200
+        assert response.json() == {"state": "ready", "entries": [{"scenario_id": "owner-visible-scenario"}]}
+    elif caller == "revoked_owner":
+        assert response.status_code == 403
+        assert response.json()["detail"] == "desktop_session_inactive"
+    else:
+        assert response.status_code == 200
+        assert response.json()["state"] == "unavailable"
+        assert response.json()["reason"] == "visibility_profile_unqualified"
+        assert not response.json()["entries"]
+
+
 def test_addressed_launcher_observation_uses_verified_desktop_ingress(authority, monkeypatch):
     from adaos.apps.api import node_api
     from adaos.services.scenario import application_switch_observation

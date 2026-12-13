@@ -6713,10 +6713,10 @@ async def node_yjs_application_switches(webspace_id: str, request: Request = Non
         timings["interactive_queue"] = round((time.perf_counter() - submitted) * 1000, 3)
         started = time.perf_counter()
         policy = DesktopAccessService()
-        # This first local profile has only owner/guest-shared materialization
-        # evidence. A delegated session must not learn another subject's
-        # execution state until application-level visibility is qualified.
-        if principal.actor != policy.access.owner:
+        # The owner may be using a paired browser whose actor is its session.
+        # Resolve the current bound subject before observing owner switch state.
+        subject, _ = policy.invocation_subject(principal)
+        if subject != policy.access.owner:
             return unavailable_application_switches(target, "visibility_profile_unqualified")
         # The HTTP ingress already authorized the exact manifest. Internal calls
         # and a differently normalized address still need their own admission.
@@ -6728,7 +6728,8 @@ async def node_yjs_application_switches(webspace_id: str, request: Request = Non
         started = time.perf_counter()
         policy.require_attachment(principal, target)
         timings["access_after"] = round((time.perf_counter() - started) * 1000, 3)
-        if principal.actor != policy.access.owner:
+        subject, _ = policy.invocation_subject(principal)
+        if subject != policy.access.owner:
             return unavailable_application_switches(target, "visibility_profile_unqualified")
         return result
 
