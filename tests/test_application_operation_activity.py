@@ -74,6 +74,63 @@ def test_subscription_recovers_snapshot_and_only_pushes_changed_facts(tmp_path, 
         subscription(event)
 
 
+def test_activity_tick_reads_each_native_application_once_for_its_current_room_subscriptions(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from adaos.domain.application import ApplicationOperation
+    from adaos.domain.artifact_release import canonical_payload_digest
+    from adaos.services.applications.store import ApplicationStore
+
+    state = tmp_path / 'state'
+    store = ApplicationStore(state)
+    projection = store._navigation_projection()
+    projection.rebuild(store)
+    projection.rebuild_operations(store)
+    projection.rebuild_owner_operations(store, 'authoring')
+    plan = {'action': 'update', 'target_version': '2.0'}
+    operation = store.put_operation(ApplicationOperation(
+        operation_id='update.1', application_id='example', kind='update', status='applying',
+        actor_ref='user:owner', subnet_ref='subnet:tenant', plan=plan, plan_digest=canonical_payload_digest(plan),
+        idempotency_key='activity-test', expected_revision=0, revision=1,
+    ))
+    rooms = ((state, 'desktop-a', 'example'), (state, 'desktop-b', 'example'))
+    other_app = (state, 'desktop-a', 'different-app')
+    other_state = (tmp_path / 'other-state', 'desktop', 'example')
+    subscriptions = {scope: {'current'} for scope in (*rooms, other_app, other_state)}
+    monkeypatch.setattr(operation_activity, '_SUBSCRIPTIONS', subscriptions)
+    monkeypatch.setattr(operation_activity, '_LAST', {})
+    messages = []
+    monkeypatch.setattr(operation_activity, 'emit', lambda _bus, _event, payload, _source: messages.append(payload))
+    reads = []
+    original = operation_activity.activity_snapshot
+    def observe(state_dir, application_id, webspace_id, **kwargs):
+        reads.append((state_dir, application_id, kwargs['require_addressed']))
+        return original(state_dir, application_id, webspace_id, **kwargs)
+    monkeypatch.setattr(operation_activity, 'activity_snapshot', observe)
+    owner = SimpleNamespace(bus=object(), config=SimpleNamespace(node_id='fixture-node'),
+                            application_registry_profile_required=True)
+
+    operation_activity._read_subscriptions(owner, state)
+    assert reads == [(state, 'example', True), (state, 'different-app', True)]
+    received = {(row['_meta']['webspace_id'], row['_meta']['params']['application_id']): row['data'] for row in messages}
+    assert len(received) == 3
+    assert received['desktop-a', 'example'] == received['desktop-b', 'example']
+    assert received['desktop-a', 'example']['items'][0]['task']['status'] == 'running'
+    assert received['desktop-a', 'different-app']['items'] == []
+    assert all(row['_meta']['node_id'] == 'fixture-node' for row in messages)
+
+    messages.clear()
+    reads.clear()
+    operation_activity._read_subscriptions(owner, state)
+    assert len(reads) == 2 and not messages
+    store.save_operation(replace(operation, status='succeeded', revision=2), expected_revision=1)
+    subscriptions.pop(rooms[1])
+    operation_activity._read_subscriptions(owner, state)
+    message, = messages
+    assert message['_meta']['webspace_id'] == 'desktop-a'
+    assert message['data']['items'][0]['task']['status'] == 'completed'
+
+
 def test_publication_recovery_from_other_workspace_keeps_the_ticket_and_exact_intent(tmp_path):
     coordinator = ApplicationDevelopmentCoordinator(tmp_path)
     original = coordinator.execute("publish_to_registry", "example", actor_ref="user:owner",

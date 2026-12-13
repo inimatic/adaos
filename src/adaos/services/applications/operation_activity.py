@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Mapping
+import copy
 import logging
 from pathlib import Path
 import re
@@ -171,7 +172,7 @@ def _scope(event, owner):
     return Path(owner.paths.state_dir()), webspace_id, application_id
 
 
-def _send(owner, scope, *, initial=False):
+def _observe_activity(owner, scope):
     state, webspace_id, application_id = scope
     from .registry_navigation import NavigationProjectionUnavailable
     authority = getattr(owner, "authority_context", None) or owner
@@ -182,8 +183,13 @@ def _send(owner, scope, *, initial=False):
         # Preserve the last observation; the next bounded worker tick will
         # publish a fresh cut once the owner has settled its obligations.
         _LOG.debug("Application activity observation deferred reason=%s", exc.reason_code)
-        return
-    digest = canonical_payload_digest(data)
+        return None
+    return data, canonical_payload_digest(data)
+
+
+def _publish_activity(owner, scope, observation, *, initial=False):
+    _, webspace_id, application_id = scope
+    data, digest = observation
     with _LOCK:
         if not initial and (scope not in _SUBSCRIPTIONS or _LAST.get(scope) == digest):
             return
@@ -193,10 +199,16 @@ def _send(owner, scope, *, initial=False):
     # application parameters alone do not identify its authoritative producer.
     node_id = str(getattr(getattr(owner, "config", None), "node_id", "") or "")
     emit(owner.bus, "io.out.stream.publish", {
-        "receiver": RECEIVER, "data": data, "ts": time.time(),
+        "receiver": RECEIVER, "data": copy.deepcopy(data), "ts": time.time(),
         "_meta": {"webspace_id": webspace_id, "node_id": node_id,
                   "params": {"application_id": application_id}},
     }, "core.applications.operation_activity")
+
+
+def _send(owner, scope, *, initial=False):
+    observation = _observe_activity(owner, scope)
+    if observation is not None:
+        _publish_activity(owner, scope, observation, initial=initial)
 
 
 def _change_subscription(owner, event):
@@ -219,11 +231,19 @@ def _change_subscription(owner, event):
 def _read_subscriptions(owner, state: Path):
     with _LOCK:
         scopes = [scope for scope in _SUBSCRIPTIONS if scope[0] == state]
+    # Application activity is an owner observation. Each subscribed Webspace
+    # still has its own delivery and last-published revision for this tick.
+    activities = {}
     for scope in scopes:
+        application_id = scope[2]
         try:
-            _send(owner, scope)
+            if application_id not in activities:
+                activities[application_id] = None
+                activities[application_id] = _observe_activity(owner, scope)
+            if (observation := activities[application_id]) is not None:
+                _publish_activity(owner, scope, observation)
         except (OSError, ValueError, RuntimeError):
-            _LOG.warning("Application activity read failed application=%s", scope[2], exc_info=True)
+            _LOG.warning("Application activity read failed application=%s", application_id, exc_info=True)
 
 
 async def _observe(owner, state: Path):
