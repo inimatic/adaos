@@ -16,6 +16,7 @@ from adaos.services.context_control import ContextAccessDenied, ContextConflict,
 from adaos.services.development_tickets import DevelopmentTicketService
 from adaos.services.development_feedback import DevelopmentFeedbackService
 from adaos.services.id_gen import new_id
+from adaos.services.log_redaction import redact_log_value
 from adaos.services.runtime_paths import current_state_dir
 from adaos.services.resources.local import LocalCrudResourceService, LocalResourceConflict, LocalResourceReadObservation
 from adaos.services.resources.operation_receipts import OperationIntent, OperationIntentConflict, operation_intent
@@ -52,6 +53,32 @@ def _mapping(value: Any) -> dict[str, Any]:
     if isinstance(value, Mapping):
         return dict(value)
     return {}
+
+
+def _trace_observation(trace: Mapping[str, Any]) -> dict[str, Any]:
+    result = dict(trace)
+    request = trace.get("request")
+    if not isinstance(request, Mapping):
+        return result
+
+    # Traces describe the admitted target and request shape. The provider
+    # owns record values, search text and continuation or recovery inputs.
+    summary = {key: request[key] for key in (
+        "schema", "resource_type", "operation_id", "record_id", "actor", "subject", "limit", "expected_revision",
+    ) if key in request}
+    for field, projected in (("filters", "filter_fields"), ("relation_filters", "relation_filter_fields"),
+                             ("payload", "payload_fields"), ("search_fields", "search_fields")):
+        names = request.get(field, request.get(projected))
+        if isinstance(names, (Mapping, list)):
+            summary[projected] = sorted({name for name in names if isinstance(name, str) and 0 < len(name) <= 128})[:32]
+    for field in ("search", "cursor", "context", "delegation", "idempotency_key"):
+        flag = field + "_present"
+        if field in request or flag in request:
+            summary[flag] = bool(request.get(field) or request.get(flag) is True)
+    if _mapping(request.get("filters")).get("search"):
+        summary["search_present"] = True
+    result["request"] = redact_log_value(summary)
+    return result
 
 
 def _sequence_of_mappings(value: Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
@@ -979,7 +1006,7 @@ class ResourceWorkbenchService:
                 "result": {"count": len(items)},
                 "completed_at": _now(),
             }
-            self._append_trace(trace)
+            trace = self._append_trace(trace)
             return {
                 "ok": True,
                 "resource_type": resource_type,
@@ -1097,7 +1124,7 @@ class ResourceWorkbenchService:
                 "result": self._result_summary(result),
                 "completed_at": _now(),
             }
-            self._append_trace(trace)
+            trace = self._append_trace(trace)
             event = self._append_event(
                 resource_type=resource_type,
                 semantic_type=f"{resource_type}.{operation_id}",
@@ -1152,9 +1179,10 @@ class ResourceWorkbenchService:
         limit = max(0, int(limit))
         if limit == 0:
             return []
-        return ResourceStorage(self.root).journal(
+        traces = ResourceStorage(self.root).journal(
             "traces", resource_type=_text(resource_type) or None, limit=limit, legacy_path=self.trace_path,
         )
+        return [_trace_observation(trace) for trace in traces]
 
     def events(self, *, resource_type: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
         limit = max(0, int(limit))
@@ -2085,11 +2113,12 @@ class ResourceWorkbenchService:
         store = ResourceStorage(self.root)
         return {"schema": "adaos.resource.traces.v1", "items": store.journal("traces", legacy_path=self.trace_path)}
 
-    def _append_trace(self, trace: Mapping[str, Any]) -> None:
-        payload = dict(trace)
+    def _append_trace(self, trace: Mapping[str, Any]) -> dict[str, Any]:
+        payload = _trace_observation(trace)
         _validate("resource.trace.v1", payload)
         store = ResourceStorage(self.root)
         store.append("traces", payload, legacy_path=self.trace_path)
+        return payload
 
     def _read_event_state(self) -> dict[str, Any]:
         if not self.event_path.is_file():

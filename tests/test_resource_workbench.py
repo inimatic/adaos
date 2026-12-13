@@ -123,6 +123,29 @@ def test_resource_query_validation_keeps_caller_values_out_of_its_error(tmp_path
     assert "limit" in str(error.value) and "type" in str(error.value)
 
 
+def test_resource_trace_preserves_request_shape_without_business_values(tmp_path):
+    from adaos.services.resources.storage import ResourceStorage
+
+    service = ResourceWorkbenchService(state_dir=tmp_path)
+    resource = "demo.metric_note"
+    private = "CONTROLLED-SYNTHETIC-PRIVATE-VALUE"
+    query = service.query({"resource_type": resource, "filters": {"metric_id": private}, "search": private, "limit": 4})
+    operation = service.operate({"resource_type": resource, "operation_id": "create", "idempotency_key": private,
+                                 "payload": {"metric_id": "fixture", "title": private, "body": private},
+                                 "context": {"source": private}})
+    assert operation["result"]["record"]["title"] == private
+    assert private not in json.dumps([query["trace"], operation["trace"], service.traces()])
+    assert query["trace"]["request"]["limit"] == 4
+    assert query["trace"]["request"]["filter_fields"] == ["metric_id"]
+    assert operation["trace"]["request"]["payload_fields"] == ["body", "metric_id", "title"]
+
+    journal = ResourceStorage(service.root)
+    assert private.encode("utf-8") not in journal.path.read_bytes()
+    previous_trace = {**query["trace"], "request": {**query["trace"]["request"], "search": private, "filters": {"metric_id": private}}}
+    journal.append("traces", previous_trace)
+    assert private not in json.dumps(service.traces(limit=1))
+
+
 def test_trace_append_preserves_existing_journal_retention_and_utf8(tmp_path: Path) -> None:
     service = ResourceWorkbenchService(state_dir=tmp_path)
     trace = {
