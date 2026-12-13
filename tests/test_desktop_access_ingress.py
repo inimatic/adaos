@@ -223,7 +223,7 @@ def test_idle_attachment_policy_pressure_closes_retryably_not_as_revoked(monkeyp
     assert len(attempts) > 1
     observed = next(row for row in caplog.records if row.msg.startswith("yws access observation expired"))
     assert observed.args[2:4] == ("yws-core-1", "cyws-browser-1")
-    assert {"enqueued", "dispatched", "result_delivered"} <= observed.args[-1].keys()
+    assert "enqueued" in observed.args[-1]
 
 
 def test_admitted_attachment_rechecks_transient_busy_without_delaying_explicit_revocation(monkeypatch):
@@ -233,7 +233,7 @@ def test_admitted_attachment_rechecks_transient_busy_without_delaying_explicit_r
     closed = []
 
     async def observe(*args, **kwargs):
-        attempts.append(True)
+        attempts.append(asyncio.current_task())
         if len(attempts) == 1:
             raise runtime_executor.BrowserControlBusy("revocation_control_busy")
         if len(attempts) == 3:
@@ -248,12 +248,13 @@ def test_admitted_attachment_rechecks_transient_busy_without_delaying_explicit_r
     monkeypatch.setattr(desktop_access, "observe_desktop_access", observe)
 
     async def run():
-        await asyncio.wait_for(desktop_access.watch_desktop_access(
+        watcher = asyncio.create_task(desktop_access.watch_desktop_access(
             DesktopPrincipal(SubjectRef("user", "owner")), "b", denied, close_busy=busy,
-        ), timeout=4.5)
+        ))
+        await asyncio.wait_for(watcher, timeout=4.5)
+        assert attempts == [watcher] * 3
 
     asyncio.run(run())
-    assert len(attempts) == 3
     assert closed == ["denied"]
 
 

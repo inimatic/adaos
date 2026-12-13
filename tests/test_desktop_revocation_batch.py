@@ -47,6 +47,30 @@ def test_same_observation_is_coalesced_without_caching_later_allow(policy, monke
     assert batches == [1, 1]
 
 
+def test_revocation_dispatches_when_queue_wait_has_used_the_coalescing_window(policy, monkeypatch):
+    check = desktop._DesktopAccessCheck(desktop.DesktopPrincipal(policy.access.owner), "desktop", False)
+    clock = [1.0]
+    monkeypatch.setattr(desktop.time, "perf_counter", lambda: clock[0])
+    dispatched = []
+
+    async def run():
+        coordinator = desktop._DesktopRevocationCoordinator()
+
+        async def native(checks, _stamps):
+            dispatched.extend(checks)
+            return dict.fromkeys(checks)
+
+        monkeypatch.setattr(coordinator, "_observe_native", native)
+        waiter = asyncio.create_task(coordinator.observe(check))
+        await asyncio.sleep(0)  # waiter queued, worker ready to take its turn
+        clock[0] += 1.0
+        await asyncio.sleep(0)
+        assert dispatched == [check]
+        await waiter
+
+    asyncio.run(run())
+
+
 def test_revocation_phase_observation_separates_native_work_from_delivery(policy, monkeypatch):
     owner = desktop.DesktopPrincipal(policy.access.owner)
     observations = []

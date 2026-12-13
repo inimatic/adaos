@@ -577,7 +577,14 @@ class _DesktopAccessObservationCoordinator:
     async def _drain(self) -> None:
         try:
             while self.pending:
-                await asyncio.sleep(self._COALESCE_SECONDS)
+                if self._COALESCE_SECONDS:
+                    first_enqueued = min(self._waiter_times[future][0]
+                                         for futures in self.pending.values() for future in futures)
+                    remaining = first_enqueued + self._COALESCE_SECONDS - time.perf_counter()
+                    if remaining > 0:
+                        await asyncio.sleep(remaining)
+                else:
+                    await asyncio.sleep(0)
                 pending, self.pending = self.pending, {}
                 # Never submit work for callers that have already timed out.
                 batch = {check: [future for future in futures if not future.done()]
@@ -779,10 +786,9 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
             attempts += 1
             timing = _DesktopAccessObservationTiming() if yws_attempt_id else None
             try:
-                await asyncio.wait_for(
-                    observe_desktop_access(principal, desktop_id, administer=administer, timing=timing),
-                    timeout=max(0, deadline - loop.time()),
-                )
+                # Queue the observation on this turn of the owner loop.
+                async with asyncio.timeout_at(deadline):
+                    await observe_desktop_access(principal, desktop_id, administer=administer, timing=timing)
                 checked = True
                 break
             except (BrowserControlBusy, PersonalizationAccessError) as exc:
