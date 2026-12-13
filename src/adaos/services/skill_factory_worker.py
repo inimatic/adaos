@@ -2464,17 +2464,7 @@ def _task_mcp_descriptor_working_set(
         )
         detail = detail_payload.get("descriptor_item")
         if isinstance(detail, Mapping):
-            candidate_details = [*details, dict(detail)]
-            candidate_size = len(
-                json.dumps(
-                    {"headers": headers, "details": candidate_details},
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            )
-            if candidate_size <= DESCRIPTOR_WORKING_SET_MAX_BYTES:
-                details = candidate_details
+            details.append(dict(detail))
         call_digests.append(
             {
                 "tool": "get_descriptor_item",
@@ -2492,11 +2482,12 @@ def _task_mcp_descriptor_working_set(
             }
         )
     task_id = str(assignment.get("task_id") or "").strip()
+    retained_details: list[dict[str, Any]] = []
     working_set = {
         "schema": "adaos.builder.descriptor_working_set.v1",
         "query_digest": search.get("query_digest"),
         "headers": headers,
-        "details": details,
+        "details": retained_details,
         "evidence": {
             "schema": "adaos.skill_factory.root_mcp_evidence.v1",
             "status": "passed",
@@ -2512,18 +2503,27 @@ def _task_mcp_descriptor_working_set(
             "recorded_at": _now_iso(),
         },
     }
+    # Budget against the saved format, including all evidence and the digest field.
+    sized_payload = {**working_set, "digest": "sha256:" + "0" * 64}
+    persisted_size = _descriptor_working_set_persisted_size(sized_payload)
+    if persisted_size > DESCRIPTOR_WORKING_SET_MAX_BYTES:
+        raise ValueError(
+            "descriptor working set exceeds persisted-size limit "
+            f"({persisted_size} > {DESCRIPTOR_WORKING_SET_MAX_BYTES} bytes)"
+        )
+    for detail in details:
+        retained_details.append(detail)
+        if (
+            _descriptor_working_set_persisted_size(sized_payload)
+            > DESCRIPTOR_WORKING_SET_MAX_BYTES
+        ):
+            retained_details.pop()
     encoded = json.dumps(
         working_set, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     )
     working_set["digest"] = (
         "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
     )
-    persisted_size = _descriptor_working_set_persisted_size(working_set)
-    if persisted_size > DESCRIPTOR_WORKING_SET_MAX_BYTES:
-        raise ValueError(
-            "descriptor working set exceeds persisted-size limit "
-            f"({persisted_size} > {DESCRIPTOR_WORKING_SET_MAX_BYTES} bytes)"
-        )
     return working_set
 
 
@@ -12834,6 +12834,15 @@ Core is absent in isolation; origin validates. Parse selected entries, never pri
             if packet.get("public_sdk_contracts_ref")
             else ""
         )
+        if public_sdk_contracts_section and packet.get("accepted_prototype_identity_ref"):
+            public_sdk_contracts_section += """
+For owned Application skills, qualify `skill.yaml:data_lifecycle` before packaging.
+Read `manifest_contracts.owned_skill_data_lifecycle` for the exact declaration.
+Declare each owned SQLite file and its ordered migrations, require
+`storage.relational`, and initialize it through `adaos.sdk.data.lifecycle.ensure_database`
+before opening it. Use empty declarations for stateless skills. Check a fresh
+installation and preservation of records using the same declared migration chain.
+"""
         if packet.get("required_sdk_signatures"):
             public_sdk_contracts_section += "\nSDK calls named by the acceptance checks:\n" + "\n".join(
                 "- " + signature for signature in packet["required_sdk_signatures"]
@@ -12857,10 +12866,10 @@ descriptor discovery for these tools.
 Read `accepted-prototype-identity.json`. The trusted worker computed the
 canonical accepted WebUI digest before this model turn. Trust that receipt and
 do not try to recreate its canonicalization with raw JSON serialization. The
-manifest-bound `webui.json` is the UI source of truth; an inline
-`scenario.json.ui.application` copy must be removed or made exactly equivalent,
-never treated as a competing design source. Forge owns release bookkeeping and
-may update manifest versions after candidate checks. Never pin raw manifest
+manifest-bound `webui.json` is the UI source of truth. Preserve any existing inline
+`scenario.json.ui.application` projection and apply the same necessary binding
+edits to both sources within the task's manifest scope. Forge owns release
+bookkeeping and may update manifest versions after candidate checks. Never pin raw manifest
 bytes, raw SHA-256 values, `version`, or `updated_at` in package tests; validate
 the accepted UI semantics or a canonical projection that excludes release
 bookkeeping.

@@ -1427,8 +1427,10 @@ def test_descriptor_query_includes_accepted_automation_requirements() -> None:
     assert "Never retain a credential value" in query
 
 
+@pytest.mark.parametrize("large_catalog", [False, True])
 def test_application_automation_prefetches_exact_contract_groups(
     monkeypatch: pytest.MonkeyPatch,
+    large_catalog: bool,
 ) -> None:
     calls: list[tuple[str, dict[str, Any]]] = []
 
@@ -1455,6 +1457,15 @@ def test_application_automation_prefetches_exact_contract_groups(
                 }
             }
         else:
+            tools = []
+            if large_catalog and arguments["item_id"] == "catalog_and_detail":
+                # The compact result fits, but its formatted form exceeds the budget.
+                tools = [
+                    {
+                        "name": "inspect",
+                        "parameters": {"record": {"name": {"type": "string"}}},
+                    }
+                ] * 900
             result = {
                 "descriptor_item": {
                     "schema": "adaos.descriptor.item.v1",
@@ -1463,7 +1474,7 @@ def test_application_automation_prefetches_exact_contract_groups(
                     "level": "std",
                     "item": {
                         "group_id": arguments["item_id"],
-                        "tools": [],
+                        "tools": tools,
                     },
                 }
             }
@@ -1505,20 +1516,24 @@ def test_application_automation_prefetches_exact_contract_groups(
     )
 
     assert result is not None
-    assert [item["item"]["group_id"] for item in result["details"]] == [
+    requested = [
         "catalog_and_detail",
         "lifecycle",
         "setup_and_placement",
     ]
+    assert [item["item"]["group_id"] for item in result["details"]] == (
+        requested[1:] if large_catalog else requested
+    )
     assert [
         arguments["item_id"]
         for name, arguments in calls
         if name == "get_descriptor_item"
-    ] == [
-        "catalog_and_detail",
-        "lifecycle",
-        "setup_and_placement",
-    ]
+    ] == requested
+    assert [
+        call["item_id"]
+        for call in result["evidence"]["calls"]
+        if call["tool"] == "get_descriptor_item"
+    ] == requested
     assert (
         worker_module._descriptor_working_set_persisted_size(result)
         <= worker_module.DESCRIPTOR_WORKING_SET_MAX_BYTES
@@ -13062,6 +13077,10 @@ def test_worker_binds_exact_external_mcp_contracts_and_prototype_identity(
     assert "Exact external MCP contracts" in prompt
     assert "Do not invoke or reimplement the Builder browser-feedback gate" in prompt
     assert "do not try to recreate its canonicalization" in prompt
+    assert "Preserve any existing inline" in prompt
+    assert "qualify `skill.yaml:data_lifecycle` before packaging" in prompt
+    assert "manifest_contracts.owned_skill_data_lifecycle" in prompt
+    assert "`storage.relational`, and initialize it through `adaos.sdk.data.lifecycle.ensure_database`" in prompt
     assert "Prototype-only fixture values and the nouns in" in prompt
     assert "only from an accepted functional obligation or an existing reviewed binding" in prompt
 
