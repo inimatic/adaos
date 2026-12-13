@@ -46,20 +46,25 @@ def test_open_follow_active_resolves_current_revision_not_retained_pin(monkeypat
     })]
 
 
-def test_open_existing_pinned_preview_does_not_follow_new_head(monkeypatch):
+@pytest.mark.parametrize("drift", [False, True])
+def test_open_existing_pinned_preview_does_not_follow_new_head(monkeypatch, drift):
     from adaos.services.workspaces import index
 
     service = _Workbench(follow_active=False)
     service.relationships = SimpleNamespace(require_preview_target=lambda _: None)
     monkeypatch.setattr(preview, "_service", lambda: service)
     monkeypatch.setattr(index, "get_workspace", lambda _: {})
-    monkeypatch.setattr(preview, "select_target", lambda *a, **kw: pytest.fail("Explicit pin must stay selected"))
+    monkeypatch.setattr(preview, "_confirmed_prototype_drift_before_navigation", lambda *a: drift)
+    calls = []
+    monkeypatch.setattr(preview, "select_target", lambda *a, **kw: calls.append((a, kw)) or {"ok": True})
     assert preview.ensure_selected_target("desktop")["recreated"] is False
     assert service.target["revision"] == "003"
+    assert calls == ([(("scenario", "recipes"), {"stage": "prototype", "revision": "003",
+        "source_webspace_id": "desktop", "via_owner": True, "follow_active": False})] if drift else [])
 
 
-@pytest.mark.parametrize("head", ["003", "004"])
-def test_open_only_reuses_exact_ready_follow_active_head(monkeypatch, head):
+@pytest.mark.parametrize("head,drift", [("003", False), ("003", True), ("004", False)])
+def test_open_only_reuses_exact_ready_follow_active_head(monkeypatch, head, drift):
     from adaos.services.workspaces import index
     from adaos.services.builder.workflow import BuilderWorkflowService
 
@@ -71,14 +76,16 @@ def test_open_only_reuses_exact_ready_follow_active_head(monkeypatch, head):
             "preview_stage": "prototype", "expected_ui_digest": "sha256:" + "a" * 64}}
     monkeypatch.setattr(preview, "_service", lambda: service)
     monkeypatch.setattr(index, "get_workspace", lambda _: {})
+    monkeypatch.setattr(preview, "_confirmed_prototype_drift_before_navigation", lambda *a: drift)
     monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: SimpleNamespace(describe=lambda *a: {
         "active_phase": "prototype", "prototype": {"head_revision": head},
         "capabilities": {"can_preview_prototype": True}}))
     calls = []
     monkeypatch.setattr(preview, "select_target", lambda *a, **kw: calls.append(a) or {"ok": True})
     result = preview.ensure_selected_target("desktop")
-    assert result["ok"] and bool(result.get("retained_review")) is (head == "003")
-    assert not calls if head == "003" else len(calls) == 1
+    retain = head == "003" and not drift
+    assert result["ok"] and bool(result.get("retained_review")) is retain
+    assert calls == ([] if retain else [("scenario", "recipes")])
 
 
 @pytest.mark.parametrize("stage,revision", [("prototype", "071"), ("automation", "task.fixed")])

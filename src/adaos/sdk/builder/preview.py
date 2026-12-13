@@ -1180,14 +1180,12 @@ def ensure_selected_target(source_webspace_id: str | None = None) -> dict[str, A
     if exists:
         owner = _service()
         owner.relationships.require_preview_target(preview_id)
-        if not target.get("follow_active"):
-            return {"ok": True, "recreated": False, "preview_webspace_id": preview_id}
         scenario = target.get("scenario_id") or (target.get("object_id") if target.get("object_type") == "scenario" else None)
         inspect_preview = getattr(owner, "preview_inspection", None)
-        # Opening an already reviewed current revision is navigation, not a
-        # new application of the same UI. The receiving Client independently
-        # verifies the exact owner address against the live room.
-        if scenario and callable(inspect_preview) and target.get("revision"):
+        if not target.get("follow_active"):
+            if not _confirmed_prototype_drift_before_navigation(source, preview_id, scenario, target):
+                return {"ok": True, "recreated": False, "preview_webspace_id": preview_id}
+        elif scenario and callable(inspect_preview) and target.get("revision"):
             from adaos.services.builder.workflow import BuilderWorkflowService
 
             state = BuilderWorkflowService.from_context().describe("scenario", scenario)
@@ -1204,7 +1202,8 @@ def ensure_selected_target(source_webspace_id: str | None = None) -> dict[str, A
                 if (observation.get("status") == "ready" and destination.get("webspace_id") == preview_id
                         and destination.get("expected_scenario_id") == scenario
                         and destination.get("expected_revision") == revision
-                        and destination.get("preview_stage") == stage and destination.get("expected_ui_digest")):
+                        and destination.get("preview_stage") == stage and destination.get("expected_ui_digest")
+                        and not _confirmed_prototype_drift_before_navigation(source, preview_id, scenario, target)):
                     return {"ok": True, "recreated": False, "preview_webspace_id": preview_id,
                             "target": target, "binding": binding, "retained_review": True}
     if target.get("object_type") in {"project", "scenario"} and target.get("stage"):
@@ -1569,6 +1568,35 @@ def _require_owner_materialization_access(webspace_id: str, body: Mapping[str, A
         )
     except ValueError as exc:
         raise CallerAccessDenied("invocation_preview_navigation_scope_mismatch") from exc
+
+
+def _confirmed_prototype_drift_before_navigation(
+    source: str, preview_id: str, scenario: str | None, target: Mapping[str, Any],
+) -> bool:
+    """Let opening the existing Preview recover an owner-confirmed mismatch."""
+    revision = str(target.get("revision") or "")
+    if not scenario or target.get("stage") != "prototype" or not revision.isdigit():
+        return False
+
+    import requests
+
+    from adaos.apps.cli.active_control import resolve_control_base_url, resolve_control_token
+
+    request = {"source_webspace_id": source, "scenario_id": scenario, "preview_stage": "prototype",
+               "revision": revision, "exact_preview_operation": True, "user_id": "guest", "roles": []}
+    _require_owner_materialization_access(preview_id, request)
+    try:
+        base = resolve_control_base_url(prefer_local=True)
+        token = resolve_control_token(base_url=base)
+    except RuntimeError:
+        return False
+    with requests.Session() as session:
+        session.trust_env = False
+        retained = _retained_selected_prototype_materialization(
+            session, f"{base.rstrip('/')}/api/node/yjs/webspaces/{preview_id}", token,
+            preview_id, request, timeout_s=8.0,
+        )
+    return bool(retained and retained.get("status") == "drifted")
 
 
 def materialize_revision_via_owner(
