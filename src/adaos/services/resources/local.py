@@ -18,6 +18,7 @@ from adaos.services.resources.command_policy import enforce_command_policy, norm
 from adaos.services.resources.operation_receipts import (
     OperationIntent, operation_receipt, recover_operation_authority, retain_operation_receipt,
 )
+from adaos.services.resources.schema import validate_resource_declaration
 from adaos.domain.resource_declaration import LocalResourceDeclaration, LocalResourceDeclarationBinding
 
 if TYPE_CHECKING:
@@ -30,20 +31,6 @@ LOCAL_RESOURCE_STATE_SCHEMA = "adaos.resource.local_crud_state.v1"
 
 class LocalResourceConflict(ValueError):
     pass
-
-
-def _schema(name: str) -> dict[str, Any]:
-    path = Path(__file__).resolve().parents[2] / "abi" / name
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _validate(schema_name: str, value: Mapping[str, Any], *, label: str) -> None:
-    try:
-        Draft202012Validator(_schema(schema_name)).validate(dict(value))
-    except ValidationError as exc:
-        path = ".".join(str(item) for item in exc.absolute_path)
-        suffix = f" at {path}" if path else ""
-        raise ValueError(f"invalid {label}{suffix}: {exc.message}") from exc
 
 
 def _clone(value: Any) -> Any:
@@ -107,9 +94,9 @@ def validate_local_resource_bundle(
     expected_owner_ref: str | None = None,
 ) -> dict[str, Any]:
     value = copy.deepcopy(dict(bundle))
-    _validate("resource.local_crud.v1.schema.json", value, label="local CRUD resource")
+    validate_resource_declaration("resource.local_crud.v1.schema.json", value, label="local CRUD resource")
     definition = dict(value["resource_definition"])
-    _validate("resource.definition.v1.schema.json", definition, label="resource definition")
+    validate_resource_declaration("resource.definition.v1.schema.json", definition, label="resource definition")
     owner_ref = _text(value.get("owner_ref"))
     if expected_owner_ref and owner_ref != _text(expected_owner_ref):
         raise ValueError(

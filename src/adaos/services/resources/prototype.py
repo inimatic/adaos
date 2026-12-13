@@ -16,6 +16,7 @@ from adaos.services.resources.storage import ResourceStorage
 from adaos.services.resources.operation_receipts import (
     OperationIntent, operation_receipt, recover_operation_authority, retain_operation_receipt,
 )
+from adaos.services.resources.schema import packaged_schema, validate_resource_declaration
 from adaos.services.id_gen import new_id
 from adaos.services.runtime_paths import current_state_dir
 
@@ -26,20 +27,6 @@ PROTOTYPE_RESOURCE_STATE_SCHEMA = "adaos.builder.prototype_resource_state.v1"
 
 class PrototypeResourceConflict(ValueError):
     pass
-
-
-def _schema(name: str) -> dict[str, Any]:
-    path = Path(__file__).resolve().parents[2] / "abi" / name
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _validate(schema_name: str, value: Mapping[str, Any], *, label: str) -> None:
-    try:
-        Draft202012Validator(_schema(schema_name)).validate(dict(value))
-    except ValidationError as exc:
-        path = ".".join(str(item) for item in exc.absolute_path)
-        suffix = f" at {path}" if path else ""
-        raise ValueError(f"invalid {label}{suffix}: {exc.message}") from exc
 
 
 def _clone(value: Any) -> Any:
@@ -119,14 +106,14 @@ class PrototypeResourceService:
         from adaos.services.builder.prototype_runtime import PrototypeDataRuntime
 
         value = copy.deepcopy(dict(bundle))
-        _validate(
+        validate_resource_declaration(
             "builder.prototype_resource.v1.schema.json",
             value,
             label="prototype resource bundle",
         )
         definition = dict(value["resource_definition"])
         data_definition = dict(value["data_definition"])
-        _validate("resource.definition.v1.schema.json", definition, label="resource definition")
+        validate_resource_declaration("resource.definition.v1.schema.json", definition, label="resource definition")
         runtime = PrototypeDataRuntime.start(data_definition)
         resource_type = _text(definition.get("resource_type"))
         if not resource_type.startswith("prototype."):
@@ -161,7 +148,7 @@ class PrototypeResourceService:
         commands = policy.get("commands") or {}
         if not isinstance(commands, dict):
             raise ValueError("prototype commands must be an owned mapping")
-        semantic_defs = _schema("webui.semantic.v1.schema.json")["$defs"]
+        semantic_defs = packaged_schema("webui.semantic.v1.schema.json")["$defs"]
         fields = record_schema.get("properties") or {}
         from adaos.services.resources.command_policy import validate_command_policy
         # Validate the optional draft read scope without turning it into
@@ -205,7 +192,7 @@ class PrototypeResourceService:
             raise ValueError("prototype relationship references an unknown record property")
         condition = policy.get("read_only_when")
         if condition is not None:
-            Draft202012Validator({"$ref": "#/$defs/condition", "$defs": _schema("webui.semantic.v1.schema.json")["$defs"]}).validate(condition)
+            Draft202012Validator({"$ref": "#/$defs/condition", "$defs": semantic_defs}).validate(condition)
             field = condition["field_ref"]
             properties = record_schema.get("properties") or {}
             if field not in properties:

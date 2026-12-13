@@ -21,6 +21,7 @@ from adaos.services.resources.local import LocalCrudResourceService, LocalResour
 from adaos.services.resources.operation_receipts import OperationIntent, OperationIntentConflict, operation_intent
 from adaos.services.resources.prototype import PrototypeResourceConflict, PrototypeResourceService
 from adaos.services.resources.read_authority import ResourceReadAuthority
+from adaos.services.resources.schema import packaged_schema
 from adaos.services.resources.storage import ResourceStorage
 
 
@@ -77,14 +78,9 @@ def _effective_query_definition(definition: Mapping[str, Any]) -> dict[str, Any]
     return result
 
 
-def _schema(name: str) -> dict[str, Any]:
-    path = Path(__file__).resolve().parents[2] / "abi" / f"{name}.schema.json"
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
 def _validate(schema_name: str, payload: Mapping[str, Any]) -> None:
     errors = sorted(
-        Draft202012Validator(_schema(schema_name)).iter_errors(payload),
+        Draft202012Validator(packaged_schema(f"{schema_name}.schema.json")).iter_errors(payload),
         key=lambda item: list(item.path),
     )
     if errors:
