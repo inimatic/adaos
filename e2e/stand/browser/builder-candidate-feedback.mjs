@@ -72,6 +72,13 @@ for (const [key, value] of Object.entries({
   runtime_debug: '1',
 })) url.searchParams.set(key, value)
 
+const automationSource = /^automation_sha256_([a-f0-9]{64})$/.exec(expectedMaterialization.source_fingerprint || '')
+if (spaceKind === 'development' && automationSource && expectedMaterialization.revision) {
+  url.searchParams.set('preview_stage', 'automation')
+  url.searchParams.set('expected_revision', expectedMaterialization.revision)
+  url.searchParams.set('expected_ui_digest', `sha256:${automationSource[1]}`)
+}
+
 const report = {
   schema: 'adaos.builder.browser_feedback.v1',
   scenario_id: scenario,
@@ -659,16 +666,24 @@ try {
       await page.goto(url.href, { waitUntil: 'domcontentloaded' })
       paintTimings.document_ms = Date.now()-navigationStartedAt
       await dismissSystemOverlays(page, sample, { waitMs: Math.min(interactionTimeoutMs, 5_000) })
-      await page.waitForFunction(expected => {
-        const sync = window.__ADAOS_DEBUG_STATE__?.()?.sync
-        return sync?.materializationReady && sync.materialization?.currentScenario === expected
-      }, scenario, { timeout: startupTimeoutMs })
-      paintTimings.materialization_ms = Date.now()-navigationStartedAt
-      sample.observed_materialization = await page.evaluate(() => {
+      const readMaterialization = () => page.evaluate(() => {
         const value = window.__ADAOS_DEBUG_STATE__?.()?.sync?.materialization || {}
         return { revision: value.materializationRevision, source_fingerprint: value.sourceFingerprint,
           application_id: value.applicationId, release_digest: value.applicationReleaseDigest }
       })
+      try {
+        await page.waitForFunction(({ scenario, expected }) => {
+          const sync = window.__ADAOS_DEBUG_STATE__?.()?.sync
+          const value = sync?.materialization
+          if (!sync?.materializationReady || value?.currentScenario !== scenario) return false
+          const identity = { revision: value.materializationRevision, source_fingerprint: value.sourceFingerprint,
+            application_id: value.applicationId, release_digest: value.applicationReleaseDigest }
+          return Object.entries(expected).every(([key, required]) => identity[key] === required)
+        }, { scenario, expected: expectedMaterialization }, { timeout: startupTimeoutMs })
+      } finally {
+        sample.observed_materialization = await readMaterialization().catch(() => undefined)
+      }
+      paintTimings.materialization_ms = Date.now()-navigationStartedAt
       for (const [key, value] of Object.entries(expectedMaterialization)) {
         if (sample.observed_materialization[key] !== value) {
           throw new Error(`Candidate materialization identity mismatch: ${key}`)
