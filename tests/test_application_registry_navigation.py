@@ -30,7 +30,7 @@ from adaos.services.applications.release_interface import (
 )
 from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
 from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition, TransitionStep
-from adaos.services.applications.store import ApplicationStore
+from adaos.services.applications.store import ApplicationStore, ApplicationStoreError
 
 
 def digest(text):
@@ -116,6 +116,59 @@ def registry(tmp_path):
     projection.navigation.rebuild(store)
     return SimpleNamespace(store=store, projection=projection, nav=projection.navigation,
                            app=app, beta=beta, state=tmp_path)
+
+
+@pytest.mark.parametrize("entrypoint", ["local", "public_import"])
+def test_prepared_project_uniqueness_uses_only_the_addressed_definition(registry, monkeypatch, entrypoint):
+    r = registry
+    new = application("new_application", "new_screen")
+    duplicate = replace(new, legacy_project_id=r.app.legacy_project_id)
+    observed = []
+    original = r.store.get_application
+
+    def get_application(application_id):
+        observed.append(application_id)
+        return original(application_id)
+
+    def reject_scan():
+        pytest.fail("A prepared definition mutation must not scan unrelated Applications")
+
+    monkeypatch.setattr(r.store, "get_application", get_application)
+    monkeypatch.setattr(r.store, "list_applications", reject_scan)
+
+    def write(value):
+        if entrypoint == "local":
+            return r.store.save_application(value, expected_revision=0)
+        public = replace(value, visibility="public")
+        stable = release(public, "new_screen")
+        return r.store.import_public_registry_release(public, stable, stable_release_digest=stable.release_digest)
+
+    with pytest.raises(ApplicationStoreError, match="Project is already mapped to another Application"):
+        write(duplicate)
+    assert [identity for identity in observed if identity != new.application_id] == [r.app.application_id]
+
+    observed.clear()
+    write(new)
+    assert set(observed) == {new.application_id}
+    assert r.nav.definition_ids(legacy_project_id=new.legacy_project_id) == (new.application_id,)
+
+
+def test_project_uniqueness_uses_actual_definition_while_its_projection_is_pending(registry, monkeypatch):
+    r = registry
+    committed = application("pending", "pending_screen")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(ApplicationNavigationProjection, "finish_definition", lambda *_args: None)
+        r.store.save_application(committed, expected_revision=0)
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_projection_pending"):
+        r.nav.definition_ids(legacy_project_id=committed.legacy_project_id)
+
+    duplicate = replace(application("another"), legacy_project_id=committed.legacy_project_id)
+    with pytest.raises(ApplicationStoreError, match="Project is already mapped to another Application"):
+        r.store.save_application(duplicate, expected_revision=0)
+
+    updated = replace(committed, display={"title": "Updated"}, revision=2)
+    assert r.store.save_application(updated, expected_revision=1) == updated
+    assert r.nav.definition_ids(legacy_project_id=committed.legacy_project_id) == (committed.application_id,)
 
 
 def test_shared_render_cut_tracks_launcher_and_access_owner_not_unpublished_history(registry):

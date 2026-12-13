@@ -493,6 +493,29 @@ class ApplicationStore:
             and item.owner_application_id == owner_id
         )
 
+    def _project_already_mapped(self, value: Application) -> bool:
+        """Check the existing Project relation under the Application mutation lock."""
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        try:
+            candidates = self._navigation_projection().definition_ids(legacy_project_id=value.legacy_project_id)
+        except NavigationProjectionUnavailable:
+            candidates = None
+        if candidates is not None:
+            others = tuple(identity for identity in candidates if identity != value.application_id)
+            if not others:
+                return False
+            try:
+                if any(self.get_application(identity).legacy_project_id == value.legacy_project_id for identity in others):
+                    return True
+            except FileNotFoundError:
+                pass
+
+        # A standalone, pending or inconsistent projection needs a native
+        # check. The same mutation lock also protects that recovery path.
+        return any(item.legacy_project_id == value.legacy_project_id and item.application_id != value.application_id
+                   for item in self.list_applications())
+
     def save_application(self, value: Application, *, expected_revision: int) -> Application:
         with mutation_lock(self.lock_path, timeout_s=30.0):
             try:
@@ -538,9 +561,8 @@ class ApplicationStore:
                 raise ApplicationStoreError(
                     "Application with managed Projects cannot be retired or archived"
                 )
-            for item in self.list_applications():
-                if item.application_id != value.application_id and item.legacy_project_id == value.legacy_project_id:
-                    raise ApplicationStoreError("legacy Project is already mapped to another Application")
+            if self._project_already_mapped(value):
+                raise ApplicationStoreError("legacy Project is already mapped to another Application")
             self._persist_definition(value)
             return value
 
@@ -744,11 +766,8 @@ class ApplicationStore:
                     self._persist_definition(application)
                     definition_status = "updated"
             else:
-                for item in self.list_applications():
-                    if item.legacy_project_id == application.legacy_project_id:
-                        raise ApplicationStoreError(
-                            "registry Project is already mapped to another Application"
-                        )
+                if self._project_already_mapped(application):
+                    raise ApplicationStoreError("registry Project is already mapped to another Application")
                 self._persist_definition(application)
 
             release_path = self._release_path(
