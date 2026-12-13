@@ -7696,18 +7696,25 @@ def test_scenario_rebuild_carries_selected_application_identity(monkeypatch, act
     assert rebuild_kwargs["materialization_identity"] == expected_identity
 
 
-@pytest.mark.parametrize("case", ["historical", "before_status", "during_apply", "cancelled"])
-def test_runtime_selection_refresh_is_its_own_fenced_attempt(monkeypatch, case):
+@pytest.mark.parametrize("trigger,case", [
+    (trigger, case)
+    for trigger in ("runtime_selection_refresh", "skill_activation_sync")
+    for case in ("historical", "before_status", "during_apply", "cancelled")
+] + [("skill_activation_sync", "owner_unavailable"), ("skill_activation_sync", "navigation_pending")])
+def test_runtime_selection_refresh_is_its_own_fenced_attempt(monkeypatch, case, trigger):
     from collections import OrderedDict
     import y_py as Y
     from adaos.services.yjs import projection_convergence as convergence
 
-    room = "runtime-refresh-" + case
+    room = f"runtime-refresh-{trigger}-{case}"
     scenario = "web_desktop"
+    app_id = "fixture_app"
+    release_digest = "sha256:" + "a" * 64
     for name in ("_projections", "_navigations", "_navigation_requests", "_browser_navigation_sequences"):
         monkeypatch.setattr(convergence, name, OrderedDict())
     identity = webspace_runtime_module.canonical_materialization_identity(
-        webspace_id=room, scenario_id=scenario, source_fingerprint="fixture",
+        webspace_id=room, scenario_id=scenario, source_fingerprint="fixture", application_id=app_id,
+        application_release_digest=release_digest, runtime_authority_digest="sha256:" + "b" * 64,
     )
     convergence.publish(room, {
         "scenario_id": scenario, "generation": "old-generation", "payload_hash": "old-hash",
@@ -7730,6 +7737,8 @@ def test_runtime_selection_refresh_is_its_own_fenced_attempt(monkeypatch, case):
     def identity_read(**_):
         if case == "before_status":
             newer_navigation()
+        if case == "owner_unavailable":
+            return None
         return dict(identity)
 
     async def projection_rules(*_, **__):
@@ -7760,9 +7769,14 @@ def test_runtime_selection_refresh_is_its_own_fenced_attempt(monkeypatch, case):
     monkeypatch.setattr(webspace_runtime_module, "_refresh_projection_rules_for_rebuild", projection_rules)
     monkeypatch.setattr(webspace_runtime_module.WebspaceScenarioRuntime, "rebuild_webspace_async", actual_apply)
     def refresh():
+        options = (
+            {"source_of_truth": "skill_runtime"} if trigger == "skill_activation_sync" else {
+                "source_of_truth": "application_core_lifecycle", "scenario_id": scenario,
+                "scenario_resolution": "active_projection", "refresh_basis": prior_basis,
+            }
+        )
         return asyncio.run(webspace_runtime_module.rebuild_webspace_from_sources(
-            room, action="runtime_selection_refresh", source_of_truth="application_core_lifecycle",
-            scenario_id=scenario, scenario_resolution="active_projection", refresh_basis=prior_basis,
+            room, action=trigger, **options,
         ))
 
     if case == "cancelled":
@@ -7773,6 +7787,8 @@ def test_runtime_selection_refresh_is_its_own_fenced_attempt(monkeypatch, case):
         assert status["error"] == "runtime_refresh_cancelled"
         return
 
+    if case == "navigation_pending":
+        newer_navigation()
     result = refresh()
     status = webspace_runtime_module.describe_webspace_rebuild_state(room)
     if case == "historical":
@@ -7790,11 +7806,17 @@ def test_runtime_selection_refresh_is_its_own_fenced_attempt(monkeypatch, case):
             room, current["generation"], scenario,
         )
         assert observed.generation == current["generation"]
+        assert observed.application_id == app_id and observed.application_release_digest == release_digest
+        assert observed.runtime_authority_digest == identity["runtime_authority_digest"]
+    elif case == "owner_unavailable":
+        assert not result["ok"] and result["error"] == "application_release_changed"
+        assert convergence.snapshot(room)["generation"] == "old-generation"
+        assert calls == []
     else:
         assert not result["ok"] and not result["accepted"]
         assert status["request_id"] == "nav:new" and status["status"] == "scheduled"
         assert convergence.snapshot(room)["generation"] == "old-generation"
-        assert calls == [] if case == "before_status" else len(calls) == 1
+        assert calls == [] if case in {"before_status", "navigation_pending"} else len(calls) == 1
 
 
 def test_resolver_reuses_scenario_core_across_webspaces_without_overlay_leakage() -> None:

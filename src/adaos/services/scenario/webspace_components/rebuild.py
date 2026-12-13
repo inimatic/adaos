@@ -140,10 +140,17 @@ class WebspaceRebuildService:
         effective_switch_mode = str(switch_mode or request_status.get("switch_mode") or "").strip() or None
         if requested_action == "scenario_switch_rebuild":
             effective_switch_mode = "pointer_only"
-        from adaos.services.yjs.projection_convergence import navigation_target, require_navigation_release_identity
+        from adaos.services.yjs.projection_convergence import (
+            navigation_target, observed_room_projection, require_navigation_release_identity,
+        )
 
         bound_target = navigation_target(webspace_id, request_id) if requested_action == "scenario_switch_rebuild" else None
         release_bound = bound_target is not None and bound_target.release_expectation is not None
+        skill_refresh_identity = {}
+        if refresh_basis is not None and source_of_truth == "skill_runtime" and target_scenario:
+            previous_projection = observed_room_projection(webspace_id, target_scenario)
+            skill_refresh_identity = (previous_projection or {}).get("identity", {})
+        skill_application_id = skill_refresh_identity.get("application_id")
         shared_projection_context: dict[str, Any] = {}
         effective_materialization_identity = dict(materialization_identity) if isinstance(materialization_identity, Mapping) else None
         startup_materialization_hydration = requested_action == "startup_materialization_hydration"
@@ -178,7 +185,8 @@ class WebspaceRebuildService:
                         scenario_id=target_scenario,
                         source_mode=source_mode_for_identity,
                         timing_sink=identity_phases,
-                        **({"require_addressed": True, "retention_sink": shared_projection_context} if release_bound else {}),
+                        **({"require_addressed": True} if release_bound or skill_application_id else {}),
+                        **({"retention_sink": shared_projection_context} if release_bound else {}),
                     )
                     identity_ms = (time.perf_counter() - identity_started) * 1000.0
                     if source_mode_ms >= 250.0 or identity_ms >= 250.0:
@@ -216,6 +224,13 @@ class WebspaceRebuildService:
                 f"resolve_materialization_identity.{key}": duration
                 for key, duration in identity_phases.items()
             })
+        if skill_application_id:
+            current_identity = effective_materialization_identity or {}
+            if (current_identity.get("application_id") != skill_application_id
+                    or current_identity.get("application_release_digest") != skill_refresh_identity.get("application_release_digest")
+                    or not current_identity.get("runtime_authority_digest")):
+                return {"ok": False, "accepted": False, "error": ApplicationReleaseChanged.code,
+                        "request_id": request_id, "webspace_id": webspace_id, "scenario_id": target_scenario}
         running_materialization = operations.pending_materialization_snapshot(
             webspace_id,
             scenario_id=target_scenario,

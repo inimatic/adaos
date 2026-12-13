@@ -9898,7 +9898,26 @@ async def rebuild_webspace_from_sources(
     skill_decls_fingerprint: str | None = None,
     refresh_basis: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    is_refresh = str(action).strip().lower() == "runtime_selection_refresh"
+    requested_action = str(action).strip().lower()
+    is_refresh = requested_action == "runtime_selection_refresh"
+    if (requested_action.startswith("skill_") and source_of_truth == "skill_runtime"
+            and request_id is None and refresh_basis is None and materialization_identity is None
+            and scenario_content_override is None and not reseed_from_scenario):
+        from adaos.services.yjs.projection_convergence import observed_room_projection, runtime_refresh_basis
+
+        current = runtime_refresh_basis(webspace_id)
+        current_scenario = current["scenario_id"]
+        projection = observed_room_projection(webspace_id, current_scenario) if current_scenario else None
+        active_application = (projection or {}).get("identity", {}).get("application_id")
+        pending_navigation = not current["ready"] and current["navigation_fence"] is not None
+        if (active_application or pending_navigation) and (not scenario_id or scenario_id == current_scenario):
+            # A skill activation can refresh the current Application view
+            # using the same owner fence as a release lifecycle refresh.
+            is_refresh = True
+            action = "runtime_selection_refresh"
+            refresh_basis = current
+            scenario_id = current_scenario
+            scenario_resolution = scenario_resolution or "active_projection"
     if is_refresh:
         from uuid import uuid4
         from adaos.services.yjs.projection_convergence import retained_projection_contract, runtime_refresh_basis
