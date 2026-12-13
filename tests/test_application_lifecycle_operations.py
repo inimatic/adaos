@@ -1243,8 +1243,8 @@ async def test_materialization_failure_is_pending_and_recoverable_without_migrat
 
 
 @pytest.mark.asyncio
-async def test_new_materialization_identity_does_not_inherit_failed_room_backoff(operations, monkeypatch):
-    ops, _, _, candidate = operations
+async def test_new_materialization_room_keeps_its_own_retry_schedule(operations, monkeypatch):
+    ops, *_ = operations
     from adaos.services.applications.materialization import request_materialization, reconcile_materializations
     from adaos.services.component_updates import ComponentUpdateService
     from adaos.services.scenario import webspace_runtime
@@ -1254,14 +1254,17 @@ async def test_new_materialization_identity_does_not_inherit_failed_room_backoff
         calls.append(room)
         return {'ok': len(calls) > 1}
     monkeypatch.setattr(webspace_runtime, 'rebuild_webspace_from_sources', refresh)
+    now = datetime.now(timezone.utc)
     request_materialization(ops.owner, 'example')
-    assert (await reconcile_materializations(ops.owner))[0]['status'] == 'pending'
-    assert await reconcile_materializations(ops.owner) == []
+    assert (await reconcile_materializations(ops.owner, now=now))[0]['status'] == 'pending'
+    assert await reconcile_materializations(ops.owner, now=now) == []
     selection = ops.store.get_runtime_selection('desktop', 'example')
     ops.store.save_runtime_selection(replace(selection, webspace_id='another-room', revision=1), expected_revision=0)
     request_materialization(ops.owner, 'example')
-    assert (await reconcile_materializations(ops.owner))[0]['status'] == 'completed'
-    assert set(calls) == {'desktop', 'another-room'}
+    assert (await reconcile_materializations(ops.owner, now=now))[0]['status'] == 'pending'
+    assert calls == ['desktop', 'another-room']
+    assert (await reconcile_materializations(ops.owner, now=now + timedelta(seconds=31)))[0]['status'] == 'completed'
+    assert calls == ['desktop', 'another-room', 'desktop']
 
 
 @pytest.mark.asyncio
