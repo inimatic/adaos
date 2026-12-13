@@ -13817,6 +13817,7 @@ class BuilderAutomationService:
             {
                 "status": handshake_status,
                 "worker_pid": handshake.get("pid"),
+                "worker_create_time": handshake.get("create_time"),
                 (
                     "ready_at" if handshake_status == "ready" else "booting_at"
                 ): handshake_at,

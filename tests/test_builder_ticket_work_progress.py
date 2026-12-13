@@ -287,3 +287,24 @@ def test_worker_read_does_not_reassert_superseded_primary(tmp_path, monkeypatch)
     assert "workers" not in result and "busy" not in result["automation"]
     Draft202012Validator(work_progress_schema()).validate(result)
     assert observe_ticket_work_progress(service, ticket_id)["observation_state"] == "superseded"
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_worker_ready_handshake_refines_only_its_current_launch(tmp_path, replaced):
+    service, ticket_id, _ = _linked_ticket(tmp_path)
+    session = "automation.scenario.example"
+    root = tmp_path / "builder/automation_workers" / session
+    process = psutil.Process()
+    identity = {"worker_sha256": "exact-core"}
+    stamp = process.create_time()
+    launch = {"schema": "adaos.builder.automation_worker_launch.v1", "status": "booting", "session_id": session,
+              "pid": process.pid, "create_time": stamp, "worker_pid": process.pid, "worker_create_time": stamp,
+              "core_identity": identity}
+    ready = {"schema": "adaos.builder.automation_worker_ready.v1", "status": "ready", "session_id": session,
+             "pid": process.pid, "create_time": stamp - 30 if replaced else stamp, "core_identity": identity}
+    atomic_write_json(root / "launch.json", launch)
+    atomic_write_json(root / "ready.json", ready)
+    result = observe_ticket_work_progress(service, ticket_id)
+    assert result["observation_state"] == "current"
+    assert result["workers"]["session_launch"] == {"state": "live", "launch_state": "booting" if replaced else "ready"}
+    assert result["workers"]["task_owner"] == {"state": "not_observed"}

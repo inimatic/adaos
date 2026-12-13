@@ -9,7 +9,10 @@ import time
 from pathlib import Path
 from typing import Callable, Sequence
 
+import psutil
+
 from adaos.apps.bootstrap import init_ctx
+from adaos.services.artifact_pipeline.storage import atomic_write_json
 from adaos.services.agent_context import get_ctx
 from adaos.services.builder.automation import BuilderAutomationService, _now_iso
 from adaos.services.builder.worker_identity import worker_core_identity, worker_runtime_identity
@@ -59,24 +62,20 @@ def _write_worker_handshake(
     expected = str(os.getenv('ADAOS_BUILDER_WORKER_CORE_IDENTITY') or '').strip()
     if expected and json.loads(expected) != identity:
         raise RuntimeError('automation worker Core identity mismatch before initialization')
-    worker_root.mkdir(parents=True, exist_ok=True)
-    (worker_root / "ready.json").write_text(
-        json.dumps(
-            {
-                "schema": "adaos.builder.automation_worker_ready.v1",
-                "session_id": str(session_id),
-                "status": status,
-                "pid": os.getpid(),
-                "core_identity": identity,
-                "runtime_identity": worker_runtime_identity(),
-                "recorded_at": _now_iso(),
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    try:
+        create_time = psutil.Process().create_time()
+    except (psutil.Error, OSError):
+        create_time = None
+    atomic_write_json(worker_root / "ready.json", {
+        "schema": "adaos.builder.automation_worker_ready.v1",
+        "session_id": str(session_id),
+        "status": status,
+        "pid": os.getpid(),
+        "create_time": create_time,
+        "core_identity": identity,
+        "runtime_identity": worker_runtime_identity(),
+        "recorded_at": _now_iso(),
+    })
 
 
 def _run_until_settled(

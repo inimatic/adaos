@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
+import math
 from pathlib import Path
 from typing import Any, Callable
 
@@ -63,7 +64,25 @@ def observe_builder_workers(state_dir: Path, session_id: str, task_id: str) -> d
         if (value.get("schema") != "adaos.builder.automation_worker_launch.v1"
                 or value.get("session_id") != session_id or value.get("status") not in LAUNCH_STATES):
             return {"state": "unqualified"}
-        return {"state": observe_process_owner(value).state, "launch_state": value["status"]}
+        launch_state = value["status"]
+        worker_pid = value.get("worker_pid")
+        create_time = value.get("worker_create_time")
+        identity = value.get("core_identity")
+        if (launch_state == "booting" and type(worker_pid) is int and worker_pid > 0
+                and type(create_time) is float and math.isfinite(create_time) and create_time > 0
+                and isinstance(identity, Mapping) and identity):
+            def project_ready(ready: Mapping[str, Any]) -> dict[str, Any]:
+                if (ready.get("schema") == "adaos.builder.automation_worker_ready.v1"
+                        and ready.get("status") == "ready" and ready.get("session_id") == session_id
+                        and ready.get("pid") == worker_pid and ready.get("create_time") == create_time
+                        and ready.get("core_identity") == identity):
+                    return {"launch_state": "ready"}
+                return {}
+
+            # A ready handshake records this worker's phase. The launcher's
+            # current liveness still comes from its own process instance.
+            launch_state = _read_owner_record(worker_root / "ready.json", project_ready).get("launch_state", launch_state)
+        return {"state": observe_process_owner(value).state, "launch_state": launch_state}
 
     def project_task(value: Mapping[str, Any]) -> dict[str, Any]:
         if (value.get("schema") != LOCAL_SESSION_SCHEMA
@@ -77,9 +96,8 @@ def observe_builder_workers(state_dir: Path, session_id: str, task_id: str) -> d
     launch = {"state": "unqualified"}
     task = {"state": "unqualified"}
     if addressable(session_id, session_token):
-        launch = _read_owner_record(
-            state_dir / "builder" / "automation_workers" / session_id / "launch.json", project_launch,
-        )
+        worker_root = state_dir / "builder" / "automation_workers" / session_id
+        launch = _read_owner_record(worker_root / "launch.json", project_launch)
     if addressable(task_id, task_token):
         task = _read_owner_record(
             state_dir / "skill_factory" / "local_runs" / task_id / "runtime" / "state.json", project_task,
