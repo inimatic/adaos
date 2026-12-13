@@ -2909,7 +2909,6 @@ class BuilderWorkflowService:
             copy.deepcopy(committed["compiled"].get("locale_dictionaries") or {})
             if committed is not None else {}
         )
-        declared_locales: set[str] = set()
         definitions: list[dict[str, str]] = []
         for resource_id, raw in sorted(
             resources.items(), key=lambda item: str(item[0])
@@ -2945,15 +2944,9 @@ class BuilderWorkflowService:
                 raise BuilderWorkflowError(
                     f"prototype i18n resource {resource_id!s} must be a string dictionary"
                 )
-            if locale in declared_locales:
-                raise BuilderWorkflowError(
-                    f"prototype declares more than one i18n resource for locale {locale}"
-                )
-            declared_locales.add(locale)
-            dictionaries[locale] = {
-                str(key): str(value)
-                for key, value in sorted(loaded.items(), key=lambda item: str(item[0]))
-            }
+            # Like the app renderer, load the locale dictionaries in resource ID
+            # order so the later dictionary can override reused message keys.
+            dictionaries.setdefault(locale, {}).update(loaded)
             definitions.append(
                 {
                     "resource_id": str(resource_id),
@@ -3329,6 +3322,7 @@ class BuilderWorkflowService:
         expected_generation: int | None = None, domain_packs: Sequence[str] | None = None,
         review_evidence_ref: str | None = None,
         expected_webui_digest: str | None = None,
+        expected_resources_digest: str | None = None,
     ) -> dict[str, Any]:
         """Accept the exact executable prototype and advance its Change gate."""
         from .prototype_acceptance import acceptance_from_assessment
@@ -3338,6 +3332,9 @@ class BuilderWorkflowService:
             behavior_checks=behavior_checks, visual_checks=visual_checks, domain_packs=domain_packs)
         if expected_webui_digest is not None and assessment["webui_digest"] != expected_webui_digest:
             raise BuilderWorkflowError("The prototype content changed before confirmation")
+        if (expected_resources_digest is not None
+                and canonical_payload_digest(assessment["prototype_resources"]) != expected_resources_digest):
+            raise BuilderWorkflowError("The prototype data or translations changed before confirmation")
         if review_evidence_ref:
             from adaos.services.context_control import ContextControlService
 

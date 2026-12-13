@@ -1618,10 +1618,12 @@ def test_strict_prototype_acceptance_requires_current_behavior_and_visual_eviden
 
 
 @pytest.mark.parametrize("with_records", [False, True])
+@pytest.mark.parametrize("split_locale", [False, True])
 def test_prototype_acceptance_loads_and_binds_declared_locale_assets(
     workflow_project: tuple[BuilderWorkflowService, Path],
     monkeypatch: pytest.MonkeyPatch,
     with_records: bool,
+    split_locale: bool,
 ) -> None:
     from adaos.services.ui_capabilities import evaluate_ui_request
 
@@ -1717,16 +1719,29 @@ def test_prototype_acceptance_loads_and_binds_declared_locale_assets(
         "_prototype_resource_snapshots",
         lambda self, **kwargs: list(snapshots),
     )
-    (root / "webui.json").write_text(json.dumps(webui), encoding="utf-8")
     locales = root / "assets" / "i18n"
     locales.mkdir(parents=True)
     (locales / "en.json").write_text(
         json.dumps({"recipes.title": "Recipes"}), encoding="utf-8"
     )
     (locales / "ru.json").write_text(
-        json.dumps({"recipes.title": "Рецепты"}, ensure_ascii=False),
+        json.dumps({"recipes.title": "Рецепты", "recipes.action": "Добавить"}, ensure_ascii=False),
         encoding="utf-8",
     )
+    changed_locale = locales / "ru.json"
+    expected_title = "Рецепты"
+    if split_locale:
+        overlay = "assets/i18n/workbench-ru.json"
+        webui["ui"]["application"]["resources"]["recipes.workbench.i18n.ru"] = {
+            "kind": "data",
+            "role": "i18n",
+            "locale": "ru",
+            "path": overlay,
+        }
+        changed_locale = root / overlay
+        expected_title = "Рабочая книга рецептов"
+        changed_locale.write_text(json.dumps({"recipes.title": expected_title}), encoding="utf-8")
+    (root / "webui.json").write_text(json.dumps(webui), encoding="utf-8")
     observed: dict[str, object] = {}
 
     def evaluate(*args: object, **kwargs: object) -> dict[str, object]:
@@ -1793,7 +1808,7 @@ def test_prototype_acceptance_loads_and_binds_declared_locale_assets(
 
     assert observed["locale_dictionaries"] == {
         "en": {"recipes.title": "Recipes"},
-        "ru": {"recipes.title": "Рецепты"},
+        "ru": {"recipes.title": expected_title, "recipes.action": "Добавить"},
     }
     assert observed["prototype_resources"] == snapshots
     resources = accepted["workflow"]["prototype"]["acceptance"]["prototype_resources"]
@@ -1802,7 +1817,7 @@ def test_prototype_acceptance_loads_and_binds_declared_locale_assets(
     history_acceptance = accepted["workflow"]["history"][-1]["metadata"]["acceptance"]
     assert set(history_acceptance) == {"acceptance_id", "revision", "digest"}
 
-    (locales / "ru.json").write_text(
+    changed_locale.write_text(
         json.dumps({"recipes.title": "Каталог рецептов"}, ensure_ascii=False),
         encoding="utf-8",
     )

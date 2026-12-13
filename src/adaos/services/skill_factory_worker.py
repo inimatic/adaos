@@ -12838,10 +12838,12 @@ Core is absent in isolation; origin validates. Parse selected entries, never pri
             public_sdk_contracts_section += """
 For owned Application skills, qualify `skill.yaml:data_lifecycle` before packaging.
 Read `manifest_contracts.owned_skill_data_lifecycle` for the exact declaration.
-Declare each owned SQLite file and its ordered migrations, require
-`storage.relational`, and initialize it through `adaos.sdk.data.lifecycle.ensure_database`
-before opening it. Use empty declarations for stateless skills. Check a fresh
-installation and preservation of records using the same declared migration chain.
+Declare each owned SQLite file and its ordered migrations. Include
+`storage.relational` in the skill capabilities and the project's permission profile.
+Initialize the database through `adaos.sdk.data.lifecycle.ensure_database` before
+opening it. Use empty declarations for stateless skills. For packaged handler
+tests, use the SDK test runtime or explicit SDK doubles with temporary data.
+The worker checks the same declared migration chain in the real Core lifecycle.
 """
         if packet.get("required_sdk_signatures"):
             public_sdk_contracts_section += "\nSDK calls named by the acceptance checks:\n" + "\n".join(

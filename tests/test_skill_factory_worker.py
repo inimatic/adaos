@@ -13080,7 +13080,8 @@ def test_worker_binds_exact_external_mcp_contracts_and_prototype_identity(
     assert "Preserve any existing inline" in prompt
     assert "qualify `skill.yaml:data_lifecycle` before packaging" in prompt
     assert "manifest_contracts.owned_skill_data_lifecycle" in prompt
-    assert "`storage.relational`, and initialize it through `adaos.sdk.data.lifecycle.ensure_database`" in prompt
+    assert "`storage.relational` in the skill capabilities and the project's permission profile" in prompt
+    assert "Initialize the database through `adaos.sdk.data.lifecycle.ensure_database`" in prompt
     assert "Prototype-only fixture values and the nouns in" in prompt
     assert "only from an accepted functional obligation or an existing reviewed binding" in prompt
 

@@ -45,6 +45,7 @@ def review_plan(workflow: BuilderWorkflowService, object_type: str, object_id: s
     plan = {"project_ref": source["project_ref"], "change_id": source["change_id"],
             "generation": current["generation"], "revision": source["revision"],
             "webui_digest": prototype_webui_digest(source["webui"]),
+            "resources_digest": canonical_payload_digest(source["prototype_resources"]),
             "request_digest": canonical_payload_digest({"request": source["request"]}),
             "checks": [_check_row(identity) for identity in identities]}
     return {**plan, "digest": canonical_payload_digest(plan)}
@@ -93,6 +94,7 @@ def accept_reviewed_preview(workflow: BuilderWorkflowService, object_type: str, 
     ref = ContextControlService(state_dir=workflow.state_dir).put_artifact(observation)["ref"]
     return workflow.accept_prototype(object_type, object_id, reviewer=reviewer,
         expected_generation=plan["generation"], expected_webui_digest=plan["webui_digest"],
+        expected_resources_digest=plan["resources_digest"],
         actor=reviewer["id"],
         behavior_checks=[{"id": check, "status": "passed", "evidence_refs": [ref]} for check in checks],
         visual_checks=[{"breakpoint": breakpoint, "viewport": viewport, "status": "passed", "evidence_ref": ref}
