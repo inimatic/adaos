@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import time
 import types
+
+import pytest
 
 from adaos.services.distributed_runtime import membership_supervisor as membership_module
 
@@ -375,7 +378,7 @@ def test_generic_member_rpc_preserves_method_and_payload() -> None:
             await asyncio.sleep(0)
         request = websocket.messages[-1]
         await manager.handle_rpc_response(
-            "member-1",
+            manager._links["member-1"],
             {
                 "t": "rpc.res",
                 "id": request["id"],
@@ -390,6 +393,123 @@ def test_generic_member_rpc_preserves_method_and_payload() -> None:
     assert request["method"] == "project.deployment.phase"
     assert request["params"]["schema"] == "adaos.project.remote_component_phase.v1"
     assert result == {"schema": "result.v1"}
+
+
+@pytest.mark.parametrize("cancel_send", [False, True])
+def test_member_rpc_releases_reply_waiter_when_send_does_not_finish(monkeypatch, cancel_send):
+    async def run():
+        manager = mod.HubLinkManager()
+        websocket = _FakeWebSocket()
+        link = mod.HubMemberLink(node_id="member-1", websocket=websocket)
+        manager._links[link.node_id] = link
+        started = asyncio.Event()
+        waiters = []
+
+        async def send(message):
+            waiters.append(link.pending_rpc[message["id"]])
+            started.set()
+            if cancel_send:
+                await asyncio.Future()
+            raise ConnectionError("test send closed")
+
+        monkeypatch.setattr(websocket, "send_json", send)
+        task = asyncio.create_task(manager.rpc_call(link.node_id, method="test.read", params={}, timeout=1.0))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        if cancel_send:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(ConnectionError, match="test send closed"):
+                await task
+        assert not link.pending_rpc
+        assert not link.send_pending
+        assert waiters[0].cancelled()
+
+    asyncio.run(run())
+
+
+def test_member_rpc_ignores_reply_from_replaced_physical_link():
+    async def run():
+        manager = mod.HubLinkManager()
+        previous = mod.HubMemberLink(node_id="member-1", websocket=_FakeWebSocket())
+        current = mod.HubMemberLink(node_id=previous.node_id, websocket=_FakeWebSocket())
+        manager._links[current.node_id] = current
+        waiter = asyncio.get_running_loop().create_future()
+        current.pending_rpc["request-1"] = waiter
+        message = {"id": "request-1", "ok": True, "result": {"observed": True}}
+
+        assert not await manager.handle_rpc_response(previous, message)
+        assert current.pending_rpc["request-1"] is waiter
+        assert not waiter.done()
+        assert await manager.handle_rpc_response(current, message)
+        assert await waiter == {"observed": True}
+
+    asyncio.run(run())
+
+
+def test_member_rpc_deadline_includes_outbound_queue(monkeypatch):
+    async def run():
+        manager = mod.HubLinkManager()
+        manager._owner_loop = asyncio.get_running_loop()
+        websocket = _FakeWebSocket()
+        link = mod.HubMemberLink(node_id="member-1", websocket=websocket)
+        manager._links[link.node_id] = link
+        finished = asyncio.Event()
+        send_json = link.send_json
+
+        async def observe_send(message):
+            try:
+                await send_json(message)
+            finally:
+                finished.set()
+
+        monkeypatch.setattr(link, "send_json", observe_send)
+        async with link.send_lock:
+            with pytest.raises(TimeoutError, match="member_link_rpc_ack_timeout"):
+                await asyncio.wait_for(
+                    asyncio.to_thread(manager.rpc_call_sync, link.node_id, method="test.read", params={},
+                                      timeout=0.25, end_to_end_timeout=True),
+                    timeout=2,
+                )
+            await asyncio.wait_for(finished.wait(), timeout=1)
+        assert not link.pending_rpc
+        assert not link.send_pending
+        assert not websocket.messages
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("require_current_link", [False, True])
+def test_member_rpc_accepts_observed_result_only_on_current_link_when_bounded(monkeypatch, require_current_link):
+    async def run():
+        manager = mod.HubLinkManager()
+        sent = asyncio.Event()
+        websocket = _FakeWebSocket()
+        link = mod.HubMemberLink(node_id="member-1", websocket=websocket)
+        manager._links[link.node_id] = link
+        send_json = websocket.send_json
+
+        async def send(message):
+            await send_json(message)
+            sent.set()
+
+        monkeypatch.setattr(websocket, "send_json", send)
+        task = asyncio.create_task(manager.rpc_call(
+            link.node_id, method="test.read", params={}, timeout=1.0,
+            deadline=time.monotonic() + 2.0 if require_current_link else None,
+        ))
+        await asyncio.wait_for(sent.wait(), timeout=1)
+        message = {"id": websocket.messages[0]["id"], "ok": True, "result": {"observed": True}}
+        assert await manager.handle_rpc_response(link, message)
+        manager._links[link.node_id] = mod.HubMemberLink(node_id=link.node_id, websocket=_FakeWebSocket())
+        if require_current_link:
+            with pytest.raises(ConnectionError, match="link_replaced"):
+                await task
+        else:
+            assert await task == {"observed": True}
+
+    asyncio.run(run())
 
 
 def test_tool_rpc_carries_retry_identity_outside_application_arguments() -> None:
@@ -418,7 +538,7 @@ def test_tool_rpc_carries_retry_identity_outside_application_arguments() -> None
             await asyncio.sleep(0)
         request = websocket.messages[-1]
         await manager.handle_rpc_response(
-            "member-1",
+            manager._links["member-1"],
             {
                 "t": "rpc.res",
                 "id": request["id"],
@@ -464,7 +584,7 @@ def test_generic_member_rpc_restores_structured_remote_error() -> None:
             await asyncio.sleep(0)
         request = websocket.messages[-1]
         await manager.handle_rpc_response(
-            "member-1",
+            manager._links["member-1"],
             {
                 "t": "rpc.res",
                 "id": request["id"],

@@ -23,6 +23,7 @@ from adaos.services.artifact_pipeline.channels import ReleaseRepository
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.releases import ReleasePlan
 from adaos.services.distributed_runtime.bootstrap import configure_distributed_runtime
+from adaos.services.distributed_runtime.executor_observation import EXECUTOR_OBSERVATION_METHOD
 from adaos.services.eventbus import emit as bus_emit
 from adaos.services.distributed_runtime import (
     MemberLinkServiceInvocationTransport,
@@ -63,6 +64,17 @@ def _monotonic() -> float:
 
 def _sleep(seconds: float) -> None:
     time.sleep(seconds)
+
+
+def _call_member_runtime(
+    node_id: str, *, method: str, params: dict[str, Any], timeout: float | None,
+) -> Any:
+    from adaos.services.subnet.link_manager import get_hub_link_manager
+
+    return get_hub_link_manager().rpc_call_sync(
+        node_id, method=method, params=params, timeout=timeout,
+        end_to_end_timeout=method == EXECUTOR_OBSERVATION_METHOD,
+    )
 
 
 def _node_config(ctx: AgentContext) -> Any:
@@ -771,24 +783,8 @@ def configure_default_distributed_runtimes(
             hooks=AdaOSComponentLifecycleHooks(current),
         )
 
-        def member_rpc(
-            node_id: str,
-            *,
-            method: str,
-            params: dict[str, Any],
-            timeout: float | None,
-        ) -> Any:
-            from adaos.services.subnet.link_manager import get_hub_link_manager
-
-            return get_hub_link_manager().rpc_call_sync(
-                node_id,
-                method=method,
-                params=params,
-                timeout=timeout,
-            )
-
         remote = MemberLinkNodeDeploymentTransport(
-            rpc_call=member_rpc,
+            rpc_call=_call_member_runtime,
             package_reader=releases.read_package,
             source_node_id=str(conf.node_id),
         )
@@ -899,7 +895,7 @@ def configure_default_distributed_runtimes(
             local_node_id=str(conf.node_id),
             local_executor=execute_topology_tool,
             remote=MemberLinkTopologyPhaseTransport(
-                rpc_call=member_rpc,
+                rpc_call=_call_member_runtime,
             ),
         )
 
@@ -943,7 +939,7 @@ def configure_default_distributed_runtimes(
                 ) from exc
 
         remote_service = MemberLinkServiceInvocationTransport(
-            rpc_call=member_rpc, source_node_id=str(conf.node_id),
+            rpc_call=_call_member_runtime, source_node_id=str(conf.node_id),
         )
         distributed.service_invoker = RoutingServiceInvocationAdapter(
             local_node_id=str(conf.node_id),

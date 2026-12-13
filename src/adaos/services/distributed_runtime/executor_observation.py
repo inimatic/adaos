@@ -265,11 +265,12 @@ def validate_executor_observation(request: ExecutorObservationRequest, value: An
 
 def observe_member_executor(rpc_call: Callable[..., Any], request: ExecutorObservationRequest,
                             *, clock: Callable[[], float] = time.time) -> dict[str, Any]:
-    if request.expired(clock()):
+    now = clock()
+    if request.expired(now):
         return unavailable_executor(request, "executor_probe_expired")
     try:
         result = rpc_call(request.target_node_id, method=EXECUTOR_OBSERVATION_METHOD,
-                          params=request.to_dict(), timeout=max(0.1, min(5.0, request.deadline_at - clock())))
+                          params=request.to_dict(), timeout=min(5.0, request.deadline_at - now))
     except (ConnectionError, TimeoutError, RuntimeError, OSError):
         return unavailable_executor(request, "executor_member_link_unavailable")
     return validate_executor_observation(request, result, clock=clock)

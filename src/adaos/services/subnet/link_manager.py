@@ -1476,12 +1476,11 @@ class HubLinkManager:
             "updated_at": now,
         }
 
-    async def handle_rpc_response(self, node_id: str, msg: dict[str, Any]) -> bool:
+    async def handle_rpc_response(self, link: HubMemberLink, msg: dict[str, Any]) -> bool:
         rid = msg.get("id")
         if not isinstance(rid, str) or not rid:
             return False
-        link = await self._get_link(node_id)
-        if not link:
+        if await self._get_link(link.node_id) is not link:
             return False
         fut = link.pending_rpc.pop(rid, None)
         if not fut:
@@ -1532,28 +1531,39 @@ class HubLinkManager:
         method: str,
         params: dict[str, Any],
         timeout: float | None,
+        deadline: float | None = None,
     ) -> Any:
-        link = await self._get_link(node_id)
-        if not link:
-            raise ConnectionError("member_not_connected")
-        rid = f"rpc_{uuid.uuid4().hex}"
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future = loop.create_future()
-        link.pending_rpc[rid] = fut
-        await link.send_json(
-            {
-                "t": "rpc.req",
-                "id": rid,
-                "method": str(method or "").strip(),
-                "params": dict(params or {}),
-            }
-        )
-        try:
-            if timeout is None:
-                return await asyncio.wait_for(fut, timeout=30.0)
-            return await asyncio.wait_for(fut, timeout=float(timeout) + 5.0)
-        finally:
-            link.pending_rpc.pop(rid, None)
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise TimeoutError("member_link_rpc_ack_timeout")
+        async with asyncio.timeout(remaining):
+            link = await self._get_link(node_id)
+            if not link:
+                raise ConnectionError("member_not_connected")
+            rid = f"rpc_{uuid.uuid4().hex}"
+            fut = asyncio.get_running_loop().create_future()
+            link.pending_rpc[rid] = fut
+            try:
+                await link.send_json({
+                    "t": "rpc.req",
+                    "id": rid,
+                    "method": str(method or "").strip(),
+                    "params": dict(params or {}),
+                })
+                if deadline is None:
+                    reply_timeout = 30.0 if timeout is None else float(timeout) + 5.0
+                    return await asyncio.wait_for(fut, timeout=reply_timeout)
+                result = await fut
+                if await self._get_link(node_id) is not link:
+                    raise ConnectionError("link_replaced")
+                return result
+            finally:
+                link.pending_rpc.pop(rid, None)
+                if not fut.done():
+                    fut.cancel()
+                elif not fut.cancelled():
+                    # The link may retire the waiter while sending is still pending.
+                    fut.exception()
 
     def rpc_call_sync(
         self,
@@ -1562,6 +1572,7 @@ class HubLinkManager:
         method: str,
         params: dict[str, Any],
         timeout: float | None,
+        end_to_end_timeout: bool = False,
     ) -> Any:
         loop = self._owner_loop
         if loop is None or not loop.is_running():
@@ -1572,16 +1583,23 @@ class HubLinkManager:
             running = None
         if running is loop:
             raise RuntimeError("member_link_sync_rpc_on_owner_loop")
+        deadline = None
+        if end_to_end_timeout:
+            deadline = time.monotonic() + (30.0 if timeout is None else float(timeout))
         future = asyncio.run_coroutine_threadsafe(
             self.rpc_call(
                 node_id,
                 method=method,
                 params=params,
                 timeout=timeout,
+                deadline=deadline,
             ),
             loop,
         )
-        wait_seconds = 35.0 if timeout is None else max(5.0, float(timeout) + 10.0)
+        if deadline is None:
+            wait_seconds = 35.0 if timeout is None else max(5.0, float(timeout) + 10.0)
+        else:
+            wait_seconds = max(0.0, deadline - time.monotonic())
         try:
             return future.result(timeout=wait_seconds)
         except FutureTimeoutError as exc:

@@ -11,6 +11,7 @@ from adaos.services.distributed_runtime.executor_observation import (
     ExecutorObservationRequest,
     build_executor_observation_request,
     observe_local_executor,
+    observe_member_executor,
     validate_executor_observation,
 )
 from adaos.services.distributed_runtime.operations import TopologyExecutionError
@@ -101,6 +102,25 @@ def local_observe(f, request, *, issuer="local"):
         request, local_node_id="local", authenticated_issuer_node_id=issuer,
         store=f.runtime.deployment_store, manager=f.manager,
     )
+
+
+def test_executor_probe_keeps_the_remaining_deadline(logical_executor):
+    route = current_route(logical_executor)
+    request = build_executor_observation_request(route.active_binding, route.selected, issuer_node_id="local")
+    request = replace(request, deadline_at=request.issued_at + 0.05)
+    budgets = []
+
+    def rpc(_node_id, *, method, params, timeout):
+        assert method == EXECUTOR_OBSERVATION_METHOD and params == request.to_dict()
+        budgets.append(timeout)
+        raise TimeoutError
+
+    result = observe_member_executor(rpc, request, clock=lambda: request.issued_at)
+    assert result["reason_code"] == "executor_member_link_unavailable"
+    assert budgets == [pytest.approx(0.05, abs=1e-6)]
+    expired = observe_member_executor(rpc, request, clock=lambda: request.deadline_at)
+    assert expired["reason_code"] == "executor_probe_expired"
+    assert len(budgets) == 1
 
 
 def test_exact_executor_witness_uses_native_activation_and_real_slot(logical_executor, monkeypatch):

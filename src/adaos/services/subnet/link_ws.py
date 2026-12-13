@@ -307,7 +307,7 @@ async def subnet_ws(websocket: WebSocket) -> None:
 
             if t == "rpc.res":
                 try:
-                    await mgr.handle_rpc_response(node_id, msg)
+                    await mgr.handle_rpc_response(link, msg)
                 except Exception:
                     pass
                 continue
