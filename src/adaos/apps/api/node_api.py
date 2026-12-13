@@ -3948,6 +3948,7 @@ async def _materialize_catalog_items(webspace_id: str, kind: str) -> list[dict[s
                 "pinnable": installed_now or pinned_now,
                 "pinned": pinned_now,
                 "scenario_id": scenario_id or None,
+                **{key: raw[key] for key in ("application_id", "application_release_digest") if raw.get(key)},
                 "launchModal": launch_modal or None,
                 "source": source or None,
                 "origin": str(raw.get("origin") or "").strip() or None,

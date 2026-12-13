@@ -133,18 +133,11 @@ def _visual_checks(values: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return checks
 
 
-def assess_prototype(
+def _evaluate_prototype(
     *,
-    project_ref: str,
-    change_id: str,
-    revision: str,
     webui: Mapping[str, Any],
     request: str,
-    reviewer: Mapping[str, Any],
-    behavior_checks: Sequence[Mapping[str, Any]],
-    visual_checks: Sequence[Mapping[str, Any]],
     prototype_records: Sequence[Mapping[str, Any]] | None = None,
-    prototype_resources: Sequence[Mapping[str, Any]] | None = None,
     prototype_resource_snapshots: Sequence[Mapping[str, Any]] | None = None,
     locale_dictionaries: Mapping[str, Mapping[str, Any]] | None = None,
     domain_packs: Sequence[str] | None = None,
@@ -152,7 +145,6 @@ def assess_prototype(
     prototype_brief: Mapping[str, Any] | None = None,
     meaning_evidence: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate observations against the executable prototype without recording a verdict."""
 
     from .prototype_stage import is_initial_canvas
 
@@ -198,6 +190,44 @@ def assess_prototype(
             "prototype does not satisfy its qualified request"
             + (": " + ", ".join(failures) if failures else "")
         )
+    return evaluation
+
+
+def _review_evaluation(inputs: Mapping[str, Any]) -> dict[str, Any]:
+    return _evaluate_prototype(**{key: inputs[key] for key in (
+        "webui", "request", "prototype_records", "prototype_resource_snapshots", "locale_dictionaries",
+        "domain_packs", "intent", "prototype_brief", "meaning_evidence",
+    ) if key in inputs})
+
+
+def prototype_review_checklist(inputs: Mapping[str, Any]) -> list[str]:
+    """State exactly which behavior must be observed on the current edition."""
+    return sorted(_required_behavior_ids(_review_evaluation(inputs), inputs["webui"]))
+
+
+def assess_prototype(
+    *,
+    project_ref: str,
+    change_id: str,
+    revision: str,
+    webui: Mapping[str, Any],
+    request: str,
+    reviewer: Mapping[str, Any],
+    behavior_checks: Sequence[Mapping[str, Any]],
+    visual_checks: Sequence[Mapping[str, Any]],
+    prototype_records: Sequence[Mapping[str, Any]] | None = None,
+    prototype_resources: Sequence[Mapping[str, Any]] | None = None,
+    prototype_resource_snapshots: Sequence[Mapping[str, Any]] | None = None,
+    locale_dictionaries: Mapping[str, Mapping[str, Any]] | None = None,
+    domain_packs: Sequence[str] | None = None,
+    intent: Mapping[str, Any] | None = None,
+    prototype_brief: Mapping[str, Any] | None = None,
+    meaning_evidence: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate observations against the executable prototype without recording a verdict."""
+    evaluation = _evaluate_prototype(webui=webui, request=request, prototype_records=prototype_records,
+        prototype_resource_snapshots=prototype_resource_snapshots, locale_dictionaries=locale_dictionaries,
+        domain_packs=domain_packs, intent=intent, prototype_brief=prototype_brief, meaning_evidence=meaning_evidence)
     checks = _checks(behavior_checks, required=_required_behavior_ids(evaluation, webui))
     visuals = _visual_checks(visual_checks)
     cbs_intent = prototype_cbs_intent(webui)

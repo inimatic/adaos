@@ -1085,11 +1085,15 @@ class WebspaceResolutionService:
         ]
 
         extra_apps: List[Dict[str, Any]] = []
+        trial_editions: dict[tuple[str, str, str], Mapping[str, Any]] = {}
         for trial_app in inputs.metadata.get("trial_apps", []):
             extra_apps.append(operations.apply_node_display_to_entry(
                 operations.mark_entry(trial_app, source=f"scenario:{trial_app['scenario_id']}", dev=False),
                 local_display, node_id=operations.local_node_id()))
             auto_app_ids.add(trial_app["id"])
+            selection = trial_app.get("runtime_selection") or {}
+            if trial_app.get("application_id") and selection.get("release_digest"):
+                trial_editions[trial_app["scenario_id"], trial_app["application_id"], selection["release_digest"]] = trial_app
         for desktop_scenario in inputs.desktop_scenarios:
             sid, title = desktop_scenario[:2]
             icon = (
@@ -1100,6 +1104,12 @@ class WebspaceResolutionService:
             if sid == scenario_id:
                 continue
             app_id = f"scenario:{sid}"
+            application_id = desktop_scenario[4] if len(desktop_scenario) > 4 else None
+            release_digest = desktop_scenario[5] if len(desktop_scenario) > 5 and source_mode != "dev" else None
+            # The final launcher comes from the prepared Application catalog.
+            # Carry the Beta presentation only when both owner reads attest the
+            # same Application, entrypoint and release.
+            trial = trial_editions.get((sid, application_id, release_digest)) or {}
             extra_apps.append(
                 operations.apply_node_display_to_entry(
                     _apply_component_metadata(
@@ -1109,9 +1119,8 @@ class WebspaceResolutionService:
                                 "title": title,
                                 "icon": icon,
                                 **({"iconText": desktop_scenario[3]} if len(desktop_scenario) > 3 and desktop_scenario[3] else {}),
-                                **({"application_id": desktop_scenario[4]} if len(desktop_scenario) > 4 else {}),
-                                **({"application_release_digest": desktop_scenario[5]}
-                                   if len(desktop_scenario) > 5 and desktop_scenario[5] and source_mode != "dev" else {}),
+                                **({"application_id": application_id} if len(desktop_scenario) > 4 else {}),
+                                **({"application_release_digest": release_digest} if release_digest else {}),
                                 "scenario_id": sid,
                             },
                             source=f"scenario:{sid}",
@@ -1119,7 +1128,8 @@ class WebspaceResolutionService:
                         ),
                         component_type="scenario",
                         component_id=sid,
-                        component_update=scenario_updates.get(str(sid)),
+                        version=str(trial.get("version") or ""),
+                        component_update=trial.get("component_update") if trial else scenario_updates.get(str(sid)),
                     ),
                     local_display,
                     node_id=operations.local_node_id(),

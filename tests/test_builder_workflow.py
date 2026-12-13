@@ -1385,8 +1385,10 @@ def test_specification_delta_is_canonical_scoped_and_not_implicitly_accepted(
         )
 
 
+@pytest.mark.parametrize("human_preview", [False, True])
 def test_strict_prototype_acceptance_requires_current_behavior_and_visual_evidence(
     workflow_project: tuple[BuilderWorkflowService, Path],
+    human_preview: bool,
 ) -> None:
     service, root = workflow_project
     webui = {
@@ -1508,8 +1510,36 @@ def test_strict_prototype_acceptance_requires_current_behavior_and_visual_eviden
     assert service._current_prototype_review("scenario", "recipes", awaiting)["ref"] == proof["ref"]
     with pytest.raises(BuilderWorkflowError, match="evidence changed"):
         service.accept_prototype("scenario", "recipes", **browser_report, review_evidence_ref="artifact://other")
-    accepted = service.accept_prototype("scenario", "recipes", **{**browser_report, "reviewer": {"kind": "human", "id": "user:owner"}},
-        review_evidence_ref=proof["ref"])
+    reviewer = {"kind": "human", "id": "user:owner"}
+    if human_preview:
+        from adaos.services.builder.human_review import accept_reviewed_preview, review_plan
+
+        plan = review_plan(service, "scenario", "recipes")
+        observed = {"operation_id": "preview-exact", "revision": "001", "ui_digest": "sha256:" + "b" * 64,
+                    "viewports": {"wide": {"width": 1440, "height": 680}, "compact": {"width": 390, "height": 460}}}
+        owner = {"status": "ready", "operation_id": "preview-exact", "destination": {
+            "expected_scenario_id": "recipes", "expected_revision": "001", "preview_stage": "prototype",
+            "expected_ui_digest": observed["ui_digest"],
+        }}
+        inputs = {"reviewer": reviewer, "plan_digest": plan["digest"], "confirmed": True, "owner_preview": owner}
+        with pytest.raises(BuilderWorkflowError, match="another Preview"):
+            accept_reviewed_preview(service, "scenario", "recipes", **inputs,
+                                    recorded_preview={**observed, "operation_id": "preview-previous"})
+        with pytest.raises(BuilderWorkflowError, match="wide viewport"):
+            accept_reviewed_preview(service, "scenario", "recipes", **inputs,
+                recorded_preview={**observed, "viewports": {**observed["viewports"], "wide": {"width": 900, "height": 680}}})
+        with pytest.raises(BuilderWorkflowError, match="checklist changed"):
+            accept_reviewed_preview(service, "scenario", "recipes", recorded_preview=observed,
+                                    **{**inputs, "plan_digest": "sha256:" + "c" * 64})
+        accepted = accept_reviewed_preview(service, "scenario", "recipes", **inputs, recorded_preview=observed)
+        reference = accepted["acceptance"]["behavior_checks"][0]["evidence_refs"][0]
+        artifact = ContextControlService(state_dir=service.state_dir).get_artifact(reference)
+        assert artifact["schema"] == "adaos.builder.prototype_human_review.v1"
+        assert artifact["viewports"] == observed["viewports"]
+        assert {row["evidence_ref"] for row in accepted["acceptance"]["visual_checks"]} == {reference}
+    else:
+        accepted = service.accept_prototype("scenario", "recipes", **{**browser_report, "reviewer": reviewer},
+            review_evidence_ref=proof["ref"])
     assert accepted["acceptance"]["reviewer"]["id"] == "user:owner"
 
     workflow = accepted["workflow"]

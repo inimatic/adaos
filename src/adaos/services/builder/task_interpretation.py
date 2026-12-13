@@ -324,6 +324,8 @@ def interpretation_messages(task, *, previous_brief=None, source_references=Fals
             "A verification instruction is not a product operation; policy is not a widget or data-state proof. "
             "Use product_operation_contract consistently: search includes narrowing its own results and reset. "
             "A filter operation requests a SEPARATE structured/equality control, not merely the effect of a text search. "
+            "When the user asks to save a first or new record and to edit an existing record, preserve create and update as separate operations. "
+            "An example record is fixture evidence; it does not supply a record on first launch. "
             "Result/reset/idempotence/preservation examples are verification, not extra filter/list/other operations. "
             "Core source_clause_operators are lexical evidence: preserve negative heads and their scope. "
             "A negative-headed clause cannot certify a positive product operation without resolving its scope. "

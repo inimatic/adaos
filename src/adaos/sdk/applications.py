@@ -4546,6 +4546,19 @@ def get_runtime_selection(
         return None
 
 
+def get_placed_release(webspace_id: str, application_id: str) -> dict[str, Any] | None:
+    """Display the immutable edition selected in one desktop."""
+    store = _service().store
+    try:
+        selection = store.get_runtime_selection(webspace_id, application_id)
+    except FileNotFoundError:
+        return None
+    release = store.get_verified_release_projection(application_id, selection.release_digest)
+    return {"webspace_id": selection.webspace_id, "application_id": selection.application_id,
+            "channel": "stable" if selection.source == "stable_installation" else "beta",
+            "version": release["version"], "release_digest": selection.release_digest}
+
+
 def list_operations(application_id: str | None = None) -> list[dict[str, Any]]:
     return [item.to_dict() for item in _service().store.list_operations(application_id)]
 
@@ -6263,6 +6276,7 @@ __all__ = [
     "get_operation",
     "get_prerelease_rollout",
     "get_runtime_selection",
+    "get_placed_release",
     "get_runtime_revisions",
     "get_lifecycle",
     "get_lifecycle_for_source",

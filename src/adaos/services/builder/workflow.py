@@ -3214,18 +3214,14 @@ class BuilderWorkflowService:
             return False
         return is_initial_canvas(webui)
 
-    def _assess_prototype(
+    def _prototype_assessment_inputs(
         self,
         object_type: str,
         object_id: str,
         current: Mapping[str, Any],
         *,
-        reviewer: Mapping[str, Any],
-        behavior_checks: Sequence[Mapping[str, Any]],
-        visual_checks: Sequence[Mapping[str, Any]],
         domain_packs: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        from .prototype_acceptance import assess_prototype
         change = _normalize_change(current.get("change") or current.get("change_set"))
         if change is None:
             raise BuilderWorkflowError("prototype acceptance requires an active Change")
@@ -3255,15 +3251,12 @@ class BuilderWorkflowService:
         ]
         meaning = self._prototype_acceptance_meaning(
             object_type, object_id, revision=revision, webui_digest=webui_digest, change_id=str(change['change_id']))
-        return assess_prototype(
+        return dict(
             project_ref=f"{_kind(object_type)}:{_project_id(object_id)}",
             change_id=str(change["change_id"]),
             revision=revision,
             webui=webui,
             request=meaning['intent']['statement'] if meaning else self._prototype_acceptance_request(change),
-            reviewer=reviewer,
-            behavior_checks=behavior_checks,
-            visual_checks=visual_checks,
             prototype_records=prototype_records,
             prototype_resources=self._prototype_resource_evidence(snapshots),
             prototype_resource_snapshots=resource_snapshots,
@@ -3275,6 +3268,16 @@ class BuilderWorkflowService:
             ),
             **meaning,
         )
+
+    def _assess_prototype(
+        self, object_type: str, object_id: str, current: Mapping[str, Any], *, reviewer: Mapping[str, Any],
+        behavior_checks: Sequence[Mapping[str, Any]], visual_checks: Sequence[Mapping[str, Any]],
+        domain_packs: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        from .prototype_acceptance import assess_prototype
+
+        return assess_prototype(**self._prototype_assessment_inputs(object_type, object_id, current, domain_packs=domain_packs),
+                                reviewer=reviewer, behavior_checks=behavior_checks, visual_checks=visual_checks)
 
     def stage_prototype_review_evidence(self, object_type, object_id, *, reviewer, behavior_checks, visual_checks,
                                         expected_generation, expected_change_id, expected_revision, expected_webui_digest):
@@ -3325,6 +3328,7 @@ class BuilderWorkflowService:
         acceptance_id: str | None = None, actor: str = "builder.prototype.reviewer",
         expected_generation: int | None = None, domain_packs: Sequence[str] | None = None,
         review_evidence_ref: str | None = None,
+        expected_webui_digest: str | None = None,
     ) -> dict[str, Any]:
         """Accept the exact executable prototype and advance its Change gate."""
         from .prototype_acceptance import acceptance_from_assessment
@@ -3332,6 +3336,8 @@ class BuilderWorkflowService:
         current = self.describe(object_type, object_id)
         assessment = self._assess_prototype(object_type, object_id, current, reviewer=reviewer,
             behavior_checks=behavior_checks, visual_checks=visual_checks, domain_packs=domain_packs)
+        if expected_webui_digest is not None and assessment["webui_digest"] != expected_webui_digest:
+            raise BuilderWorkflowError("The prototype content changed before confirmation")
         if review_evidence_ref:
             from adaos.services.context_control import ContextControlService
 

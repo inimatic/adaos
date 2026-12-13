@@ -1769,11 +1769,16 @@
       "additionalProperties": false,
       "properties": {
         "minHeight": { "type": "integer", "minimum": 280, "maximum": 960, "description": "Legacy fixed inline viewport height." },
-        "viewportSize": { "$ref": "#/$defs/workspaceViewportSize" }
+        "viewportSize": { "$ref": "#/$defs/workspaceViewportSize" },
+        "viewportReviewStateKey": {
+          "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$",
+          "not": { "enum": ["constructor", "prototype"] },
+          "description": "Opt in to compact and wide manual viewport review for the exact live Preview. Store the user's confirmed dimensions under this page state key. The data do not admit an application or change its lifecycle."
+        }
       },
       "oneOf": [
-        { "type": "object", "properties": { "minHeight": {} }, "additionalProperties": false },
-        { "type": "object", "required": ["viewportSize"], "properties": { "viewportSize": {} }, "additionalProperties": false }
+        { "type": "object", "properties": { "minHeight": {}, "viewportReviewStateKey": {} }, "additionalProperties": false },
+        { "type": "object", "required": ["viewportSize"], "properties": { "viewportSize": {}, "viewportReviewStateKey": {} }, "additionalProperties": false }
       ]
     },
     "workspaceViewportSize": {

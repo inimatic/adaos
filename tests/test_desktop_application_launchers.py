@@ -302,7 +302,9 @@ def test_only_prepared_launcher_advertises_release_observation_not_compatibility
     earlier = "sha256:" + "a" * 64
     current = "sha256:" + "b" * 64
     trial = {"id": "scenario:builder", "scenario_id": "builder", "title": "Builder Trial",
-             "application_id": "builder", "runtime_selection": {"release_digest": earlier}}
+             "application_id": "builder", "runtime_selection": {"release_digest": earlier},
+             "version": "0.3.54", "release_stage": "beta",
+             "component_update": {"stage": "beta", "version": "0.3.54"}}
 
     def resolve(entries):
         result = runtime.resolve_webspace(webspace_runtime.WebspaceResolverInputs(
@@ -312,7 +314,12 @@ def test_only_prepared_launcher_advertises_release_observation_not_compatibility
         return next(item for item in result.catalog["apps"] if item["id"] == "scenario:builder")
 
     assert "application_release_digest" not in resolve([])
-    assert resolve([("builder", "Builder", "construct-outline", "", "builder", current)])["application_release_digest"] == current
+    stale = resolve([("builder", "Builder", "construct-outline", "", "builder", current)])
+    assert stale["application_release_digest"] == current
+    assert "release_stage" not in stale
+    beta = resolve([("builder", "Builder", "construct-outline", "", "builder", earlier)])
+    assert (beta["application_release_digest"], beta["version"], beta["release_stage"]) == (earlier, "0.3.54", "beta")
+    assert beta["_adaos"]["componentUpdate"] == trial["component_update"]
 
 
 def test_trial_launcher_publishes_one_primary_and_omits_missing_release_member(desktop_catalog, monkeypatch):

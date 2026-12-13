@@ -407,6 +407,30 @@ def stage_prototype_review_evidence(object_type: str, object_id: str, *, expecte
         expected_webui_digest=expected_webui_digest, behavior_checks=behavior_checks, visual_checks=visual_checks)
 
 
+def get_prototype_review_plan(object_type: str, object_id: str) -> dict[str, Any]:
+    from adaos.services.builder.human_review import review_plan
+
+    return review_plan(_service(), object_type, object_id)
+
+
+def confirm_prototype_review(object_type: str, object_id: str, *, plan_digest: str, confirmed: bool,
+                             preview_review: Mapping[str, Any]) -> dict[str, Any]:
+    """Record the current user's checks of an exact live Preview."""
+    from adaos.sdk import access
+    from adaos.sdk.builder.preview import inspection_projection
+    from adaos.services.builder.human_review import accept_reviewed_preview
+
+    access.require("applications.develop")
+    actor = access.current_user()
+    room = str((access.invocation() or {}).get("webspace_id") or "").strip()
+    if not actor or not room:
+        raise PermissionError("Prototype confirmation requires an authenticated user and desktop")
+    return accept_reviewed_preview(_service(), object_type, object_id,
+        reviewer={"id": "user:" + actor["id"], "kind": "human"}, plan_digest=plan_digest,
+        confirmed=confirmed, recorded_preview=preview_review,
+        owner_preview=inspection_projection(object_id, source_webspace_id=room))
+
+
 def accept_prototype(
     object_type: str,
     object_id: str,
@@ -518,6 +542,8 @@ __all__ = [
     "save_specification_delta",
     "accept_prototype",
     "stage_prototype_review_evidence",
+    "get_prototype_review_plan",
+    "confirm_prototype_review",
     "build_context_packet",
     "create_conversation_interaction",
     "create_conversation_input_interaction",

@@ -128,7 +128,7 @@ def project_builder_activity(workflow: Mapping[str, Any], *, subject_ref: str, c
     elif rows["verification"]["status"] == "reviewing":
         show("try", "waiting", "Review verification", "Проверьте результат", "verification", "trial")
     else:
-        show("try", "not_started", "Private Beta not prepared", "Приватная Beta ещё не подготовлена", "verification", "trial")
+        show("try", "not_started", "No Beta for this change yet", "Beta для этого изменения ещё не готова", "verification", "trial")
 
     release_status = rows["stable"]["status"]
     if release_status == "published":
