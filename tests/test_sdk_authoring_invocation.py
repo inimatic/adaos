@@ -191,6 +191,24 @@ def test_qualified_authoring_read_keeps_primary_gate_and_context(authoring_case,
     assert current_accepted_executor_facts() is None
 
 
+def test_trial_workbench_can_read_activity_projections(authoring_case):
+    case = authoring_case()
+    state = {
+        "object_id": "fixture", "generation": 7, "active_phase": "prototype",
+        "change": {"change_id": "CH-7", "request": "Review the design", "status": "in_progress"},
+        "prototype": {"head_revision": "003", "status": "working", "acceptance_required": True},
+        "workflow_description": {"state": "prototype_editing"},
+    }
+    with accepted(case):
+        activity = workflow.project_activity(state, subject_ref="project:fixture")
+        experience = workflow.project_activity_content(state, subject_ref="project:fixture", title="Fixture")
+        assert activity["current_ref"] == "prototype"
+        assert activity["subject_ref"] == experience["subject_ref"] == "project:fixture"
+        assert activity["generation"] == experience["generation"] == 7
+        assert experience["idea"]["request"] == "Review the design"
+        assert get_ctx() is case.trial
+
+
 @pytest.mark.parametrize("options,reason", [
     ({"capability_in_tool": False}, "capability_undeclared"),
     ({"capability_in_release": False}, "permission_undeclared"),

@@ -70,6 +70,7 @@ _bind_authoring(workflow, observe=(
     "get_lifecycle_state", "get_traceability", "get_prototype_edit_context",
     "get_prototype_intake_context", "get_process_stages", "get_interaction_frame",
     "get_process_explanation", "get_project_placement_navigation",
+    "project_activity", "project_activity_content",
     "require_current_prototype_acceptance", "build_context_packet", "project_run",
 ), navigate=("update_interaction_context",))
 _bind_authoring(semantic_ui, (
