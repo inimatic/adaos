@@ -113,6 +113,41 @@ def test_revocation_phase_observation_separates_native_work_from_delivery(policy
     assert timeline["enqueued"] == 0
     assert timeline["native_finished"] - timeline["submitted"] >= 20
     assert timeline["result_delivered"] - timeline["native_finished"] >= 30
+    assert timing.native.decision[1] == {desktop._DesktopAccessCheck(owner, "desktop", False): None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case, checked_offset, expected", [
+    ("allow", -0.01, None),
+    ("revoked", -0.01, CallerAccessDenied),
+    ("other_desktop", -0.01, TimeoutError),
+    ("unfinished", 0, TimeoutError),
+    ("past_deadline", 0.01, TimeoutError),
+    ("stale", -3.0, TimeoutError),
+])
+async def test_idle_access_waiter_accepts_only_its_current_in_budget_native_decision(
+    policy, monkeypatch, case, checked_offset, expected,
+):
+    principal = desktop.DesktopPrincipal(policy.access.owner)
+    timing = desktop._DesktopAccessObservationTiming()
+    deadline = asyncio.get_running_loop().time()
+
+    async def pending_delivery(*args, **kwargs):
+        observation = desktop._DesktopAccessBatchObservation({})
+        if case != "unfinished":
+            room = "other_desktop" if case == "other_desktop" else "desktop"
+            error = CallerAccessDenied("desktop_access_revoked") if case == "revoked" else None
+            observation.decision = (deadline + checked_offset, {desktop._DesktopAccessCheck(principal, room, False): error})
+        timing.native = observation
+        await asyncio.get_running_loop().create_future()
+
+    monkeypatch.setattr(desktop, "observe_desktop_access", pending_delivery)
+    wait = desktop._watch_desktop_access_once(principal, "desktop", administer=False, deadline=deadline, timing=timing)
+    if expected is None:
+        assert await wait is True
+    else:
+        with pytest.raises(expected):
+            await wait
 
 
 def test_native_access_phases_distinguish_policy_snapshot_from_workspace_read(policy, monkeypatch, caplog):

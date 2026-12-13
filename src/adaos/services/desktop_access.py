@@ -19,6 +19,7 @@ from typing import Any, Iterable, Mapping, TYPE_CHECKING
 from adaos.domain.personalization_access import Grant, GrantConstraint, ScopeRef, SubjectRef
 from adaos.services.personalization_access import PersonalizationAccessService, PersonalizationAccessError
 from adaos.services.policy.caller import CallerAccessDenied
+from adaos.services.runtime_identity import runtime_instance_id
 
 if TYPE_CHECKING:
     from adaos.services.workspaces.index import WebspaceManifest
@@ -497,13 +498,20 @@ def _check_desktop_frame_access_batch(checks: tuple[_DesktopAccessCheck, ...]) -
 
 
 @dataclass(slots=True)
+class _DesktopAccessBatchObservation:
+    stamps: dict[str, float]
+    capture_decision: bool = False
+    decision: tuple[float, dict[_DesktopAccessCheck, Exception | None]] | None = None
+
+
+@dataclass(slots=True)
 class _DesktopAccessObservationTiming:
     enqueued_at: float = 0.0
-    native: dict[str, float] | None = None
+    native: _DesktopAccessBatchObservation | None = None
     result_at: float | None = None
 
     def offsets_ms(self, started: float) -> dict[str, float]:
-        marks = {"enqueued": self.enqueued_at, **(self.native or {})}
+        marks = {"enqueued": self.enqueued_at, **(self.native.stamps if self.native else {})}
         if self.result_at is not None:
             marks["result_delivered"] = self.result_at
         return {name: round((at - started) * 1000, 3) for name, at in marks.items() if at}
@@ -564,7 +572,7 @@ class _DesktopAccessObservationCoordinator:
                 if not queued:
                     self.pending.pop(check, None)
 
-    async def _observe_native(self, checks: tuple[_DesktopAccessCheck, ...], stamps: dict[str, float]):
+    async def _observe_native(self, checks: tuple[_DesktopAccessCheck, ...], observation: _DesktopAccessBatchObservation):
         raise NotImplementedError
 
     def _record_batch(self, *, checks: int, waiters: int, elapsed_ms: float, failed: bool,
@@ -597,11 +605,12 @@ class _DesktopAccessObservationCoordinator:
                 stamps = {"dispatched": started}
                 timed = [self._timed_waiters[future] for futures in batch.values() for future in futures
                          if future in self._timed_waiters] if self._timed_waiters else []
+                observation = _DesktopAccessBatchObservation(stamps, capture_decision=bool(timed))
                 for timing in timed:
-                    timing.native = stamps
+                    timing.native = observation
                 failed = False
                 try:
-                    results = await self._observe_native(tuple(batch), stamps)
+                    results = await self._observe_native(tuple(batch), observation)
                 except asyncio.CancelledError:
                     for futures in batch.values():
                         for future in futures:
@@ -654,13 +663,18 @@ class _DesktopAccessObservationCoordinator:
             self.worker = None
 
 
-async def _timed_desktop_access_batch(lane, checker, checks, stamps):
+async def _timed_desktop_access_batch(lane, checker, checks, observation):
     """Separate native execution from dispatch and loop delivery; no grant cache."""
+    stamps = observation.stamps
+
     @wraps(checker)
     def measured(values):
         stamps["native_started"] = time.perf_counter()
         try:
-            return checker(values)
+            result = checker(values)
+            if observation.capture_decision and isinstance(result, dict):
+                observation.decision = (time.monotonic(), result)
+            return result
         finally:
             stamps["native_finished"] = time.perf_counter()
 
@@ -675,9 +689,9 @@ class _DesktopRevocationCoordinator(_DesktopAccessObservationCoordinator):
     _PRESSURE_REASON = "desktop_revocation_pending"
     _WORKER_NAME = "desktop-revocation-observation"
 
-    async def _observe_native(self, checks: tuple[_DesktopAccessCheck, ...], stamps: dict[str, float]):
+    async def _observe_native(self, checks: tuple[_DesktopAccessCheck, ...], observation: _DesktopAccessBatchObservation):
         from adaos.services.runtime_executor import run_runtime_revocation_control
-        return await _timed_desktop_access_batch(run_runtime_revocation_control, _check_desktop_access_batch, checks, stamps)
+        return await _timed_desktop_access_batch(run_runtime_revocation_control, _check_desktop_access_batch, checks, observation)
 
     def _record_batch(self, *, checks: int, waiters: int, elapsed_ms: float, failed: bool,
                       cancelled: int, phases: Mapping[str, float]) -> None:
@@ -707,9 +721,9 @@ class _DesktopFrameAccessCoordinator(_DesktopAccessObservationCoordinator):
     _PRESSURE_REASON = "desktop_frame_access_pending"
     _WORKER_NAME = "desktop-frame-access-observation"
 
-    async def _observe_native(self, checks: tuple[_DesktopAccessCheck, ...], stamps: dict[str, float]):
+    async def _observe_native(self, checks: tuple[_DesktopAccessCheck, ...], observation: _DesktopAccessBatchObservation):
         from adaos.services.runtime_executor import run_runtime_browser_control
-        return await _timed_desktop_access_batch(run_runtime_browser_control, _check_desktop_frame_access_batch, checks, stamps)
+        return await _timed_desktop_access_batch(run_runtime_browser_control, _check_desktop_frame_access_batch, checks, observation)
 
     def _record_batch(self, *, checks: int, waiters: int, elapsed_ms: float, failed: bool,
                       cancelled: int, phases: Mapping[str, float]) -> None:
@@ -760,6 +774,34 @@ async def observe_desktop_access(principal: DesktopPrincipal, desktop_id: str | 
     await coordinator.observe(_DesktopAccessCheck(principal, desktop_id, administer), timing)
 
 
+_DESKTOP_ACCESS_OBSERVATION_SECONDS = 2.0
+
+
+async def _watch_desktop_access_once(principal: DesktopPrincipal, desktop_id: str | None, *,
+                                     administer: bool, deadline: float,
+                                     timing: _DesktopAccessObservationTiming | None) -> bool:
+    """Return whether the idle watcher used a timely decision pending delivery."""
+    try:
+        async with asyncio.timeout_at(deadline):
+            await observe_desktop_access(principal, desktop_id, administer=administer, timing=timing)
+        return False
+    except asyncio.TimeoutError:
+        decision = timing.native.decision if timing and timing.native else None
+        if decision is None:
+            raise
+        checked_at, results = decision
+        check = _DesktopAccessCheck(principal, desktop_id, administer)
+        age = asyncio.get_running_loop().time() - checked_at
+        if checked_at > deadline or not 0 <= age <= _DESKTOP_ACCESS_OBSERVATION_SECONDS or check not in results:
+            raise
+        error = results[check]
+        if error is not None:
+            raise error
+        # This keeps only the carrier. Each frame still needs its own
+        # current policy check, and the next idle observation starts now.
+        return True
+
+
 async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | None, close,
                                *, administer: bool = False, close_busy=None,
                                yws_attempt_id: str | None = None, client_attempt_id: str | None = None) -> None:
@@ -768,8 +810,11 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
 
     loop = asyncio.get_running_loop()
     log = logging.getLogger(__name__)
+    recheck_now = False
     while True:
-        await asyncio.sleep(1)
+        if not recheck_now:
+            await asyncio.sleep(1)
+        recheck_now = False
         # Transient admission failures can occur before the observation has
         # spent its budget. Retry within the existing two-second deadline;
         # never extend the lease, cache permission, or delay an explicit
@@ -777,7 +822,7 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
         started = loop.time()
         started_counter = time.perf_counter()
         started_cpu = time.thread_time() if yws_attempt_id else 0.0
-        deadline = started + 2.0
+        deadline = started + _DESKTOP_ACCESS_OBSERVATION_SECONDS
         attempts = 0
         last_failure = "observation_timeout"
         checked = False
@@ -787,8 +832,16 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
             timing = _DesktopAccessObservationTiming() if yws_attempt_id else None
             try:
                 # Queue the observation on this turn of the owner loop.
-                async with asyncio.timeout_at(deadline):
-                    await observe_desktop_access(principal, desktop_id, administer=administer, timing=timing)
+                recheck_now = await _watch_desktop_access_once(
+                    principal, desktop_id, administer=administer, deadline=deadline, timing=timing,
+                )
+                if recheck_now and timing is not None:
+                    log.info(
+                        "yws retained after timely access observation pending delivery webspace=%s runtime=%s "
+                        "attempt=%s client_attempt=%s offsets_ms=%s",
+                        desktop_id, runtime_instance_id(), yws_attempt_id, client_attempt_id,
+                        timing.offsets_ms(started_counter),
+                    )
                 checked = True
                 break
             except (BrowserControlBusy, PersonalizationAccessError) as exc:
@@ -816,8 +869,6 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
                 last_failure, attempts, desktop_id, (finished - started) * 1000, max(0.0, finished - deadline) * 1000,
             )
             if yws_attempt_id:
-                from adaos.services.runtime_identity import runtime_instance_id
-
                 log.info(
                     "yws access observation expired webspace=%s runtime=%s attempt=%s client_attempt=%s "
                     "reason=%s owner_thread=%d owner_cpu_ms=%.3f offsets_ms=%s",
