@@ -11,6 +11,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=float, required=True)
     parser.add_argument("--scratch", type=Path, required=True)
+    parser.add_argument("--stop-file", type=Path)
     args = parser.parse_args()
     if not 1 <= args.seconds <= 2 * 3600 + 60:
         parser.error("bounded workload duration required")
@@ -35,6 +36,8 @@ def main():
     iterations = written = 0
     with args.scratch.open("wb+") as stream:
         while time.monotonic() - started < args.seconds:
+            if args.stop_file is not None and args.stop_file.is_file():
+                break
             tick = time.monotonic()
             # At most one CPU, with an explicit cooperative duty cycle.
             while time.monotonic() - tick < 0.055:
