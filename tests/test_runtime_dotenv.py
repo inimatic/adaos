@@ -17,6 +17,17 @@ def test_runtime_dotenv_allows_core_owned_automation_transport_keys() -> None:
     assert runtime_dotenv._is_runtime_key("ADAOS_AUTOMATION_BUILDER_TOKEN_FILE")
 
 
+def test_supervisor_can_read_cold_boot_budget_from_shared_dotenv(tmp_path) -> None:
+    path = tmp_path / ".env"
+    boot_budget = "ADAOS_SUPERVISOR_RUNTIME_BOOT_READY_GRACE_SEC"
+    steady_timeout = "ADAOS_SUPERVISOR_RUNTIME_API_TIMEOUT_SEC"
+    path.write_text(f"{boot_budget}=360\n{steady_timeout}=300\n", encoding="utf-8")
+
+    assert runtime_dotenv.apply_runtime_dotenv_overrides({}, dotenv_path=path) == {
+        boot_budget: "360"
+    }
+
+
 def test_storage_profile_selection_but_not_scope_may_come_from_shared_dotenv():
     assert runtime_dotenv._is_runtime_key("ADAOS_STORAGE_OWNER_ENABLED")
     assert not runtime_dotenv._is_runtime_key("ADAOS_STORAGE_OWNER_STATE_DIR")
