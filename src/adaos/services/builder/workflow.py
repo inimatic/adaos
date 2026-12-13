@@ -3896,7 +3896,7 @@ class BuilderWorkflowService:
                 selected = normalize_portfolio(workflow.get('change_portfolio'), workflow).get(change_id) or {}
             return {'change_id': change_id, 'delivery': copy.deepcopy(selected.get('delivery') or {})}
 
-    def describe(self, object_type: str, object_id: str) -> dict[str, Any]:
+    def describe(self, object_type: str, object_id: str, *, include_inspection: bool = True) -> dict[str, Any]:
         kind = _kind(object_type)
         project_id = _project_id(object_id)
         with _LOCK:
@@ -3926,12 +3926,13 @@ class BuilderWorkflowService:
         projection['capabilities']['can_checkpoint'] = not projection['archived'] and any(
             item.get('command') == 'accept_verification'
             for item in projection['workflow_description'].get('allowed_commands', []))
-        projection["workflow_inspection"] = self._workflow_inspection(kind, project_id)
-        projection["process"] = self._process_projection(projection, normalized=True)
-        projection["project_summary"] = self._project_summary(projection)
-        projection["specification"] = specification_projection(
-            projection.get("change") or projection.get("change_set")
-        )
+        if include_inspection:
+            projection["workflow_inspection"] = self._workflow_inspection(kind, project_id)
+            projection["process"] = self._process_projection(projection, normalized=True)
+            projection["project_summary"] = self._project_summary(projection)
+            projection["specification"] = specification_projection(
+                projection.get("change") or projection.get("change_set")
+            )
         return projection
 
     def development_summary(self, object_type: str, object_id: str) -> dict[str, Any]:

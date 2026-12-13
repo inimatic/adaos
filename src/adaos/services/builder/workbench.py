@@ -1433,6 +1433,7 @@ class BuilderWorkbenchService:
                 active_draft_id=active_draft_id,
                 runtime_scenario_id=runtime_scenario_id,
                 dev_webspace_id=dev_id,
+                prepare_topic=False,
             )
             relation_payload = relation.to_dict() if relation is not None else None
             if (
@@ -1464,6 +1465,7 @@ class BuilderWorkbenchService:
             "dialog": self.dialog_widget_config(
                 source_id,
                 dev_webspace_id=dev_id,
+                prepare_topic=False,
             ),
             "created_at": None,
             "updated_at": None,
@@ -2150,6 +2152,7 @@ class BuilderWorkbenchService:
         active_draft_id: str | None = None,
         runtime_scenario_id: str | None = None,
         dev_webspace_id: str | None = None,
+        prepare_topic: bool = True,
     ) -> dict[str, Any]:
         source_id = self.resolve_source_webspace_id(source_webspace_id)
         relation = self.relationships.get_outgoing(source_id)
@@ -2157,9 +2160,10 @@ class BuilderWorkbenchService:
             relation.target_webspace_id if relation is not None else f"{source_id}-dev"
         )).strip()
         try:
-            from adaos.services.conversation_links import ensure_builder_topic
+            from adaos.services.conversation_links import ensure_builder_topic, resolve_builder_topic
 
-            topic = ensure_builder_topic(
+            topic_address = ensure_builder_topic if prepare_topic else resolve_builder_topic
+            topic = topic_address(
                 source_id,
                 active_draft_id=active_draft_id,
                 scenario_id=runtime_scenario_id,

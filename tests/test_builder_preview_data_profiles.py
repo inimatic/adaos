@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -77,6 +78,29 @@ def _service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> BuilderPreviewD
     )
     monkeypatch.setattr(service, "_source", lambda value: str(value or "desktop"))
     return service
+
+
+def test_workbench_projects_preview_data_from_its_single_workflow_read(tmp_path, monkeypatch):
+    from adaos.sdk.builder import workflow
+
+    profiles = _service(tmp_path, monkeypatch)
+    state = {"generation": 8, "active_phase": "prototype", "data_binding": profiles.workflow_service.binding}
+    reads = []
+
+    def describe(object_type, object_id, *, include_inspection):
+        reads.append((object_type, object_id, include_inspection))
+        return dict(state)
+
+    monkeypatch.setattr(workflow, "_service", lambda: SimpleNamespace(describe=describe))
+    monkeypatch.setattr(BuilderPreviewDataProfileService, "from_context", lambda: profiles)
+    monkeypatch.setattr(profiles, "_catalog", lambda *_args: pytest.fail("A Preview read repeated the workflow projection"))
+
+    observed = workflow.get_workbench_state("scenario", "portraits", source_webspace_id="desktop")
+
+    assert reads == [("scenario", "portraits", False)]
+    assert observed["generation"] == state["generation"]
+    assert observed["data_profile"]["profile_id"] == "mock"
+    assert {row["id"] for row in observed["data_profile"]["options"] if row["disabled"]} == {"incomplete", "live-write"}
 
 
 def test_preview_profile_selection_is_webspace_scoped_and_rolls_back_failed_apply(

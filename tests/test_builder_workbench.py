@@ -1749,7 +1749,7 @@ def test_builder_workbench_exposes_ticket_builder_work_stream(tmp_path: Path) ->
     assert any(entry["kind"] == "user_comment" for entry in stream["entries"])
 
 
-def test_get_workspace_binding_migrates_runtime_dialog_topic(tmp_path: Path) -> None:
+def test_get_workspace_binding_projects_runtime_dialog_without_preparing_chat(tmp_path: Path, monkeypatch) -> None:
     service = BuilderWorkbenchService(state_dir=tmp_path / "state")
     stale = service.set_active_draft(
         source_webspace_id="desktop",
@@ -1766,6 +1766,12 @@ def test_get_workspace_binding_migrates_runtime_dialog_topic(tmp_path: Path) -> 
     }
     path.write_text(json.dumps(stale), encoding="utf-8")
 
+    from adaos.services import conversation_links
+
+    def unexpected_write(*args, **kwargs):
+        pytest.fail("A binding read must not provision chat or migrate messages")
+
+    monkeypatch.setattr(conversation_links, "ensure_builder_topic", unexpected_write)
     migrated = service.get_workspace_binding("desktop")
 
     assert migrated["active_draft_id"] == "draft.prototype"

@@ -66,7 +66,7 @@ _bind_authoring(preview, observe=(
 _bind_authoring(project_catalog, observe=("list_projects",))
 _bind_authoring(releases, observe=("rollback_plan",))
 _bind_authoring(workflow, observe=(
-    "get_state", "get_delivery_checkpoint", "project_release_lineage",
+    "get_state", "get_workbench_state", "get_delivery_checkpoint", "project_release_lineage",
     "get_lifecycle_state", "get_traceability", "get_prototype_edit_context",
     "get_prototype_intake_context", "get_process_stages", "get_interaction_frame",
     "get_process_explanation", "get_project_placement_navigation",

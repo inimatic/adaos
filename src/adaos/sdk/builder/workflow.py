@@ -16,6 +16,26 @@ def get_state(object_type: str, object_id: str) -> dict[str, Any]:
     return dict(_service().describe(object_type, object_id))
 
 
+def get_workbench_state(
+    object_type: str, object_id: str, *, source_webspace_id: str | None = None
+) -> dict[str, Any]:
+    """Use one governed workflow read for current work and its Preview data."""
+    state = _service().describe(object_type, object_id, include_inspection=False)
+    if object_type == "scenario" and source_webspace_id:
+        from adaos.services.builder.preview_data_profiles import BuilderPreviewDataProfileService
+
+        try:
+            state["data_profile"] = BuilderPreviewDataProfileService.from_context().projection_from_workflow_state(
+                object_id, webspace_id=source_webspace_id, workflow_state=state,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            state["data_profile"] = {
+                "profile_id": "", "generation": 0, "status": "unavailable", "ready": False,
+                "error": f"{type(exc).__name__}: {exc}", "options": [],
+            }
+    return state
+
+
 def get_delivery_checkpoint(object_type: str, object_id: str, *, change_id: str) -> dict[str, Any]:
     return dict(_service().delivery_checkpoint(object_type, object_id, change_id=change_id))
 
@@ -508,6 +528,7 @@ __all__ = [
     "project_activity_content",
     "get_project_placement_navigation",
     "get_state",
+    "get_workbench_state",
     "plan_implementation_change",
     "invoke_command",
     "invoke_interaction_response",
