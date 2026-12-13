@@ -7501,6 +7501,22 @@ async def node_yjs_reload(webspace_id: str, payload: WebspaceYjsActionRequest, r
     return result
 
 
+async def _prewarm_committed_prototype_room(webspace_id: str) -> dict[str, Any] | None:
+    from adaos.services.yjs.gateway_ws import live_webspace_room_ready, prewarm_live_webspace_room
+
+    if live_webspace_room_ready(webspace_id, require_transport=True):
+        return None
+    # A committed Prototype may exist only in the detached snapshot. Open
+    # the owner's current transport room so a cold exact Preview can sync.
+    try:
+        return await prewarm_live_webspace_room(webspace_id, timeout_s=10.0)
+    except Exception as exc:
+        _log.warning("Exact Prototype room did not prewarm webspace=%s error_type=%s",
+                     webspace_id, type(exc).__name__)
+        return {"ok": False, "ready": False, "webspace_id": webspace_id,
+                "reason": "prototype_transport_pending"}
+
+
 @router.post(
     "/yjs/webspaces/{webspace_id}/builder-materialize",
     dependencies=[Depends(require_desktop_caller)],
@@ -7594,6 +7610,12 @@ async def node_yjs_builder_materialize(
             target_webspace_id,
             timeout_s=60.0,
         )
+    elif (operation is not None and payload.preview_stage == "prototype"
+          and str(payload.revision or "").isdigit() and response.get("accepted")
+          and not response.get("skipped")):
+        room = await _prewarm_committed_prototype_room(target_webspace_id)
+        if room is not None:
+            response["room_prewarm"] = room
     response["delivery"] = "owner_control_api"
     if operation is not None:
         response["preview_operation_id"] = operation["operation_id"]
@@ -7723,10 +7745,14 @@ async def node_yjs_builder_materialization_observe(
         from adaos.services.yjs.gateway_ws import prewarm_live_webspace_room
 
         result["room_prewarm"] = await prewarm_live_webspace_room(target, timeout_s=60.0)
+    elif exact_prototype and await current_pin():
+        room = await _prewarm_committed_prototype_room(target)
+        if room is not None:
+            result["room_prewarm"] = room
     latest = describe_webspace_rebuild_state(target)
     if latest.get("status") != "ready" or latest.get("request_id") != result["request_id"] or not await current_pin():
         raise HTTPException(status_code=409, detail="builder_preview_target_changed")
-    if payload.prewarm_room and not await current_dependency_cut():
+    if (payload.prewarm_room or result.get("room_prewarm", {}).get("ready")) and not await current_dependency_cut():
         raise HTTPException(status_code=409, detail="builder_preview_dependency_cut_changed")
     if exact_prototype:
         # The same owner receipt can restore a lost bus observation. This is

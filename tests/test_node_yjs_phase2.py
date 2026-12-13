@@ -890,7 +890,7 @@ def test_node_yjs_builder_materialize_runs_in_owner_runtime(monkeypatch) -> None
 
 
 def test_exact_sync_builder_materialization_passes_owner_operation_to_materializer(monkeypatch):
-    calls, rendered = [], []
+    calls, rendered, prewarmed = [], [], []
     operation = "preview-" + "a"*16
     def admit(**kwargs):
         calls.append(kwargs)
@@ -900,10 +900,16 @@ def test_exact_sync_builder_materialization_passes_owner_operation_to_materializ
     async def materialize(webspace_id, **kwargs):
         rendered.append((webspace_id, kwargs))
         return {"ok": True, "materialization_identity": {"revision": kwargs["revision"]}}
+    async def prewarm(webspace_id, *, timeout_s):
+        assert rendered and rendered[-1][0] == webspace_id
+        prewarmed.append(webspace_id)
+        return {"ready": True}
     monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
     monkeypatch.setattr("adaos.services.builder.workbench.BuilderWorkbenchService.from_context",
                         lambda: SimpleNamespace(begin_exact_preview_materialization=admit))
     monkeypatch.setattr(node_api_module, "apply_builder_revision_materialization", materialize)
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.live_webspace_room_ready", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.prewarm_live_webspace_room", prewarm)
     request = SimpleNamespace(url=SimpleNamespace(path="/api/node/yjs/webspaces/desktop-dev/builder-materialize"),
         headers={}, client=SimpleNamespace(host="127.0.0.1",port=1))
     async def run(source):
@@ -914,9 +920,10 @@ def test_exact_sync_builder_materialization_passes_owner_operation_to_materializ
     from fastapi import HTTPException
     with pytest.raises(HTTPException) as rejected:
         asyncio.run(run("other"))
-    assert rejected.value.status_code == 409 and not rendered
+    assert rejected.value.status_code == 409 and not rendered and not prewarmed
     result = asyncio.run(run("desktop"))
     assert result["preview_operation_id"] == operation
+    assert result["room_prewarm"]["ready"] is True and prewarmed == ["desktop-dev"]
     assert rendered[0][1]["event_payload"]["operation_id"] == operation
     assert calls[-1] == {"source_webspace_id":"desktop", "preview_webspace_id":"desktop-dev",
                          "scenario_id":"target", "stage":"prototype", "revision":"002"}
@@ -940,7 +947,7 @@ def test_new_exact_automation_selection_cannot_borrow_unrelated_rebuild(monkeypa
     assert result["status"]=="not_observed" and result["accepted"] is False
 
 
-@pytest.mark.parametrize("condition", ["ready", "wrong_operation", "stale", "dependency_changed", "pending"])
+@pytest.mark.parametrize("condition", ["ready", "room_already_live", "transport_pending", "wrong_operation", "stale", "dependency_changed", "pending"])
 def test_exact_prototype_owner_observation_restores_lost_notification_without_apply(monkeypatch, tmp_path, condition):
     from adaos.services.builder.preview_reconciler import BuilderPreviewReconciler
 
@@ -969,17 +976,32 @@ def test_exact_prototype_owner_observation_restores_lost_notification_without_ap
     async def forbidden(*args, **kwargs):
         pytest.fail("Exact observation must not reapply the owner's revision")
 
+    prewarmed = []
+
+    async def prewarm(webspace_id, *, timeout_s):
+        prewarmed.append(webspace_id)
+        if condition == "transport_pending":
+            raise TimeoutError
+        return {"ready": True}
+
     monkeypatch.setattr(node_api_module, "node_yjs_webspace_materialization_snapshot", read)
     monkeypatch.setattr(node_api_module, "apply_builder_revision_materialization", forbidden)
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.live_webspace_room_ready",
+                        lambda _webspace, *, require_transport: require_transport and condition == "room_already_live")
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.prewarm_live_webspace_room", prewarm)
     result = asyncio.run(node_api_module.node_yjs_builder_materialization_observe("desktop-dev",
         node_api_module.BuilderRevisionMaterializationRequest(scenario_id="builder", revision="013", preview_stage="prototype",
             source_webspace_id="desktop", exact_preview_operation=True)))
     current = reconciler.describe("desktop")
-    assert result["accepted"] is (condition == "ready")
-    if condition == "ready":
+    qualified = condition in {"ready", "room_already_live", "transport_pending"}
+    assert result["accepted"] is qualified
+    assert prewarmed == (["desktop-dev"] if condition in {"ready", "transport_pending"} else [])
+    if qualified:
         assert current["status"] == "ready"
         assert current["review_evidence"]["ui_digest"] == "sha256:" + "a" * 64
         assert result["preview_operation_id"] == operation["operation_id"] and result["retained_owner_materialization"]
+        if condition == "transport_pending":
+            assert result["room_prewarm"]["reason"] == "prototype_transport_pending"
     else:
         assert current["status"] == "requested" and not current.get("review_evidence")
 
