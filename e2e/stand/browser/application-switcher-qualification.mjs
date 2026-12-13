@@ -9,7 +9,7 @@ import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { chromium } from './node_modules/playwright/index.mjs'
 import { observeSwitchProviderWire } from './application-switch-provider-wire.mjs'
-import { switchPresentationQualification } from './browser-data-readiness.mjs'
+import { installSwitchInputObservation, switchPresentationQualification } from './browser-data-readiness.mjs'
 
 const api = process.env.ADAOS_E2E_API || 'http://127.0.0.1:8777'
 const client = process.env.ADAOS_E2E_CLIENT || 'http://127.0.0.1:8100'
@@ -89,6 +89,7 @@ const browser = await chromium.launch({
   ...(process.env.CHROME_BIN ? {executablePath:process.env.CHROME_BIN} : {}),
 })
 const context = await browser.newContext({viewport,serviceWorkers:'block'})
+await context.addInitScript(installSwitchInputObservation)
 await context.addInitScript(({api,token,room,subnet})=>{
   window.__ADAOS_BASE__=api; window.__ADAOS_TOKEN__=token
   window.__ADAOS_FIXED_RUNTIME_BASE__=api
@@ -314,6 +315,7 @@ const menu = page.locator('.application-switch-menu:visible')
 const visibleWidgetIds = () => page.locator('ada-desktop [data-webui-widget-id]:visible')
   .evaluateAll(elements=>[...new Set(elements.map(el=>el.getAttribute('data-webui-widget-id')).filter(Boolean))].slice(0,64))
 const ids = new Map()
+let lastSwitchInputSequence = 0
 
 // Observe the production widget-host readiness contract. No business text,
 // credentials or data contents are collected. A visible layout shell alone
@@ -343,6 +345,8 @@ function presentationSnapshot({scenario,wantedIds,requireReady=false}) {
     rendererReady,runtimeDataSources:runtime.length,currentDataReady,retainedDataUsable,
     state:!current?'target_lost':!rendererReady?'renderer_incomplete':
       !runtime.length?'renderer_only':currentDataReady?'current_data_ready':'data_incomplete'}
+  const input = window.__adaosE2eSwitchInput
+  if (current && input?.scenario === scenario) snapshot.switchInput = {...input, observationMs:performance.now()}
   return requireReady && !['renderer_only','current_data_ready'].includes(snapshot.state) ? false : snapshot
 }
 
@@ -458,6 +462,12 @@ async function switchTo(target, warmup, index) {
     await menu.waitFor({state:'hidden',timeout:10000})
     row.selectionSettledMs=performance.now()-started
     row.presentation=await observePresentation(target.scenario_id,wanted,started,await firstPresentation)
+    const input=row.presentation.final.switchInput
+    assert.ok(input?.sequence>lastSwitchInputSequence && input.inputMs<=input.dispatchMs &&
+      input.dispatchMs<=input.observationMs, 'Expected a new trusted click in the selected browser document')
+    lastSwitchInputSequence=input.sequence
+    row.browserInputTiming={inputDispatchMs:input.dispatchMs-input.inputMs,
+      currentDataReadyMs:row.presentation.final.state==='current_data_ready'?input.observationMs-input.inputMs:null}
     row.widgetIds=await visibleWidgetIds()
     if (warmup) ids.set(target.scenario_id,row.widgetIds)
     const observation=await materialization()
@@ -771,6 +781,8 @@ try {
     selectionSettledMs:distribution(rows.map(row=>row.selectionSettledMs)),
     liveUpdateBytes:distribution(rows.map(row=>row.liveUpdateBytes)),
     currentDataReadyMs:distribution(rows.map(row=>row.presentation?.currentDataReadyMs)),
+    browserInputDispatchMs:distribution(rows.map(row=>row.browserInputTiming?.inputDispatchMs)),
+    browserInputToCurrentDataReadyMs:distribution(rows.map(row=>row.browserInputTiming?.currentDataReadyMs)),
     presentationStates:Object.fromEntries([...new Set(rows.map(row=>row.presentation?.final?.state||'unobserved'))]
       .map(state=>[state,rows.filter(row=>(row.presentation?.final?.state||'unobserved')===state).length])),
   }))

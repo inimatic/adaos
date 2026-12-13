@@ -1,5 +1,23 @@
 export const presentRuntimeDataStates = ['ready', 'refreshing']
 
+// Installed only in the test document. Record the browser input clock before
+// application handlers run, independently of Playwright actionability waits.
+export function installSwitchInputObservation() {
+  if (window.top !== window) return
+  let sequence = 0
+  window.addEventListener('click', event => {
+    if (!event.isTrusted || !(event.target instanceof Element)) return
+    const entry = event.target.closest('.application-switch-menu .switch-entry[data-scenario-id]')
+    if (!entry) return
+    window.__adaosE2eSwitchInput = {
+      sequence: ++sequence,
+      scenario: entry.getAttribute('data-scenario-id'),
+      inputMs: event.timeStamp,
+      dispatchMs: performance.now(),
+    }
+  }, {capture:true, passive:true})
+}
+
 export function missingRequiredData(required, states, runtimeKinds = ['api', 'mcp', 'skill', 'resourceQuery']) {
   return required.filter(id => !states.some(state => state.id === id && presentRuntimeDataStates.includes(state.state)
     && state.has_value === 'true' && runtimeKinds.includes(state.kind)))
