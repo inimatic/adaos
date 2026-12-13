@@ -5804,6 +5804,7 @@ def _verify_expected_scenario_release(
     *,
     component_cut: tuple[int, str] | None = None,
     verified_component_cut: list[tuple[int, str]] | None = None,
+    workspace_is_dev: bool | None = None,
 ) -> bool | RuntimeAuthorityObservation:
     from adaos.services.applications.lifecycle import trial_launcher_blocker
     from adaos.services.applications.runtime_selection import (
@@ -5815,18 +5816,21 @@ def _verify_expected_scenario_release(
     from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
 
     ctx = get_ctx()
+    workspace_classification = {"workspace_is_dev": workspace_is_dev} if workspace_is_dev is not None else {}
     try:
         if (component_cut is not None and not return_observation
                 and isinstance(runtime_authority_digest, str)):
             current = recheck_bound_placed_scenario_release(
                 ctx, webspace_id, scenario_id, expectation.application_id,
-                expectation.release_digest, runtime_authority_digest, component_cut,
+                expectation.release_digest, runtime_authority_digest, component_cut, **workspace_classification,
             )
             if current is not None:
                 if current and verified_component_cut is not None:
                     verified_component_cut.append(component_cut)
                 return current
-        observed = addressed_scenario_release_observation(ctx, webspace_id, scenario_id, observe_admission=True)
+        observed = addressed_scenario_release_observation(
+            ctx, webspace_id, scenario_id, observe_admission=True, **workspace_classification,
+        )
         if observed is None or not expectation.matches(observed.authority.application_id, observed.authority.release_digest):
             return False
         # A preflight before placement attachment binds the requested
@@ -5881,27 +5885,37 @@ def _prepare_current_navigation_release_check(
         require_navigation_release_identity(webspace_id, request_id, scenario_id, identity)
     component_cut = navigation_runtime_authority_component_cut(webspace_id, request_id)
 
-    def verify_options():
-        return {"component_cut": component_cut} if component_cut is not None else {}
+    def verify_options(workspace_is_dev: bool | None) -> dict[str, Any]:
+        options: dict[str, Any] = {}
+        if component_cut is not None:
+            options["component_cut"] = component_cut
+        if workspace_is_dev is not None:
+            options["workspace_is_dev"] = workspace_is_dev
+        return options
 
-    def verify_desktop_access() -> None:
-        if desktop_access is not None:
-            from adaos.services.desktop_applications import require_desktop_navigation_access
+    def verify_desktop_access() -> bool | None:
+        if desktop_access is None:
+            return None
+        from adaos.services.desktop_applications import require_desktop_navigation_access
 
-            actual_identity = identity if isinstance(identity, Mapping) else {}
-            require_desktop_navigation_access(
-                webspace_id, desktop_access.principal, bound=desktop_access,
-                administer=target.set_home,
-                application_id=actual_identity.get("application_id"),
-                release_digest=actual_identity.get("application_release_digest"),
-            )
+        actual_identity = identity if isinstance(identity, Mapping) else {}
+        workspace_kinds: list[str | None] = []
+        require_desktop_navigation_access(
+            webspace_id, desktop_access.principal, bound=desktop_access,
+            administer=target.set_home,
+            application_id=actual_identity.get("application_id"),
+            release_digest=actual_identity.get("application_release_digest"),
+            **({"workspace_kind_sink": workspace_kinds} if expectation is not None else {}),
+        )
+        observed_kind = workspace_kinds[0] if workspace_kinds else None
+        return observed_kind == workspace_index.KIND_DEV if observed_kind is not None else None
 
     if not prepare_launch_profile:
         def verify_current():
-            if desktop_access is not None:
-                verify_desktop_access()
+            workspace_is_dev = verify_desktop_access()
             if expectation is not None and not _verify_expected_scenario_release(
-                webspace_id, scenario_id, expectation, identity.get("runtime_authority_digest"), **verify_options(),
+                webspace_id, scenario_id, expectation, identity.get("runtime_authority_digest"),
+                **verify_options(workspace_is_dev),
             ):
                 raise ApplicationReleaseChanged()
             return None
@@ -5912,7 +5926,7 @@ def _prepare_current_navigation_release_check(
         # second synchronous APREG read on the YDoc owner. A bound Open
         # discloses it only if the exact following native admission observes
         # the same prepared discovery cut.
-        verify_desktop_access()
+        workspace_is_dev = verify_desktop_access()
         profile, cut = None, None
         try:
             from adaos.services.application_registry_projection import ApplicationRegistryProjection
@@ -5927,7 +5941,7 @@ def _prepare_current_navigation_release_check(
         verified_cut: list[tuple[int, str]] = []
         allowed = _verify_expected_scenario_release(
             webspace_id, scenario_id, expectation, identity.get("runtime_authority_digest"),
-            **verify_options(), **({"verified_component_cut": verified_cut} if cut is not None else {}),
+            **verify_options(workspace_is_dev), **({"verified_component_cut": verified_cut} if cut is not None else {}),
         )
         if not allowed:
             raise ApplicationReleaseChanged()

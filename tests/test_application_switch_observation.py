@@ -152,6 +152,63 @@ def test_current_application_access_is_required_at_actual_native_first_placement
     assert r.store.read_application_runtime_channel(r.beta.application_id).placement(r.room) is not None
 
 
+@pytest.mark.parametrize("bound_cut", [False, True])
+def test_current_navigation_fence_uses_one_workspace_observation(native_launcher, monkeypatch, bound_cut):
+    from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation
+    from adaos.services.applications.runtime_placement import attach_scenario_runtime
+    from adaos.services.applications.runtime_selection import addressed_scenario_release_observation
+    from adaos.services.desktop_applications import require_desktop_navigation_access
+    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.workspaces import index
+
+    r = native_launcher
+    scenario = "family_tasks"
+    bound = require_desktop_navigation_access(r.room, r.visitor,
+        application_id=r.beta.application_id, release_digest=r.beta.release_digest)
+    observed = addressed_scenario_release_observation(r.ctx, r.room, scenario, observe_admission=True)
+    assert attach_scenario_runtime(r.ctx, r.room, scenario,
+        release_expectation=ApplicationReleaseExpectation(r.beta.application_id, r.beta.release_digest, observed.digest),
+        open_observation=observed, desktop_access=bound)
+    placed = addressed_scenario_release_observation(r.ctx, r.room, scenario, observe_admission=True)
+    assert placed.component_cut is not None
+    for name in ("_navigations", "_navigation_requests", "_selector_commits"):
+        monkeypatch.setattr(convergence, name, OrderedDict())
+    request_id = "nav:shared-current-workspace-observation"
+    assert convergence.claim_navigation(r.room, request_id, target=convergence.NavigationTarget(
+        scenario, release_expectation=r.expectation, desktop_access=bound,
+    ))
+    convergence.bind_navigation_runtime_authority(r.room, request_id, scenario, placed.digest,
+        component_cut=placed.component_cut if bound_cut else None)
+    identity = {"schema": "adaos.materialization.identity.v1", "webspace_id": r.room, "scenario_id": scenario,
+        "application_id": r.beta.application_id, "application_release_digest": r.beta.release_digest,
+        "runtime_authority_digest": placed.digest}
+    original_kind, original_exists = index.get_workspace_kind, index.workspace_exists
+    reads = []
+
+    def observe_kind(webspace):
+        reads.append(("kind", webspace))
+        return original_kind(webspace)
+
+    def observe_presence(webspace):
+        reads.append(("exists", webspace))
+        return original_exists(webspace)
+
+    monkeypatch.setattr(index, "get_workspace_kind", observe_kind)
+    monkeypatch.setattr(index, "workspace_exists", observe_presence)
+    check = runtime._prepare_current_navigation_release_check(r.room, request_id, scenario, identity)
+    assert check is not None
+    check()
+    check()
+    assert reads == [("kind", r.room), ("kind", r.room)]
+
+    monkeypatch.setattr(index, "get_workspace_kind", lambda _webspace: index.KIND_DEV)
+    with pytest.raises(ApplicationReleaseChanged):
+        check()
+    r.policy.revoke(r.owner, r.room, r.desktop_grant["grant_id"])
+    with pytest.raises(CallerAccessDenied, match="desktop_access_denied"):
+        check()
+
+
 def test_native_placement_writer_rechecks_desktop_after_preflight(native_launcher, monkeypatch):
     from adaos.domain.application import ApplicationReleaseExpectation
     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel

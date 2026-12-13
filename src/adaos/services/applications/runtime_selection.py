@@ -910,6 +910,7 @@ def recheck_bound_placed_scenario_release(
     ctx: AgentContext, webspace_id: str, scenario_id: str,
     application_id: str, release_digest: str, runtime_authority_digest: str,
     component_cut: tuple[int, str],
+    *, workspace_is_dev: bool | None = None,
 ) -> bool | None:
     """Recheck the bound native placement without repeating discovery.
 
@@ -923,7 +924,9 @@ def recheck_bound_placed_scenario_release(
     from .lifecycle import trial_launcher_blocker
 
     with read_phase("workspace_classification"):
-        if application_workspace_is_dev(ctx, webspace_id) is not False:
+        if workspace_is_dev is None:
+            workspace_is_dev = application_workspace_is_dev(ctx, webspace_id)
+        if workspace_is_dev is not False:
             return False
     state = Path(ctx.paths.state_dir())
     store = ApplicationStore(state)

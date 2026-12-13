@@ -136,12 +136,13 @@ def require_desktop_navigation_access(
     webspace_id: str, principal: DesktopPrincipal, *, administer: bool | None = None,
     application_id: str | None = None, release_digest: str | None = None,
     bound: DesktopNavigationAccess | None = None,
+    workspace_kind_sink: list[str | None] | None = None,
 ) -> DesktopNavigationAccess:
-    """Current policy plus a separate current native Workspace observation."""
+    """Observe current policy and the requested native Workspace facts."""
     import sqlite3
     from adaos.services.personalization_access import PersonalizationAccessError
     from adaos.services.policy.caller import CallerAccessDenied
-    from adaos.services.workspaces.index import workspace_exists
+    from adaos.services.workspaces.index import get_workspace_kind, workspace_exists
 
     binding = require_desktop_navigation_policy(
         webspace_id, principal, administer=administer, application_id=application_id,
@@ -150,11 +151,14 @@ def require_desktop_navigation_access(
     # The Workspace catalog has its own owner/lock hierarchy. Never carry the
     # access-facts transaction across that separate owner observation.
     try:
-        present = workspace_exists(webspace_id)
+        kind = get_workspace_kind(webspace_id) if workspace_kind_sink is not None else None
+        present = kind is not None or workspace_exists(webspace_id)
     except (sqlite3.Error, OSError) as exc:
         raise PersonalizationAccessError("workspace_catalog_unavailable") from exc
     if not present:
         raise CallerAccessDenied("desktop_access_denied")
+    if workspace_kind_sink is not None:
+        workspace_kind_sink.append(kind)
     return binding
 
 
