@@ -9,6 +9,7 @@ import httpx
 
 from adaos.domain.distributed_runtime import ServiceInstance
 from adaos.services.operational_errors import normalized_error_code
+from adaos.services.subnet.rpc_errors import MemberRpcNotSent, RemoteMemberRpcError
 
 from .operations import (
     RetryableTopologyPhaseError,
@@ -211,23 +212,31 @@ class MemberLinkServiceInvocationTransport:
             )
         except TimeoutError as exc:
             raise UncertainTopologyPhaseError("remote_service_ack_timeout") from exc
-        except ConnectionError as exc:
+        except MemberRpcNotSent as exc:
             raise RetryableTopologyPhaseError("remote_service_member_link_unavailable") from exc
+        except ConnectionError as exc:
+            raise UncertainTopologyPhaseError("remote_service_member_link_outcome_unknown") from exc
+        except RemoteMemberRpcError as exc:
+            if exc.code == "member_rpc_busy" and not exc.remote_type:
+                # The member scheduler emits this plain reply before dispatch.
+                raise RetryableTopologyPhaseError(exc.code) from exc
+            if exc.remote_type == "uncertaintopologyphaseerror":
+                raise UncertainTopologyPhaseError(exc.code) from exc
+            if exc.code in {"member_not_connected", "member_rpc_busy", "link_closed", "link_replaced"}:
+                raise UncertainTopologyPhaseError("remote_service_member_link_outcome_unknown") from exc
+            raise TopologyExecutionError(exc.code) from exc
         except RuntimeError as exc:
-            reason = str(exc)
-            for code in (
-                "member_not_connected",
-                "member_rpc_busy",
-                "link_replaced",
-            ):
-                if code in reason:
-                    raise RetryableTopologyPhaseError(code) from exc
             raise TopologyExecutionError(
-                normalized_error_code(reason, fallback="remote_service_failed")
+                normalized_error_code(exc, fallback="remote_service_failed")
             ) from exc
         if not isinstance(body, Mapping) or body.get("schema") != SERVICE_INVOCATION_RESULT_SCHEMA:
-            raise TopologyExecutionError("remote_service_response_schema_invalid")
-        return _bounded_json(body.get("result"), reason="service_invocation_result")
+            raise UncertainTopologyPhaseError("remote_service_response_schema_invalid")
+        if body.get("request_id") != request_id or "result" not in body:
+            raise UncertainTopologyPhaseError("remote_service_response_identity_unconfirmed")
+        try:
+            return _bounded_json(body["result"], reason="service_invocation_result")
+        except TopologyExecutionError as exc:
+            raise UncertainTopologyPhaseError(str(exc)) from exc
 
 
 def execute_service_invocation_request(

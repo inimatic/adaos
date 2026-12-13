@@ -83,6 +83,10 @@ def member_rpc_error_payload(exc: BaseException) -> dict[str, str]:
     return payload
 
 
+class MemberRpcNotSent(ConnectionError):
+    """The local link owner could not dispatch the request."""
+
+
 class RemoteMemberRpcError(RuntimeError):
     def __init__(self, code: str, *, remote_type: str = "") -> None:
         self.code = rpc_error_code(code)

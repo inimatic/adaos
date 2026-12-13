@@ -734,6 +734,70 @@ def test_member_service_invocation_sanitizes_unknown_runtime_error() -> None:
     assert "private" not in str(raised.value)
 
 
+@pytest.mark.parametrize("settlement", ["member_absent", "link_closed", "different_receipt"])
+def test_member_invocation_distinguishes_unsent_calls_from_an_unsettled_result(settlement):
+    import asyncio
+
+    from adaos.services.distributed_runtime.operations import UncertainTopologyPhaseError
+    from adaos.services.subnet.link_manager import HubLinkManager, HubMemberLink
+
+    async def verify():
+        manager = HubLinkManager()
+        manager._owner_loop = asyncio.get_running_loop()
+        effects = []
+
+        class FixtureMember:
+            async def send_json(self, message):
+                effects.append(message["params"]["request_id"])
+                if settlement == "link_closed":
+                    await manager.unregister(link.node_id, expected_link=link)
+                    return
+                await manager.handle_rpc_response(link, {
+                    "id": message["id"], "ok": True,
+                    "result": {"schema": "adaos.distributed.service_invocation_result.v1",
+                               "request_id": "other-operation", "result": {"completed": True}},
+                })
+
+        link = HubMemberLink(node_id="node-b", websocket=FixtureMember())
+        if settlement == "member_absent":
+            expected_error = RetryableTopologyPhaseError
+            expected_effects = []
+        else:
+            manager._links[link.node_id] = link
+            expected_error = UncertainTopologyPhaseError
+            expected_effects = ["fixture-effect-1"]
+        transport = MemberLinkServiceInvocationTransport(rpc_call=manager.rpc_call_sync, source_node_id="node-a")
+        with pytest.raises(expected_error):
+            await asyncio.wait_for(asyncio.to_thread(
+                transport.invoke, instance=_instance("documents-node-b", link.node_id),
+                operation_id="apply_fixture", arguments={}, request_id="fixture-effect-1",
+                timeout_seconds=2.0, actor_ref="skill:document_coordinator",
+            ), timeout=6.0)
+        assert effects == expected_effects
+        assert not link.pending_rpc
+
+    asyncio.run(verify())
+
+
+def test_member_invocation_retries_only_the_pre_dispatch_busy_reply():
+    from adaos.services.distributed_runtime.operations import UncertainTopologyPhaseError
+    from adaos.services.subnet.rpc_errors import member_rpc_error_payload, remote_member_rpc_error
+
+    for wire_error, expected in (
+        ("member_rpc_busy", RetryableTopologyPhaseError),
+        (member_rpc_error_payload(RuntimeError("member_rpc_busy")), UncertainTopologyPhaseError),
+        (member_rpc_error_payload(UncertainTopologyPhaseError("service_invocation_skill_timeout")), UncertainTopologyPhaseError),
+    ):
+        def rpc_call(*_args, **_kwargs):
+            raise remote_member_rpc_error(wire_error)
+
+        transport = MemberLinkServiceInvocationTransport(rpc_call=rpc_call, source_node_id="node-a")
+        with pytest.raises(expected):
+            transport.invoke(instance=_instance("documents-node-b", "node-b"), operation_id="apply_fixture",
+                arguments={}, request_id="fixture-effect-1", timeout_seconds=2.0,
+                actor_ref="skill:document_coordinator")
+
+
 def test_member_topology_transport_normalizes_known_runtime_error() -> None:
     def rpc_call(*_args, **_kwargs):
         raise RuntimeError("member_not_connected authorization:private-token")
