@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from adaos.services.applications.registry_navigation import ComponentCandidates, MaterializationReadCut
     from adaos.services.applications.runtime_selection import RuntimeAuthorityObservation
     from adaos.services.desktop_access import DesktopPrincipal
+    from adaos.services.yjs.projection_convergence import InvocationPublicationCut
 
 from adaos.domain.project_events import (
     BUILDER_CONTEXT_SELECTED,
@@ -6184,6 +6185,7 @@ def get_webspace_rebuild_materialized_payload(webspace_id: str) -> dict[str, Any
 def observe_invocation_materialization(
     webspace_id: str, generation: str, scenario_id: str, *,
     modal_id: str | None = None, launcher_id: str | None = None,
+    expected_publication: InvocationPublicationCut | None = None,
 ):
     """Address the ready resolver receipt without cloning the UI payload."""
     from adaos.domain.invocation import InvocationAdmissionError
@@ -6212,6 +6214,7 @@ def observe_invocation_materialization(
     return invocation_surface(
         webspace_id, generation, scenario_id, modal_id=modal_id, launcher_id=launcher_id,
         committed_navigation_id=committed_navigation_id,
+        expected_publication=expected_publication,
         **({"superseded_rebuild_id": superseded_rebuild_id} if superseded_rebuild_id is not None else {}),
     )
 

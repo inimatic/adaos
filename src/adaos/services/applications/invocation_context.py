@@ -28,7 +28,7 @@ from adaos.services.artifact_pipeline.packages import (
     ContentAddressedPackageStore, PackageVerificationError,
 )
 from adaos.services.scenario.invocation_surfaces import MaterializedLauncher
-from adaos.services.yjs.projection_convergence import MaterializationLaunchObservation
+from adaos.services.yjs.projection_convergence import InvocationPublicationCut, MaterializationLaunchObservation
 from .invocation_authority import ApplicationInvocationAuthority, SelectedAuthority
 
 
@@ -213,9 +213,12 @@ class InvocationContextService:
         modal_id: str | None = None, launcher_id: str | None = None,
         claimed_application_id: str | None = None, claimed_release_digest: str | None = None,
         session_expires_at: float | None = None,
+        expected_publication: InvocationPublicationCut | None = None,
     ) -> IssuedInvocationContext:
+        publication_scope = {"expected_publication": expected_publication} if expected_publication is not None else {}
         observation = self.observe(
             webspace_id, generation, scenario_id, modal_id=modal_id, launcher_id=launcher_id,
+            **publication_scope,
         )
         self._check_subject(observation, principal)
         if observation.launcher is not None:
@@ -244,6 +247,7 @@ class InvocationContextService:
         # a navigation/selection that changed while the file was read.
         latest = self.observe(
             webspace_id, generation, scenario_id, modal_id=origin.modal_ref, launcher_id=origin.launcher_ref,
+            **publication_scope,
         )
         if latest.materialization_digest != observation.materialization_digest:
             raise InvocationAdmissionError("context_stale", "materialization_changed")

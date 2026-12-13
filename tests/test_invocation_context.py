@@ -1,7 +1,10 @@
 """Core launch references are actual owner receipts, not Yjs/app hints."""
+import asyncio
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import replace
 import json
+import threading
 import time
 from types import SimpleNamespace
 
@@ -816,7 +819,8 @@ def test_actual_resolution_and_apply_preserve_private_launch_receipt(world, monk
     assert runtime.resolve_webspace(collision).launch_surfaces == []
 
 
-def test_authenticated_context_http_is_not_shared_snapshot_cache(world, desktop_authority, monkeypatch):
+@pytest.fixture
+def invocation_context_http(world, monkeypatch):
     from adaos.apps.api import invocation_context as api, node_api
     from adaos.apps.api.desktop_access import require_desktop_caller
 
@@ -827,12 +831,17 @@ def test_authenticated_context_http_is_not_shared_snapshot_cache(world, desktop_
     path = "/api/node/yjs/webspaces/{webspace_id}/invocation-context"
     app.add_api_route(path, node_api.node_yjs_webspace_invocation_context, methods=["POST"],
                       dependencies=[Depends(require_desktop_caller)])
+    url = path.replace("{webspace_id}", "desktop")
+    with TestClient(app) as client:
+        yield client, url
+
+
+def test_authenticated_context_http_is_not_shared_snapshot_cache(world, desktop_authority, invocation_context_http):
+    client, url = invocation_context_http
     request = {
         "projection_generation": "g1", "scenario_id": "web_desktop",
         "modal_id": world.surface.modal_id, "launcher_id": world.surface.launcher_id,
     }
-    client = TestClient(app)
-    url = path.replace("{webspace_id}", "desktop")
     assert client.post(url, json=request).status_code == 401
     guest = SubjectRef("user", "guest-user")
     guest_token = credential(desktop_authority, guest)
@@ -842,3 +851,96 @@ def test_authenticated_context_http_is_not_shared_snapshot_cache(world, desktop_
     assert result.headers["cache-control"] == "no-store"
     assert result.json()["application_id"] == "modal-app"
     assert world.service.resolve(result.json()["invocation_context_ref"], principal(), webspace_id="desktop")
+
+
+@pytest.mark.parametrize("outcome", ["published", "revoked", "superseded", "reused_generation", "timeout"])
+def test_http_context_waits_for_the_exact_staged_navigation(
+    world, desktop_authority, invocation_context_http, monkeypatch, outcome,
+):
+    from adaos.apps.api import invocation_context as api
+    from adaos.domain.application import ApplicationReleaseExpectation
+
+    client, url = invocation_context_http
+    space, request, scenario = "desktop", "nav:context-wait", "web_desktop"
+    target = convergence.NavigationTarget(scenario, release_expectation=ApplicationReleaseExpectation(
+        world.host.application_id, world.host_release.release_digest,
+    ))
+    assert convergence.claim_navigation(space, request, target=target)
+    staged = {**world.contract, "generation": "g2", "navigation_id": request}
+    assert convergence.stage_navigation_generation(space, request, staged)
+    owner = desktop_authority.access.owner
+    headers = {"X-AdaOS-Desktop-Credential": credential(desktop_authority, owner)}
+    body = {"projection_generation": "g2", "scenario_id": scenario}
+    attempted = threading.Event()
+    observe = world.service.observe
+
+    def observe_before_publication(*args, **kwargs):
+        try:
+            return observe(*args, **kwargs)
+        except InvocationAdmissionError as exc:
+            if exc.reason == "materialization_rebuilding":
+                attempted.set()
+            raise
+
+    monkeypatch.setattr(world.service, "observe", observe_before_publication)
+    if outcome == "reused_generation":
+        require_principal = api.verified_browser_invocation_principal
+
+        def recheck_after_new_claim(*args, **kwargs):
+            if attempted.is_set():
+                assert convergence.claim_navigation(space, "nav:replacement", target=target)
+                convergence.publish(space, {**staged, "navigation_id": "nav:replacement"}, launch_surfaces=[])
+            return require_principal(*args, **kwargs)
+
+        monkeypatch.setattr(api, "verified_browser_invocation_principal", recheck_after_new_claim)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(client.post, url, json=body, headers=headers)
+        assert attempted.wait(timeout=10)
+        convergence.publish(space, staged)
+        with pytest.raises(FutureTimeout):
+            pending.result(timeout=0.075)
+        if outcome == "revoked":
+            desktop_authority.access.revoke_session("session-" + owner.id, actor=owner)
+        if outcome == "superseded":
+            assert convergence.claim_navigation(space, "nav:replacement", target=target)
+        elif outcome != "timeout":
+            convergence.publish(space, staged, launch_surfaces=[])
+        result = pending.result(timeout=10)
+
+    if outcome == "published":
+        assert result.status_code == 200, result.json()
+        assert result.json()["projection_generation"] == "g2"
+        assert result.json()["application_id"] == world.host.application_id
+        assert result.headers["cache-control"] == "no-store"
+    else:
+        assert result.status_code == (403 if outcome == "revoked" else 409)
+        assert "invocation_context_ref" not in result.json()
+
+
+@pytest.mark.asyncio
+async def test_publication_wait_releases_its_bounded_slot_on_cancellation(world, monkeypatch):
+    from adaos.domain.application import ApplicationReleaseExpectation
+
+    monkeypatch.setattr(convergence, "_MAX_INVOCATION_PUBLICATION_WAITERS", 1)
+    target = convergence.NavigationTarget("web_desktop", release_expectation=ApplicationReleaseExpectation(
+        world.host.application_id, world.host_release.release_digest,
+    ))
+    assert convergence.claim_navigation("desktop", "nav:waiter", target=target)
+    staged = {**world.contract, "generation": "g2", "navigation_id": "nav:waiter"}
+    assert convergence.stage_navigation_generation("desktop", "nav:waiter", staged)
+    with pytest.raises(convergence.InvocationPublicationPending) as pending:
+        convergence.invocation_surface("desktop", "g2", "web_desktop")
+    publication = pending.value.publication
+
+    first = asyncio.create_task(publication.wait(timeout=1))
+    await asyncio.sleep(0)
+    assert not await publication.wait(timeout=1)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    second = asyncio.create_task(publication.wait(timeout=1))
+    await asyncio.sleep(0)
+    convergence.publish("desktop", staged, launch_surfaces=[])
+    assert await second

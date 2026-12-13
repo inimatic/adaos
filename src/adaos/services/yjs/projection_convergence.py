@@ -29,12 +29,14 @@ _origin_recoveries: dict[str, _RestoredProjectionOrigin] = {}
 _repairs: OrderedDict[tuple[str, str, str], float] = OrderedDict()
 _navigations: OrderedDict[str, str] = OrderedDict()
 _navigation_requests: OrderedDict[tuple[str, str], _NavigationRequest] = OrderedDict()
+_invocation_publication_waiters: dict[asyncio.Future[bool], InvocationPublicationCut] = {}
 _selector_commits: OrderedDict[str, _SelectorCommitState] = OrderedDict()
 _browser_navigation_sequences: OrderedDict[tuple[str, str], int] = OrderedDict()
 _BROWSER_NAVIGATION_ID = re.compile(r"nav:browser:([0-9a-f]{32}):([1-9][0-9]{0,15})")
 _MAX_NAVIGATION_REQUESTS = 1024
 _MAX_WEBSPACES = 256
 _MAX_CLIENTS = 32
+_MAX_INVOCATION_PUBLICATION_WAITERS = 64
 _navigation_gates: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _UNOBSERVED = object()
 _NULLABLE_IDENTITY_FINGERPRINT_FIELDS = frozenset({
@@ -76,6 +78,73 @@ class NavigationTarget:
 class _StagedProjection:
     generation: str
     payload_hash: str
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationPublicationCut:
+    webspace_id: str
+    request_id: str
+    scenario_id: str
+    stage: _StagedProjection
+
+    def _published(self) -> bool:
+        # Called under the convergence lock, after the owning publish step.
+        current = _projections.get(self.webspace_id) or {}
+        record = _navigation_requests.get((self.webspace_id, self.request_id))
+        return (
+            _navigations.get(self.webspace_id) == self.request_id
+            and record is not None and record.projected and not isinstance(record.settlement, _NavigationFailure)
+            and current.get("navigation_id") == self.request_id
+            and current.get("scenario_id") == self.scenario_id
+            and current.get("generation") == self.stage.generation
+            and current.get("payload_hash") == self.stage.payload_hash
+            and current.get("complete") is True
+            and current.get("_launch_surfaces") is not None
+        )
+
+    async def wait(self, *, timeout: float) -> bool:
+        """Wait outside the control lane for this exact owner publication."""
+        with _lock:
+            if self._published():
+                return True
+            record = _navigation_requests.get((self.webspace_id, self.request_id))
+            if (_navigations.get(self.webspace_id) != self.request_id
+                    or record is None or record.projected or record.settlement is not None
+                    or record.staged_projection != self.stage
+                    or len(_invocation_publication_waiters) >= _MAX_INVOCATION_PUBLICATION_WAITERS):
+                return False
+            future = asyncio.get_running_loop().create_future()
+            _invocation_publication_waiters[future] = self
+        try:
+            return await asyncio.wait_for(future, timeout)
+        except TimeoutError:
+            return False
+        finally:
+            with _lock:
+                _invocation_publication_waiters.pop(future, None)
+
+
+class InvocationPublicationPending(InvocationAdmissionError):
+    def __init__(self, publication: InvocationPublicationCut) -> None:
+        super().__init__("context_stale", "materialization_rebuilding")
+        self.publication = publication
+
+
+def _resolve_publication_wait(future: asyncio.Future[bool], published: bool) -> None:
+    if not future.done():
+        future.set_result(published)
+
+
+def _finish_invocation_publication_waits(webspace: str, request_id: str) -> None:
+    """Notify this request's bounded waiters after the committed owner change."""
+    for future, cut in tuple(_invocation_publication_waiters.items()):
+        if (webspace, request_id) == (cut.webspace_id, cut.request_id):
+            _invocation_publication_waiters.pop(future, None)
+            try:
+                future.get_loop().call_soon_threadsafe(_resolve_publication_wait, future, cut._published())
+            except RuntimeError:
+                # The requesting loop can close during runtime shutdown.
+                pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,8 +331,11 @@ def claim_navigation(
             else _NavigationRequest(target=target)
         )
         _navigation_requests.move_to_end(key)
+        previous_request = _navigations.get(webspace)
         _navigations[webspace] = request_id
         _navigations.move_to_end(webspace)
+        if previous_request and previous_request != request_id:
+            _finish_invocation_publication_waits(webspace, previous_request)
         while len(_navigation_requests) > _MAX_NAVIGATION_REQUESTS:
             retired = next((candidate for candidate in _navigation_requests
                             if _navigations.get(candidate[0]) != candidate[1]), None)
@@ -338,6 +410,8 @@ def stage_navigation_generation(webspace: str, request_id: str, contract: Mappin
         staged = _StagedProjection(generation, payload_hash)
         if record.staged_projection != staged:
             _navigation_requests[key] = replace(record, staged_projection=staged)
+            if record.staged_projection is not None:
+                _finish_invocation_publication_waits(webspace, request_id)
         return True
 
 
@@ -547,6 +621,7 @@ def complete_retained_navigation(
                 and retained_projection_contract(webspace, scenario_id) != expected_projection):
             return None
         _navigation_requests[key] = replace(record, settlement=scenario_id)
+        _finish_invocation_publication_waits(webspace, request_id)
         return True
 
 
@@ -581,6 +656,7 @@ def reject_navigation_before_materialization(
             else "navigation_rejected"
         )
         _navigation_requests[key] = replace(record, settlement=_NavigationFailure(reason, retained), staged_projection=None)
+        _finish_invocation_publication_waits(webspace, request_id)
         return True
 
 
@@ -596,6 +672,7 @@ def fail_navigation_commit(webspace: str, request_id: str) -> bool:
         _navigation_requests[key] = replace(
             record, settlement=_NavigationFailure("navigation_commit_failed", None), staged_projection=None,
         )
+        _finish_invocation_publication_waits(webspace, request_id)
         return True
 
 
@@ -854,6 +931,7 @@ def publish(
                 # still-resident projection. Projection and navigation caches
                 # have separate eviction lifecycles.
                 _navigation_requests[key] = replace(record, projected=True, staged_projection=None)
+                _finish_invocation_publication_waits(webspace, navigation_id)
         while len(_projections) > _MAX_WEBSPACES:
             evicted, _ = _projections.popitem(last=False)
             _origin_recoveries.pop(evicted, None)
@@ -951,6 +1029,7 @@ def invocation_surface(
     modal_id: str | None = None, launcher_id: str | None = None,
     committed_navigation_id: str | None = None,
     superseded_rebuild_id: str | None = None,
+    expected_publication: InvocationPublicationCut | None = None,
 ) -> MaterializationLaunchObservation:
     """Read one actual resolver publication, never browser/room metadata.
 
@@ -959,6 +1038,12 @@ def invocation_surface(
     authenticated principal, actual Application owner and current policy.
     """
     with _lock:
+        if expected_publication is not None and (
+            (webspace, generation, scenario_id) != (
+                expected_publication.webspace_id, expected_publication.stage.generation, expected_publication.scenario_id,
+            ) or not expected_publication._published()
+        ):
+            raise InvocationAdmissionError("context_stale", "materialization_changed")
         current = _projections.get(webspace)
         if current is None or current.get("generation") != generation or current.get("scenario_id") != scenario_id:
             request_id = _navigations.get(webspace)
@@ -971,7 +1056,9 @@ def invocation_surface(
                 # The exact observed new render can wait for its own commit.
                 # Arbitrary/old generations cannot use this retry condition,
                 # and no launch or grant is issued until actual publication.
-                raise InvocationAdmissionError("context_stale", "materialization_rebuilding")
+                raise InvocationPublicationPending(InvocationPublicationCut(
+                    webspace, request_id, scenario_id, pending.staged_projection,
+                ))
         if current is None:
             raise InvocationAdmissionError("context_missing", "materialization_unpublished")
         if current.get("generation") != generation or current.get("scenario_id") != scenario_id:
