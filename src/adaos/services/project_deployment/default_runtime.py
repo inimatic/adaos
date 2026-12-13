@@ -23,7 +23,11 @@ from adaos.services.artifact_pipeline.channels import ReleaseRepository
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.releases import ReleasePlan
 from adaos.services.distributed_runtime.bootstrap import configure_distributed_runtime
-from adaos.services.distributed_runtime.executor_observation import EXECUTOR_OBSERVATION_METHOD
+from adaos.services.distributed_runtime.executor_observation import (
+    EXECUTOR_OBSERVATION_METHOD,
+    EXECUTOR_OBSERVATION_PROTOCOL,
+    EXECUTOR_OBSERVATION_PROTOCOL_VERSION,
+)
 from adaos.services.eventbus import emit as bus_emit
 from adaos.services.distributed_runtime import (
     MemberLinkServiceInvocationTransport,
@@ -71,9 +75,12 @@ def _call_member_runtime(
 ) -> Any:
     from adaos.services.subnet.link_manager import get_hub_link_manager
 
+    executor_observation = method == EXECUTOR_OBSERVATION_METHOD
     return get_hub_link_manager().rpc_call_sync(
         node_id, method=method, params=params, timeout=timeout,
-        end_to_end_timeout=method == EXECUTOR_OBSERVATION_METHOD,
+        end_to_end_timeout=executor_observation,
+        reported_protocol=(EXECUTOR_OBSERVATION_PROTOCOL, EXECUTOR_OBSERVATION_PROTOCOL_VERSION)
+        if executor_observation else None,
     )
 
 
@@ -168,6 +175,7 @@ def deployment_runtime_inventory_payload(ctx: AgentContext | None = None) -> dic
             "project_activation": "1",
             "distributed_runtime": "1",
             "distributed_topology": "1",
+            EXECUTOR_OBSERVATION_PROTOCOL: EXECUTOR_OBSERVATION_PROTOCOL_VERSION,
         },
         "labels": labels,
         "capacity": {

@@ -15,6 +15,7 @@ from typing import Any, Callable, Mapping
 from uuid import uuid4
 
 from adaos.domain.artifact_release import canonical_json_bytes, canonical_payload_digest
+from adaos.services.subnet.rpc_errors import MemberRpcIncompatibleProtocol
 
 from .operations import TopologyExecutionError
 
@@ -22,6 +23,8 @@ from .operations import TopologyExecutionError
 EXECUTOR_OBSERVATION_REQUEST_SCHEMA = "adaos.distributed.executor_observation_request.v1"
 EXECUTOR_OBSERVATION_SCHEMA = "adaos.distributed.executor_observation.v1"
 EXECUTOR_OBSERVATION_METHOD = "distributed.service.observe_executor"
+EXECUTOR_OBSERVATION_PROTOCOL = "executor_observation"
+EXECUTOR_OBSERVATION_PROTOCOL_VERSION = "1"
 MAX_EXECUTOR_OBSERVATION_BYTES = 16 * 1024
 _MAX_AGE_SECONDS = 15.0
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -30,7 +33,7 @@ _REASONS = frozenset({
     "executor_activation_unavailable", "executor_activation_changed",
     "executor_runtime_unavailable", "executor_runtime_contract_changed",
     "executor_observation_changed", "executor_probe_expired",
-    "executor_member_link_unavailable", "executor_response_invalid",
+    "executor_member_link_unavailable", "executor_member_protocol_incompatible", "executor_response_invalid",
     "executor_observer_not_configured", "executor_contract_unprepared",
     "executor_route_changed", "executor_route_unavailable",
 })
@@ -271,6 +274,8 @@ def observe_member_executor(rpc_call: Callable[..., Any], request: ExecutorObser
     try:
         result = rpc_call(request.target_node_id, method=EXECUTOR_OBSERVATION_METHOD,
                           params=request.to_dict(), timeout=min(5.0, request.deadline_at - now))
+    except MemberRpcIncompatibleProtocol:
+        return unavailable_executor(request, "executor_member_protocol_incompatible")
     except (ConnectionError, TimeoutError, RuntimeError, OSError):
         return unavailable_executor(request, "executor_member_link_unavailable")
     return validate_executor_observation(request, result, clock=clock)

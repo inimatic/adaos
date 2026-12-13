@@ -123,6 +123,52 @@ def test_executor_probe_keeps_the_remaining_deadline(logical_executor):
     assert len(budgets) == 1
 
 
+@pytest.mark.asyncio
+async def test_executor_probe_uses_the_current_member_link_protocol_report(logical_executor, monkeypatch):
+    import asyncio
+
+    from adaos.services.project_deployment.default_runtime import _call_member_runtime
+    from adaos.services.subnet import link_manager
+
+    route = current_route(logical_executor)
+    request = build_executor_observation_request(route.active_binding, route.selected, issuer_node_id="hub")
+    ready = local_observe(logical_executor, request, issuer="hub")
+    hub = link_manager.HubLinkManager()
+    hub._owner_loop = asyncio.get_running_loop()
+    monkeypatch.setattr(link_manager, "_HUB_MANAGER", hub)
+    schema = _wire_validator("distributed.executor-observation.v1.schema.json")
+    messages = []
+
+    class FixtureSocket:
+        async def send_json(self, message):
+            messages.append(message)
+            await hub.handle_rpc_response(link, {"id": message["id"], "ok": True, "result": ready})
+
+    for protocols, reason in (
+        ({"distributed_runtime": "1", "executor_observation": "1"}, None),
+        ({"distributed_runtime": "1", "executor_observation": "2"}, "executor_member_protocol_incompatible"),
+        ({"distributed_runtime": "1"}, None),
+        (None, "executor_member_link_unavailable"),
+    ):
+        link = link_manager.HubMemberLink(node_id=request.target_node_id, websocket=FixtureSocket())
+        hub._links[link.node_id] = link
+        if protocols is not None:
+            link_manager._record_deployment_snapshot(link, {
+                "node_id": link.node_id, "subnet_id": "fixture", "ready": True, "captured_at": time.time(),
+                "deployment": {"capabilities": [], "protocols": protocols},
+            })
+        messages.clear()
+        result = await asyncio.to_thread(observe_member_executor, _call_member_runtime, request)
+        schema.validate(result)
+        if reason is None:
+            assert result == ready
+            assert [message["params"] for message in messages] == [request.to_dict()]
+        else:
+            assert result["reason_code"] == reason
+            assert not messages
+        assert not link.pending_rpc
+
+
 def test_exact_executor_witness_uses_native_activation_and_real_slot(logical_executor, monkeypatch):
     f = logical_executor
     route = current_route(f)

@@ -18,7 +18,7 @@ from adaos.domain import Event as DomainEvent
 from adaos.domain.node_identity import node_identities_match, node_identity_token
 from adaos.services.agent_context import get_ctx
 from adaos.services.node_display import node_display_from_directory_node
-from adaos.services.subnet.rpc_errors import MemberRpcNotSent, remote_member_rpc_error
+from adaos.services.subnet.rpc_errors import MemberRpcIncompatibleProtocol, MemberRpcNotSent, remote_member_rpc_error
 from adaos.services.yjs.doc import apply_update_to_live_room, async_get_ydoc, mutate_live_room
 from adaos.services.yjs.store import get_ystore_for_webspace, suppress_ystore_write_notifications, ystore_write_metadata
 
@@ -1532,6 +1532,7 @@ class HubLinkManager:
         params: dict[str, Any],
         timeout: float | None,
         deadline: float | None = None,
+        reported_protocol: tuple[str, str] | None = None,
     ) -> Any:
         remaining = None if deadline is None else deadline - time.monotonic()
         if remaining is not None and remaining <= 0:
@@ -1540,6 +1541,16 @@ class HubLinkManager:
             link = await self._get_link(node_id)
             if not link:
                 raise MemberRpcNotSent("member_not_connected")
+            if reported_protocol is not None:
+                deployment = link.deployment_snapshot.get("deployment", {})
+                protocols = deployment.get("protocols")
+                if not isinstance(protocols, dict):
+                    raise MemberRpcNotSent("member_deployment_report_unavailable")
+                name, version = reported_protocol
+                # Legacy reports may omit this capability while supporting the
+                # bounded v1 read. An explicit version must match exactly.
+                if name in protocols and protocols[name] != version:
+                    raise MemberRpcIncompatibleProtocol("member_rpc_protocol_incompatible")
             rid = f"rpc_{uuid.uuid4().hex}"
             fut = asyncio.get_running_loop().create_future()
             link.pending_rpc[rid] = fut
@@ -1573,6 +1584,7 @@ class HubLinkManager:
         params: dict[str, Any],
         timeout: float | None,
         end_to_end_timeout: bool = False,
+        reported_protocol: tuple[str, str] | None = None,
     ) -> Any:
         loop = self._owner_loop
         if loop is None or not loop.is_running():
@@ -1593,6 +1605,7 @@ class HubLinkManager:
                 params=params,
                 timeout=timeout,
                 deadline=deadline,
+                reported_protocol=reported_protocol,
             ),
             loop,
         )
