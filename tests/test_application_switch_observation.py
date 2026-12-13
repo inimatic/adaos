@@ -459,6 +459,7 @@ def test_locked_selector_retry_rechecks_current_application_access(native_launch
     import time
     import uuid
     from adaos.services.workspaces import index
+    from adaos.services.workspaces.selection_recovery import read_deferred_selection
 
     r = native_launcher
     request_id = "nav:selector-current-access-" + uuid.uuid4().hex
@@ -481,7 +482,15 @@ def test_locked_selector_retry_rechecks_current_application_access(native_launch
                 assert result["state"] == "deferred" and result["reason"] == "sqlite_locked"
             finally:
                 locker.rollback()
-    assert len(queued) == 1 and queued[0][1].selector_receipt == receipt
+    assert len(queued) == 1 and queued[0][0] == r.room
+    deferred = queued[0][1].deferred_selection
+    assert deferred is not None and deferred.receipt == receipt
+    assert deferred.expected_revision == before.selection_revision
+    durable = read_deferred_selection(r.room)
+    assert durable is not None and durable.expected_revision == deferred.expected_revision
+    assert durable.receipt.request_id == receipt.request_id
+    assert durable.receipt.target.desktop_access == receipt.target.desktop_access
+    assert durable.receipt.runtime_authority_digest == receipt.runtime_authority_digest
     r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision, issuer_ref=r.owner.actor.ref())
     actual_enqueue(*queued[0])
     end = time.monotonic() + 5
@@ -495,6 +504,7 @@ def test_locked_selector_retry_rechecks_current_application_access(native_launch
     assert observed["state"] == "failed" and observed["reason"] == "desktop_access_denied"
     assert worker_done
     assert index.observe_workspace_manifest(r.room) == before
+    assert read_deferred_selection(r.room) is None
 
 
 def test_selector_rechecks_after_actual_writer_admission(native_launcher, monkeypatch):

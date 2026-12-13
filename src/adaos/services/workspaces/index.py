@@ -2151,10 +2151,11 @@ def _current_scenario_overlay_retry_worker() -> None:
                 _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
                 _WORKSPACE_PERSISTENCE_DIAGNOSTICS["overlay_superseded_total"] += 1
             continue
-        except (_WorkspaceSelectionChanged, WorkspaceDeletedError, CallerAccessDenied):
+        except (_WorkspaceSelectionChanged, WorkspaceDeletedError, CallerAccessDenied) as exc:
             if deferred is not None:
                 _discard_deferred_selection(deferred)
-                mark_navigation_selector_persistence(deferred.receipt, "failed", reason="workspace_selection_changed")
+                reason = "desktop_access_denied" if isinstance(exc, CallerAccessDenied) else "workspace_selection_changed"
+                mark_navigation_selector_persistence(deferred.receipt, "failed", reason=reason)
             with _WORKSPACE_SCHEMA_LOCK:
                 _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
                 _WORKSPACE_PERSISTENCE_DIAGNOSTICS["overlay_superseded_total"] += 1
@@ -2191,9 +2192,7 @@ def _current_scenario_overlay_retry_worker() -> None:
             continue
         except Exception as exc:
             if deferred is not None:
-                reason = ("desktop_access_denied" if isinstance(exc, CallerAccessDenied)
-                          else "desktop_access_unavailable" if isinstance(exc, PersonalizationAccessError)
-                          else "selector_storage_error")
+                reason = "desktop_access_unavailable" if isinstance(exc, PersonalizationAccessError) else "selector_storage_error"
                 mark_navigation_selector_persistence(deferred.receipt, "failed", reason=reason)
             with _WORKSPACE_SCHEMA_LOCK:
                 _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
