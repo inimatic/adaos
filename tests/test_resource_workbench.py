@@ -40,6 +40,65 @@ def test_addressed_builtin_query_does_not_read_any_mutable_provider_catalog(tmp_
     assert service.definition("demo.metric")["title"] != definition["title"]
 
 
+@pytest.mark.parametrize("provider", ["local", "prototype"])
+def test_resource_queries_bound_unsorted_work_and_keep_provider_ordering(tmp_path, monkeypatch, provider):
+    from adaos.services.resources import LocalCrudResourceService, PrototypeResourceService, search_scope
+
+    if provider == "local":
+        from test_local_resource_workbench import _bundle
+        owner = LocalCrudResourceService(state_dir=tmp_path)
+    else:
+        from test_prototype_resource_workbench import _bundle
+        owner = PrototypeResourceService(state_dir=tmp_path)
+
+    bundle = _bundle()
+    records = []
+    for index in range(20):
+        title = f"Rank {19 - index:02d}"
+        if index in {1, 10, 18}:
+            title += " picked"
+        record = {"id": f"item-{index:02d}", "title": title, "status": "done" if index % 4 == 2 else "planned",
+                  "revision": 1}
+        if provider == "prototype":
+            record["priority"] = "medium"
+        records.append(record)
+    if provider == "local":
+        bundle["seed"] = records
+    else:
+        bundle["data_definition"]["seed"] = records
+    owner.materialize(bundle)
+    resource_type = bundle["resource_definition"]["resource_type"]
+    original_filter, original_search = owner._filter_matches, search_scope.search_text
+    filtered, searched = [], []
+
+    def filter_record(record, key, expected):
+        filtered.append(record["id"])
+        return original_filter(record, key, expected)
+
+    def search_record(record, fields=None):
+        searched.append(record["id"])
+        return original_search(record, fields)
+
+    monkeypatch.setattr(type(owner), "_filter_matches", staticmethod(filter_record))
+    monkeypatch.setattr(search_scope, "search_text", search_record)
+    workbench = ResourceWorkbenchService(state_dir=tmp_path)
+    request = {"resource_type": resource_type, "filters": {"status": "done"}, "limit": 2}
+    assert workbench.query(request)["items"] == [records[2], records[6]]
+    assert filtered == [record["id"] for record in records[:7]]
+    assert searched == []
+
+    filtered.clear()
+    assert workbench.query({**request, "sort": ["title"]})["items"] == [records[18], records[14]]
+    assert filtered == [record["id"] for record in records]
+    assert searched == []
+
+    filtered.clear()
+    assert workbench.query({**request, "search": "picked", "search_fields": ["title"], "limit": 1})["items"] == [records[10]]
+    assert filtered == [record["id"] for record in records[:11]]
+    assert searched == [records[index]["id"] for index in (2, 6, 10)]
+    assert owner.query(resource_type, filters={}, search="", sort=None, limit=-1) == records[:-1]
+
+
 def test_trace_append_preserves_existing_journal_retention_and_utf8(tmp_path: Path) -> None:
     service = ResourceWorkbenchService(state_dir=tmp_path)
     trace = {

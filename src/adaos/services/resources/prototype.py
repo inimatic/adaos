@@ -369,28 +369,23 @@ class PrototypeResourceService:
         limit: int | None,
         search_fields: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
+        from .search_scope import select_matching_records
+
         state = self._require_state(resource_type)
-        records = [dict(item) for item in state.get("records") or [] if isinstance(item, Mapping)]
         if search_fields is not None:
             properties = state["definition"]["record_schema"]["properties"]
             if (not isinstance(search_fields, (list, tuple)) or not search_fields
                     or len(set(search_fields)) != len(search_fields)
                     or any(not isinstance(field, str) or field not in properties for field in search_fields)):
                 raise ValueError("Scoped search requires unique declared record fields")
-        token = _text(search).lower()
-        result: list[dict[str, Any]] = []
-        for record in records:
-            from .search_scope import search_text
-            haystack = search_text(record, search_fields)
-            if token and token not in haystack:
-                continue
-            if any(
-                not self._filter_matches(record, key, expected)
-                for key, expected in filters.items()
-                if key != "search" and expected is not None and expected != ""
-            ):
-                continue
-            result.append(record)
+        maximum = limit if not sort and limit is not None and limit >= 0 else None
+        result = select_matching_records(
+            state.get("records") or [],
+            filters=((key, expected) for key, expected in filters.items()
+                     if key != "search" and expected is not None and expected != ""),
+            filter_matches=self._filter_matches, search=_text(search).lower(), search_fields=search_fields,
+            maximum=maximum,
+        )
         for spec in reversed(list(sort or [])):
             if isinstance(spec, Mapping):
                 field = _text(spec.get("field") or spec.get("key"))
