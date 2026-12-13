@@ -1756,7 +1756,7 @@ def test_prototype_acceptance_loads_and_binds_declared_locale_assets(
         "adaos.services.builder.prototype_acceptance.evaluate_ui_request",
         evaluate,
     )
-    planned = service.transition(
+    service.transition(
         "scenario",
         "recipes",
         "plan_change_set",
@@ -1777,34 +1777,39 @@ def test_prototype_acceptance_loads_and_binds_declared_locale_assets(
                 }
             ],
         },
-    )["workflow"]
-    accepted = service.accept_prototype(
-        "scenario",
-        "recipes",
-        reviewer={"id": "agent:codex", "kind": "agent", "delegated_by": "user:owner"},
-        behavior_checks=[
-            {
-                "id": "render.ready",
-                "status": "passed",
-                "evidence_refs": ["test:prototype-render"],
-            }
-        ],
-        visual_checks=[
-            {
-                "breakpoint": "compact",
-                "viewport": {"width": 390, "height": 844},
-                "status": "passed",
-                "evidence_ref": "screenshot:recipes-compact.png",
-            },
-            {
-                "breakpoint": "wide",
-                "viewport": {"width": 1440, "height": 900},
-                "status": "passed",
-                "evidence_ref": "screenshot:recipes-wide.png",
-            },
-        ],
-        expected_generation=planned["generation"],
     )
+    from adaos.services.builder.human_review import accept_reviewed_preview, review_plan
+
+    initial_plan = review_plan(service, "scenario", "recipes")
+    if with_records:
+        # The requested check edits a fixture record before the person
+        # submits the decision from the already-open checklist.
+        snapshots[0].update(generation=1, records_digest="sha256:" + "b" * 64,
+                            records=[{"id": "entries", "title": "Edited in Preview"}])
+    after_checks = review_plan(service, "scenario", "recipes")
+    assert initial_plan["digest"] == after_checks["digest"]
+    assert (initial_plan["resources_digest"] != after_checks["resources_digest"]) is with_records
+    preview_digest = "sha256:" + "d" * 64
+    inputs = {
+        "reviewer": {"id": "user:owner", "kind": "human"},
+        "plan_digest": initial_plan["digest"],
+        "confirmed": True,
+        "owner_preview": {"status": "ready", "operation_id": "preview-exact", "destination": {
+            "expected_scenario_id": "recipes", "expected_revision": "001", "preview_stage": "prototype",
+            "expected_ui_digest": preview_digest,
+        }},
+        "recorded_preview": {"operation_id": "preview-exact", "revision": "001", "ui_digest": preview_digest,
+                             "viewports": {"compact": {"width": 390, "height": 844},
+                                           "wide": {"width": 1440, "height": 900}}},
+    }
+    retained_locale = changed_locale.read_text(encoding="utf-8")
+    changed_locale.write_text(json.dumps({"recipes.title": "Different translated title"}), encoding="utf-8")
+    with pytest.raises(BuilderWorkflowError, match="checklist changed"):
+        accept_reviewed_preview(service, "scenario", "recipes", **inputs)
+    changed_locale.write_text(retained_locale, encoding="utf-8")
+    accepted = accept_reviewed_preview(service, "scenario", "recipes", **inputs)
+    if with_records:
+        assert accepted["acceptance"]["prototype_resources"][0]["records_digest"] == snapshots[0]["records_digest"]
 
     assert observed["locale_dictionaries"] == {
         "en": {"recipes.title": "Recipes"},

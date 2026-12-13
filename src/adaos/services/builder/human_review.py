@@ -42,13 +42,20 @@ def review_plan(workflow: BuilderWorkflowService, object_type: str, object_id: s
         raise BuilderWorkflowError("The current Change has no Prototype waiting for review")
     source = workflow._prototype_assessment_inputs(object_type, object_id, current)
     identities = prototype_review_checklist(source)
-    plan = {"project_ref": source["project_ref"], "change_id": source["change_id"],
+    resources = source["prototype_resources"]
+    # Exercising the checklist can change runtime records in this exact
+    # Preview. Keep the fixture definitions, seed bundles and translations in
+    # the review scope, and capture the resulting records at confirmation.
+    bundles = [{key: row[key] for key in ("resource_type", "bundle_digest", "definition_digest")}
+               for row in resources]
+    scope = {"project_ref": source["project_ref"], "change_id": source["change_id"],
             "generation": current["generation"], "revision": source["revision"],
             "webui_digest": prototype_webui_digest(source["webui"]),
-            "resources_digest": canonical_payload_digest(source["prototype_resources"]),
+            "resource_bundles_digest": canonical_payload_digest(bundles),
             "request_digest": canonical_payload_digest({"request": source["request"]}),
             "checks": [_check_row(identity) for identity in identities]}
-    return {**plan, "digest": canonical_payload_digest(plan)}
+    return {**scope, "resources_digest": canonical_payload_digest(resources),
+            "digest": canonical_payload_digest(scope)}
 
 
 def confirmed_viewports(value: Any) -> dict[str, dict[str, int]]:
@@ -74,7 +81,11 @@ def accept_reviewed_preview(workflow: BuilderWorkflowService, object_type: str, 
         raise BuilderWorkflowError("A human must confirm all listed checks")
     plan = review_plan(workflow, object_type, object_id)
     if plan["digest"] != plan_digest:
-        raise BuilderWorkflowError("The review checklist changed. Open the current review again")
+        # A form opened before the scope change still has its original full
+        # resource-state digest. Keep it valid while that entire cut matches.
+        legacy = {key: value for key, value in plan.items() if key not in {"digest", "resource_bundles_digest"}}
+        if canonical_payload_digest(legacy) != plan_digest:
+            raise BuilderWorkflowError("The review checklist changed. Open the current review again")
     destination = owner_preview.get("destination") or {}
     if (owner_preview.get("status") != "ready" or not owner_preview.get("operation_id")
             or destination.get("expected_scenario_id") != object_id or destination.get("preview_stage") != "prototype"
@@ -89,6 +100,7 @@ def accept_reviewed_preview(workflow: BuilderWorkflowService, object_type: str, 
     checks = [row["id"] for row in plan["checks"]]
     observation = {"schema": "adaos.builder.prototype_human_review.v1", "reviewer": dict(reviewer),
                    "plan_digest": plan_digest, "project_ref": plan["project_ref"], "change_id": plan["change_id"],
+                   "resources_digest": plan["resources_digest"],
                    "generation": plan["generation"], "preview": identity, "behavior_checks": checks,
                    "viewports": viewports, "observed_at": datetime.now(timezone.utc).isoformat()}
     ref = ContextControlService(state_dir=workflow.state_dir).put_artifact(observation)["ref"]
