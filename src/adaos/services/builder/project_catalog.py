@@ -484,13 +484,15 @@ class BuilderProjectCatalogService:
                 roots = self._project_registry(parent)
                 registry_ms += (time.perf_counter() - registry_started) * 1000
             else:
-                roots = [
+                # Sorting needs the directory entries. Only read the
+                # manifests consumed by the filtered, bounded result.
+                roots = (
                     (entry, *_manifest(entry, current_kind))
                     for entry in sorted(
                         (entry for entry in parent.iterdir() if entry.is_dir() and not entry.name.startswith((".", "_"))),
                         key=lambda entry: entry.name.casefold(),
                     )
-                ]
+                )
             for root, manifest_path, manifest in roots:
                 work["candidates"] += 1
                 project_id = str(manifest.get("id") or manifest.get("name") or root.name).strip()

@@ -132,6 +132,38 @@ def test_project_activity_is_a_single_authorized_batch_over_owned_components(
     assert not any(path.name == "must-not-inspect" for path in reads)
 
 
+@pytest.mark.parametrize("kind", ["scenario", "skill"])
+def test_catalog_stops_reading_manifests_after_enough_matching_live_rows(tmp_path, monkeypatch, kind):
+    import adaos.services.builder.project_catalog as module
+
+    scenarios, skills = tmp_path / "scenarios", tmp_path / "skills"
+    scenarios.mkdir()
+    skills.mkdir()
+    parent = scenarios if kind == "scenario" else skills
+    entries = (
+        ("a-archived", "Picker archived"), ("b-other", "Another item"),
+        ("c-live", "Picker first"), ("d-unused", "Picker next"),
+    )
+    for name, title in entries:
+        source = parent / name
+        source.mkdir()
+        (source / f"{kind}.yaml").write_text(f"id: {name}\ntitle: {title}\n", encoding="utf-8")
+    (parent / "a-archived" / "prompt_state.json").write_text('{"archived": true}', encoding="utf-8")
+
+    reads = []
+    read_manifest = module._manifest
+
+    def observe_manifest(path, object_kind):
+        reads.append(path.name)
+        return read_manifest(path, object_kind)
+
+    monkeypatch.setattr(module, "_manifest", observe_manifest)
+    service = BuilderProjectCatalogService(skills, scenarios, tmp_path / "state")
+    rows = service.list_projects(kind=kind, query="picker", limit=1, selected_object_type=kind, selected_object_id="c-live")
+    assert [(row["id"], row["current"]) for row in rows] == [(f"{kind}:c-live", True)]
+    assert reads == ["a-archived", "b-other", "c-live"]
+
+
 def test_project_catalog_reads_only_manifest_and_prompt_summary(
     monkeypatch, tmp_path: Path
 ) -> None:
