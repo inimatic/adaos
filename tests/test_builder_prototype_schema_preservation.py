@@ -1,6 +1,7 @@
 import copy
 
 from adaos.sdk.builder.prototype import semantic_revision_context, compile_semantic_candidate
+from adaos.sdk.developer.prototypes import derive_resource_specs
 from adaos.services.builder.prototype_additive_evolution import schema_findings
 from adaos.services.builder.semantic_revision import SemanticRevisionError
 from test_builder_semantic_prototype import _multi_resource_fixture, _multi_resource_candidate
@@ -42,3 +43,34 @@ def test_sdk_repairs_schema_conflicts_from_the_exact_committed_baseline():
     with pytest.raises(SemanticRevisionError) as error:
         compile_semantic_candidate(source, brief=brief, previous=baseline)
     assert any(row['code'] == 'semantic.prototype_data_schema_conflict' for row in error.value.findings)
+
+
+def test_new_repeated_field_keeps_existing_record_keys_and_bindings():
+    brief, before = _multi_resource_fixture()
+    initial = compile_semantic_candidate(_multi_resource_candidate(before), brief=brief)
+    before = initial["semantic_document"]
+    after = copy.deepcopy(before)
+    work, people = after["resources"]
+    people["fields"].append(copy.deepcopy(next(field for field in work["fields"] if field["id"] == "title")))
+    for record in people["records"]:
+        record["title"] = "Example person"
+    people_view = next(view for view in after["views"] if view["resource_ref"] == "people")
+    people_view["field_refs"].append("title")
+    baseline = semantic_revision_context(
+        before, brief, source_ref="prototype-publication:" + "a" * 24, revision="001",
+    )
+
+    compiled = compile_semantic_candidate(_multi_resource_candidate(after), brief=brief, previous=baseline)
+
+    document = compiled["semantic_document"]
+    current_work, current_people = document["resources"]
+    assert current_work["records"] == before["resources"][0]["records"]
+    assert "title" in [field["id"] for field in current_work["fields"]]
+    assert current_people["records"][0]["people.title"] == "Example person"
+    assert "people.title" in next(view["field_refs"] for view in document["views"] if view["id"] == people_view["id"])
+    initial_schemas = {spec["resource_definition"]["resource_type"]: spec["resource_definition"]["record_schema"]
+                       for spec in derive_resource_specs(initial["webui"], initial["prototype_resources"])}
+    schemas = {spec["resource_definition"]["resource_type"]: spec["resource_definition"]["record_schema"]
+               for spec in derive_resource_specs(compiled["webui"], compiled["prototype_resources"])}
+    assert schemas["prototype.work_items"] == initial_schemas["prototype.work_items"]
+    assert "people.title" in schemas["prototype.people"]["properties"]

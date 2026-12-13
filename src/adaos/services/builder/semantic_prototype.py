@@ -2862,7 +2862,13 @@ def _unique_v2_ids(values: Sequence[Mapping[str, Any]], label: str) -> None:
         seen.add(identifier)
 
 
-def _candidate_v2_field_namespaces(resources: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, str]]:
+def _candidate_v2_field_namespaces(
+    resources: Sequence[Mapping[str, Any]],
+    *,
+    retained_resources: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, dict[str, str]]:
+    retained_owners = {field["id"]: resource["id"] for resource in retained_resources
+                       for field in resource["fields"]}
     local_maps: dict[str, dict[str, str]] = {}
     counts: dict[str, int] = {}
     for resource in resources:
@@ -2875,13 +2881,15 @@ def _candidate_v2_field_namespaces(resources: Sequence[Mapping[str, Any]]) -> di
         for value in mapping.values():
             counts[value] = counts.get(value, 0) + 1
     for owner, mapping in local_maps.items():
+        canonical_owner = _canonical_candidate_identifier(owner, namespace="resource")
         for key, value in mapping.items():
-            if counts[value] > 1:
-                if value == "id":
-                    continue
-                if value == "revision":
-                    _fail(f"field {value!r} conflicts with record metadata; use an explicit business field name")
-                mapping[key] = f"{_canonical_candidate_identifier(owner, namespace='resource')}.{value}"
+            if counts[value] <= 1 or value == "id":
+                continue
+            if value == "revision":
+                _fail(f"field {value!r} conflicts with record metadata; use an explicit business field name")
+            # Adding a scoped field must preserve storage keys already owned by a retained resource.
+            if retained_owners.get(value) != canonical_owner:
+                mapping[key] = f"{canonical_owner}.{value}"
     _unique_v2_ids([{"id": value} for mapping in local_maps.values() for value in mapping.values() if value != "id"], "qualified field")
     return local_maps
 
@@ -3011,6 +3019,8 @@ def _merge_candidate_automation_requirements(
 
 def _canonicalize_semantic_prototype_candidate_v2(
     value: Mapping[str, Any],
+    *,
+    retained_resources: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
     candidate = copy.deepcopy(dict(value))
     normalizations: list[dict[str, str]] = []
@@ -3216,7 +3226,7 @@ def _canonicalize_semantic_prototype_candidate_v2(
         if not any(row['path'].startswith('$.views[') for row in owner_findings):
             owner_findings.extend(collection_owner_findings(candidate))
         raise SemanticPrototypeValidationError(owner_findings)
-    field_ids_by_resource = _candidate_v2_field_namespaces(resources)
+    field_ids_by_resource = _candidate_v2_field_namespaces(resources, retained_resources=retained_resources)
     field_refs_by_resource = {
         owner: _candidate_field_reference_ids(owner, mapping)
         for owner, mapping in field_ids_by_resource.items()
@@ -5849,7 +5859,10 @@ def compile_semantic_prototype_candidate(
         if alias_normalizations:
             result['normalizations'] = alias_normalizations + result.get('normalizations', [])
         return result
-    candidate, normalizations = _canonicalize_semantic_prototype_candidate_v2(value)
+    retained_document = (previous or {}).get("document") or {}
+    candidate, normalizations = _canonicalize_semantic_prototype_candidate_v2(
+        value, retained_resources=retained_document.get("resources") or (),
+    )
     normalizations = construction_receipts + alias_normalizations + normalizations
     normalizations.extend(_normalize_v2_explicit_view_intent(candidate))
     normalizations.extend(
