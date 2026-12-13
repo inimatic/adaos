@@ -418,9 +418,10 @@ def confirm_prototype_review(object_type: str, object_id: str, *, plan_digest: s
     """Record the current user's checks of an exact live Preview."""
     from adaos.sdk import access
     from adaos.sdk.builder.preview import inspection_projection
+    from adaos.sdk.core.authoring import _require_authoring_access
     from adaos.services.builder.human_review import accept_reviewed_preview
 
-    access.require("applications.develop")
+    _require_authoring_access(effect="mutate")
     actor = access.current_user()
     room = str((access.invocation() or {}).get("webspace_id") or "").strip()
     if not actor or not room:

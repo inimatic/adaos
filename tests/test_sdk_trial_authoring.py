@@ -111,6 +111,13 @@ def test_pure_helpers_and_execution_ports_are_not_delegated():
         assert getattr(function, "__adaos_authoring_operation__", False)
 
 
+def test_prototype_review_keeps_read_and_confirm_effects_distinct():
+    from adaos.sdk.builder import workflow
+
+    assert workflow.get_prototype_review_plan.__adaos_authoring_effect__ == "observe"
+    assert workflow.confirm_prototype_review.__adaos_authoring_effect__ == "mutate"
+
+
 def test_real_source_read_uses_platform_dev_but_restores_private_trial_state(tmp_path, monkeypatch):
     from adaos.sdk.developer import projects
     owner, trial = _contexts(tmp_path)

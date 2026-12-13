@@ -68,11 +68,11 @@ _bind_authoring(releases, observe=("rollback_plan",))
 _bind_authoring(workflow, observe=(
     "get_state", "get_workbench_state", "get_delivery_checkpoint", "project_release_lineage",
     "get_lifecycle_state", "get_traceability", "get_prototype_edit_context",
-    "get_prototype_intake_context", "get_process_stages", "get_interaction_frame",
+    "get_prototype_intake_context", "get_prototype_review_plan", "get_process_stages", "get_interaction_frame",
     "get_process_explanation", "get_project_placement_navigation",
     "project_activity", "project_activity_content",
     "require_current_prototype_acceptance", "build_context_packet", "project_run",
-), navigate=("update_interaction_context",))
+), navigate=("update_interaction_context",), mutate=("confirm_prototype_review",))
 _bind_authoring(semantic_ui, (
     "apply", "prepare_label_request", "inspect", "record_turn_timing", "admit",
     "prepare_proposal", "propose", "prepare_request", "proposal_observation"),
