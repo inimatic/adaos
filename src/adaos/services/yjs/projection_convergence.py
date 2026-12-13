@@ -589,6 +589,15 @@ def navigation_selector_recovery(webspace: str):
         yield available
 
 
+def observed_room_projection(webspace: str, scenario_id: str) -> dict[str, Any] | None:
+    """Observe a complete room projection after its transport attaches."""
+    with _lock:
+        receipt = _projections.get(webspace)
+        if receipt is None or receipt.get("scenario_id") != scenario_id or receipt.get("complete") is not True:
+            return None
+        return detach_projection_contract(receipt)
+
+
 def retained_projection_contract(webspace: str, scenario_id: str) -> dict[str, Any] | None:
     """Observe the private resolver's current projection for a Desktop reopen."""
     with _lock:

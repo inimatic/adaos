@@ -1080,6 +1080,66 @@ def test_completed_prototype_requires_owner_identity_drift_before_recovery(monke
         reconciler.request(**target, recover_operation_id=operation_id)
 
 
+@pytest.mark.parametrize("condition", ["exact", "wrong_checkpoint", "stale_checkpoint", "different_live_generation"])
+def test_ready_prototype_reopens_after_core_restart_using_the_owner_checkpoint(monkeypatch, tmp_path, condition):
+    from collections import OrderedDict
+
+    from adaos.services.builder.preview_reconciler import BuilderPreviewReconciler
+    from adaos.services.yjs import projection_convergence
+
+    reconciler = BuilderPreviewReconciler(state_dir=tmp_path)
+    target = {"source_webspace_id": "desktop", "preview_webspace_id": "desktop-dev",
+              "project_kind": "project", "project_id": "adaos_builder", "desired_scenario": "builder",
+              "target_stage": "prototype", "target_revision": "014"}
+    operation, _ = reconciler.request(**target)
+    identity = {"schema": "adaos.materialization.identity.v1", "webspace_id": "desktop-dev",
+                "scenario_id": "builder", "revision": "014", "source_fingerprint": "prototype_sha256_" + "a" * 64,
+                "user_id": "guest", "roles": [], "policy_fingerprint": None, "dependencies_fingerprint": "sha256_" + "b" * 64}
+    reconciler.observe(source_webspace_id="desktop", preview_webspace_id="desktop-dev", observed_scenario="builder",
+                       operation_id=operation["operation_id"], materialization_identity=identity)
+    checkpoint = {"complete": True, "generation": "retained", "payload_hash": "payload", "identity": identity}
+    idle = {"status": "idle", "pending": False}
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(node_api_module, "describe_webspace_rebuild_state", lambda _: idle)
+    monkeypatch.setattr("adaos.services.builder.workbench.BuilderWorkbenchService.from_context", lambda: SimpleNamespace(
+        reconciler=reconciler, exact_preview_selection=lambda **_: {"kind": "project", "id": "adaos_builder"}))
+    monkeypatch.setattr("adaos.services.builder.dev_dependencies.observe_dev_prototype_dependencies", lambda *a, **kw: {
+        "ok": True, "fingerprint": "sha256:" + "b" * 64})
+
+    async def read(*args, **kwargs):
+        observed = checkpoint
+        if condition == "wrong_checkpoint":
+            observed = {**checkpoint, "identity": {**identity, "source_fingerprint": "prototype_sha256_" + "c" * 64}}
+        return {"state": "ready", "stale": condition == "stale_checkpoint", "degraded": False, "rebuild": idle,
+                "materialization": {"ready": True, "current_scenario": "builder"},
+                "snapshot": {"runtime": {"environment": {"materialization": observed}}}}
+
+    prewarmed = []
+    live = {**checkpoint, "generation": "different"} if condition == "different_live_generation" else checkpoint
+    monkeypatch.setattr(projection_convergence, "_projections", OrderedDict())
+
+    async def prewarm(webspace_id, *, timeout_s):
+        prewarmed.append(webspace_id)
+        projection_convergence.publish(webspace_id, {**live, "scenario_id": "builder"})
+        return {"ready": True}
+
+    monkeypatch.setattr(node_api_module, "node_yjs_webspace_materialization_snapshot", read)
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.live_webspace_materialization_identity", lambda _: None)
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.live_webspace_room_ready", lambda *_args, **_kwargs: bool(prewarmed))
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.prewarm_live_webspace_room", prewarm)
+    result = asyncio.run(node_api_module.node_yjs_builder_materialization_observe("desktop-dev",
+        node_api_module.BuilderRevisionMaterializationRequest(scenario_id="builder", revision="014", preview_stage="prototype",
+            source_webspace_id="desktop", exact_preview_operation=True)))
+    assert result["accepted"] is (condition == "exact")
+    assert prewarmed == (["desktop-dev"] if condition in {"exact", "different_live_generation"} else [])
+    if condition == "exact":
+        assert result["preview_operation_id"] == operation["operation_id"]
+        assert result["materialization_identity"] == identity
+        assert result["source_of_truth"] == "retained_builder_preview"
+        assert projection_convergence.retained_projection_contract("desktop-dev", "builder") is None
+    assert reconciler.describe("desktop")["operation_id"] == operation["operation_id"]
+
+
 @pytest.mark.parametrize("condition", ["ready", "stale", "wrong_revision", "target_changed", "pending", "dependency_changed"])
 def test_observe_exact_automation_never_reapplies_and_prewarms_only_verified_owner_receipt(monkeypatch, condition):
     from fastapi import HTTPException

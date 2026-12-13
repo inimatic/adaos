@@ -7635,7 +7635,7 @@ async def node_yjs_builder_materialization_observe(
     An authoritative room or committed rebuild can invalidate retained evidence.
     This endpoint does not apply or retry materialization.
     """
-    from adaos.sdk.builder.preview import match_retained_preview_materialization
+    from adaos.sdk.builder.preview import match_preview_snapshot_identity, match_retained_preview_materialization
     from adaos.services.builder.dev_dependencies import observe_dev_prototype_dependencies
     from adaos.services.builder.workbench import BuilderWorkbenchService
 
@@ -7694,6 +7694,10 @@ async def node_yjs_builder_materialization_observe(
     rebuild = describe_webspace_rebuild_state(target)
     receipt = rebuild.get("builder_preview_receipt") or {}
     identity = receipt.get("identity") or {}
+    proof = (operation or {}).get("review_evidence") or {}
+    restore_checkpoint = (exact_prototype and rebuild.get("status") == "idle"
+                          and (operation or {}).get("status") == "ready"
+                          and proof.get("operation_id") == operation_id)
     if (exact_prototype or rebuild.get("scenario_id") == scenario) and (
         rebuild.get("pending") is True or rebuild.get("status") in {"scheduled", "running", "pending", "rebuilding"}
     ):
@@ -7718,7 +7722,7 @@ async def node_yjs_builder_materialization_observe(
                     and (current.get("drift") or {}).get("reason") == "owner_materialization_identity_changed"):
                 return {**absent, "status": "drifted", "reason": "owner_materialization_identity_changed",
                         "preview_operation_id": operation_id}
-    if (
+    if not restore_checkpoint and (
         rebuild.get("status") != "ready"
         or (payload.exact_preview_operation and receipt.get("operation_id") != operation_id)
         or identity.get("scenario_id") != scenario
@@ -7727,7 +7731,23 @@ async def node_yjs_builder_materialization_observe(
     ):
         return absent
     observed = await node_yjs_webspace_materialization_snapshot(target, scope="essential")
-    result = match_retained_preview_materialization(observed, target, payload.model_dump())
+    if restore_checkpoint:
+        # A Core restart clears the in-memory rebuild receipt. The durable
+        # operation and a current owner checkpoint must agree before opening
+        # the room, and the same projection must be live before we return it.
+        active = match_preview_snapshot_identity(observed, target, payload.model_dump())
+        fingerprint = "prototype_" + str(proof.get("ui_digest") or "").replace(":", "_")
+        if active is None or active.get("source_fingerprint") != fingerprint:
+            return absent
+        runtime = _coerce_dict(_coerce_dict(observed.get("snapshot")).get("runtime"))
+        checkpoint = _coerce_dict(_coerce_dict(runtime.get("environment")).get("materialization"))
+        if checkpoint.get("complete") is not True or not checkpoint.get("generation") or not checkpoint.get("payload_hash"):
+            return absent
+        result = {"ok": True, "accepted": True, "action": "builder_revision_apply",
+                  "source_of_truth": "retained_builder_preview", "webspace_id": target, "scenario_id": scenario,
+                  "materialization_identity": active}
+    else:
+        result = match_retained_preview_materialization(observed, target, payload.model_dump())
     if result is None:
         return absent
     async def current_dependency_cut() -> bool:
@@ -7750,9 +7770,27 @@ async def node_yjs_builder_materialization_observe(
         if room is not None:
             result["room_prewarm"] = room
     latest = describe_webspace_rebuild_state(target)
-    if latest.get("status") != "ready" or latest.get("request_id") != result["request_id"] or not await current_pin():
+    if restore_checkpoint:
+        from adaos.services.yjs.gateway_ws import live_webspace_room_ready
+        from adaos.services.yjs.projection_convergence import observed_room_projection
+
+        if latest.get("status") != "idle" or not await current_pin():
+            raise HTTPException(status_code=409, detail="builder_preview_target_changed")
+        live = observed_room_projection(target, scenario) or {}
+        live_identity = _coerce_dict(live.get("identity"))
+        expected = result["materialization_identity"]
+        if (not live_webspace_room_ready(target, require_transport=True)
+                or live.get("complete") is not True
+                or live.get("generation") != checkpoint["generation"]
+                or live.get("payload_hash") != checkpoint["payload_hash"]
+                or any(live_identity.get(key) != expected.get(key) for key in (
+                    "schema", "key_hash", "webspace_id", "scenario_id", "revision", "source_fingerprint",
+                    "dependencies_fingerprint", "data_binding", "user_id", "roles", "policy_fingerprint",
+                ))):
+            return {**absent, "status": "pending"}
+    elif latest.get("status") != "ready" or latest.get("request_id") != result["request_id"] or not await current_pin():
         raise HTTPException(status_code=409, detail="builder_preview_target_changed")
-    if (payload.prewarm_room or result.get("room_prewarm", {}).get("ready")) and not await current_dependency_cut():
+    if (restore_checkpoint or payload.prewarm_room or result.get("room_prewarm", {}).get("ready")) and not await current_dependency_cut():
         raise HTTPException(status_code=409, detail="builder_preview_dependency_cut_changed")
     if exact_prototype:
         # The same owner receipt can restore a lost bus observation. This is

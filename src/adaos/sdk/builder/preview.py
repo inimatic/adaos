@@ -1370,16 +1370,13 @@ def materialize_revision(**kwargs: Any) -> dict[str, Any]:
     return {"ok": True, "scheduled": True} if scheduled else _plain(result)
 
 
-def match_retained_preview_materialization(
+def match_preview_snapshot_identity(
     observed: Mapping[str, Any],
     webspace_id: str,
     request: Mapping[str, Any],
 ) -> dict[str, Any] | None:
-    """Match the exact active Preview against the owner's completed rebuild."""
+    """Read the exact identity from a fresh owner snapshot."""
     ready = _plain(observed.get("materialization"))
-    rebuild = _plain(observed.get("rebuild"))
-    receipt = _plain(rebuild.get("builder_preview_receipt"))
-    identity = _plain(receipt.get("identity"))
     snapshot = _plain(observed.get("snapshot"))
     environment = _plain(_plain(snapshot.get("runtime")).get("environment"))
     active = _plain(_plain(environment.get("materialization")).get("identity"))
@@ -1390,24 +1387,44 @@ def match_retained_preview_materialization(
         "scenario_id": scenario_id,
         "revision": request["revision"],
     }
-    fingerprint = identity.get("source_fingerprint")
+    fingerprint = active.get("source_fingerprint")
     if (
         observed.get("state") != "ready"
         or observed.get("stale") is not False
         or observed.get("degraded") is not False
         or ready.get("ready") is not True
         or ready.get("current_scenario") != scenario_id
-        or rebuild.get("status") != "ready"
-        or not receipt.get("request_id")
-        or receipt["request_id"] != rebuild.get("request_id")
-        or (request.get("exact_preview_operation") is True and not receipt.get("operation_id"))
         or not fingerprint
-        or fingerprint != active.get("source_fingerprint")
         or (request.get("source_fingerprint") is not None and request["source_fingerprint"] != fingerprint)
-        or any(identity.get(key) != value or active.get(key) != value for key, value in required.items())
+        or any(active.get(key) != value for key, value in required.items())
         or active.get("user_id") != request["user_id"]
         or sorted(active.get("roles") or []) != sorted(request["roles"])
         or active.get("policy_fingerprint") != request["policy_fingerprint"]
+    ):
+        return None
+    return active
+
+
+def match_retained_preview_materialization(
+    observed: Mapping[str, Any],
+    webspace_id: str,
+    request: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Match the exact active Preview against the owner's completed rebuild."""
+    active = match_preview_snapshot_identity(observed, webspace_id, request)
+    if active is None:
+        return None
+    rebuild = _plain(observed.get("rebuild"))
+    receipt = _plain(rebuild.get("builder_preview_receipt"))
+    identity = _plain(receipt.get("identity"))
+    if (
+        rebuild.get("status") != "ready"
+        or not receipt.get("request_id")
+        or receipt["request_id"] != rebuild.get("request_id")
+        or (request.get("exact_preview_operation") is True and not receipt.get("operation_id"))
+        or any(identity.get(key) != active.get(key) for key in (
+            "schema", "webspace_id", "scenario_id", "revision", "source_fingerprint",
+        ))
     ):
         return None
     return {
@@ -1416,7 +1433,7 @@ def match_retained_preview_materialization(
         "action": "builder_revision_apply",
         "source_of_truth": "builder_revision",
         "webspace_id": webspace_id,
-        "scenario_id": scenario_id,
+        "scenario_id": request["scenario_id"],
         "request_id": receipt["request_id"],
         "materialization_identity": active,
         **({"preview_operation_id": receipt["operation_id"]}
