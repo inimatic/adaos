@@ -1,4 +1,5 @@
 import copy
+import json
 
 import pytest
 
@@ -9,9 +10,47 @@ from adaos.services.builder.generation_journals import GenerationJournals
 from adaos.services.builder.interpretation_runs import InterpretationRunRejected
 from adaos.services.builder.prototype_publications import PrototypePublications
 from adaos.services.builder.prototype_context import compile_semantic_revision_model_context
+from adaos.services.builder.prototype_stage import empty_canvas_widget
 from adaos.sdk.builder import prototype
 
 workflow_project=_workflow_project
+
+
+@pytest.mark.parametrize("case", ["first_canvas", "localized_title", "working_ui", "historical_revision", "stale_source", "semantic_baseline"])
+def test_only_the_original_empty_canvas_can_start_without_accepted_meaning(workflow_project, case):
+    service, root = workflow_project
+    webui_path = root / "webui.json"
+    webui = json.loads(webui_path.read_text(encoding="utf-8"))
+    webui["generated_by"] = "builder_skill"
+    page = webui["ui"]["application"]["desktop"]["pageSchema"]
+    page["widgets"] = [empty_canvas_widget()]
+    page["title"] = "Recipes"
+    page["title_i18n"] = {"key": "scenario.recipes.title", "fallback": "Recipes"}
+    if case == "working_ui":
+        page["widgets"][0]["id"] = "authored-application-control"
+    snapshot = {"schema": "adaos.builder.ui_revision.v1", "scenario_id": "recipes", "revision": "001",
+                "after_webui": webui, "patch": {"operation": "create_scenario_draft"}}
+    (root / "ui_revisions/001.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    webui_path.write_text(json.dumps(webui), encoding="utf-8")
+    state = service.transition("scenario", "recipes", "prototype_revision_recorded", actor="test",
+                               metadata={"revision": "001"})["workflow"]
+    assert state["prototype"]["head_revision"] == "001"
+    if case == "historical_revision":
+        (root / "ui_revisions/002.json").write_text(json.dumps({**snapshot, "revision": "002"}), encoding="utf-8")
+    if case in {"stale_source", "localized_title"}:
+        page["title_i18n"] = "scenario.other.title" if case == "stale_source" else "scenario.recipes.title"
+        webui_path.write_text(json.dumps(webui), encoding="utf-8")
+    journals = GenerationJournals(service)
+    directory = journals.resolve(journals.prepare("scenario:recipes")["journal_ref"])
+    history_before = service.lifecycle_state("scenario", "recipes")
+    baseline = {"semantic": "supplied meaning"} if case == "semantic_baseline" else None
+    if case in {"first_canvas", "localized_title"}:
+        assert accepted_generation_meaning(service, journal_dir=directory, baseline=baseline,
+            claimed_brief={"digest": "unaccepted"}) == {"brief": None, "baseline": None, "receipt": None}
+    else:
+        with pytest.raises(InterpretationRunRejected):
+            accepted_generation_meaning(service, journal_dir=directory, baseline=baseline)
+    assert service.lifecycle_state("scenario", "recipes") == history_before
 
 
 def accepted(service):

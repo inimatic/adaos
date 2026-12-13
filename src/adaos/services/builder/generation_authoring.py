@@ -23,6 +23,40 @@ from .prototype_publications import PrototypePublications
 from .task_spec import verify_identity
 
 
+def _unaccepted_initial_canvas(workflow, scope, head):
+    """Recognize the owner's first empty edition without discarding earlier meaning."""
+    from .prototype_history import PrototypeHistoryService
+    from .prototype_stage import is_initial_canvas
+
+    revision = head.get("head_revision")
+    if (scope["object_type"] != "scenario" or revision != "001" or head.get("status") != "working"
+            or head.get("stable") or head.get("acceptance")):
+        return False
+    subject = (scope["object_type"], scope["object_id"])
+    history = PrototypeHistoryService(workflow)
+    try:
+        if history.list(*subject, limit=1)["total"] != 1:
+            return False
+        initial = history.read(*subject, revision)
+        current, current_revision, _ = workflow._prototype_webui_snapshot(*subject)
+    except (OSError, ValueError):
+        return False
+    webui = initial["after_webui"]
+    return (webui.get("generated_by") == "builder_skill" and current_revision == revision
+            and is_initial_canvas(webui) and is_initial_canvas(current)
+            and _canvas_with_localized_title(current) == _canvas_with_localized_title(webui))
+
+
+def _canvas_with_localized_title(webui):
+    """The scaffold retains the title fallback that its live key resolves."""
+    value = copy.deepcopy(webui)
+    page = value["ui"]["application"]["desktop"]["pageSchema"]
+    title = page.get("title_i18n")
+    if isinstance(title, str) and isinstance(page.get("title"), str):
+        page["title_i18n"] = {"key": title, "fallback": page["title"]}
+    return value
+
+
 def accepted_generation_meaning(workflow, *, journal_dir, baseline, claimed_brief=None):
     """Resolve cumulative meaning from the committed head, never a skill cache.
 
@@ -47,7 +81,8 @@ def accepted_generation_meaning(workflow, *, journal_dir, baseline, claimed_brie
         head=current['prototype']
         reference=head.get('publication_ref')
         if not reference:
-            if head.get('head_revision') is not None or baseline:
+            if baseline or (head.get('head_revision') is not None
+                            and not _unaccepted_initial_canvas(workflow, scope, head)):
                 raise InterpretationRunRejected()
             return {'brief':None,'baseline':None,'receipt':None}
         publication=PrototypePublications(workflow.state_dir).load(reference)
