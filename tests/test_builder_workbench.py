@@ -1822,6 +1822,36 @@ async def test_builder_project_changed_does_not_trigger_duplicate_preview_reload
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("requested,should_refresh", [("current", True), ("previous", False)])
+async def test_trial_refresh_uses_node_workspaces_and_checks_current_selection(monkeypatch, requested, should_refresh):
+    from adaos.services.agent_context import get_ctx, use_ctx
+    from adaos.services.builder import workbench
+
+    node = SimpleNamespace()
+    trial = SimpleNamespace(authority_context=node)
+    calls = []
+
+    class Workbench:
+        def get_workspace_binding(self, source):
+            assert source == "dev1"
+            assert get_ctx() is node
+            return {"runtime_scenario_id": "current"}
+
+        async def ensure_dev_webspace(self, source, *, runtime_scenario_id, **kwargs):
+            assert get_ctx() is node
+            calls.append((source, runtime_scenario_id))
+
+    monkeypatch.setattr(workbench, "BuilderWorkbenchService", Workbench)
+    with use_ctx(trial):
+        await workbench._on_builder_workbench_ensure_requested(
+            {"source_webspace_id": "dev1", "runtime_scenario_id": requested},
+        )
+        assert get_ctx() is trial
+
+    assert calls == ([("dev1", "current")] if should_refresh else [])
+
+
+@pytest.mark.asyncio
 async def test_builder_preview_selected_skips_superseded_builder_event(monkeypatch) -> None:
     import adaos.services.builder.workbench as workbench_module
 

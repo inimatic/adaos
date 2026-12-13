@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -18,7 +19,7 @@ from adaos.domain.project_events import (
     BUILDER_PREVIEW_TRANSITIONED,
 )
 from adaos.sdk.core.decorators import subscribe
-from adaos.services.agent_context import get_ctx
+from adaos.services.agent_context import get_ctx, use_ctx
 from adaos.services.builder.preview_reconciler import BuilderPreviewReconciler
 from adaos.services.runtime_paths import current_state_dir
 from adaos.services.webspace_id import coerce_webspace_id
@@ -2936,12 +2937,29 @@ async def _on_builder_workbench_ensure_requested(evt: Any) -> None:
     source_webspace_id = str(payload.get("source_webspace_id") or payload.get("webspace_id") or "").strip() or None
     if not source_webspace_id:
         return
-    await BuilderWorkbenchService().ensure_dev_webspace(
-        source_webspace_id,
-        active_draft_id=str(payload.get("active_draft_id") or "").strip() or None,
-        runtime_scenario_id=str(payload.get("runtime_scenario_id") or "").strip() or None,
-        preview_state=payload.get("preview_state") if isinstance(payload.get("preview_state"), Mapping) else None,
-    )
+    with _preview_host_context():
+        service = BuilderWorkbenchService()
+        scenario_id = str(payload.get("runtime_scenario_id") or "").strip() or None
+        if scenario_id:
+            binding = await asyncio.to_thread(service.get_workspace_binding, source_webspace_id)
+            selected = binding.get("runtime_scenario_id")
+            if selected and selected != scenario_id:
+                return
+        await service.ensure_dev_webspace(
+            source_webspace_id,
+            active_draft_id=str(payload.get("active_draft_id") or "").strip() or None,
+            runtime_scenario_id=scenario_id,
+            preview_state=payload.get("preview_state") if isinstance(payload.get("preview_state"), Mapping) else None,
+        )
+
+
+def _preview_host_context():
+    """Address node-owned Webspaces even when a Trial emitted the event."""
+    try:
+        owner = getattr(get_ctx(), "authority_context", None)
+    except RuntimeError:
+        owner = None
+    return use_ctx(owner) if owner is not None else nullcontext()
 
 
 @subscribe(BUILDER_PREVIEW_DESIRED)
@@ -2955,37 +2973,38 @@ async def _on_builder_preview_selected(evt: Any) -> None:
     if object_type != "scenario" or not scenario_id:
         return
     source_webspace_id = str(payload.get("source_webspace_id") or payload.get("webspace_id") or "").strip() or None
-    service = BuilderWorkbenchService()
-    reason = str(payload.get("reason") or "").strip()
-    force_revision = reason == "builder_follow_active_revision"
-    if force_revision:
-        binding = service.get_workspace_binding(source_webspace_id)
-        target = binding.get("preview_target") or {}
-        if not (target.get("follow_active") and target.get("stage") == "prototype"
-            and (target.get("scenario_id") or target.get("object_id")) == scenario_id
-            and str(target.get("revision") or "") == str(payload.get("revision") or "")
-            and str(payload.get("revision") or "")):
-            return
-    if reason in {"builder_project_created", "builder_project_switched"}:
-        binding = service.get_workspace_binding(source_webspace_id)
-        desired_scenario = str(binding.get("runtime_scenario_id") or "").strip()
-        if desired_scenario and desired_scenario != scenario_id:
-            _log.info(
-                "builder preview selection superseded source_webspace=%s scenario=%s desired_scenario=%s reason=%s",
-                source_webspace_id,
-                scenario_id,
-                desired_scenario,
-                reason,
-            )
-            return
-    await service.ensure_dev_webspace(
-        source_webspace_id,
-        active_draft_id=str(payload.get("draft_id") or "").strip() or None,
-        runtime_scenario_id=scenario_id,
-        preview_state=payload.get("preview_state") if isinstance(payload.get("preview_state"), Mapping) else None,
-        wait_for_rebuild=bool(payload.get("wait_for_rebuild", False)),
-        **({"force_runtime_reload": True} if force_revision else {}),
-    )
+    with _preview_host_context():
+        service = BuilderWorkbenchService()
+        reason = str(payload.get("reason") or "").strip()
+        force_revision = reason == "builder_follow_active_revision"
+        if force_revision:
+            binding = await asyncio.to_thread(service.get_workspace_binding, source_webspace_id)
+            target = binding.get("preview_target") or {}
+            if not (target.get("follow_active") and target.get("stage") == "prototype"
+                and (target.get("scenario_id") or target.get("object_id")) == scenario_id
+                and str(target.get("revision") or "") == str(payload.get("revision") or "")
+                and str(payload.get("revision") or "")):
+                return
+        if reason in {"builder_project_created", "builder_project_switched"}:
+            binding = await asyncio.to_thread(service.get_workspace_binding, source_webspace_id)
+            desired_scenario = str(binding.get("runtime_scenario_id") or "").strip()
+            if desired_scenario and desired_scenario != scenario_id:
+                _log.info(
+                    "builder preview selection superseded source_webspace=%s scenario=%s desired_scenario=%s reason=%s",
+                    source_webspace_id,
+                    scenario_id,
+                    desired_scenario,
+                    reason,
+                )
+                return
+        await service.ensure_dev_webspace(
+            source_webspace_id,
+            active_draft_id=str(payload.get("draft_id") or "").strip() or None,
+            runtime_scenario_id=scenario_id,
+            preview_state=payload.get("preview_state") if isinstance(payload.get("preview_state"), Mapping) else None,
+            wait_for_rebuild=bool(payload.get("wait_for_rebuild", False)),
+            force_runtime_reload=force_revision,
+        )
 
 
 @subscribe(BUILDER_PREVIEW_OBSERVED)
