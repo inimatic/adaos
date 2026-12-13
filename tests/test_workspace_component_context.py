@@ -1,4 +1,4 @@
-﻿"""Joined C2 family closure at the actual Builder model-input boundary.
+"""Joined C2 family closure at the actual Builder model-input boundary.
 
 No provider credentials, model calls or owner effects are used in this cohort.
 """

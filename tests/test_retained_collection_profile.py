@@ -1,4 +1,4 @@
-﻿"""The CW additive family must not invalidate previously compiled UI revisions."""
+"""The CW additive family must not invalidate previously compiled UI revisions."""
 from __future__ import annotations
 
 import copy
