@@ -618,6 +618,53 @@ def test_exact_prototype_recovers_correlated_owner_without_reapplying(monkeypatc
     assert calls == (["apply", "observe"] if when == "after_timeout" else ["observe"])
 
 
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_explicit_reopen_replaces_only_the_correlated_drifted_prototype(monkeypatch, tmp_path, confirmed):
+    from adaos.services.builder.preview_reconciler import BuilderPreviewReconciler
+
+    reconciler = BuilderPreviewReconciler(state_dir=tmp_path)
+    target = dict(source_webspace_id="desktop", preview_webspace_id="desktop-dev",
+                  project_kind="scenario", project_id="builder", desired_scenario="builder",
+                  target_stage="prototype", target_revision="014")
+    operation, _ = reconciler.request(**target)
+    operation_id = operation["operation_id"]
+    identity = {"schema": "adaos.materialization.identity.v1", "webspace_id": "desktop-dev", "scenario_id": "builder",
+                "revision": "014", "source_fingerprint": "prototype_sha256_" + "a" * 64}
+    reconciler.observe(source_webspace_id="desktop", preview_webspace_id="desktop-dev", observed_scenario="builder",
+                       operation_id=operation_id, materialization_identity=identity)
+    calls = []
+
+    class Session:
+        def post(self, url, *, json, **kwargs):
+            if url.endswith("/observe"):
+                calls.append("observe")
+                if confirmed:
+                    reconciler.observe_exact_prototype_drift("desktop", operation_id,
+                        {**identity, "revision": None, "source_fingerprint": "dev_committed"})
+                result = {"ok": False, "accepted": False, "status": "drifted", "preview_operation_id": operation_id}
+            else:
+                calls.append("apply")
+                assert json["recover_preview_operation_id"] == operation_id
+                assert (json["scenario_id"], json["preview_stage"], json["revision"]) == ("builder", "prototype", "014")
+                replacement, _ = reconciler.request(**target, recover_operation_id=operation_id)
+                result = {"ok": True, "accepted": True, "preview_operation_id": replacement["operation_id"]}
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: result)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("requests.Session", Session)
+    monkeypatch.setattr("adaos.apps.cli.active_control.resolve_control_base_url", lambda **_: "http://127.0.0.1:8777")
+    monkeypatch.setattr("adaos.apps.cli.active_control.resolve_control_token", lambda **_: "local-token")
+    monkeypatch.setattr(preview, "_service", lambda: SimpleNamespace(reconciler=reconciler,
+        exact_preview_selection=lambda **_: {"kind": "scenario", "id": "builder"}))
+    result = preview.materialize_revision_via_owner("desktop-dev", scenario_id="builder", revision="014",
+        preview_stage="prototype", event_payload={"source_webspace_id": "desktop", "exact_preview_operation": True})
+    assert calls == (["observe", "apply"] if confirmed else ["observe"])
+    assert result["ok"] is confirmed
+    assert (result["preview_operation_id"] != operation_id) is confirmed
+
+
 def test_ensure_dev_webspace_via_owner_uses_active_local_control(monkeypatch) -> None:
     captured: dict[str, object] = {}
 

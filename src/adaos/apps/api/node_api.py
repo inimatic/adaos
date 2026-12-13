@@ -4077,6 +4077,7 @@ class BuilderRevisionMaterializationRequest(BaseModel):
     request_id: str | None = Field(default=None, max_length=256)
     prewarm_room: bool = False
     exact_preview_operation: bool = False
+    recover_preview_operation_id: str | None = Field(default=None, pattern=r"^preview-[a-f0-9]{16}$")
 
 
 class WebspaceMaterializationRepairRequest(BaseModel):
@@ -7541,6 +7542,10 @@ async def node_yjs_builder_materialize(
         meta["cmd_id"] = str(payload.request_id)
         meta["trace_id"] = str(payload.request_id)
     event_payload["_meta"] = meta
+    recovery_id = payload.recover_preview_operation_id
+    if recovery_id and not (payload.exact_preview_operation and payload.preview_stage == "prototype"
+                            and str(payload.revision or "").isdigit()):
+        raise HTTPException(status_code=409, detail="exact_prototype_recovery_required")
     operation = None
     try:
         if payload.exact_preview_operation:
@@ -7552,6 +7557,7 @@ async def node_yjs_builder_materialize(
             operation = service.begin_exact_preview_materialization(
                 source_webspace_id=payload.source_webspace_id, preview_webspace_id=target_webspace_id,
                 scenario_id=scenario_id, stage=payload.preview_stage, revision=payload.revision,
+                **({"recover_operation_id": recovery_id} if recovery_id else {}),
             )
             event_payload["operation_id"] = operation["operation_id"]
         result = await apply_builder_revision_materialization(
@@ -7603,8 +7609,9 @@ async def node_yjs_builder_materialization_observe(
 ) -> dict[str, Any]:
     """Reobserve a completed exact Preview and optionally prewarm its room.
 
-    Never reapply an admitted revision when its original response was lost.
-    Both the current Preview pin and the completed owner rebuild must match.
+    Confirm completion against the current pin and the owner's rebuild receipt.
+    A ready room with a different identity can invalidate retained evidence.
+    This endpoint does not apply or retry materialization.
     """
     from adaos.sdk.builder.preview import match_retained_preview_materialization
     from adaos.services.builder.dev_dependencies import observe_dev_prototype_dependencies
@@ -7622,7 +7629,7 @@ async def node_yjs_builder_materialization_observe(
     workbench = BuilderWorkbenchService.from_context()
     source = str(payload.source_webspace_id or "").strip()
 
-    async def exact_operation() -> str | None:
+    async def exact_operation() -> dict[str, Any] | None:
         if not source:
             raise HTTPException(status_code=409, detail="exact_preview_source_required")
         try:
@@ -7636,11 +7643,12 @@ async def node_yjs_builder_materialization_observe(
                 or operation.get("desired_scenario") != scenario
                 or operation.get("exact_target") != {"stage": stage, "revision": revision}):
             return None
-        return operation.get("operation_id")
+        return operation
 
     async def current_pin() -> bool:
         if payload.exact_preview_operation:
-            return bool(operation_id and await exact_operation() == operation_id)
+            latest = await exact_operation()
+            return bool(operation_id and latest and latest.get("operation_id") == operation_id)
         pin = await asyncio.to_thread(workbench.existing_preview_target, target)
         source = str(payload.source_webspace_id or "").strip()
         if source and await asyncio.to_thread(workbench.resolve_source_webspace_id, target) != source:
@@ -7653,7 +7661,8 @@ async def node_yjs_builder_materialization_observe(
         )
 
     absent = {"ok": False, "accepted": False, "status": "not_observed", "webspace_id": target}
-    operation_id = await exact_operation() if payload.exact_preview_operation else None
+    operation = await exact_operation() if payload.exact_preview_operation else None
+    operation_id = (operation or {}).get("operation_id")
     if payload.exact_preview_operation and not operation_id:
         # A new explicit selection has no correlated delivery yet. This is
         # not permission to accept an older materialization with other pins.
@@ -7663,10 +7672,22 @@ async def node_yjs_builder_materialization_observe(
     rebuild = describe_webspace_rebuild_state(target)
     receipt = rebuild.get("builder_preview_receipt") or {}
     identity = receipt.get("identity") or {}
-    if rebuild.get("scenario_id") == scenario and (
+    if (exact_prototype or rebuild.get("scenario_id") == scenario) and (
         rebuild.get("pending") is True or rebuild.get("status") in {"scheduled", "running", "pending", "rebuilding"}
     ):
         return {**absent, "status": "pending"}
+    if exact_prototype and (operation or {}).get("status") == "ready":
+        from adaos.services.yjs.gateway_ws import live_webspace_materialization_identity
+
+        active = live_webspace_materialization_identity(target)
+        if active is not None:
+            current = await asyncio.to_thread(
+                workbench.reconciler.observe_exact_prototype_drift, source, operation_id, active,
+            )
+            if (current.get("operation_id") == operation_id and current.get("status") == "drifted"
+                    and (current.get("drift") or {}).get("reason") == "owner_live_identity_changed"):
+                return {**absent, "status": "drifted", "reason": "owner_live_identity_changed",
+                        "preview_operation_id": operation_id}
     if (
         rebuild.get("status") != "ready"
         or (payload.exact_preview_operation and receipt.get("operation_id") != operation_id)

@@ -37,6 +37,7 @@ def test_application_switch_observation_requires_qualified_owner_visibility(monk
     principal = SimpleNamespace(actor="guest")
     policy = SimpleNamespace(
         access=SimpleNamespace(owner="owner"),
+        invocation_subject=lambda caller: (caller.actor, None),
         require=lambda *_: pytest.fail("attachment already checks the current scope"),
         require_attachment_manifest=lambda actor, desktop: (
             calls.append(("manifest", actor.actor, desktop)) or SimpleNamespace(workspace_id=desktop)),
@@ -102,6 +103,7 @@ def test_application_switch_http_reuses_attachment_manifest_and_rechecks_access(
         return {"state": "ready", "entries": [{"scenario_id": "warm"}]}
 
     policy = SimpleNamespace(access=SimpleNamespace(owner=actor),
+                             invocation_subject=lambda caller: (caller.actor, None),
                              require_attachment_manifest=require_manifest, require_attachment=require_attachment)
     monkeypatch.setattr(http_access, "connection_principal", lambda _: principal)
     monkeypatch.setattr(http_access, "DesktopAccessService", lambda: policy)
@@ -997,6 +999,55 @@ def test_builder_materialization_unavailable_revision_is_conflict_not_server_err
             node_api_module.BuilderRevisionMaterializationRequest(scenario_id="test_owned", revision="001"), request))
     assert error.value.status_code == 409
     assert error.value.detail == "Builder prototype revision is unavailable: 001"
+
+
+@pytest.mark.parametrize("condition", ["live_dev", "same_identity", "no_live_room", "wrong_room", "pending_rebuild"])
+def test_completed_prototype_requires_live_identity_drift_before_recovery(monkeypatch, tmp_path, condition):
+    from adaos.services.builder.preview_reconciler import BuilderPreviewReconciler
+
+    reconciler = BuilderPreviewReconciler(state_dir=tmp_path)
+    target = dict(source_webspace_id="desktop", preview_webspace_id="desktop-dev",
+                  project_kind="project", project_id="adaos_builder", desired_scenario="builder",
+                  target_stage="prototype", target_revision="014")
+    operation, _ = reconciler.request(**target)
+    operation_id = operation["operation_id"]
+    identity = {"schema": "adaos.materialization.identity.v1", "webspace_id": "desktop-dev",
+                "scenario_id": "builder", "revision": "014", "source_fingerprint": "prototype_sha256_" + "a" * 64}
+    reconciler.observe(source_webspace_id="desktop", preview_webspace_id="desktop-dev", observed_scenario="builder",
+                       operation_id=operation_id, materialization_identity=identity)
+    live = {**identity, "revision": None, "source_fingerprint": "dev_committed"}
+    if condition == "same_identity":
+        live = identity
+    elif condition == "no_live_room":
+        live = None
+    elif condition == "wrong_room":
+        live["webspace_id"] = "other-dev"
+    rebuild = {"status": "running", "pending": True, "scenario_id": "other"} if condition == "pending_rebuild" else {"status": "idle"}
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr("adaos.services.builder.workbench.BuilderWorkbenchService.from_context", lambda: SimpleNamespace(
+        reconciler=reconciler, exact_preview_selection=lambda **_: {"kind": "project", "id": "adaos_builder"}))
+    monkeypatch.setattr(node_api_module, "describe_webspace_rebuild_state", lambda _: rebuild)
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.live_webspace_materialization_identity", lambda _: live)
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Exact observation cannot apply a new revision")
+
+    monkeypatch.setattr(node_api_module, "apply_builder_revision_materialization", forbidden)
+    result = asyncio.run(node_api_module.node_yjs_builder_materialization_observe("desktop-dev",
+        node_api_module.BuilderRevisionMaterializationRequest(scenario_id="builder", revision="014",
+            preview_stage="prototype", source_webspace_id="desktop", exact_preview_operation=True)))
+    current = reconciler.describe("desktop")
+    assert result["accepted"] is False
+    if condition == "live_dev":
+        assert result["status"] == "drifted" and result["preview_operation_id"] == operation_id
+        assert current["review_evidence"] is None and current["exact_target"] == operation["exact_target"]
+        replacement, coalesced = reconciler.request(**target, recover_operation_id=operation_id)
+        assert not coalesced and replacement["operation_id"] != operation_id
+    else:
+        assert result["status"] == ("pending" if condition == "pending_rebuild" else "not_observed")
+        assert current["status"] == "ready" and current["review_evidence"]["operation_id"] == operation_id
+    with pytest.raises(ValueError, match="changed before recovery"):
+        reconciler.request(**target, recover_operation_id=operation_id)
 
 
 @pytest.mark.parametrize("condition", ["ready", "stale", "wrong_revision", "target_changed", "pending", "dependency_changed"])

@@ -7736,6 +7736,26 @@ async def prewarm_live_webspace_room(
     return receipt
 
 
+def _ready_live_webspace_materialized_payload(webspace_id: str) -> Mapping[str, Any] | None:
+    key = str(webspace_id or "").strip() or "default"
+    room = getattr(y_server, "rooms", {}).get(key)
+    if room is None or not bool(getattr(room, "_adaos_open_ready", False)):
+        return None
+    payload = getattr(room, "_last_materialized_payload", None)
+    return payload if isinstance(payload, Mapping) and payload else None
+
+
+def live_webspace_materialization_identity(webspace_id: str) -> dict[str, Any] | None:
+    """Read the last committed identity of a ready room without opening its YDoc."""
+    payload = _ready_live_webspace_materialized_payload(webspace_id)
+    metadata = (payload or {}).get("metadata") or {}
+    materialization = metadata.get("materialization") or {}
+    identity = materialization.get("identity")
+    if not isinstance(identity, Mapping) or identity.get("scenario_id") != (payload or {}).get("scenario_id"):
+        return None
+    return dict(identity)
+
+
 def live_webspace_materialized_payload(webspace_id: str) -> dict[str, Any] | None:
     """Return the room's last immutable resolver payload without touching YDoc.
 
@@ -7745,12 +7765,8 @@ def live_webspace_materialized_payload(webspace_id: str) -> dict[str, Any] | Non
     store and disconnect every YWS client in the room.
     """
 
-    key = str(webspace_id or "").strip() or "default"
-    room = getattr(y_server, "rooms", {}).get(key)
-    if room is None or not bool(getattr(room, "_adaos_open_ready", False)):
-        return None
-    payload = getattr(room, "_last_materialized_payload", None)
-    if not isinstance(payload, Mapping) or not payload:
+    payload = _ready_live_webspace_materialized_payload(webspace_id)
+    if payload is None:
         return None
     try:
         return json.loads(json.dumps(dict(payload), ensure_ascii=False))

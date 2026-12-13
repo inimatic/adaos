@@ -1847,7 +1847,7 @@ class BuilderWorkbenchService:
 
     def begin_exact_preview_materialization(
         self, *, source_webspace_id: str, preview_webspace_id: str,
-        scenario_id: str, stage: str, revision: str,
+        scenario_id: str, stage: str, revision: str, recover_operation_id: str | None = None,
     ) -> dict[str, Any]:
         """Admit a synchronous owner delivery, never caller-asserted readiness."""
         source = safe_source_webspace_id(source_webspace_id)
@@ -1859,6 +1859,7 @@ class BuilderWorkbenchService:
             source_webspace_id=source, preview_webspace_id=preview_webspace_id,
             project_kind=selection["kind"], project_id=selection["id"], desired_scenario=scenario_id,
             target_stage=stage, target_revision=revision,
+            recover_operation_id=recover_operation_id,
         )
         return operation
 

@@ -125,6 +125,7 @@ class BuilderPreviewReconciler:
         force: bool = False,
         target_stage: str | None = None,
         target_revision: str | None = None,
+        recover_operation_id: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         source = str(source_webspace_id or "").strip()
         preview = str(preview_webspace_id or "").strip()
@@ -149,6 +150,13 @@ class BuilderPreviewReconciler:
                 and str(current.get("desired_scenario") or "").strip() == desired
                 and current.get("exact_target") == exact
             )
+            if recover_operation_id and (
+                not same_request
+                or current.get("operation_id") != recover_operation_id
+                or current.get("status") != "drifted"
+                or (current.get("drift") or {}).get("reason") != "owner_live_identity_changed"
+            ):
+                raise ValueError("Exact Preview operation changed before recovery")
             if (
                 not force
                 and same_request
@@ -229,6 +237,35 @@ class BuilderPreviewReconciler:
             _write_json(self.state_path(source_webspace_id), current)
             self._publish_transition(current, event="transition")
             return current, True
+
+    def observe_exact_prototype_drift(
+        self, source_webspace_id: str, operation_id: str, identity: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Invalidate a completed review using the ready owner's live room identity."""
+        with _source_lock(_STATE_LOCKS, source_webspace_id, threading.RLock):
+            current = self.describe(source_webspace_id)
+            exact = current.get("exact_target") or {}
+            proof = current.get("review_evidence") or {}
+            if (
+                current.get("status") != "ready" or current.get("operation_id") != operation_id
+                or exact.get("stage") != "prototype" or proof.get("operation_id") != operation_id
+                or not proof.get("ui_digest")
+                or identity.get("schema") != "adaos.materialization.identity.v1"
+                or identity.get("webspace_id") != current.get("preview_webspace_id")
+                or identity.get("scenario_id") != current.get("desired_scenario")
+                or not identity.get("source_fingerprint")
+                or _review_evidence(current, identity) == proof
+            ):
+                return current
+            now = time.time()
+            record, _ = self._update_if_current(
+                source_webspace_id, current["generation"], status="drifted", review_evidence=None,
+                observed_at=now, observed_version=identity.get("revision"),
+                drift={"reason": "owner_live_identity_changed", "desired_scenario": current["desired_scenario"],
+                       "observed_scenario": identity["scenario_id"], "observed_revision": identity.get("revision"),
+                       "detected_at": now, "reconcile_required": True},
+            )
+            return record
 
     def fail_exact_request(self, source_webspace_id: str, operation_id: str, error: str) -> dict[str, Any]:
         """Record an explicit owner rejection without settling another generation.

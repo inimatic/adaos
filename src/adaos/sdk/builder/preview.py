@@ -1448,7 +1448,8 @@ def _retained_selected_prototype_materialization(
 
     A still pending selected operation is not a new apply opportunity. This
     path observes the current live room, its completed rebuild and dependency
-    cut; it never resubmits an admitted materialization after a lost response.
+    cut. An explicit reopen can replace a completed operation whose live room
+    has drifted. A lost response only allows observation.
     Unqualified/override-bearing requests retain their original write path.
     """
     from requests import RequestException
@@ -1469,7 +1470,7 @@ def _retained_selected_prototype_materialization(
     def selected_operation() -> dict[str, Any] | None:
         current = owner.reconciler.describe(source)
         if (
-            current.get("status") not in {"requested", "running", "accepted", "ready"}
+            current.get("status") not in {"requested", "running", "accepted", "ready", "drifted"}
             or not current.get("operation_id") or current.get("preview_webspace_id") != webspace_id
             or current.get("desired_scenario") != scenario
             or current.get("exact_target") != {"stage": "prototype", "revision": revision}
@@ -1488,8 +1489,16 @@ def _retained_selected_prototype_materialization(
     identity = operation["operation_id"]
     pending = {"ok": False, "accepted": False, "status": "pending",
                "preview_operation_id": identity, "reason": "preview_owner_delivery_pending"}
+
+    def confirmed_drift(current: Mapping[str, Any]) -> bool:
+        return (current.get("operation_id") == identity and current.get("status") == "drifted"
+                and (current.get("drift") or {}).get("reason") == "owner_live_identity_changed")
+
+    drifted = {**pending, "status": "drifted", "reason": "owner_live_identity_changed"}
     if timeout_s <= 0:
         return pending
+    if operation.get("status") == "drifted":
+        return drifted if confirmed_drift(operation) else None
     try:
         # Only the live owner can observe its process-local mounted skill
         # declarations. An SDK worker must not substitute its own runtime cut.
@@ -1500,6 +1509,9 @@ def _retained_selected_prototype_materialization(
         retained = _plain(response.json())
     except (RequestException, ValueError):
         return pending
+    if (retained.get("status") == "drifted" and retained.get("preview_operation_id") == identity
+            and confirmed_drift(selected_operation() or {})):
+        return drifted
     if (retained.get("ok") is not True or retained.get("accepted") is not True
             or retained.get("retained_owner_materialization") is not True
             or retained.get("preview_operation_id") != identity):
@@ -1626,7 +1638,9 @@ def materialize_revision_via_owner(
             session, owner_url, token, webspace_id, body, timeout_s=observation_budget(45.0),
         )
         if retained is not None:
-            return retained
+            if retained.get("status") != "drifted":
+                return retained
+            body["recover_preview_operation_id"] = retained["preview_operation_id"]
         if experiment and not prewarm_room:
             retained = _retained_experiment_materialization(session, snapshot_url, token, webspace_id, body)
             if retained is not None:
@@ -1699,7 +1713,7 @@ def materialize_revision_via_owner(
                 retained = _retained_selected_prototype_materialization(
                     session, owner_url, token, webspace_id, body, timeout_s=observation_budget(12.0),
                 )
-                if retained is not None:
+                if retained is not None and retained.get("status") != "drifted":
                     return retained
                 if exact_automation:
                     # Accepted HTTP work can finish after the caller deadline.
