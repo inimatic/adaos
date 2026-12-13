@@ -261,3 +261,40 @@ async def test_rejected_received_frame_is_not_returned_to_room(monkeypatch):
     websocket.close.assert_awaited_once_with(
         code=1013, reason=runtime_executor.BROWSER_CONTROL_BUSY_CLOSE_REASON,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retired", [False, True])
+async def test_pending_desktop_access_holds_yws_frames_until_rechecked(monkeypatch, retired):
+    checked = AsyncMock()
+    monkeypatch.setattr(desktop_access, "observe_desktop_frame_access", checked)
+    websocket = SimpleNamespace(close=AsyncMock(), send_bytes=AsyncMock(),
+        receive=AsyncMock(return_value={"type": "websocket.receive", "bytes": b"incoming"}))
+    adapter = gateway_ws.FastAPIWebsocketAdapter(websocket, "desktop")
+    adapter.desktop_principal = object()
+    monkeypatch.setattr(adapter, "_python_room_admitted", AsyncMock(return_value=True))
+    adapter.desktop_access_ready.clear()
+
+    send = asyncio.create_task(adapter.send(b"outgoing"))
+    recv = asyncio.create_task(adapter.recv())
+    try:
+        await asyncio.sleep(0)
+        checked.assert_not_awaited()
+        websocket.send_bytes.assert_not_awaited()
+        websocket.receive.assert_not_awaited()
+        if retired:
+            adapter.retire_desktop_access()
+            assert await send is False
+            with pytest.raises(RuntimeError, match="desktop_frame_access_unavailable"):
+                await recv
+            checked.assert_not_awaited()
+            websocket.send_bytes.assert_not_awaited()
+            websocket.receive.assert_not_awaited()
+        else:
+            adapter.desktop_access_ready.set()
+            assert await send is True and await recv == b"incoming"
+            assert checked.await_count == 3
+            websocket.send_bytes.assert_awaited_once_with(b"outgoing")
+    finally:
+        adapter.retire_desktop_access()
+        await asyncio.gather(send, recv, return_exceptions=True)

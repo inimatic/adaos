@@ -10582,6 +10582,9 @@ class FastAPIWebsocketAdapter:
         self.close_initiator = "unknown"
         self.close_cause = "serve_completed"
         self._close_started = False
+        self._desktop_access_retired = False
+        self.desktop_access_ready = asyncio.Event()
+        self.desktop_access_ready.set()
 
     @property
     def path(self) -> str:
@@ -10591,10 +10594,15 @@ class FastAPIWebsocketAdapter:
         if self._close_started:
             return
         self._close_started = True
+        self.retire_desktop_access()
         self.close_code, self.close_reason = code, reason
         self.close_initiator, self.close_cause = "server", reason
         with contextlib.suppress(RuntimeError, WebSocketDisconnect):
             await self._ws.close(code=code, reason=reason)
+
+    def retire_desktop_access(self) -> None:
+        self._desktop_access_retired = True
+        self.desktop_access_ready.set()
 
     def __aiter__(self):
         return self
@@ -10606,7 +10614,7 @@ class FastAPIWebsocketAdapter:
             raise StopAsyncIteration()
 
     async def _frame_admitted(self) -> bool:
-        if self._close_started:
+        if self._desktop_access_retired:
             return False
         principal = getattr(self, "desktop_principal", None)
         if principal is None:
@@ -10615,8 +10623,13 @@ class FastAPIWebsocketAdapter:
         from adaos.services.personalization_access import PersonalizationAccessError
 
         try:
-            await observe_desktop_frame_access(principal, self.path)
-            return not self._close_started
+            while True:
+                await self.desktop_access_ready.wait()
+                if self._desktop_access_retired:
+                    return False
+                await observe_desktop_frame_access(principal, self.path)
+                if self.desktop_access_ready.is_set():
+                    return not self._desktop_access_retired
         except (BrowserControlBusy, PersonalizationAccessError):
             # An unavailable observation is not a denial, but must not send
             # or consume a frame. Actually close the transport with a
@@ -10630,7 +10643,7 @@ class FastAPIWebsocketAdapter:
             return False
 
     async def send(self, message: bytes) -> bool:
-        if self._close_started or not await self._python_room_admitted():
+        if self._desktop_access_retired or not await self._python_room_admitted():
             return False
         if not await self._frame_admitted():
             return False
@@ -10663,6 +10676,7 @@ class FastAPIWebsocketAdapter:
                 raise RuntimeError("websocket first message timeout") from exc
             msg_type = msg.get("type")
             if msg_type == "websocket.disconnect":
+                self.retire_desktop_access()
                 if not self._close_started:
                     self.close_code = msg.get("code")
                     self.close_reason = str(msg.get("reason") or "")[:240]
@@ -11292,7 +11306,7 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
             guard_diag.get("client_open_15s"),
         )
     _ylog.info("yws connection open webspace=%s dev=%s attempt=%s client_attempt=%s", webspace_id, dev_id, attempt_id, client_attempt_id or None)
-    adapter: YWebsocket = FastAPIWebsocketAdapter(websocket, path=webspace_id)
+    adapter = FastAPIWebsocketAdapter(websocket, path=webspace_id)
     adapter.desktop_principal = desktop_principal
     try:
         room_ref = await _acquire_yws_room(webspace_id, dev_id, yws_attempt_id=attempt_id)
@@ -11384,6 +11398,7 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
             close_busy=lambda: adapter.close(1013, BROWSER_CONTROL_BUSY_CLOSE_REASON),
             yws_attempt_id=attempt_id,
             client_attempt_id=client_attempt_id or None,
+            access_ready=adapter.desktop_access_ready,
         ))
         attachment_projection_task = asyncio.create_task(
             _project_admitted_attachment(), name=f"yws-attach-projection:{attempt_id}",
@@ -11409,6 +11424,7 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
         # Release the admission before awaiting any companion task or registry
         # IO. In particular, a failed access watcher must not leak capacity.
         # Replacement/revocation may have already retired this exact socket.
+        adapter.retire_desktop_access()
         companions = [task for task in (desktop_access_watch, repair_replay_task, attachment_projection_task) if task is not None]
         for task in companions:
             task.cancel()

@@ -258,6 +258,57 @@ def test_admitted_attachment_rechecks_transient_busy_without_delaying_explicit_r
     assert closed == ["denied"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_result", ["ok", "timeout", "revoked"])
+async def test_yws_pauses_frames_for_one_current_access_observation(monkeypatch, retry_result):
+    from adaos.services import desktop_access
+
+    access_ready = asyncio.Event()
+    access_ready.set()
+    recheck_started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+    closed = []
+
+    async def observe(*args, **kwargs):
+        calls.append(access_ready.is_set())
+        if len(calls) == 1:
+            raise TimeoutError()
+        recheck_started.set()
+        await release.wait()
+        if retry_result == "timeout":
+            raise TimeoutError()
+        if retry_result == "revoked":
+            raise PermissionError("desktop_access_revoked")
+        return False
+
+    async def denied():
+        closed.append("denied")
+
+    async def busy():
+        closed.append("busy")
+
+    monkeypatch.setattr(desktop_access, "_watch_desktop_access_once", observe)
+    watcher = asyncio.create_task(desktop_access.watch_desktop_access(
+        DesktopPrincipal(SubjectRef("user", "owner")), "b", denied,
+        close_busy=busy, yws_attempt_id="yws-core-1", access_ready=access_ready,
+    ))
+    try:
+        await asyncio.wait_for(recheck_started.wait(), 4)
+        assert calls == [True, False]
+        assert not access_ready.is_set() and not closed
+        release.set()
+        if retry_result == "ok":
+            await asyncio.wait_for(access_ready.wait(), 4)
+            assert not watcher.done() and not closed
+        else:
+            await asyncio.wait_for(watcher, 4)
+            assert closed == ["busy" if retry_result == "timeout" else "denied"]
+    finally:
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+
+
 def test_sidecar_owner_attachment_is_short_lived_and_never_upgrades_a_guest(authority,client,monkeypatch):
     monkeypatch.setenv("ADAOS_YJS_SIDECAR_AUTHORITY_WEBSPACES","b")
     monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED","0")

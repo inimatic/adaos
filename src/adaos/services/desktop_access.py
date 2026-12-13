@@ -804,7 +804,8 @@ async def _watch_desktop_access_once(principal: DesktopPrincipal, desktop_id: st
 
 async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | None, close,
                                *, administer: bool = False, close_busy=None,
-                               yws_attempt_id: str | None = None, client_attempt_id: str | None = None) -> None:
+                               yws_attempt_id: str | None = None, client_attempt_id: str | None = None,
+                               access_ready: asyncio.Event | None = None) -> None:
     """Expire idle attachments as well as checking access on every data frame."""
     from adaos.services.runtime_executor import BrowserControlBusy
 
@@ -862,12 +863,24 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
                 log.warning("desktop access observation failed type=unexpected attempts=%d", attempts)
                 await (close_busy or close)()
                 return
-        if not checked:
+        if checked:
+            if access_ready is not None and not access_ready.is_set():
+                access_ready.set()
+                log.info("yws frames resumed after fresh access observation webspace=%s runtime=%s attempt=%s client_attempt=%s",
+                         desktop_id, runtime_instance_id(), yws_attempt_id, client_attempt_id)
+        else:
             finished = loop.time()
             log.warning(
                 "desktop access observation deadline exhausted reason=%s attempts=%d webspace=%s elapsed_ms=%.3f overrun_ms=%.3f",
                 last_failure, attempts, desktop_id, (finished - started) * 1000, max(0.0, finished - deadline) * 1000,
             )
+            if access_ready is not None and access_ready.is_set():
+                # The carrier may wait for one more observation with its data path closed.
+                access_ready.clear()
+                log.info("yws frames paused pending fresh access observation webspace=%s runtime=%s attempt=%s client_attempt=%s",
+                         desktop_id, runtime_instance_id(), yws_attempt_id, client_attempt_id)
+                recheck_now = True
+                continue
             if yws_attempt_id:
                 log.info(
                     "yws access observation expired webspace=%s runtime=%s attempt=%s client_attempt=%s "
