@@ -21,7 +21,7 @@ from adaos.services.resources.local import LocalCrudResourceService, LocalResour
 from adaos.services.resources.operation_receipts import OperationIntent, OperationIntentConflict, operation_intent
 from adaos.services.resources.prototype import PrototypeResourceConflict, PrototypeResourceService
 from adaos.services.resources.read_authority import ResourceReadAuthority
-from adaos.services.resources.schema import packaged_schema
+from adaos.services.resources.schema import packaged_schema, resource_validation_detail
 from adaos.services.resources.storage import ResourceStorage
 
 
@@ -84,7 +84,7 @@ def _validate(schema_name: str, payload: Mapping[str, Any]) -> None:
         key=lambda item: list(item.path),
     )
     if errors:
-        raise ValueError(f"invalid {schema_name}: {errors[0].message}")
+        raise ValueError(f"invalid {schema_name}{resource_validation_detail(errors[0])}")
 
 
 def _operation_request(operation: Mapping[str, Any], authority: ResourceReadAuthority | None) -> dict[str, Any]:

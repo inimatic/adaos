@@ -18,7 +18,7 @@ from adaos.services.resources.command_policy import enforce_command_policy, norm
 from adaos.services.resources.operation_receipts import (
     OperationIntent, operation_receipt, recover_operation_authority, retain_operation_receipt,
 )
-from adaos.services.resources.schema import validate_resource_declaration
+from adaos.services.resources.schema import resource_validation_detail, validate_resource_declaration
 from adaos.domain.resource_declaration import LocalResourceDeclaration, LocalResourceDeclarationBinding
 
 if TYPE_CHECKING:
@@ -140,7 +140,7 @@ def validate_local_resource_bundle(
         try:
             validator.validate(record)
         except ValidationError as exc:
-            raise ValueError(f"invalid local resource seed[{index}]: {exc.message}") from exc
+            raise ValueError(f"invalid local resource seed[{index}]{resource_validation_detail(exc)}") from None
         identifier = _record_id(record)
         if identifier in seen:
             raise ValueError(f"duplicate local resource seed id: {identifier}")
@@ -335,8 +335,9 @@ class LocalCrudResourceService:
                                 validator.validate(dict(record))
                             except ValidationError as exc:
                                 raise ValueError(
-                                    f"local resource schema change requires migration for {resource_type}: {exc.message}"
-                                ) from exc
+                                    f"local resource schema change requires migration for {resource_type}"
+                                    f"{resource_validation_detail(exc)}"
+                                ) from None
                     state = {
                         **previous,
                         "definition": definition,
@@ -679,7 +680,7 @@ class LocalCrudResourceService:
         try:
             validator.validate(dict(record))
         except ValidationError as exc:
-            raise ValueError(f"invalid local resource record: {exc.message}") from exc
+            raise ValueError(f"invalid local resource record{resource_validation_detail(exc)}") from None
 
     @staticmethod
     def _filter_matches(record: Mapping[str, Any], key: str, expected: Any) -> bool:

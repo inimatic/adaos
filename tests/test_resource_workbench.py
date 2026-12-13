@@ -99,6 +99,30 @@ def test_resource_queries_bound_unsorted_work_and_keep_provider_ordering(tmp_pat
     assert owner.query(resource_type, filters={}, search="", sort=None, limit=-1) == records[:-1]
 
 
+def test_resource_declaration_limit_reports_constraint_without_logging_records():
+    import traceback
+    from adaos.services.resources.schema import validate_resource_declaration
+
+    marker = "PRIVATE-RESOURCE-RECORD-VALUE"
+    value = {"schema": "adaos.resource.local_crud.v1", "owner_ref": "skill:fixture", "resource_definition": {},
+             "seed": [{"title": marker}] * 1001}
+    with pytest.raises(ValueError) as error:
+        validate_resource_declaration("resource.local_crud.v1.schema.json", value, label="local resource declaration")
+    message = str(error.value)
+    assert marker not in message
+    assert marker not in "".join(traceback.format_exception(error.value))
+    assert "seed" in message and "1000" in message
+
+
+def test_resource_query_validation_keeps_caller_values_out_of_its_error(tmp_path):
+    workbench = ResourceWorkbenchService(state_dir=tmp_path)
+    marker = "PRIVATE-QUERY-NONINTEGER-LIMIT"
+    with pytest.raises(ValueError) as error:
+        workbench.query({"resource_type": "demo.metric", "limit": marker})
+    assert marker not in str(error.value)
+    assert "limit" in str(error.value) and "type" in str(error.value)
+
+
 def test_trace_append_preserves_existing_journal_retention_and_utf8(tmp_path: Path) -> None:
     service = ResourceWorkbenchService(state_dir=tmp_path)
     trace = {
