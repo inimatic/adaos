@@ -294,7 +294,13 @@ def test_windows_enable_registers_runtime_wrapper(monkeypatch, tmp_path: Path) -
     wrapper = tmp_path / "runtime" / "autostart" / "adaos-autostart.ps1"
     assert wrapper.is_file()
     assert result["wrapper"] == str(wrapper)
-    assert f'-File "{wrapper}"' in calls[0][-1]
+    executable, arguments = autostart._windows_task_action(wrapper)
+    assert arguments in calls[0][-1].replace("''", "'")
+    if Path(executable).name == "pythonw.exe":
+        assert "CREATE_NO_WINDOW" in wrapper.with_suffix(".pyw").read_text(encoding="utf-8")
+        assert autostart._extract_task_wrapper_from_command(f'"{executable}" {arguments}') == str(wrapper)
+        process = _FakeProc(100, cmdline=[executable, "-I", "-S", str(wrapper.with_suffix(".pyw"))])
+        assert autostart._autostart_process_match_reason(process, base_dir=tmp_path, wrapper=wrapper) == "wrapper"
     assert "Register-ScheduledTask" in calls[0][-1]
     assert not (tmp_path / "bin").exists()
     process = _FakeProc(100, cmdline=["powershell.exe", "-File", str(wrapper)])
@@ -312,6 +318,10 @@ def test_windows_task_registration_is_current_user_and_reliable(monkeypatch, tmp
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(autostart, "_run", _run)
+    monkeypatch.setattr(autostart, "_is_windows", lambda: True)
+    pythonw = tmp_path / "pythonw.exe"
+    pythonw.touch()
+    monkeypatch.setattr(autostart.sys, "_base_executable", str(tmp_path / "python.exe"), raising=False)
 
     wrapper = tmp_path / "AdaOS supervisor.ps1"
     result = autostart._register_windows_task("AdaOS", wrapper=wrapper, working_directory=tmp_path, force=True)
@@ -335,7 +345,9 @@ def test_windows_task_registration_is_current_user_and_reliable(monkeypatch, tmp
     assert "Register-ScheduledTask -TaskName 'AdaOS'" in argv[4]
     assert "-Force" in argv[4]
     assert "Set-ScheduledTask" not in argv[4]
-    assert f'-File "{wrapper}"' in argv[4]
+    assert f"-Execute '{pythonw}'" in argv[4]
+    assert str(wrapper.with_suffix(".pyw")) in argv[4]
+    assert 'CREATE_NO_WINDOW' in wrapper.with_suffix(".pyw").read_text(encoding="utf-8")
     assert result["execution_time_limit"] == "PT0S"
     assert result["restart_count"] == 999
     assert result["recovery_trigger_interval"] == "PT1M"
@@ -410,14 +422,16 @@ def test_windows_current_user_task_registration_round_trip(tmp_path) -> None:
         assert len(observed["triggers"]) == 2
         repeating = next(t for t in observed["triggers"] if t["id"] == "AdaOSSupervisorRecovery")
         assert repeating["interval"] == "PT1M" and not repeating["duration"] and repeating["enabled"]
-        assert f'-File "{wrapper}"' in observed["arguments"]
+        assert observed["arguments"] == autostart._windows_task_action(wrapper)[1]
         assert Path(observed["working_directory"]).resolve() == tmp_path.resolve()
         # Repair a previously registered logon-only task, without recreating
         # or starting it, and preserve the existing logon trigger.
         old = powershell(
             f"$t=Get-ScheduledTask -TaskName '{name}'; $t.Settings.Priority=7; "
             "$t.Settings.MultipleInstances='Parallel'; $triggers=@($t.Triggers | Where-Object { $_.Id -ne 'AdaOSSupervisorRecovery' }); "
-            f"Set-ScheduledTask -TaskName '{name}' -Settings $t.Settings -Trigger $triggers | Out-Null"
+            "$legacy = New-ScheduledTaskAction -Execute 'powershell.exe' -WorkingDirectory $t.Actions[0].WorkingDirectory "
+            f"-Argument '{autostart._windows_legacy_task_arguments(wrapper).replace(chr(39), chr(39) * 2)}'; "
+            f"Set-ScheduledTask -TaskName '{name}' -Settings $t.Settings -Trigger $triggers -Action $legacy | Out-Null"
         )
         assert old.returncode == 0, old.stderr
         assert autostart._ensure_windows_task_reliability(name, wrapper=wrapper)["state"] == "updated"
@@ -426,6 +440,8 @@ def test_windows_current_user_task_registration_round_trip(tmp_path) -> None:
         repaired = powershell(f"$t=Get-ScheduledTask -TaskName '{name}'; "
                               "'{0}:{1}:{2}:{3}' -f $t.State,$t.Settings.Priority,$t.Settings.MultipleInstances,$t.Triggers.Count")
         assert repaired.stdout.strip() == "Ready:4:IgnoreNew:2"
+        repaired_action = powershell(f"(Get-ScheduledTask -TaskName '{name}').Actions[0].Arguments")
+        assert repaired_action.stdout.strip() == autostart._windows_task_action(wrapper)[1]
         assert powershell(f"Disable-ScheduledTask -TaskName '{name}' | Out-Null").returncode == 0
         assert autostart._ensure_windows_task_reliability(name, wrapper=wrapper)["state"] == "disabled"
         assert powershell(f"(Get-ScheduledTask -TaskName '{name}').State.ToString()").stdout.strip() == "Disabled"

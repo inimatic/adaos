@@ -50,12 +50,11 @@ def _sdk():
 
 
 def _operation_result(operation: dict[str, Any]) -> dict[str, Any]:
-    from adaos.services.applications.transition_observation import operation_task, operation_task_action
+    from adaos.services.applications.transition_observation import operation_task, operation_task_action_fields
 
     if operation.get("schema") == "adaos.application.operation.v1":
         operation = {**operation, "task": operation_task(operation)}
-        if next_action := operation_task_action(operation):
-            operation["next_action"] = next_action
+        operation.update(operation_task_action_fields(operation))
     return {"operation": operation}
 
 

@@ -539,6 +539,17 @@ def test_failed_commit_is_terminal_and_never_certifies_a_previous_or_late_projec
     assert convergence.current_navigation_projection("failed")["reason"] == "navigation_in_progress"
 
 
+def test_registry_preflight_failure_cannot_retire_a_pending_native_selector():
+    webspace, previous, rejected = "cold", "nav:previous", "nav:startup"
+    assert convergence.claim_navigation(webspace, previous, target=convergence.NavigationTarget("applications"))
+    receipt = convergence.confirm_navigation_selection(webspace, previous, "applications")
+    assert convergence.mark_navigation_selector_persistence(receipt, "deferred", reason="sqlite_locked")
+    assert convergence.claim_navigation(webspace, rejected, target=convergence.NavigationTarget("web_desktop"))
+    assert convergence.reject_navigation_before_materialization(webspace, rejected, registry_unavailable=True)
+    assert not convergence.navigation_can_commit(webspace, rejected)
+    assert not convergence.workspace_selection_can_retire_navigation(webspace, rejected)
+
+
 def test_persisted_ready_navigation_can_complete_after_core_restart():
     assert convergence.claim_navigation('cold', 'nav:reopen')
     assert convergence.complete_retained_navigation('cold', 'nav:reopen', 'site-studio')

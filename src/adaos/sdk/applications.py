@@ -4843,7 +4843,7 @@ def request_development_report_resync(
 def get_operation(operation_id: str) -> dict[str, Any]:
     from datetime import datetime, timezone
     from adaos.services.applications.transition_observation import (
-        observed_finalization_task, operation_task, operation_task_action,
+        observed_finalization_task, operation_task, operation_task_action_fields,
     )
 
     service = _service()
@@ -4853,8 +4853,7 @@ def get_operation(operation_id: str) -> dict[str, Any]:
         result['task'] = observed_finalization_task(operation, service.store.state_dir)
     else:
         result['task'] = operation_task(result)
-    if next_action := operation_task_action(result):
-        result['next_action'] = next_action
+    result.update(operation_task_action_fields(result))
     result['observed_at'] = datetime.now(timezone.utc).isoformat()
     return result
 

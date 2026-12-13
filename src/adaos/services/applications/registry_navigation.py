@@ -62,6 +62,7 @@ from .registry_owner_operations import (
 
 _log = logging.getLogger("adaos.applications.registry_navigation")
 NAVIGATION_PROFILE_VERSION = 19
+_NAVIGATION_WITNESS_META_KEY = "application_navigation.startup_witness.v1"
 _WRITE_TIMEOUT_SEC = 1.0
 _READ_TIMEOUT_SEC = 0.25
 _LOOKUP_COUNTS: Counter[tuple[str, str, str]] = Counter()
@@ -313,19 +314,6 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
             reset_owner_operation_epoch(con)
 
 
-def reset_navigation_epoch(con: sqlite3.Connection, epoch_id: str) -> None:
-    # Pilot deliberately rebuilds on each runtime start. An older/unclean
-    # projection is never made current by merely opening a new epoch.
-    con.execute(
-        """UPDATE application_navigation_state
-           SET ready=0, epoch_id=?, generation=generation+1,
-               operations_ready=0, operation_generation=operation_generation+1,
-               access_generation=access_generation+1 WHERE singleton=1""",
-        (epoch_id,),
-    )
-    reset_owner_operation_epoch(con)
-
-
 def navigation_schema_current(con: sqlite3.Connection) -> bool:
     try:
         row = con.execute("SELECT profile_version FROM application_navigation_state WHERE singleton=1").fetchone()
@@ -365,6 +353,29 @@ def _delivery_edges(descriptor: Mapping[str, Any] | None) -> dict[str, str]:
 class ApplicationNavigationProjection:
     def __init__(self, registry: ApplicationRegistryProjection) -> None:
         self.registry = registry
+
+    def start_epoch(self, con: sqlite3.Connection, epoch_id: str, *, closed_epoch_id: str | None) -> None:
+        previous = self._state(con)
+        witness = self.registry._get_meta(con, _NAVIGATION_WITNESS_META_KEY)
+        if (closed_epoch_id and previous["epoch_id"] == closed_epoch_id
+                and previous["ready"] == 1 and previous["profile_version"] == NAVIGATION_PROFILE_VERSION
+                and isinstance(witness, dict) and witness.get("epoch_id") == closed_epoch_id
+                and witness.get("generation") == previous["generation"]
+                and witness.get("compiler_version") == RELEASE_INTERFACE_COMPILER_VERSION):
+            # The next worker still has to recheck the native sources before
+            # publishing this generation under the new runtime's identity.
+            witness = {**witness, "epoch_id": epoch_id, "generation": previous["generation"] + 1}
+        else:
+            witness = None
+        self.registry._set_meta(con, _NAVIGATION_WITNESS_META_KEY, witness)
+        con.execute(
+            """UPDATE application_navigation_state
+               SET ready=0, epoch_id=?, generation=generation+1,
+                   operations_ready=0, operation_generation=operation_generation+1,
+                   access_generation=access_generation+1 WHERE singleton=1""",
+            (epoch_id,),
+        )
+        reset_owner_operation_epoch(con)
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
@@ -1785,7 +1796,8 @@ class ApplicationNavigationProjection:
             raise NavigationProjectionUnavailable("selected_release_unresolved")
         return tuple(row["application_id"] for row in rows)
 
-    def rebuild(self, store, *, cancelled: Callable[[], bool] = lambda: False) -> dict[str, Any]:
+    def rebuild(self, store, *, cancelled: Callable[[], bool] = lambda: False,
+                only_if_unprepared: bool = False) -> dict[str, Any]:
         """Explicit current-source reconciliation, never invoked by lookup.
 
         File owners are frozen by the existing mutation lock. Channel writes
@@ -1801,17 +1813,37 @@ class ApplicationNavigationProjection:
         with mutation_lock(store.lock_path, timeout_s=30.0):
             check_cancelled()
             with self._write() as con:
-                if self._state(con)["ready"] == 1:
+                state = self._state(con)
+                if state["ready"] == 1:
+                    if only_if_unprepared and state["profile_version"] == NAVIGATION_PROFILE_VERSION:
+                        return {"status": "ready", "generation": int(state["generation"]), "reused": True}
                     con.execute(
                         "UPDATE application_navigation_state SET ready=-1,generation=generation+1 WHERE singleton=1"
                     )
                 generation = int(self._state(con)["generation"])
+                witness = self.registry._get_meta(con, _NAVIGATION_WITNESS_META_KEY) if only_if_unprepared else None
                 pending_releases = [
                     (row["application_id"], row["fact"].removeprefix("release:"))
                     for row in con.execute(
                         "SELECT application_id,fact FROM application_navigation_intent WHERE fact LIKE 'release:%'"
                     )
                 ]
+                reusable = (
+                    isinstance(witness, dict) and witness.get("epoch_id") == state["epoch_id"]
+                    and witness.get("generation") == generation and bool(witness.get("source_digest"))
+                    and isinstance(witness.get("release_refs"), list)
+                    and all(isinstance(ref, list) and len(ref) == 2 and all(isinstance(value, str) for value in ref)
+                            for ref in witness["release_refs"])
+                    and not con.execute("SELECT 1 FROM application_navigation_intent LIMIT 1").fetchone()
+                )
+            if reusable and store.navigation_source_digest(witness["release_refs"]) == witness["source_digest"]:
+                check_cancelled()
+                with self._write() as con:
+                    if int(self._state(con)["generation"]) != generation:
+                        raise NavigationProjectionUnavailable("authority_changed_during_rebuild")
+                    self._publish_navigation_generation(con, source_digest=witness["source_digest"],
+                                                        release_refs=witness["release_refs"])
+                return {"status": "ready", "generation": generation + 1, "reused": True}
             definitions = tuple(store.list_applications())
             installations = tuple(store.list_installations())
             grants = tuple(store.list_application_access_grants())
@@ -1839,7 +1871,8 @@ class ApplicationNavigationProjection:
                 (app_id, release_digest) for app_id, channel_set in channel_sets.items()
                 for release_digest in (channel_set.get("channels") or {}).values() if release_digest
             )
-            for app_id, release_digest in sorted(set(pending_releases)):
+            release_refs = sorted(set(pending_releases))
+            for app_id, release_digest in release_refs:
                 check_cancelled()
                 if (not release_digest.startswith("sha256:") or len(release_digest) != 71
                         or any(char not in "0123456789abcdef" for char in release_digest[7:])):
@@ -1853,6 +1886,7 @@ class ApplicationNavigationProjection:
                 else:
                     descriptor = prepare_release_interface(release)
                 descriptors[(app_id, release_digest)] = descriptor
+            source_digest = store.navigation_source_digest(release_refs)
             with self._write() as con:
                 check_cancelled()
                 if int(self._state(con)["generation"]) != generation:
@@ -1922,19 +1956,9 @@ class ApplicationNavigationProjection:
                 con.execute("""DELETE FROM application_navigation_intent
                     WHERE fact NOT LIKE 'operation:%' AND fact NOT LIKE 'authoring:%'
                     AND fact NOT LIKE 'distribution:%'""")
-                from .registry_changes import reset_change_epoch
-
-                reset_change_epoch(con)
-                con.execute(
-                    """UPDATE application_navigation_state
-                       SET profile_version=?,ready=1,generation=generation+1,
-                           desktop_generation=desktop_generation+1,access_generation=access_generation+1,
-                           epoch_id=COALESCE(epoch_id,?) WHERE singleton=1""",
-                    (NAVIGATION_PROFILE_VERSION, "apreg.catalog." + uuid.uuid4().hex),
-                )
-                cut = int(self._state(con)["generation"])
+                self._publish_navigation_generation(con, source_digest=source_digest, release_refs=release_refs)
             return {
-                "status": "ready", "generation": cut, "definitions": len(definitions),
+                "status": "ready", "generation": generation + 1, "definitions": len(definitions),
                 "selected_applications": len(selected),
                 "pending_runtime_fences": len(pending_runtime_fences),
                 "installations": len(installations),
@@ -1945,6 +1969,25 @@ class ApplicationNavigationProjection:
                 ),
                 "prepared_referenced_releases": sum(value is not None for value in descriptors.values()),
             }
+
+    def _publish_navigation_generation(self, con: sqlite3.Connection, *, source_digest: str | None,
+                                       release_refs: Sequence[tuple[str, str]]) -> None:
+        from .registry_changes import reset_change_epoch
+
+        reset_change_epoch(con)
+        con.execute(
+            """UPDATE application_navigation_state
+               SET profile_version=?,ready=1,generation=generation+1,
+                   desktop_generation=desktop_generation+1,access_generation=access_generation+1,
+                   epoch_id=COALESCE(epoch_id,?) WHERE singleton=1""",
+            (NAVIGATION_PROFILE_VERSION, "apreg.catalog." + uuid.uuid4().hex),
+        )
+        state = self._state(con)
+        self.registry._set_meta(con, _NAVIGATION_WITNESS_META_KEY, {
+            "epoch_id": state["epoch_id"], "generation": state["generation"],
+            "compiler_version": RELEASE_INTERFACE_COMPILER_VERSION,
+            "source_digest": source_digest, "release_refs": release_refs,
+        } if source_digest is not None else None)
 
     def recover_pending(self, store, *, limit: int = 16, older_than_seconds: float = 2.0,
                         cancelled: Callable[[], bool] = lambda: False) -> dict[str, int]:

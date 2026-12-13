@@ -6,11 +6,21 @@ import time
 import traceback
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List
 
 from adaos.domain.artifact_release import sha256_digest
-from adaos.services.skill.runtime_env import SkillRuntimeEnvironment
+from adaos.services.artifact_pipeline.storage import atomic_json_file_identity
+from adaos.services.skill.runtime_env import SkillRuntimeEnvironment, SkillSlotPaths
+from .cache import MEMBER_SKILL_DECLARATIONS_PREFIX
+
+
+def _file_identity(path: Path) -> tuple[int, int, int, int, int] | None:
+    try:
+        return atomic_json_file_identity(path)
+    except FileNotFoundError:
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +130,28 @@ class WebspaceSkillCatalogService:
         return version, ui_owner
 
     @staticmethod
+    @lru_cache(maxsize=512)
+    def _resolve_runtime_slot_source(
+        slot_paths: SkillSlotPaths, source_stamp: tuple[Any, ...],
+    ) -> dict[str, Any] | None:
+        slot_root = slot_paths.root.resolve()
+        skill_dir = (slot_paths.src_dir / "skills" / slot_paths.skill_name).resolve()
+        if skill_dir != slot_root and slot_root not in skill_dir.parents:
+            return None
+        resolved_manifest = slot_paths.resolved_manifest.resolve()
+        if not skill_dir.is_dir() or not resolved_manifest.is_file():
+            return None
+        source_manifest = skill_dir / "skill.yaml"
+        return {
+            "skill_dir": skill_dir,
+            "manifest_path": source_manifest if source_manifest.is_file() else resolved_manifest,
+            "resolved_manifest": resolved_manifest,
+            "version": slot_paths.version,
+            "slot": slot_paths.slot,
+            "source_stamp": source_stamp,
+        }
+
+    @staticmethod
     def _active_runtime_source(
         paths: Any, skill_name: str, *, skills_root: Path | None = None,
     ) -> dict[str, Any] | None:
@@ -139,21 +171,15 @@ class WebspaceSkillCatalogService:
             if slot not in {"A", "B"}:
                 return None
             slot_paths = environment.build_slot_paths(version, slot)
-            slot_root = slot_paths.root.expanduser().resolve()
-            skill_dir = (slot_paths.src_dir / "skills" / skill_name).resolve()
-            if skill_dir != slot_root and slot_root not in skill_dir.parents:
-                return None
-            resolved_manifest = slot_paths.resolved_manifest.expanduser().resolve()
-            if not skill_dir.is_dir() or not resolved_manifest.is_file():
-                return None
-            source_manifest = skill_dir / "skill.yaml"
-            return {
-                "skill_dir": skill_dir,
-                "manifest_path": source_manifest if source_manifest.is_file() else resolved_manifest,
-                "resolved_manifest": resolved_manifest,
-                "version": version,
-                "slot": slot,
-            }
+            skill_dir = slot_paths.src_dir / "skills" / skill_name
+            # Always check the owner's markers. Reuse the physical paths and
+            # declarations only while the selected slot and its files match.
+            source_stamp = tuple(
+                _file_identity(path)
+                for path in (slot_paths.root, skill_dir, slot_paths.resolved_manifest,
+                             skill_dir / "skill.yaml", skill_dir / "webui.json")
+            )
+            return WebspaceSkillCatalogService._resolve_runtime_slot_source(slot_paths, source_stamp)
         except (OSError, RuntimeError, ValueError):
             return None
 
@@ -219,26 +245,19 @@ class WebspaceSkillCatalogService:
                 )
                 operations.logger.debug("webui.json missing for %s (%s) caller=%s", skill_name, space, stack)
             return {}
-        cache_key = str(path.resolve())
+        cache_key = str(path if runtime_source is not None else path.resolve())
         def observed(payload: dict[str, Any]) -> dict[str, Any]:
             if not include_component_updates or source_authority == "selected_shared_application":
                 return payload
             return self._with_current_component_updates(operations, [payload])[0]
 
         try:
-            stat = path.stat()
-            stamp_parts: list[Any] = [cache_key, source_authority, int(stat.st_mtime_ns), int(stat.st_size)]
-            if manifest_path.exists():
-                manifest_stat = manifest_path.stat()
-                stamp_parts.extend(
-                    [
-                        str(manifest_path.resolve()),
-                        int(manifest_stat.st_mtime_ns),
-                        int(manifest_stat.st_size),
-                    ]
-                )
-            stamp = tuple(stamp_parts)
-        except Exception:
+            stamp = (
+                (source_authority, runtime_source["source_stamp"])
+                if runtime_source is not None else
+                (source_authority, _file_identity(path), str(manifest_path), _file_identity(manifest_path))
+            )
+        except OSError:
             stamp = None
         if stamp is not None:
             cached = operations.cache_state.get_webui_declaration(cache_key)
@@ -421,6 +440,7 @@ class WebspaceSkillCatalogService:
                 "resolved_manifest": str((source or {}).get("resolved_manifest") or ""),
                 "skill_dir": str((source or {}).get("skill_dir") or ""),
                 "manifest_path": str((source or {}).get("manifest_path") or ""),
+                "source_stamp": (source or {}).get("source_stamp"),
             }
 
         selection_evidence: list[dict[str, Any]] = []
@@ -436,33 +456,76 @@ class WebspaceSkillCatalogService:
             ))
         selection_fingerprint = operations.fingerprint_json_like(selection_evidence)
         timings["active_source_identity"] = round((time.perf_counter() - stage_started) * 1000, 3)
-        cache_key = (
-            f"{str(mode or '').strip() or 'mixed'}:{1 if include_remote else 0}:"
-            f"{selection_fingerprint}"
-        )
+        cache_key = f"local:{skills_root}:{mode}:{selection_fingerprint}"
         now = time.monotonic()
+        ttl_s = operations.skill_decls_cache_ttl_s()
         cached = operations.cache_state.get_skill_declarations(cache_key, expected_generation=generation)
-
-        def finish(declarations: list[dict[str, Any]], source_fingerprint: str) -> list[dict[str, Any]]:
+        # A catalog of addressed slots stays current while its observed files
+        # match. Local editable fallbacks still get the configured refresh.
+        active_slots_only = (
+            mode != "dev"
+            and all(entry["source_stamp"] and (mode == "workspace" or not entry["dev"])
+                    for entry in selection_evidence)
+        )
+        if cached is not None and ttl_s > 0 and (active_slots_only or now - cached[0] <= ttl_s):
+            decls, fingerprint = list(cached[2]), cached[1]
+        else:
             stage_started = time.perf_counter()
-            result = (
-                self._with_current_component_updates(operations, declarations)
-                if include_component_updates else declarations
-            )
-            timings["current_notices"] = round((time.perf_counter() - stage_started) * 1000, 3)
+            decls = self._collect_local_skill_decls(runtime, operations, mode, active_records,
+                                                   runtime_sources, observe_source)
+            timings["local_sources"] = round((time.perf_counter() - stage_started) * 1000, 3)
             stage_started = time.perf_counter()
-            fingerprint = (
-                operations.fingerprint_json_like(result)
-                if result is not declarations else source_fingerprint
+            fingerprint = operations.fingerprint_json_like(decls)
+            operations.cache_state.put_skill_declarations(
+                cache_key,
+                now,
+                fingerprint,
+                operations.clone_json_like(decls),
+                dependency_refs=frozenset(f"skill:{entry['name']}" for entry in selection_evidence),
+                expected_generation=generation,
             )
-            runtime._last_skill_decls_fingerprint = fingerprint
-            timings["observed_fingerprint"] = round((time.perf_counter() - stage_started) * 1000, 3)
-            return result
+            timings["source_snapshot"] = round((time.perf_counter() - stage_started) * 1000, 3)
 
-        if cached is not None and now - float(cached[0]) <= operations.skill_decls_cache_ttl_s():
-            return finish(list(cached[2]), str(cached[1] or ""))
+        if include_remote and mode != "dev":
+            stage_started = time.perf_counter()
+            member_key = f"{MEMBER_SKILL_DECLARATIONS_PREFIX}{skills_root}"
+            members = operations.cache_state.get_skill_declarations(
+                member_key, expected_generation=generation,
+            )
+            if members is not None and ttl_s > 0 and now - members[0] <= ttl_s:
+                member_decls = members[2]
+            else:
+                member_decls = runtime._collect_remote_skill_decls()
+                # Legacy member declarations can fall back to any local
+                # skill, so local skill invalidations also drop this cache.
+                operations.cache_state.put_skill_declarations(
+                    member_key, now, "", operations.clone_json_like(member_decls),
+                    expected_generation=generation,
+                )
+            if member_decls:
+                decls.extend(member_decls)
+                fingerprint = ""
+            timings["member_sources"] = round((time.perf_counter() - stage_started) * 1000, 3)
 
         stage_started = time.perf_counter()
+        result = self._with_current_component_updates(operations, decls) if include_component_updates else decls
+        timings["current_notices"] = round((time.perf_counter() - stage_started) * 1000, 3)
+        stage_started = time.perf_counter()
+        runtime._last_skill_decls_fingerprint = (
+            fingerprint if fingerprint and result is decls else operations.fingerprint_json_like(result)
+        )
+        timings["observed_fingerprint"] = round((time.perf_counter() - stage_started) * 1000, 3)
+        return result
+
+    def _collect_local_skill_decls(
+        self,
+        runtime: Any,
+        operations: WebspaceSkillCatalogOperations,
+        mode: str,
+        active_records: list[dict[str, Any]],
+        runtime_sources: Mapping[str, dict[str, Any] | None],
+        observe_source: Any,
+    ) -> list[dict[str, Any]]:
         decls: List[Dict[str, Any]] = []
 
         def load(skill_name: str, space: str) -> dict[str, Any] | None:
@@ -508,27 +571,7 @@ class WebspaceSkillCatalogService:
             desktop_decl = {}
         if isinstance(desktop_decl, dict) and desktop_decl:
             decls.append(desktop_decl)
-        timings["local_sources"] = round((time.perf_counter() - stage_started) * 1000, 3)
-
-        stage_started = time.perf_counter()
-        if include_remote and mode != "dev":
-            decls.extend(runtime._collect_remote_skill_decls())
-        timings["member_sources"] = round((time.perf_counter() - stage_started) * 1000, 3)
-
-        stage_started = time.perf_counter()
-        fingerprint = operations.fingerprint_json_like(decls)
-        operations.cache_state.put_skill_declarations(
-            cache_key,
-            now,
-            fingerprint,
-            operations.clone_json_like(decls),
-            dependency_refs=frozenset({"skill:web_desktop_skill", *(
-                f"skill:{rec.get('name') or rec.get('id')}" for rec in active_records
-            )}),
-            expected_generation=generation,
-        )
-        timings["source_snapshot"] = round((time.perf_counter() - stage_started) * 1000, 3)
-        return finish(decls, fingerprint)
+        return decls
 
 
     def collect_remote_skill_decls(

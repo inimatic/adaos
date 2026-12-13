@@ -11,7 +11,7 @@ from packaging.version import InvalidVersion, Version
 from adaos.domain.artifact_release import canonical_payload_digest
 from .release_contract import installation_plan_kind
 from .release_links import share_candidate
-from .transition_observation import operation_task, operation_task_action, runtime_transition_task
+from .transition_observation import operation_task, operation_task_action_fields, runtime_transition_task
 
 
 def _release(value: Any) -> dict:
@@ -358,8 +358,14 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
                     "phase": task.get("stage_id") or display_operation.get("execution_status") or display_operation.get("status"),
                     "target_version": display_operation.get("target_version") or runtime.get("version"),
                     "task": task}
-        if next_action := operation_task_action(display_operation):
-            progress["next_action"] = next_action
+        # The compact lifecycle projection deliberately omits the full plan
+        # and actor binding. Forward actions derived by Core from the exact
+        # operation rather than trying to reconstruct recovery authority.
+        for key in ("next_action", "next_actions"):
+            if key in display_operation:
+                progress[key] = display_operation[key]
+        if "next_action" not in progress:
+            progress.update(operation_task_action_fields(display_operation))
     elif transition_id:
         progress = {"operation_id": transition_id, "action": "finalize"
                     if transition_id.startswith("application-stable:") else "prepare_beta"

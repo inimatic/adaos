@@ -465,7 +465,9 @@ class WebspaceScenarioSwitchingService:
         placement_error = None
         switch_mode = operations.scenario_switch_mode()
 
-        async def reject_preflight(error: str, detail: str | None = None) -> dict[str, Any]:
+        async def reject_preflight(
+            error: str, detail: str | None = None, *, registry_unavailable: bool = False,
+        ) -> dict[str, Any]:
             finalized = operations.finalize_timing_map(timings_ms, started_at=switch_started)
             previous_scenario = str(state_before.current_scenario or "").strip() or None
             if (previous_scenario == scenario_id or placement_changed
@@ -477,7 +479,10 @@ class WebspaceScenarioSwitchingService:
             async with navigation_commit_async(webspace_id, request_id):
                 if not navigation_request_projected(webspace_id, request_id):
                     if request_id:
-                        reject_navigation_before_materialization(webspace_id, request_id, previous_scenario=previous_scenario)
+                        reject_navigation_before_materialization(
+                            webspace_id, request_id, previous_scenario=previous_scenario,
+                            registry_unavailable=registry_unavailable,
+                        )
                     operations.set_rebuild_status(
                         webspace_id, request_id=request_id, request_source=request_source, request_client=request_client,
                         status="failed", pending=False, background=not wait_for_rebuild,
@@ -497,7 +502,7 @@ class WebspaceScenarioSwitchingService:
             # A startup/repair in progress is not a missing scenario or a
             # changed release. Reject before placement/discovery, with no
             # compatibility inventory scan or target selector side effect.
-            return await reject_preflight("application_registry_" + registry_readiness)
+            return await reject_preflight("application_registry_" + registry_readiness, registry_unavailable=True)
 
         expectation = request.release_expectation
         open_observation: RuntimeAuthorityObservation | None = None

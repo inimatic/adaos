@@ -189,6 +189,32 @@ async def test_candidate_router_defers_shared_database_bootstrap_until_promotion
     assert calls == ["schema", "seed"]
 
 
+async def test_active_router_can_start_while_conversation_registry_refreshes(monkeypatch) -> None:
+    entered, finish = threading.Event(), threading.Event()
+    calls: list[str] = []
+
+    def seed() -> None:
+        entered.set()
+        finish.wait(timeout=5.0)
+        calls.append("seed")
+
+    monkeypatch.setattr(router_service_module, "runtime_transition_role", lambda: "active")
+    monkeypatch.setattr(router_service_module.conversation_store, "ensure_schema", lambda: calls.append("schema"))
+    monkeypatch.setattr(router_service_module, "_seed_conversation_registry", seed)
+    monkeypatch.setattr(RouterService, "_start_rules_watch", lambda _self: None)
+    router = RouterService(eventbus=LocalEventBus(), base_dir=Path("."))
+    await router.start(background_registry=True)
+    try:
+        assert await asyncio.to_thread(entered.wait, 2.0)
+        assert router._subscribed is True
+        assert calls == ["schema"]
+    finally:
+        finish.set()
+    await router.activate_after_promotion()
+    assert calls == ["schema", "seed"]
+    await router.stop()
+
+
 class _Txn:
     def __enter__(self):
         return self
@@ -238,9 +264,9 @@ async def _router_test_lifecycle(monkeypatch, anyio_backend):
     documents = {}
     start = RouterService.start
 
-    async def tracked_start(router):
+    async def tracked_start(router, **kwargs):
         routers.append(router)
-        return await start(router)
+        return await start(router, **kwargs)
 
     def document(webspace_id="default", *args, **kwargs):
         return _AsyncDoc(documents.setdefault(str(webspace_id), _Doc()))

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from itertools import chain
 import json
 import os
 from pathlib import Path
@@ -64,7 +66,7 @@ def _autostart_service_token() -> str | None:
         from adaos.services.agent_context import get_ctx
         from adaos.services.autostart import status as autostart_status
 
-        info = autostart_status(get_ctx())
+        info = autostart_status(get_ctx(), probe_live=False)
         wrapper_env = info.get("wrapper_env") if isinstance(info, dict) and isinstance(info.get("wrapper_env"), dict) else {}
         for key in ("ADAOS_TOKEN", "ADAOS_HUB_TOKEN", "HUB_TOKEN"):
             raw = str(wrapper_env.get(key, "") or "").strip()
@@ -243,29 +245,25 @@ def _looks_like_control_api_response(code: int | None, payload: dict[str, Any] |
     return int(code) in {401, 403}
 
 
-def _control_token_candidates(*, explicit: str | None = None) -> list[str]:
-    candidates: list[str] = []
-    seen: set[str] = set()
-
-    def _push(raw: str | None) -> None:
-        token = str(raw or "").strip()
-        if not token or token in seen:
-            return
-        candidates.append(token)
-        seen.add(token)
-
-    _push(explicit)
-    _push(_pick_env_token())
-    _push(_autostart_service_token())
+def _configured_node_token() -> str | None:
     try:
         from adaos.services.node_config import load_config
 
-        conf = load_config()
-        _push(getattr(conf, "token", None))
+        return load_config().token
     except Exception:
-        pass
-    _push("dev-local-token")
-    return candidates
+        return None
+
+
+def _control_token_candidates(*, explicit: str | None = None) -> Iterator[str]:
+    seen: set[str] = set()
+    sources = (lambda: explicit, _pick_env_token, _autostart_service_token, _configured_node_token)
+    for read_token in sources:
+        token = str(read_token() or "").strip()
+        if token and token not in seen:
+            seen.add(token)
+            yield token
+    if "dev-local-token" not in seen:
+        yield "dev-local-token"
 
 
 def _probe_control_token_status(*, base_url: str, token: str, timeout_s: float = 0.5) -> int | None:
@@ -354,12 +352,13 @@ def resolve_control_base_url(
 
 def resolve_control_token(*, explicit: str | None = None, base_url: str | None = None) -> str:
     candidates = _control_token_candidates(explicit=explicit)
+    first = next(candidates)
     base = _normalize_url(base_url)
     if base and _is_local_url(base):
-        for token in candidates:
+        for token in chain((first,), candidates):
             if _probe_control_token_status(base_url=base, token=token, timeout_s=0.35) == 200:
                 return token
-    return candidates[0] if candidates else "dev-local-token"
+    return first
 
 
 def probe_control_api(*, base_url: str, token: str, timeout_s: float = 2.0) -> tuple[int | None, dict[str, Any] | None]:

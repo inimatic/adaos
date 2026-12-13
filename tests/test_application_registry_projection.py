@@ -590,6 +590,11 @@ def test_registry_snapshot_trust_requires_closed_graceful_epoch(tmp_path: Path) 
     open_state = service.snapshot_trust_state()
     assert not open_state["trusted_snapshot"]
     assert open_state["reason"] == "epoch_open"
+    startup_state = service.snapshot_trust_state(for_startup=True)
+    assert startup_state["reason"] == "epoch_open"
+    assert startup_state["runtime_instance_id"] == "runtime.1"
+    assert startup_state["sqlite_quick_check_ms"] is None
+    assert startup_state["sqlite_integrity_mode"] == "skipped_untrusted_epoch"
 
     sealed = service.seal_epoch(
         epoch["epoch_id"],
@@ -597,7 +602,7 @@ def test_registry_snapshot_trust_requires_closed_graceful_epoch(tmp_path: Path) 
         shutdown_reason="test",
         shutdown_scope="runtime_retire",
     )
-    trusted = service.snapshot_trust_state()
+    trusted = service.snapshot_trust_state(for_startup=True)
 
     assert sealed["seal_status"] == "complete"
     assert sealed["timings_ms"]["sqlite_open"] >= 0
@@ -609,6 +614,25 @@ def test_registry_snapshot_trust_requires_closed_graceful_epoch(tmp_path: Path) 
     assert trusted["sqlite_epoch_query_ms"] >= 0
     assert trusted["sqlite_quick_check_ms"] >= 0
     assert trusted["shutdown_request_id"] == "shutdown.1"
+
+
+def test_runtime_shutdown_closes_epoch_without_scanning_or_trusting_projection(tmp_path: Path, monkeypatch) -> None:
+    service = ApplicationRegistryProjection(tmp_path)
+    epoch = service.start_epoch(runtime_instance_id="runtime.1")
+
+    def unexpected_scan(*_args, **_kwargs):
+        raise AssertionError("runtime shutdown scanned the projection")
+
+    monkeypatch.setattr(service, "_source_watermark", unexpected_scan)
+    monkeypatch.setattr(service, "_projection_digest", unexpected_scan)
+    receipt = service.seal_epoch(epoch["epoch_id"], verify_snapshot=False)
+    assert receipt["state"] == "closed"
+    assert receipt["shutdown_kind"] == "graceful"
+    assert receipt["seal_status"] == "verification_deferred"
+    assert receipt["integrity"] is None and receipt["checkpoint"] is None
+    assert not receipt["trusted"]
+    assert service.latest_epoch()["epoch_id"] == epoch["epoch_id"]
+    assert not service.snapshot_trust_state(for_startup=True)["trusted_snapshot"]
 
 
 def test_corrupt_snapshot_trust_is_retained_before_epoch_start_fails(tmp_path: Path) -> None:

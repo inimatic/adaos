@@ -1859,8 +1859,9 @@ async def test_builder_source_reload_republishes_durable_selection(monkeypatch, 
     claimed: list[tuple[str, str]] = []
     restored: list[str] = []
 
-    async def restore_selection(_self, source):
-        restored.append(source)
+    async def restore_selection(_self, source, *, expected_scenario):
+        restored.append((source, expected_scenario))
+        return True
 
     monkeypatch.setattr(BuilderWorkbenchService, "publish_selection_projection", restore_selection)
 
@@ -1890,7 +1891,7 @@ async def test_builder_source_reload_republishes_durable_selection(monkeypatch, 
     )
 
     assert scheduled == ["desktop"]
-    assert restored == ["desktop", "unbound"]
+    assert restored == [("desktop", "builder"), ("unbound", "builder")]
     assert claimed == [("desktop", "builder"), ("unbound", "builder")]
 
 

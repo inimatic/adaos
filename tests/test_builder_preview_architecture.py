@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from pathlib import Path
 import sqlite3
 import threading
 from types import SimpleNamespace
 
 import pytest
+from y_py import YDoc
 
 from adaos.services.builder.preview_reconciler import BuilderPreviewReconciler
 from adaos.domain.project_events import (
@@ -213,6 +215,67 @@ async def test_exact_self_host_materializer_receipt_attests_parent_not_its_child
     await workbench._on_builder_preview_webspace_reloaded(SimpleNamespace(
         type="desktop.webspace.reloaded", payload={"webspace_id": preview, "scenario_id": "another-app"}))
     assert service.preview_inspection("desktop", "builder")["status"] == "stale"
+
+
+@pytest.mark.asyncio
+async def test_exact_builder_preview_restores_its_own_selection(monkeypatch, tmp_path):
+    from adaos.sdk.core.decorators import subscriptions
+    from adaos.sdk.data.bus import _payload_with_event_meta
+    from adaos.services.builder import workbench
+    from adaos.services.scenario import webspace_runtime
+    from adaos.services.yjs import doc
+
+    registry = WebspaceRelationshipRegistry(_Sql(tmp_path / "relations.db"))
+    registry.sql.workspace("desktop")
+    relation, _ = registry.ensure("desktop", purpose=BUILDER_SELF_HOST, scenario_id="builder")
+    preview = relation.target_webspace_id
+    registry.sql.workspace(preview, kind="dev", scenario="builder")
+    service = BuilderWorkbenchService(state_dir=tmp_path / "state", relationship_registry=registry)
+    service.set_selected_project(source_webspace_id="desktop", object_type="project", object_id="adaos_builder")
+    service.set_selected_project(source_webspace_id=preview, object_type="project", object_id="analytics")
+
+    ydoc = YDoc()
+
+    @asynccontextmanager
+    async def active_room(webspace_id, **_):
+        assert webspace_id == preview
+        yield ydoc
+
+    scheduled = []
+    monkeypatch.setattr(workbench, "BuilderWorkbenchService", lambda: service)
+    monkeypatch.setattr(workbench, "_schedule_projection_publish", lambda _, source: scheduled.append(source))
+    monkeypatch.setattr(doc, "async_get_ydoc", active_room)
+    event = SimpleNamespace(type="builder.preview.materialized", payload={
+        "webspace_id": preview, "scenario_id": "builder", "request_id": "apply-1", "operation_id": "review-1",
+    })
+    receipt = {"request_id": "apply-1", "operation_id": "review-1", "identity": {"scenario_id": "builder"}}
+    payload = _payload_with_event_meta(event, event.payload)
+    handler = workbench._on_builder_source_webspace_reloaded
+    assert (event.type, handler) in subscriptions
+
+    with ydoc.begin_transaction() as txn:
+        ydoc.get_map("ui").set(txn, "current_scenario", "builder")
+    monkeypatch.setattr(webspace_runtime, "describe_webspace_rebuild_state", lambda _: {
+        "builder_preview_receipt": {**receipt, "request_id": "apply-2"},
+    })
+    await handler(payload)
+    assert ydoc.get_map("data").get("builder") is None
+
+    monkeypatch.setattr(webspace_runtime, "describe_webspace_rebuild_state", lambda _: {
+        "builder_preview_receipt": receipt,
+    })
+    with ydoc.begin_transaction() as txn:
+        ydoc.get_map("ui").set(txn, "current_scenario", "recipes")
+    await handler(payload)
+    assert ydoc.get_map("data").get("builder") is None
+
+    with ydoc.begin_transaction() as txn:
+        ydoc.get_map("ui").set(txn, "current_scenario", "builder")
+    await handler(payload)
+    projected = ydoc.get_map("data").get("builder")
+    assert projected["source_webspace_id"] == preview
+    assert projected["selection"]["ref"] == "project:analytics"
+    assert scheduled == [preview]
 
 
 @pytest.mark.asyncio

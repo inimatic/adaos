@@ -248,6 +248,35 @@ class ApplicationStore:
     def list_applications(self) -> tuple[Application, ...]:
         return tuple(sorted(self._list_current("definitions", Application.from_mapping), key=lambda item: item.application_id))
 
+    def navigation_source_digest(self, release_refs: Iterable[tuple[str, str]]) -> str | None:
+        """Fingerprint the exact sources of a prepared navigation generation."""
+        root = self.root
+        paths = [path for collection in ("definitions", "installations", "application_access_grants", "runtime_selections")
+                 for path in (root / collection).glob("*/current.json")]
+        paths.extend((root / "channels").glob("*.json"))
+        channels = tuple((root / "runtime_channels").glob("*.sqlite3"))
+        paths.extend(channels)
+        sidecars = tuple(path.with_name(path.name + suffix) for path in channels for suffix in ("-wal", "-journal"))
+        if any(path.exists() for path in sidecars):
+            return None
+        releases = {self._release_path(app_id, digest) for app_id, digest in release_refs}
+        contents = []
+        try:
+            for path in sorted(set(paths) | releases):
+                try:
+                    with path.open("rb") as source:
+                        digest = hashlib.file_digest(source, "sha256").hexdigest()
+                except FileNotFoundError:
+                    if path not in releases:
+                        return None
+                    digest = None
+                contents.append((path.relative_to(root).as_posix(), digest))
+        except OSError:
+            return None
+        if any(path.exists() for path in sidecars):
+            return None
+        return hashlib.sha256(json.dumps(contents, separators=(",", ":")).encode()).hexdigest()
+
     def _navigation_projection(self):
         from adaos.services.application_registry_projection import ApplicationRegistryProjection
 

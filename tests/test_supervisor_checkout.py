@@ -233,6 +233,90 @@ async def test_core_restarts_and_full_node_stop_share_lifecycle(monkeypatch, che
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recovered", [True, False])
+async def test_startup_timeout_rechecks_current_runtime_after_checkout_preflight(monkeypatch, checkout, recovered):
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
+                                           token="test", checkout_source=checkout)
+    manager._managed_runtime_instance_id = "rt-booting"
+    manager._desired_running = True
+    manager._last_error = "startup deadline elapsed"
+    prepared = AsyncMock(return_value={"commit": "test-commit"})
+    stopped = AsyncMock()
+    spawned = AsyncMock()
+
+    def confirmation(*, probe_timeout):
+        prepared.assert_awaited_once()
+        assert probe_timeout == 10.0
+        return None if recovered else {"reason": "supervisor.runtime.startup_timeout"}
+
+    monkeypatch.setattr(manager, "_transition_continuity_guard_decision_async", AsyncMock(return_value=None))
+    monkeypatch.setattr(supervisor, "_yjs_authority_handoff_guard_path", lambda: checkout.repo_root / "no-guard")
+    monkeypatch.setattr(manager, "_prepare_checkout_source", prepared)
+    monkeypatch.setattr(manager, "_runtime_self_heal_decision", confirmation)
+    monkeypatch.setattr(manager, "_terminate_proc_locked", stopped)
+    monkeypatch.setattr(manager, "_spawn_runtime_locked", spawned)
+    monkeypatch.setattr(manager, "_persist_runtime_state", Mock())
+    monkeypatch.setattr(manager, "_runtime_state_payload", lambda: {"restart_count": manager._restart_count})
+
+    result = await manager.restart_runtime(reason="supervisor.runtime.startup_timeout",
+                                           expected_runtime_instance_id="rt-booting")
+
+    if recovered:
+        assert result["restart_count"] == 0
+        assert manager._last_error is None
+        stopped.assert_not_awaited()
+        spawned.assert_not_awaited()
+    else:
+        assert result["restart_count"] == 1
+        stopped.assert_awaited_once()
+        spawned.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("responding_instance", ["rt-active", "rt-other", None])
+async def test_api_unready_restart_checks_current_owner_after_preflight(monkeypatch, checkout, responding_instance):
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
+                                           token="test", checkout_source=checkout)
+    manager._process_supervisor.track_active(SimpleNamespace(pid=112, poll=lambda: None))
+    manager._managed_runtime_instance_id = "rt-active"
+    manager._managed_checkout_receipt = {"commit": "test-commit"}
+    manager._desired_running = True
+    prepared = AsyncMock(return_value=manager._managed_checkout_receipt)
+    stopped = AsyncMock()
+    spawned = AsyncMock()
+
+    def probe(base_url, *, token, timeout):
+        prepared.assert_awaited_once()
+        assert base_url == "http://127.0.0.1:8877" and timeout == 10.0
+        return {"ready": responding_instance is not None, "runtime": {
+            "runtime_instance_id": responding_instance, "runtime_port": 8877,
+            "transition_role": "active", "shared_state_write_authorized": True,
+            "source": {"mode": "checkout", "commit": "test-commit"},
+        }}
+
+    monkeypatch.setattr(manager, "_transition_continuity_guard_decision_async", AsyncMock(return_value=None))
+    monkeypatch.setattr(supervisor, "_yjs_authority_handoff_guard_path", lambda: checkout.repo_root / "no-guard")
+    monkeypatch.setattr(supervisor, "_runtime_api_probe", probe)
+    monkeypatch.setattr(manager, "_prepare_checkout_source", prepared)
+    monkeypatch.setattr(manager, "_terminate_proc_locked", stopped)
+    monkeypatch.setattr(manager, "_spawn_runtime_locked", spawned)
+    monkeypatch.setattr(manager, "_persist_runtime_state", Mock())
+    monkeypatch.setattr(manager, "_runtime_state_payload", lambda: {"restart_count": manager._restart_count})
+
+    result = await manager.restart_runtime(reason="supervisor.runtime.api_unready",
+                                           expected_runtime_instance_id="rt-active")
+
+    if responding_instance == "rt-active":
+        assert result["restart_count"] == 0
+        stopped.assert_not_awaited()
+        spawned.assert_not_awaited()
+    else:
+        assert result["restart_count"] == 1
+        stopped.assert_awaited_once()
+        spawned.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_unknown_checkout_runtime_does_not_touch_sidecar(monkeypatch, checkout):
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
                                            token="test", checkout_source=checkout)

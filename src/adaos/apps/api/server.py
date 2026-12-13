@@ -904,6 +904,31 @@ async def _wait_for_first_paint_before_post_ready_prewarm(
     return "headless_grace_expired"
 
 
+async def _interactive_prewarm_barrier(app: FastAPI, *, minimum_delay_sec: float) -> str:
+    barrier = await _wait_for_first_paint_before_post_ready_prewarm(minimum_delay_sec=minimum_delay_sec)
+    if barrier != "headless_grace_expired":
+        return barrier
+    from adaos.services.yjs.gateway_ws import active_yws_connection_total
+
+    if active_yws_connection_total():
+        return "interactive_first_paint_pending"
+    if getattr(app.state, "application_registry_projection_epoch_id", None):
+        from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+        def navigation_readiness() -> str:
+            return _application_registry_projection_service().navigation.interactive_navigation_readiness(
+                require_prepared=True,
+            )
+
+        try:
+            if await asyncio.to_thread(navigation_readiness) != "ready":
+                return "application_registry_preparing"
+        except NavigationProjectionUnavailable:
+            return "application_registry_preparing"
+    # A transport may have attached while the read was on the executor.
+    return "interactive_first_paint_pending" if active_yws_connection_total() else barrier
+
+
 async def _prewarm_interactive_home_read_models() -> dict[str, Any]:
     """Warm the compact Home read path after first paint, off the event loop."""
 
@@ -1014,10 +1039,8 @@ async def _run_post_ready_interactive_home_read_model_prewarm(app: FastAPI) -> N
     # Yield past the lifespan boundary and hold the optional scan behind the
     # first-paint barrier. A fixed delay races browsers that connect just after
     # Uvicorn opens its socket.
-    barrier = await _wait_for_first_paint_before_post_ready_prewarm(
-        minimum_delay_sec=1.0,
-    )
-    if barrier == "first_paint_observed":
+    barrier = await _interactive_prewarm_barrier(app, minimum_delay_sec=1.0)
+    if barrier != "headless_grace_expired":
         try:
             from adaos.services.yjs.gateway_ws import active_yws_connection_total
 
@@ -1027,13 +1050,13 @@ async def _run_post_ready_interactive_home_read_model_prewarm(app: FastAPI) -> N
         app.state.interactive_home_read_model_prewarm = {
             "ok": None,
             "state": "deferred",
-            "reason": "interactive_session_active",
+            "reason": "interactive_session_active" if barrier == "first_paint_observed" else barrier,
             "active_yws_connections": active_connections,
             "barrier": barrier,
         }
         logging.getLogger("adaos.startup").info(
-            "interactive Home read model prewarm deferred active_yws_connections=%s",
-            active_connections,
+            "interactive Home read model prewarm deferred barrier=%s active_yws_connections=%s",
+            barrier, active_connections,
         )
         return
     try:
@@ -1337,14 +1360,12 @@ async def _run_post_ready_selected_runtime_prewarm(app: FastAPI) -> None:
     app.state.selected_yjs_room_prewarm = {
         "ok": None, "state": "waiting", "warmed": [],
     }
-    barrier = await _wait_for_first_paint_before_post_ready_prewarm(
-        minimum_delay_sec=0.5,
-    )
-    if barrier == "first_paint_observed":
+    barrier = await _interactive_prewarm_barrier(app, minimum_delay_sec=0.5)
+    if barrier != "headless_grace_expired":
         deferred = {
             "ok": None,
             "state": "deferred",
-            "reason": "interactive_first_paint_observed",
+            "reason": "interactive_first_paint_observed" if barrier == "first_paint_observed" else barrier,
             "barrier": barrier,
             "warmed": [],
         }
@@ -1352,7 +1373,7 @@ async def _run_post_ready_selected_runtime_prewarm(app: FastAPI) -> None:
         app.state.selected_application_authority_prewarm = dict(deferred)
         app.state.selected_yjs_room_prewarm = dict(deferred)
         logging.getLogger("adaos.startup").info(
-            "selected Trial and Application authority prewarm deferred behind interactive first paint"
+            "selected Trial and Application authority prewarm deferred barrier=%s", barrier,
         )
         return
     try:
@@ -2154,7 +2175,7 @@ def _start_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any]
     if ctx is not None:
         ctx.application_registry_profile_required = True
     service = _application_registry_projection_service()
-    previous_trust = service.snapshot_trust_state()
+    previous_trust = service.snapshot_trust_state(for_startup=True)
     forced_stop_marker = _read_supervisor_forced_stop_marker()
     previous_trust, forced_stop_applied = _apply_supervisor_forced_stop_marker(
         previous_trust, forced_stop_marker,
@@ -2193,6 +2214,7 @@ def _seal_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any] 
             shutdown_request_id=shutdown_request_id,
             shutdown_reason=str(getattr(app.state, "shutdown_reason", "signal") or "signal"),
             shutdown_scope=str(getattr(app.state, "shutdown_lifecycle_scope", "subnet") or "subnet"),
+            verify_snapshot=False,
         )
         app.state.application_registry_projection_seal_receipt = receipt
         app.state.application_registry_projection_seal_error = None
@@ -2347,6 +2369,24 @@ async def _runtime_context(app: FastAPI):
             exc_info=True,
         )
 
+    navigation_stop = threading.Event()
+    navigation_task = None
+    if runtime_shared_state_write_authorized():
+        async def _prepare_application_navigation() -> None:
+            from adaos.services.applications.lifecycle_runtime import prepare_navigation_projection
+
+            try:
+                with _StartupTimer("prepare_application_navigation"):
+                    result = await asyncio.to_thread(
+                        prepare_navigation_projection, app.state.ctx, cancelled=navigation_stop.is_set,
+                    )
+                _startup_log.info("startup Application navigation preparation result=%s", result)
+            except Exception:
+                # Lifecycle reconciliation can retry from the same owner sources.
+                _startup_log.warning("startup Application navigation preparation deferred", exc_info=True)
+
+        navigation_task = asyncio.create_task(_prepare_application_navigation(), name="application-navigation-startup")
+
     background_boot = _background_boot_enabled()
 
     # 3.6) стартуем RouterService с локальной шиной
@@ -2424,7 +2464,10 @@ async def _runtime_context(app: FastAPI):
         await asyncio.to_thread(delivery_worker.start)
     try:
         with _StartupTimer("start_router_service"):
-            await router_service.start()
+            if background_boot:
+                await router_service.start(background_registry=True)
+            else:
+                await router_service.start()
     except Exception:
         pass
     try:
@@ -3048,6 +3091,8 @@ async def _runtime_context(app: FastAPI):
     try:
         yield
     finally:
+        navigation_stop.set()
+        await _cancel_background_task(navigation_task)
         sidecar_diag_monitor.stop()
         app.state.sidecar_diag_monitor = None
         await asyncio.to_thread(stop_worker, maintenance_service)

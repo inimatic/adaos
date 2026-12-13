@@ -15,6 +15,7 @@ from typing import Any
 
 
 MATERIALIZED_WEBSPACE_DISK_CACHE_SCHEMA = "adaos.webspace.materialized_worker_cache.v1"
+MEMBER_SKILL_DECLARATIONS_PREFIX = "member-skill-declarations:"
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,7 +222,7 @@ class WebspaceCacheState:
     def __init__(self) -> None:
         self._source_lock = threading.RLock()
         self._webui_declarations: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
-        self._skill_declarations: dict[str, tuple[float, str, list[dict[str, Any]]]] = {}
+        self._skill_declarations: OrderedDict[str, tuple[float, str, list[dict[str, Any]]]] = OrderedDict()
         self._skill_declaration_dependencies: dict[str, frozenset[str]] = {}
         self._skill_declarations_generation = 0
         self._skill_source_fingerprints: dict[str, tuple[float, str]] = {}
@@ -268,7 +269,10 @@ class WebspaceCacheState:
     ) -> tuple[float, str, list[dict[str, Any]]] | None:
         if expected_generation is not None and expected_generation != self._skill_declarations_generation:
             return None
-        return self._skill_declarations.get(key)
+        cached = self._skill_declarations.get(key)
+        if cached is not None:
+            self._skill_declarations.move_to_end(key)
+        return cached
 
     @_source_cache_locked
     def skill_declarations_generation(self) -> int:
@@ -296,6 +300,10 @@ class WebspaceCacheState:
             self._skill_declaration_dependencies[key] = dependency_refs
         else:
             self._skill_declaration_dependencies.pop(key, None)
+        self._skill_declarations.move_to_end(key)
+        while len(self._skill_declarations) > 128:
+            expired, _ = self._skill_declarations.popitem(last=False)
+            self._skill_declaration_dependencies.pop(expired, None)
         return True
 
     @_source_cache_locked
@@ -303,6 +311,14 @@ class WebspaceCacheState:
         self._skill_declarations_generation += 1
         self._skill_declarations.clear()
         self._skill_declaration_dependencies.clear()
+
+    @_source_cache_locked
+    def clear_member_skill_declarations(self) -> None:
+        self._skill_declarations_generation += 1
+        for key in tuple(self._skill_declarations):
+            if key.startswith(MEMBER_SKILL_DECLARATIONS_PREFIX):
+                self._skill_declarations.pop(key, None)
+                self._skill_declaration_dependencies.pop(key, None)
 
     @_source_cache_locked
     def invalidate_catalog_dependencies(self, refs: tuple[str, ...] | None) -> dict[str, int | str]:

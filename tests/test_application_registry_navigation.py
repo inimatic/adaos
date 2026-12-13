@@ -538,9 +538,32 @@ def test_unsealed_epoch_requires_authority_rebuild(registry):
     assert not r.projection.runtime_start_snapshot_trust_state()["trusted_snapshot"]
     assert r.nav.lookup("scenario:editor", runtime=True) is None
     assert r.nav.interactive_navigation_readiness() == "preparing"
-    r.nav.rebuild(r.store)
+    assert not r.nav.rebuild(r.store, only_if_unprepared=True).get("reused")
     assert r.nav.lookup("scenario:editor", runtime=True) == ("sample",)
     assert r.nav.interactive_navigation_readiness() == "ready"
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_clean_restart_reuses_navigation_only_for_exact_native_sources(registry, monkeypatch, changed):
+    r = registry
+    previous = r.projection.start_epoch(runtime_instance_id="previous")
+    r.nav.rebuild(r.store)
+    stopped = r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+    assert stopped["seal_status"] == "verification_deferred"
+    if changed:
+        # A restore while Core was offline can update the native authority
+        # independently of the projection journal.
+        updated = replace(application(presentation="new"), revision=2)
+        r.store._current_path("definitions", "sample").write_text(json.dumps(updated.to_dict()), encoding="utf-8")
+    else:
+        monkeypatch.setattr(r.store, "list_applications", lambda: pytest.fail("recompiled an unchanged navigation cut"))
+
+    r.projection.start_epoch(runtime_instance_id="new")
+    assert r.nav.interactive_navigation_readiness() == "preparing"
+    result = r.nav.rebuild(r.store, only_if_unprepared=True)
+    assert bool(result.get("reused")) is (not changed)
+    assert r.nav.lookup("scenario:new" if changed else "scenario:editor", runtime=False) == ("sample",)
+    assert r.nav.work_state() == "operations_unprepared"
 
 
 def test_standalone_unprepared_navigation_retains_explicit_compatibility(tmp_path):
@@ -1188,3 +1211,24 @@ def test_core_reconciliation_prepares_once_and_ready_tick_does_not_scan(tmp_path
     assert reconcile_navigation_projection(owner) == {"status": "ready"}
     monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: False)
     assert reconcile_navigation_projection(owner) == {"status": "deferred"}
+
+
+def test_startup_prepares_interactive_navigation_before_operation_history(tmp_path, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.applications.lifecycle_runtime import prepare_navigation_projection
+
+    store = ApplicationStore(tmp_path)
+    store.save_application(application(), expected_revision=0)
+    projection = ApplicationRegistryProjection(tmp_path)
+    projection.start_epoch(runtime_instance_id="starting")
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(ApplicationStore, "authoritative_operation_summaries",
+                        lambda *_: pytest.fail("first-paint preparation scanned operation history"))
+
+    assert prepare_navigation_projection(owner)["status"] == "ready"
+    assert projection.navigation.interactive_navigation_readiness() == "ready"
+    assert projection.navigation.work_state() == "operations_unprepared"
+    monkeypatch.setattr(ApplicationStore, "list_applications", lambda *_: pytest.fail("repeated authority scan"))
+    assert projection.navigation.rebuild(store, only_if_unprepared=True)["reused"] is True
+    assert prepare_navigation_projection(owner) == {"status": "ready", "reused": True}

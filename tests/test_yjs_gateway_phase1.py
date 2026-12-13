@@ -2457,7 +2457,7 @@ def test_finalize_materialized_room_bootstrap_persists_ready_marker() -> None:
     "selector_state",
     [
         "manifest", "deferred", "newer_pending", "owner_override", "denied",
-        "home_changed_before_projection_published", "settled_during_read",
+        "home_changed_before_projection_published", "settled_during_read", "registry_preflight_rejected",
     ],
 )
 def test_get_room_uses_workspace_current_overlay_before_home(monkeypatch, selector_state) -> None:
@@ -2479,7 +2479,11 @@ def test_get_room_uses_workspace_current_overlay_before_home(monkeypatch, select
         home_scenario="web_desktop",
     )
     set_workspace_current_scenario_overlay(webspace_id, "prompt_engineer_scenario")
-    if selector_state != "manifest":
+    if selector_state == "registry_preflight_rejected":
+        request = "nav:startup:registry-preparing"
+        assert convergence.claim_navigation(webspace_id, request, target=convergence.NavigationTarget("applications"))
+        assert convergence.reject_navigation_before_materialization(webspace_id, request, registry_unavailable=True)
+    elif selector_state != "manifest":
         request = "nav:committed-before-room-open"
         target = convergence.NavigationTarget(
             "applications", home_navigation=selector_state == "home_changed_before_projection_published",
@@ -2580,6 +2584,8 @@ def test_get_room_uses_workspace_current_overlay_before_home(monkeypatch, select
     assert captured[0]["space"] == "workspace"
     assert captured[0]["prefer_default_scenario"] is True
     assert gateway_module._room_current_scenario(room.ydoc) == expected
+    if selector_state == "registry_preflight_rejected":
+        assert not convergence.navigation_is_current(webspace_id, request)
     captured.clear()
     asyncio.run(gateway_module._release_room_refs(webspace_id, room))
     server.rooms.pop(webspace_id, None)
@@ -7956,6 +7962,49 @@ def test_acquire_yws_room_uses_cache_when_bootstrap_lags(monkeypatch) -> None:
         gateway_module.y_server.rooms = original_rooms
 
     assert resolved is room
+
+
+@pytest.mark.parametrize("publish_target", [True, False])
+def test_cold_yws_waits_for_the_navigation_owner(monkeypatch, publish_target) -> None:
+    from adaos.services.yjs import projection_convergence as convergence
+
+    webspace = f"cold-home-attachment-{publish_target}"
+    request = "nav:startup:home"
+    room = object()
+    convergence.publish(webspace, {
+        "generation": "previous", "scenario_id": "small_cities_analytics", "complete": True,
+    })
+    assert convergence.claim_navigation(webspace, request, target=convergence.NavigationTarget("web_desktop"))
+    monkeypatch.setattr(gateway_module.y_server, "rooms", {})
+    monkeypatch.setattr(gateway_module, "_YWS_ROOM_READY_MAX_S", 1.0 if publish_target else 0.02)
+    bootstrap_calls = []
+
+    async def get_room(name):
+        bootstrap_calls.append(name)
+        assert convergence.current_navigation_projection(name)["scenario_id"] == "web_desktop"
+        return gateway_module.y_server.rooms[name]
+
+    monkeypatch.setattr(gateway_module.y_server, "get_room", get_room)
+
+    async def exercise():
+        attachment = asyncio.create_task(gateway_module._acquire_yws_room(webspace, "browser"))
+        await asyncio.sleep(0)
+        assert not attachment.done()
+        assert bootstrap_calls == []
+        if not publish_target:
+            with pytest.raises(gateway_module.BrowserControlBusy, match="workspace_selection_navigation_pending"):
+                await attachment
+            assert bootstrap_calls == []
+            assert convergence.navigation_is_current(webspace, request)
+            return
+        gateway_module.y_server.rooms[webspace] = room
+        convergence.publish(webspace, {
+            "generation": "home", "scenario_id": "web_desktop", "complete": True, "navigation_id": request,
+        })
+        assert await attachment is room
+        assert bootstrap_calls == [webspace]
+
+    asyncio.run(exercise())
 
 
 def test_acquire_yws_room_shares_one_room_across_devices_in_same_webspace(monkeypatch) -> None:

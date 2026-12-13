@@ -2721,14 +2721,19 @@ class BuilderWorkbenchService:
         return {"schema": "adaos.builder.runtime_projection.v1",
             "source_webspace_id": source_webspace_id, "selection": _selection_with_conversation(raw, source_webspace_id)}
 
-    async def publish_selection_projection(self, source_webspace_id: str) -> None:
+    async def publish_selection_projection(
+        self, source_webspace_id: str, *, expected_scenario: str | None = None,
+    ) -> bool:
         from adaos.services.yjs.doc import async_get_ydoc
 
         snapshot = await asyncio.to_thread(self.selection_projection, source_webspace_id)
         async with async_get_ydoc(source_webspace_id, prefer_live_room=True, load_mark_roots=["data"]) as ydoc:
+            if expected_scenario is not None and ydoc.get_map("ui").get("current_scenario") != expected_scenario:
+                return False
             data = ydoc.get_map("data")
             with ydoc.begin_transaction() as txn:
                 data.set(txn, "builder", snapshot)
+        return True
 
     async def publish_projection(self, source_webspace_id: str | None = None, *, preview_state: Mapping[str, Any] | None = None) -> dict[str, Any]:
         source_id = await asyncio.to_thread(
@@ -2779,6 +2784,28 @@ def _payload_from_event(evt: Any) -> dict[str, Any]:
     if isinstance(payload, Mapping):
         return dict(payload)
     return {}
+
+
+def _event_type(evt: Any, payload: Mapping[str, Any]) -> str | None:
+    # SDK subscriptions pass the payload with the bus envelope in _meta.
+    meta = payload.get("_meta")
+    return getattr(evt, "type", None) or (meta.get("event_type") if isinstance(meta, Mapping) else None)
+
+
+def _committed_preview_identity(
+    webspace_id: str, scenario_id: str, payload: Mapping[str, Any],
+) -> Mapping[str, Any] | None:
+    from adaos.services.scenario.webspace_runtime import describe_webspace_rebuild_state
+
+    # The event wakes the observer. The materializer owns the evidence.
+    receipt = describe_webspace_rebuild_state(webspace_id).get("builder_preview_receipt")
+    if (not receipt or receipt.get("request_id") != payload.get("request_id")
+            or receipt.get("operation_id") != payload.get("operation_id")):
+        return None
+    identity = receipt.get("identity")
+    if isinstance(identity, Mapping) and identity.get("scenario_id") == scenario_id:
+        return identity
+    return None
 
 
 def _schedule_projection_publish(
@@ -2855,13 +2882,12 @@ async def _on_builder_context_selected(evt: Any) -> None:
 
 
 @subscribe("desktop.webspace.reloaded")
+@subscribe("builder.preview.materialized")
 async def _on_builder_source_webspace_reloaded(evt: Any) -> None:
     """Restore dynamic Builder context after scenario materialization.
 
-    A governed webspace reset rebuilds scenario-owned branches before emitting
-    ``desktop.webspace.reloaded``.  Builder selection is runtime-owned state,
-    so the durable workbench binding must be projected once the rebuild has
-    completed instead of allowing the scenario seed to become authoritative.
+    Reloads and exact Preview deliveries rebuild scenario-owned branches.
+    Restore runtime-owned selection from the durable binding after either.
     """
 
     payload = _payload_from_event(evt)
@@ -2877,6 +2903,9 @@ async def _on_builder_source_webspace_reloaded(evt: Any) -> None:
         BUILDER_WORKBENCH_SCENARIO_ID,
     }:
         return
+    if (_event_type(evt, payload) == "builder.preview.materialized"
+            and _committed_preview_identity(source_webspace_id, scenario_id, payload) is None):
+        return
     service = BuilderWorkbenchService()
     # A Builder opened inside another Builder's preview is a bounded self-host.
     # Claim that topology as soon as scenario materialization tells us the
@@ -2890,7 +2919,8 @@ async def _on_builder_source_webspace_reloaded(evt: Any) -> None:
     )
     # Entity restoration is a small, separate readiness boundary. Heavy context
     # inspection must not make the UI display another project's seed first.
-    await service.publish_selection_projection(source_webspace_id)
+    if not await service.publish_selection_projection(source_webspace_id, expected_scenario=scenario_id):
+        return
     if not await asyncio.to_thread(service.binding_path(source_webspace_id).is_file):
         return
     _schedule_projection_publish(service, source_webspace_id)
@@ -3029,24 +3059,12 @@ async def _on_builder_preview_webspace_reloaded(evt: Any) -> None:
     elif incoming.purpose != BUILDER_PROJECT_PREVIEW:
         return
     core_identity = None
-    # SDK subscriptions deliver the payload with the bus envelope in _meta,
-    # rather than the DomainEvent instance. The exact receipt must be checked
-    # in that live path too, not only when a direct observer is called.
-    meta = payload.get("_meta") if isinstance(payload.get("_meta"), Mapping) else {}
-    event_type = getattr(evt, "type", None) or meta.get("event_type")
-    if event_type == "builder.preview.materialized":
-        from adaos.services.scenario.webspace_runtime import describe_webspace_rebuild_state
-
-        # The event wakes the observer. The materializer owns the evidence.
-        completed = describe_webspace_rebuild_state(preview_webspace_id).get("builder_preview_receipt") or {}
-        if (not completed or completed.get("request_id") != payload.get("request_id")
-                or completed.get("operation_id") != payload.get("operation_id")):
-            return
-        core_identity = completed.get("identity")
-        if not isinstance(core_identity, Mapping) or core_identity.get("scenario_id") != observed_scenario:
+    if _event_type(evt, payload) == "builder.preview.materialized":
+        core_identity = _committed_preview_identity(preview_webspace_id, observed_scenario, payload)
+        if core_identity is None:
             return
         if self_host_operation is not None and (
-            completed.get("operation_id") != self_host_operation.get("operation_id")
+            payload.get("operation_id") != self_host_operation.get("operation_id")
             or observed_scenario != self_host_operation.get("desired_scenario")
         ):
             return
@@ -3057,6 +3075,6 @@ async def _on_builder_preview_webspace_reloaded(evt: Any) -> None:
         observed_scenario=observed_scenario,
         observed_version=str(payload.get("version") or payload.get("revision") or "").strip() or None,
         operation_id=str(payload.get("operation_id") or "") if core_identity else None,
-        materialization_identity=core_identity if isinstance(core_identity, Mapping) else None,
+        materialization_identity=core_identity,
         reason=str(payload.get("reason") or payload.get("action") or "webspace_reloaded"),
     )

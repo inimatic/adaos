@@ -74,6 +74,44 @@ def test_subscription_recovers_snapshot_and_only_pushes_changed_facts(tmp_path, 
         subscription(event)
 
 
+def test_publication_recovery_from_other_workspace_keeps_the_ticket_and_exact_intent(tmp_path):
+    coordinator = ApplicationDevelopmentCoordinator(tmp_path)
+    original = coordinator.execute("publish_to_registry", "example", actor_ref="user:owner",
+        subnet_ref="subnet:owner", capability="applications.publish", expected_revision=1,
+        idempotency_key="publication", intent={"source_webspace_id": "desktop", "release_digest": "sha256:" + "1" * 64},
+        callback=lambda: {"ok": False, "status": "blocked", "development_ticket_id": "dticket.fixture"})
+    row, = operation_activity.activity_snapshot(tmp_path, "example", "dev1")["items"]
+    assert row["task"]["id"] == original["operation_id"]
+    assert row["task"]["status"] == "failed"
+    assert row["next_actions"] == [
+        {"type": "open_dev_ticket", "ticket_id": "dticket.fixture"},
+        {"type": "continue_publication", "operation_id": original["operation_id"]},
+    ]
+    assert row["next_action"] == row["next_actions"][0]
+    assert coordinator.get(original["operation_id"]) == original
+
+
+@pytest.mark.parametrize("kind", ["install", "update"])
+def test_application_deployment_activity_is_not_tied_to_its_origin_workspace(tmp_path, kind):
+    from adaos.domain.application import ApplicationOperation
+    from adaos.domain.artifact_release import canonical_payload_digest
+    from adaos.services.applications.store import ApplicationStore
+
+    plan = {"webspace_id": "desktop", "target_version": "1.2.3"}
+    operation = ApplicationOperation(operation_id="deployment-fixture", application_id="example", kind=kind,
+        status="applying", actor_ref="user:owner", subnet_ref="subnet:owner", plan_digest=canonical_payload_digest(plan),
+        idempotency_key="deployment-fixture", expected_revision=0, revision=1, plan=plan)
+    ApplicationStore(tmp_path).put_operation(operation)
+    origin = operation_activity.activity_snapshot(tmp_path, "example", "desktop")
+    other = operation_activity.activity_snapshot(tmp_path, "example", "dev1")
+    assert origin == other
+    row, = other["items"]
+    assert row["task"]["id"] == operation.operation_id
+    assert row["task"]["label_key"] == kind
+    assert row["task"]["status"] == "running"
+    assert not operation_activity.activity_snapshot(tmp_path, "other-app", "dev1")["items"]
+
+
 @pytest.mark.parametrize("second_change", [False, True])
 def test_beta_repeats_environment_invalidated_tests_once_before_effects(tmp_path, monkeypatch, second_change):
     from adaos.sdk.builder import applications

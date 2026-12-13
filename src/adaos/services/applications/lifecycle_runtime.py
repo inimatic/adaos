@@ -149,6 +149,20 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None) -> dict:
     return {"applications": len(grouped), "changed": changed}
 
 
+def prepare_navigation_projection(owner, *, cancelled=lambda: False) -> dict:
+    """Prepare browser navigation independently of lifecycle and operation history."""
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    if cancelled() or not runtime_shared_state_write_authorized():
+        return {"status": "deferred"}
+    state = Path(owner.paths.state_dir())
+    projection = ApplicationRegistryProjection(state).navigation
+    if projection.interactive_navigation_readiness(require_prepared=True) == "ready":
+        return {"status": "ready", "reused": True}
+    return projection.rebuild(ApplicationStore(state), cancelled=cancelled, only_if_unprepared=True)
+
+
 def reconcile_navigation_projection(owner, *, cancelled=lambda: False) -> dict:
     """Prepare/recover APREG outside HTTP admission and lifecycle effects."""
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
@@ -176,7 +190,7 @@ def reconcile_navigation_projection(owner, *, cancelled=lambda: False) -> dict:
 
     work = projection.work_state()
     if work == "unprepared":
-        result = projection.rebuild(store, cancelled=cancelled)
+        result = projection.rebuild(store, cancelled=cancelled, only_if_unprepared=True)
         if result.get("status") == "ready" and not cancelled():
             # Complete the independent operation owner phase before
             # spending another reconciliation tick on unrelated work.
@@ -261,14 +275,14 @@ async def _run(owner, key: str):
 async def on_lifecycle_runtime_ready(_event):
     owner = get_ctx()
     owner = getattr(owner, "authority_context", None) or owner
+    key = str(Path(owner.paths.state_dir()).resolve())
+    if key not in _TASKS or _TASKS[key].done():
+        _TASKS[key] = asyncio.create_task(_run(owner, key), name="application-core-lifecycle")
     from adaos.services.publisher_directory import PublisherDirectory
     try:
         await asyncio.to_thread(PublisherDirectory(owner).refresh_local)
     except Exception:
         _LOG.warning("Publisher presentation refresh failed", exc_info=True)
-    key = str(Path(owner.paths.state_dir()).resolve())
-    if key not in _TASKS or _TASKS[key].done():
-        _TASKS[key] = asyncio.create_task(_run(owner, key), name="application-core-lifecycle")
 
 
 @subscribe('subnet.alias.changed')

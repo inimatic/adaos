@@ -528,6 +528,7 @@ class RouterService:
         self._hub_restarted = hub_restarted
         self._started = False
         self._conversation_store_active = False
+        self._conversation_registry_task: asyncio.Task[None] | None = None
         self._stop_watch: Callable[[], None] | None = None
         self._rules: list[dict[str, Any]] = []
         self._subscribed = False
@@ -7397,7 +7398,7 @@ class RouterService:
         self._rules = load_rules(self.base_dir, node_id)
         self._stop_watch = watch_rules(self.base_dir, node_id, _reload)
 
-    async def start(self) -> None:
+    async def start(self, *, background_registry: bool = False) -> None:
         if self._started:
             return
         self._notification_context = get_ctx()
@@ -7406,6 +7407,8 @@ class RouterService:
             logging.getLogger("adaos.router.dialog").info(
                 "deferring conversation store bootstrap until candidate promotion"
             )
+        elif background_registry:
+            await self.activate_after_promotion(background_registry=True)
         else:
             await self.activate_after_promotion()
         if not self._subscribed:
@@ -7414,23 +7417,39 @@ class RouterService:
             self._subscribed = True
         self._start_rules_watch()
 
-    async def activate_after_promotion(self) -> None:
+    async def activate_after_promotion(self, *, background_registry: bool = False) -> None:
         if self._conversation_store_active:
             return
-
-        def _bootstrap() -> None:
-            conversation_store.ensure_schema()
-            _seed_conversation_registry()
+        if self._conversation_registry_task is not None and not self._conversation_registry_task.done():
+            if not background_registry:
+                await asyncio.shield(self._conversation_registry_task)
+            return
 
         try:
-            await asyncio.to_thread(_bootstrap)
+            await asyncio.to_thread(conversation_store.ensure_schema)
         except Exception:
             logging.getLogger("adaos.router.dialog").debug("conversation store bootstrap failed", exc_info=True)
             return
-        self._conversation_store_active = True
+
+        async def seed_registry() -> None:
+            try:
+                await asyncio.to_thread(_seed_conversation_registry)
+                self._conversation_store_active = True
+            except Exception:
+                logging.getLogger("adaos.router.dialog").debug("conversation registry seed failed", exc_info=True)
+
+        if background_registry:
+            self._conversation_registry_task = asyncio.create_task(seed_registry(), name="conversation-registry-seed")
+        else:
+            await seed_registry()
 
     async def stop(self) -> None:
         self._started = False
+        registry_task = self._conversation_registry_task
+        self._conversation_registry_task = None
+        if registry_task is not None and not registry_task.done():
+            registry_task.cancel()
+            await asyncio.gather(registry_task, return_exceptions=True)
         if self._stop_watch:
             try:
                 self._stop_watch()

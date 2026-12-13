@@ -609,7 +609,7 @@ class ApplicationRegistryProjection:
         startup_trust = (
             deepcopy(dict(previous_snapshot_trust))
             if isinstance(previous_snapshot_trust, Mapping)
-            else self.snapshot_trust_state(validator_version=validator_version)
+            else self.snapshot_trust_state(validator_version=validator_version, for_startup=True)
         )
         epoch_id = "apreg.epoch." + uuid.uuid4().hex
         payload = {
@@ -636,6 +636,18 @@ class ApplicationRegistryProjection:
         }
         with mutation_lock(self.lock_path):
             with self._connect() as con:
+                closed_navigation_epoch = None
+                if startup_trust.get("reason") in {"trusted", "seal_incomplete"}:
+                    prior = con.execute(
+                        "SELECT epoch_id, schema_version, validator_version, state, shutdown_kind, seal_status "
+                        "FROM projection_epoch ORDER BY started_at DESC, rowid DESC LIMIT 1"
+                    ).fetchone()
+                    if (prior is not None and prior["epoch_id"] == startup_trust.get("epoch_id")
+                            and prior["state"] == "closed" and prior["shutdown_kind"] == "graceful"
+                            and prior["schema_version"] == APPLICATION_REGISTRY_PROJECTION_SCHEMA_VERSION
+                            and prior["validator_version"] == validator_version
+                            and prior["seal_status"] in {"complete", "verification_deferred"}):
+                        closed_navigation_epoch = prior["epoch_id"]
                 con.execute(
                     """
                     INSERT INTO projection_epoch(
@@ -657,9 +669,7 @@ class ApplicationRegistryProjection:
                 self._set_meta(
                     con, RUNTIME_START_SNAPSHOT_TRUST_META_KEY, start_trust_payload
                 )
-                from .applications.registry_navigation import reset_navigation_epoch
-
-                reset_navigation_epoch(con, epoch_id)
+                self.navigation.start_epoch(con, epoch_id, closed_epoch_id=closed_navigation_epoch)
                 con.commit()
         return payload
 
@@ -674,6 +684,7 @@ class ApplicationRegistryProjection:
         self,
         *,
         validator_version: str = APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
+        for_startup: bool = False,
     ) -> dict[str, Any]:
         started = time.perf_counter()
         if not self.db_path.exists():
@@ -708,18 +719,18 @@ class ApplicationRegistryProjection:
                     sqlite_epoch_query_ms = round(
                         (time.perf_counter() - phase_started) * 1000.0, 3
                     )
-                # The complete integrity check walks every index and used to add
-                # double-digit seconds to every cold runtime start on the real
-                # registry.  The projection is still fully checked when an epoch
-                # is sealed; startup only needs SQLite's bounded structural check
-                # before deciding whether the sealed snapshot can be reused.
-                phase_started = time.perf_counter()
-                try:
-                    integrity = con.execute("PRAGMA quick_check(1)").fetchone()[0]
-                finally:
-                    sqlite_quick_check_ms = round(
-                        (time.perf_counter() - phase_started) * 1000.0, 3
-                    )
+                rejection = self._snapshot_seal_rejection(row, validator_version)
+                integrity = None
+                # An epoch that cannot be reused after a crash already requires
+                # reconstruction. Only scan the database at boot to admit a seal.
+                if not (for_startup and rejection):
+                    phase_started = time.perf_counter()
+                    try:
+                        integrity = con.execute("PRAGMA quick_check(1)").fetchone()[0]
+                    finally:
+                        sqlite_quick_check_ms = round(
+                            (time.perf_counter() - phase_started) * 1000.0, 3
+                        )
         except sqlite3.DatabaseError as exc:
             if sqlite_open_ms is None:
                 sqlite_open_ms = round((time.perf_counter() - open_started) * 1000.0, 3)
@@ -741,7 +752,7 @@ class ApplicationRegistryProjection:
                 "snapshot_failure_evidence": evidence,
             }
         integrity_ms = round((time.perf_counter() - started) * 1000.0, 3)
-        if str(integrity) != "ok":
+        if sqlite_quick_check_ms is not None and str(integrity) != "ok":
             evidence = self._record_snapshot_failure_evidence(
                 reason="sqlite_integrity_failed",
                 integrity_result=str(integrity),
@@ -758,46 +769,36 @@ class ApplicationRegistryProjection:
                 "integrity": str(integrity),
                 "snapshot_failure_evidence": evidence,
             }
-        if row is None:
-            return {
-                "trusted_snapshot": False,
-                "reason": "projection_epoch_absent",
-                "projection_status": "untrusted_rebuild",
-                "sqlite_integrity_ms": integrity_ms,
-                "sqlite_open_ms": sqlite_open_ms,
-                "sqlite_epoch_query_ms": sqlite_epoch_query_ms,
-                "sqlite_quick_check_ms": sqlite_quick_check_ms,
-                "sqlite_integrity_mode": "quick_check",
-            }
-        reasons = []
-        if int(row["schema_version"]) != APPLICATION_REGISTRY_PROJECTION_SCHEMA_VERSION:
-            reasons.append("schema_incompatible")
-        if str(row["validator_version"]) != str(validator_version):
-            reasons.append("validator_incompatible")
-        if str(row["state"]) != "closed":
-            reasons.append(f"epoch_{row['state']}")
-        if str(row["shutdown_kind"] or "") != "graceful":
-            reasons.append("shutdown_not_graceful")
-        if str(row["seal_status"] or "") != "complete":
-            reasons.append("seal_incomplete")
-        if not int(row["trusted"] or 0):
-            reasons.append("seal_not_trusted")
-        trusted = not reasons
         return {
-            "trusted_snapshot": trusted,
-            "reason": "trusted" if trusted else reasons[0],
-            "projection_status": "ready" if trusted else "untrusted_rebuild",
-            "epoch_id": row["epoch_id"],
-            "runtime_instance_id": row["runtime_instance_id"],
-            "shutdown_request_id": row["shutdown_request_id"],
-            "source_watermark": row["source_watermark"],
-            "projection_digest": row["projection_digest"],
+            "trusted_snapshot": rejection is None,
+            "reason": rejection or "trusted",
+            "projection_status": "ready" if rejection is None else "untrusted_rebuild",
+            **({key: row[key] for key in ("epoch_id", "runtime_instance_id", "shutdown_request_id",
+                                         "source_watermark", "projection_digest")} if row is not None else {}),
             "sqlite_integrity_ms": integrity_ms,
             "sqlite_open_ms": sqlite_open_ms,
             "sqlite_epoch_query_ms": sqlite_epoch_query_ms,
             "sqlite_quick_check_ms": sqlite_quick_check_ms,
-            "sqlite_integrity_mode": "quick_check",
+            "sqlite_integrity_mode": "quick_check" if sqlite_quick_check_ms is not None else "skipped_untrusted_epoch",
         }
+
+    @staticmethod
+    def _snapshot_seal_rejection(row: sqlite3.Row | None, validator_version: str) -> str | None:
+        if row is None:
+            return "projection_epoch_absent"
+        if int(row["schema_version"]) != APPLICATION_REGISTRY_PROJECTION_SCHEMA_VERSION:
+            return "schema_incompatible"
+        if str(row["validator_version"]) != str(validator_version):
+            return "validator_incompatible"
+        if str(row["state"]) != "closed":
+            return f"epoch_{row['state']}"
+        if str(row["shutdown_kind"] or "") != "graceful":
+            return "shutdown_not_graceful"
+        if str(row["seal_status"] or "") != "complete":
+            return "seal_incomplete"
+        if not int(row["trusted"] or 0):
+            return "seal_not_trusted"
+        return None
 
     def runtime_start_snapshot_trust_state(self) -> dict[str, Any]:
         if not self.db_path.exists():
@@ -896,6 +897,7 @@ class ApplicationRegistryProjection:
         shutdown_reason: str | None = None,
         shutdown_scope: str | None = None,
         validator_version: str = APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
+        verify_snapshot: bool = True,
     ) -> dict[str, Any]:
         lock_started = time.perf_counter()
         with mutation_lock(self.lock_path):
@@ -912,24 +914,33 @@ class ApplicationRegistryProjection:
                     raise ApplicationRegistryProjectionError(
                         f"projection epoch not found: {epoch_id}"
                     )
-                watermark_started = time.perf_counter()
-                source_watermark = self._source_watermark(con)
-                source_watermark_ms = round((time.perf_counter() - watermark_started) * 1000.0, 3)
-                digest_started = time.perf_counter()
-                projection_digest = self._projection_digest(con)
-                projection_digest_ms = round((time.perf_counter() - digest_started) * 1000.0, 3)
-                integrity_started = time.perf_counter()
-                integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
-                integrity_check_ms = round((time.perf_counter() - integrity_started) * 1000.0, 3)
-                checkpoint_started = time.perf_counter()
-                checkpoint = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                checkpoint_ms = round((time.perf_counter() - checkpoint_started) * 1000.0, 3)
+                source_watermark = projection_digest = integrity = checkpoint = None
+                timings = {"mutation_lock_wait": mutation_lock_wait_ms, "sqlite_open": sqlite_open_ms}
+                if verify_snapshot:
+                    phase_started = time.perf_counter()
+                    source_watermark = self._source_watermark(con)
+                    timings["source_watermark"] = round((time.perf_counter() - phase_started) * 1000.0, 3)
+                    phase_started = time.perf_counter()
+                    projection_digest = self._projection_digest(con)
+                    timings["projection_digest"] = round((time.perf_counter() - phase_started) * 1000.0, 3)
+                    phase_started = time.perf_counter()
+                    integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
+                    timings["integrity_check"] = round((time.perf_counter() - phase_started) * 1000.0, 3)
+                    phase_started = time.perf_counter()
+                    checkpoint = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    timings["checkpoint"] = round((time.perf_counter() - phase_started) * 1000.0, 3)
+                else:
+                    # The projection can be rebuilt from its owners. Commit the
+                    # shutdown receipt to WAL without making a full scan or
+                    # truncating the WAL a condition for exiting Core.
+                    con.execute("PRAGMA synchronous=FULL")
+                    con.execute("PRAGMA wal_autocheckpoint=0")
                 pending_started = time.perf_counter()
-                pending_navigation = int(con.execute(
-                    "SELECT count(*) FROM application_navigation_intent"
-                ).fetchone()[0])
-                pending_navigation_ms = round((time.perf_counter() - pending_started) * 1000.0, 3)
-                if str(integrity) != "ok":
+                pending_navigation = int(con.execute("SELECT count(*) FROM application_navigation_intent").fetchone()[0])
+                timings["pending_navigation"] = round((time.perf_counter() - pending_started) * 1000.0, 3)
+                if not verify_snapshot:
+                    seal_status = "navigation_pending" if pending_navigation else "verification_deferred"
+                elif str(integrity) != "ok":
                     seal_status = "integrity_failed"
                 elif checkpoint is None or checkpoint[0] != 0:
                     seal_status = "checkpoint_incomplete"
@@ -952,17 +963,9 @@ class ApplicationRegistryProjection:
                     "pending_navigation_intents": pending_navigation,
                     "source_watermark": source_watermark,
                     "projection_digest": projection_digest,
-                    "integrity": str(integrity),
+                    "integrity": str(integrity) if integrity is not None else None,
                     "checkpoint": list(checkpoint) if checkpoint is not None else None,
-                    "timings_ms": {
-                        "mutation_lock_wait": mutation_lock_wait_ms,
-                        "sqlite_open": sqlite_open_ms,
-                        "source_watermark": source_watermark_ms,
-                        "projection_digest": projection_digest_ms,
-                        "integrity_check": integrity_check_ms,
-                        "checkpoint": checkpoint_ms,
-                        "pending_navigation": pending_navigation_ms,
-                    },
+                    "timings_ms": timings,
                     "sealed_at": timestamp,
                     "completed_at": timestamp,
                 }

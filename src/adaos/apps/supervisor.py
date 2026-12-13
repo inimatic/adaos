@@ -2679,10 +2679,11 @@ class SupervisorManager:
         _write_json(_operator_stop_intent_path(), receipt)
         self._operator_stop_receipt = receipt
 
-    async def _prepare_checkout_source(self) -> dict[str, Any] | None:
+    async def _prepare_checkout_source(self, *, verify_api_import: bool = True) -> dict[str, Any] | None:
         if not self.checkout_source:
             return None
-        return await asyncio.to_thread(self.checkout_source.preflight, base_dir=Path(self._node_base_dir))
+        return await asyncio.to_thread(self.checkout_source.preflight, base_dir=Path(self._node_base_dir),
+                                       verify_api_import=verify_api_import)
 
     def _require_slot_profile(self) -> None:
         if self.uses_checkout:
@@ -7327,7 +7328,9 @@ class SupervisorManager:
             "runtime": self.memory_status(),
         }
 
-    def _runtime_self_heal_decision(self, *, now: float | None = None) -> dict[str, Any] | None:
+    def _runtime_self_heal_decision(
+        self, *, now: float | None = None, probe_timeout: float = 3.0,
+    ) -> dict[str, Any] | None:
         proc = self._proc
         if proc is None or proc.poll() is not None or self._stopping or not self._desired_running:
             with contextlib.suppress(Exception):
@@ -7366,7 +7369,7 @@ class SupervisorManager:
             # Health monitoring runs off the control event loop. Give the
             # current process a bounded observation budget even under host
             # paging/IO pressure; the shorter discovery probe is independent.
-            _runtime_api_probe(runtime_url, token=self.token, timeout=3.0)
+            _runtime_api_probe(runtime_url, token=self.token, timeout=probe_timeout)
             if listener_running
             else {"ready": False, "runtime": {}, "error_type": "listener_unavailable"}
         )
@@ -7621,7 +7624,7 @@ class SupervisorManager:
         if await asyncio.to_thread(_listener_running, self.runtime_host, self.active_runtime_port):
             raise RuntimeOwnershipConflict("runtime_listener_not_owned; retire the previous owner explicitly")
         if self.uses_checkout:
-            prepared_checkout = prepared_checkout or await self._prepare_checkout_source()
+            prepared_checkout = prepared_checkout or await self._prepare_checkout_source(verify_api_import=False)
         profile_mode = self._desired_memory_profile_mode()
         profile_session_id = str(self._memory_active_session_id or "").strip() or None
         profile_trigger_source = self._active_memory_profile_trigger_source() if profile_mode != "normal" else ""
@@ -7893,7 +7896,7 @@ class SupervisorManager:
                     if not await asyncio.to_thread(self._adopt_active_runtime_listener, reason="supervisor.adopt.active_listener"):
                         raise RuntimeOwnershipConflict("runtime_listener_not_owned")
                 elif self.uses_checkout:
-                    prepared_checkout = await self._prepare_checkout_source()
+                    prepared_checkout = await self._prepare_checkout_source(verify_api_import=False)
             # Keep the verified stop receipt until the first selection/legacy
             # import is complete. Core and transport launches cannot race it.
             storage_started = await self._ensure_storage_owner_started(operator_hold=operator_hold)
@@ -8296,6 +8299,33 @@ class SupervisorManager:
             # A broken dev interpreter/import must not retire the healthy
             # current owner. The same prepared source is used for the spawn.
             prepared_checkout = await self._prepare_checkout_source()
+            recovered = False
+            if reason == "supervisor.runtime.startup_timeout" and expected_runtime_instance_id:
+                # The runtime can finish boot while diagnostics and checkout
+                # preflight run. Observe the same instance before retiring it.
+                confirmation = await asyncio.to_thread(
+                    self._runtime_self_heal_decision, probe_timeout=_RUNTIME_API_CONFIRMATION_TIMEOUT_SEC,
+                )
+                recovered = confirmation is None
+            elif reason == "supervisor.runtime.api_unready" and expected_runtime_instance_id:
+                # The monitor already consumed the unhealthy window. Only
+                # a fresh successful probe of this owner can cancel retirement.
+                slot = self.active_runtime_slot()
+                probe = await asyncio.to_thread(
+                    _runtime_api_probe, self.slot_runtime_base_url(slot), token=self.token,
+                    timeout=_RUNTIME_API_CONFIRMATION_TIMEOUT_SEC,
+                )
+                recovered = bool(
+                    probe.get("ready") is True
+                    and self._proc is not None and self._proc.poll() is None
+                    and self._refresh_managed_runtime_api_identity(current_slot=slot, probe=probe) is True
+                    and self._managed_runtime_api_identity.get("runtime_port") == self.slot_runtime_port(slot)
+                )
+            if recovered:
+                _LOG.info("runtime recovered before retirement reason=%s instance=%s", reason, expected_runtime_instance_id)
+                self._last_error = None
+                self._persist_runtime_state()
+                return self._runtime_state_payload()
             self._process_supervisor.request_running()
             await self._terminate_proc_locked(proc=self._proc, graceful=True, reason=reason, lifecycle_scope="runtime_retire")
             self._last_stop_reason = str(reason or "supervisor.restart")

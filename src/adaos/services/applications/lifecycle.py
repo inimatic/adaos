@@ -17,7 +17,7 @@ from adaos.services.artifact_pipeline.trial_activation import TrialActivationSto
 
 from .runtime_channel import ApplicationRuntimeChannel
 from .store import ApplicationStore
-from .transition_observation import observe_transition, observed_finalization_task
+from .transition_observation import observe_transition, observed_finalization_task, operation_task_action_fields
 from .publication_readiness import candidate_publication_blocker, missing_trial_package
 
 
@@ -437,7 +437,8 @@ class ApplicationLifecycleService:
                 test_recovery = {"operation_id": blocked.operation_id, "status": blocked.status,
                     "action": "promote_stable", "revision": blocked.revision, "updated_at": blocked.updated_at,
                     "candidate_id": candidate_id, "release_digest": digest, "target_version": candidate.version,
-                    "execution_status": execution["status"], "execution_failure": failure}
+                    "execution_status": execution["status"], "execution_failure": failure,
+                    **operation_task_action_fields(blocked.to_dict())}
         package = missing_trial_package(self.state, activation) if reviewable_beta else None
         missing_package = {"component_ref": package.key, "package_digest": package.digest} if package else None
         if not is_beta:
@@ -494,6 +495,7 @@ class ApplicationLifecycleService:
                 operation_projection["message"] = error["message"]
             if operation_projection["action"] == "promote_stable" and operation_projection["automatic"]:
                 operation_projection["task"] = observed_finalization_task(operation, self.state)
+                operation_projection.update(operation_task_action_fields(operation.to_dict()))
         from .retained_betas import observe_retained_betas
         retained_betas = observe_retained_betas(self.owner, self.store, application_id)
         stable_candidate = None

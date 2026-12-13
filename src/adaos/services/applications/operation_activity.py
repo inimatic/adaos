@@ -13,7 +13,7 @@ from adaos.services.eventbus import emit
 
 from .development import ApplicationDevelopmentCoordinator
 from .store import ApplicationStore
-from .transition_observation import observed_finalization_task, operation_task, operation_task_action
+from .transition_observation import observed_finalization_task, operation_task, operation_task_action_fields
 
 
 RECEIVER = "applications.operation_activity"
@@ -64,20 +64,29 @@ def _publication_task(operation, candidate_version):
 
 
 def activity_snapshot(state: Path, application_id: str, webspace_id: str, *, require_addressed: bool = False) -> dict:
+    """Observe the Application's operations; Webspace identifies stream delivery only.
+
+    Acceptance, installation, update and channel publication affect the local
+    Application or its distribution, not a particular observing placement.
+    Historical plans may record the origin/initial placement Webspace; that
+    provenance must never hide a global operation or its recovery controls.
+    """
     store = ApplicationStore(state)
     rows = []
     seen = set()
     for operation in store.list_operations(application_id, require_addressed=require_addressed):
         action = operation.plan.get("action")
-        if operation.plan.get("webspace_id") not in {None, webspace_id}:
-            continue
-        if action == "promote_stable" and (operation.result.get("confirmation") or {}).get("confirmed"):
+        finalization = action == "promote_stable" and (operation.result.get("confirmation") or {}).get("confirmed")
+        if finalization:
             label = "accept_stable"
             task = observed_finalization_task(operation, state)
-            if ((operation.result.get("execution") or {}).get("failure") or {}).get("code") == "CandidateTestExecutionUnavailable":
+            failure_code = ((operation.result.get("execution") or {}).get("failure") or {}).get("code")
+            if failure_code == "CandidateTestSourceUnavailable" and operation.status == "unknown":
+                task["error_key"] = "StableTestSourceRecoveryRequired"
+            elif failure_code == "CandidateTestExecutionUnavailable":
                 task["error_key"] = "StableChecksInterrupted"
             elif (operation.recovery_reason == "PublicationPreflightRejected" and operation.status == "failed"
-                  and ((operation.result.get("execution") or {}).get("failure") or {}).get("code") == "FinalizationBlocked"):
+                  and failure_code == "FinalizationBlocked"):
                 task["error_key"] = "StablePreflightRecovered"
         elif operation.kind in {"install", "update"}:
             label = ("automatic_update" if operation.actor_ref == "service:application-auto-update"
@@ -95,7 +104,8 @@ def activity_snapshot(state: Path, application_id: str, webspace_id: str, *, req
                     task.pop("error", None)
         else:
             continue
-        if label in seen and task["status"] not in {"queued", "running", "input_required"}:
+        unresolved = finalization and operation.status in {"applying", "unknown", "reconciling"}
+        if label in seen and not unresolved and task["status"] not in {"queued", "running", "input_required"}:
             continue
         seen.add(label)
         version = operation.plan.get("target_version")
@@ -105,7 +115,7 @@ def activity_snapshot(state: Path, application_id: str, webspace_id: str, *, req
             except FileNotFoundError:
                 pass
         task.update(label_key=label, version=version)
-        rows.append({"task": task, "next_action": operation_task_action(operation.to_dict())})
+        rows.append({"task": task, "next_action": None, **operation_task_action_fields(operation.to_dict())})
 
     from adaos.services.artifact_pipeline.candidates import CandidateStore
     candidates = CandidateStore(state / "artifact_pipeline" / "candidates")
@@ -115,8 +125,6 @@ def activity_snapshot(state: Path, application_id: str, webspace_id: str, *, req
     for summary in summaries:
         action = summary["action"]
         if action not in {"publish_prerelease", "publish_to_registry"}:
-            continue
-        if summary["intent"].get("source_webspace_id") not in {None, webspace_id}:
             continue
         if action in seen and summary["status"] not in {"applying", "planned"}:
             continue
@@ -136,11 +144,16 @@ def activity_snapshot(state: Path, application_id: str, webspace_id: str, *, req
         row = {"task": task}
         result = operation.get("result") or {}
         ticket = str(result.get("development_ticket_id") or "")
+        actions = []
         if re.fullmatch(r"dticket\.[A-Za-z0-9_-]{1,100}", ticket):
-            row["next_action"] = {"type": "open_dev_ticket", "ticket_id": ticket}
-        elif (latest and (operation["status"] == "unknown"
+            actions.append({"type": "open_dev_ticket", "ticket_id": ticket})
+        if (latest and (operation["status"] == "unknown"
                 or operation["status"] == "failed" and (operation.get("result") or {}).get("status") == "blocked")):
-            row["next_action"] = {"type": "continue_publication", "operation_id": operation["operation_id"]}
+            actions.append({"type": "continue_publication", "operation_id": operation["operation_id"]})
+        if actions:
+            row["next_action"] = actions[0]
+            if len(actions) > 1:
+                row["next_actions"] = actions
         rows.append(row)
     rows.sort(key=lambda row: row["task"].get("updated_at", ""), reverse=True)
     return {"items": rows}

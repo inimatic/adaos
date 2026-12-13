@@ -15,12 +15,19 @@
           "stage_id": {"type": "string"}, "message": {"type": "string"}, "error_key": {"type": "string"},
           "progress": {"type": "object", "required": ["completed","total"]}, "stages": {"type": "array"}
         }},
-        "next_action": {"oneOf": [
+        "next_action": {"description": "Primary action for single-action consumers.", "oneOf": [
           {"type": "null"},
           {"type": "object", "required": ["type","ticket_id"], "properties": {"type": {"const": "open_dev_ticket"}, "ticket_id": {"type": "string"}}},
           {"type": "object", "required": ["type","operation_id"], "properties": {"type": {"const": "continue_publication"}, "operation_id": {"type":"string"}}},
           {"type": "object", "required": ["type","operation_id","plan_digest","idempotency_key"], "properties": {"type": {"const": "recover_lifecycle"}, "operation_id": {"type":"string","pattern":"^applifecycle\\.[0-9a-f]{32}$"}, "plan_digest": {"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}, "idempotency_key": {"type":"string","minLength":1}}}
-        ]}
+        ]},
+        "next_actions": {"description": "When diagnosis and exact continuation are both available, expose both alongside the same task. Includes next_action; no new operation is created.",
+          "type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": true,
+          "items": {"oneOf": [
+            {"type": "object", "required": ["type","ticket_id"], "properties": {"type": {"const": "open_dev_ticket"}, "ticket_id": {"type": "string"}}},
+            {"type": "object", "required": ["type","operation_id"], "properties": {"type": {"const": "continue_publication"}, "operation_id": {"type":"string"}}},
+            {"type": "object", "required": ["type","operation_id","plan_digest","idempotency_key"], "properties": {"type": {"const": "recover_lifecycle"}, "operation_id": {"type":"string","pattern":"^applifecycle\\.[0-9a-f]{32}$"}, "plan_digest": {"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}, "idempotency_key": {"type":"string","minLength":1}}}
+          ]}}
       }
     }}}
   },
@@ -30,6 +37,6 @@
     {"task":{"id":"applifecycle.finalize-example","revision":5,"label_key":"accept_stable","status":"failed","error_key":"CandidateTestsFailed"},"next_action":{"type":"open_dev_ticket","ticket_id":"dticket.example"}},
     {"task":{"id":"applifecycle.update-example","revision":1,"label_key":"automatic_update","status":"queued"}}
   ]}],
-  "identity": "Each task.id identifies one journal operation across remounts. Multiple operations can coexist. Only updates from the owner establish progress and completion.",
+  "identity": "Each task.id identifies one journal operation across remounts. Acceptance, installation, update and public channel publication belong to the Application regardless of their originating Webspace. Webspace scopes stream delivery, not operation visibility. Multiple operations can coexist. Only updates from the owner establish progress and completion.",
   "system_projection": {"api": "adaos.sdk.system.get_operational_snapshot", "sections": ["operations"], "items": "operations.items", "identity": ["node_id","operation_id"], "fields":["node_id","operation_id","kind","application_id","webspace_id","status","stage","revision","started_at","updated_at","release_digest","version"]}
 }

@@ -393,7 +393,7 @@ def navigation_can_commit(webspace: str, request_id: str) -> bool:
         record = _navigation_requests.get((webspace, request_id))
         return record is not None and not (
             isinstance(record.settlement, _NavigationFailure)
-            and record.settlement.reason == "navigation_commit_failed"
+            and record.settlement.reason in {"navigation_commit_failed", "navigation_registry_unavailable"}
         )
 
 
@@ -544,6 +544,7 @@ def complete_retained_navigation(
 
 def reject_navigation_before_materialization(
     webspace: str, request_id: str, *, previous_scenario: str | None = None,
+    registry_unavailable: bool = False,
 ) -> bool:
     """Settle a rejected preflight without publishing or selecting its target.
 
@@ -566,9 +567,12 @@ def reject_navigation_before_materialization(
             and published.get("complete") is True
             and published.get("scenario_id") == previous_scenario else None
         )
-        _navigation_requests[key] = replace(
-            record, settlement=_NavigationFailure("navigation_rejected", retained), staged_generation=None,
+        reason = (
+            "navigation_registry_unavailable"
+            if registry_unavailable and retained is None and record.staged_generation is None and not record.projected
+            else "navigation_rejected"
         )
+        _navigation_requests[key] = replace(record, settlement=_NavigationFailure(reason, retained), staged_generation=None)
         return True
 
 
@@ -851,10 +855,15 @@ def workspace_selection_can_retire_navigation(webspace: str, request_id: str) ->
     """A refused selector or a terminal confirmed request cannot still publish."""
     with _lock:
         selector = _selector_commits.get(webspace)
-        if (_navigations.get(webspace) != request_id or selector is None
-                or selector.receipt.request_id != request_id):
+        if _navigations.get(webspace) != request_id:
             return False
         record = _navigation_requests.get((webspace, request_id))
+        if selector is None or selector.receipt.request_id != request_id:
+            # Registry preflight runs before any selector or placement write.
+            # The native Workspace can recover once the registry is prepared.
+            return bool(record is not None and isinstance(record.settlement, _NavigationFailure)
+                        and record.settlement.reason == "navigation_registry_unavailable"
+                        and (selector is None or selector.state in {"ready", "failed"}))
         return selector.state == "failed" or (
             selector.state == "ready" and record is not None
             and (record.projected or record.settlement is not None)

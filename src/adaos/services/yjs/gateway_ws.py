@@ -9881,7 +9881,8 @@ async def _ensure_room_effective_materialized(
         if manifest_basis["scenario_id"] != expected_scenario:
             active_selector = navigation_selector_persistence(webspace_id, active_claim)
             selector_failed = active_selector is not None and active_selector["state"] == "failed"
-            if (not (active_claim == selector_persisted_before_read or selector_failed)
+            registry_preflight_rejected = manifest_basis["reason"] == "navigation_registry_unavailable"
+            if (not (active_claim == selector_persisted_before_read or selector_failed or registry_preflight_rejected)
                     or not workspace_selection_can_retire_navigation(webspace_id, active_claim)):
                 raise BrowserControlBusy("workspace_selection_navigation_pending")
             workspace_selection = _WorkspaceSelectionProjection(
@@ -10811,8 +10812,21 @@ async def _acquire_yws_room(webspace_id: str, dev_id: str, *, yws_attempt_id: st
     """
     webspace = _shorten_webspace_id(webspace_id)
     timeout_s = max(float(_YWS_ROOM_READY_TIMEOUT_S), 0.0)
-    max_wait_s = max(float(_YWS_ROOM_READY_MAX_S), 0.0)
+    max_wait_s = max(float(_YWS_ROOM_READY_MAX_S), 0.0) or timeout_s
     poll_s = max(float(_YWS_ROOM_READY_POLL_S), 0.25)
+    started = time.perf_counter()
+
+    if webspace not in y_server.rooms:
+        from adaos.services.yjs.projection_convergence import current_navigation_projection
+
+        # The navigation owner will install the target room as it publishes
+        # the projection. Wait outside the room lock so it can finish without
+        # a browser replaying the previous selector's snapshot first.
+        while current_navigation_projection(webspace)["reason"] == "navigation_in_progress":
+            remaining = max_wait_s - (time.perf_counter() - started) if max_wait_s else poll_s
+            if remaining <= 0.0:
+                raise BrowserControlBusy("workspace_selection_navigation_pending")
+            await asyncio.sleep(min(0.25, remaining))
 
     yws_attempt_token = str(yws_attempt_id or "").strip()
     token = _CURRENT_YWS_ATTEMPT_ID.set(yws_attempt_token)
@@ -10820,7 +10834,6 @@ async def _acquire_yws_room(webspace_id: str, dev_id: str, *, yws_attempt_id: st
         wait_task: asyncio.Task[YRoom] = asyncio.create_task(y_server.get_room(webspace))
     finally:
         _CURRENT_YWS_ATTEMPT_ID.reset(token)
-    started = time.perf_counter()
     attempts = 0
 
     def _consume_background_room_bootstrap(task: asyncio.Task[YRoom]) -> None:
@@ -10841,9 +10854,6 @@ async def _acquire_yws_room(webspace_id: str, dev_id: str, *, yws_attempt_id: st
                 yws_attempt_token or None,
                 exc_info=True,
             )
-
-    if max_wait_s <= 0.0:
-        max_wait_s = timeout_s if timeout_s > 0.0 else 0.0
 
     try:
         while True:

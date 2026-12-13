@@ -9582,9 +9582,12 @@ async def _schedule_member_snapshot_rebuild_from_event(
     now = time.monotonic()
     interval_s = _member_snapshot_rebuild_min_interval_s()
     targets = _member_snapshot_rebuild_targets()
+    if only_when_catalog_missing:
+        targets = [webspace_id for webspace_id in targets
+                   if await _member_catalog_projection_missing(webspace_id=webspace_id, node_id=node_id)]
+    if targets:
+        _RUNTIME.cache.clear_member_skill_declarations()
     for webspace_id in targets:
-        if only_when_catalog_missing and not await _member_catalog_projection_missing(webspace_id=webspace_id, node_id=node_id):
-            continue
         key = f"{node_id}\0{webspace_id}"
         stats = _member_snapshot_rebuild_stats(key)
         request_id = _member_snapshot_rebuild_request_id(webspace_id=webspace_id, node_id=node_id)
