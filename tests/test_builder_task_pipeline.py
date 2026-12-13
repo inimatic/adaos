@@ -106,6 +106,40 @@ def test_reviewed_first_draft_preserves_the_original_brief_without_individual_pr
     assert plan["requirements"] == [] and plan["original_change_brief"] == packet["change"]["intent"]
 
 
+def test_automatic_design_receives_the_first_reviewed_plan_as_product_context(tmp_path):
+    from adaos.services.builder.activity_design_proposal import PROFILE_AUTO
+
+    request, metadata, proposal = _reviewed_first_draft()
+    metadata.update(builder_task_pipeline=True, builder_activity_design_profile=PROFILE_AUTO)
+    proposal["activity_design"] = {"kind": "ordinary", "proposal": None}
+    provider = Provider(proposal)
+    result = prepare_generation_request(request, metadata=metadata, model="selected", reasoning={},
+                                        provider=provider, journal_dir=tmp_path)
+
+    messages = provider.submissions[0][0]
+    context = json.loads(messages[-1]["content"])["reviewed_prototype_plan"]
+    assert [item["issue_id"] for item in context["requirements"]] == ["pier", "fog"]
+    wire = json.loads(result["user_prompt"])["builder_request"]
+    assert wire["prototype_brief"]["reviewed_prototype_plan"] == context
+    assert result["prototype_brief"]["task_contract"]["activity_design_selection"]["kind"] == "ordinary"
+
+
+@pytest.mark.parametrize("key", ["dynamic_request", "base_request"])
+def test_automatic_design_refuses_a_caller_supplied_reviewed_plan(tmp_path, key):
+    from adaos.services.builder.activity_design_proposal import PROFILE_AUTO
+
+    request, _, proposal = _reviewed_first_draft()
+    request[key]["reviewed_prototype_plan"] = {"requirements": [{"title": "Claimed scope"}]}
+    provider = Provider(proposal)
+    with pytest.raises(TaskInterpretationRejected) as rejected:
+        prepare_generation_request(request, metadata={"builder_task_pipeline": True,
+                                    "builder_activity_design_profile": PROFILE_AUTO}, model="selected",
+                                   reasoning={}, provider=provider, journal_dir=tmp_path)
+
+    assert rejected.value.findings[0]["code"] == "task.activity_design_scope_invalid"
+    assert not provider.submissions
+
+
 @pytest.mark.parametrize("alter", ["criteria", "empty", "project", "change", "author"])
 def test_first_prototype_refuses_changed_or_misaddressed_plan_before_model_use(tmp_path, alter):
     from adaos.services.builder_context import digest

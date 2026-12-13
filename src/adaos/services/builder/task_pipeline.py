@@ -376,15 +376,17 @@ def _with_first_prototype_plan(request, metadata):
 def prepare_generation_request(request, *, metadata, model, reasoning, provider,
                                journal_dir, previous_brief=None, timeout=540, run_observer=None,
                                generation_run_observer=None):
+    has_supplied_plan = any("reviewed_prototype_plan" in (request.get(key) or {})
+                            for key in ("dynamic_request", "base_request"))
     request = _with_first_prototype_plan(request, metadata)
     active=enabled(metadata)
     if metadata.get("builder_activity_design_profile") is not None and (
             not active or previous_brief or request.get("output_mode") != "semantic_v2"
             or metadata.get("builder_task_interpretation_mode", "model_assisted") != "model_assisted"
             or (request.get("dynamic_request") or {}).get("current_semantic")
-            or (request.get("dynamic_request") or {}).get("reviewed_prototype_plan")):
+            or has_supplied_plan):
         raise TaskInterpretationRejected([{"code":"task.activity_design_scope_invalid","gate":"G0","owner":"source_admission",
-            "detail":"A new activity proposal needs an explicitly enabled fresh semantic TaskSpec, not retained source or revision replacement"}])
+            "detail":"A new activity proposal needs an explicitly enabled fresh semantic TaskSpec. A reviewed plan must come from the project owner."}])
     from .activity_design_proposal import PRIMARY_ONLY_PROFILES, OBSERVATION_ONLY_PROFILES
     if metadata.get("builder_activity_design_profile") in PRIMARY_ONLY_PROFILES:
         # The first Core-layout wire is a fresh primary-only profile. A
