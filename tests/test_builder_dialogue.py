@@ -105,6 +105,42 @@ def test_current_submission_can_answer_from_the_receipt_and_expires_when_the_rev
         frame["context"][key] = before
 
 
+def test_terminal_prototype_edit_replaces_a_submission_fact_only_in_its_current_topic(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from adaos.services.builder.workflow import BuilderWorkflowService
+
+    project = "scenario:checklist"
+    thread = "prompt-project:" + project
+    focus = {"project_ref": project, "change_ref": "change:checked", "prototype_revision": "001"}
+    action = {"operation": "builder.prototype.edit", "status": "dispatched", "attempt_id": "ai-checked",
+              "change_ref": "change:checked", "base_revision": "001"}
+    journal = tmp_path / "llm_jobs"
+    journal.mkdir()
+    result = journal / "ai-checked.json"
+    owner_result = {"schema": "adaos.builder.llm_job_result.v1", "scenario_id": "checklist", "job_id": "ai-checked",
+                    "status": "failed", "finished_at": "2026-12-13T21:14:08Z", "detail": "PrototypeResourceConflict"}
+
+    def authorize(feature, *, effect):
+        assert effect == "observe"
+        return nullcontext()
+
+    monkeypatch.setattr("adaos.sdk.core.authoring._authoring_context", authorize)
+    monkeypatch.setattr(BuilderWorkflowService, "from_context",
+                        lambda: SimpleNamespace(project_root=lambda kind, identity: tmp_path))
+
+    assert dialogue.observe_prototype_edit_failure(focus, [action], thread) is None
+    result.write_text(json.dumps({**owner_result, "scenario_id": "another"}), encoding="utf-8")
+    assert dialogue.observe_prototype_edit_failure(focus, [action], thread) is None
+    result.write_text(json.dumps(owner_result), encoding="utf-8")
+    attempt = dialogue.observe_prototype_edit_failure(focus, [action], thread)
+    assert attempt["status"] == "failed" and attempt["detail"] == "PrototypeResourceConflict"
+    assert dialogue.prototype_submission(focus, {"recent_actions": [action], "prototype_attempt": attempt}) is None
+    assert dialogue.observe_prototype_edit_failure({**focus, "prototype_revision": "002"}, [action], thread) is None
+    assert dialogue.observe_prototype_edit_failure(focus, [action], "prompt-project:scenario:another") is None
+
+
 def test_model_can_copy_a_project_offer_without_reconstructing_the_review_target():
     tools = dialogue.DialogueTools(turn_view(FRAME), HISTORY)
     offered, = tools.execute(dialogue.READ["name"], {"sections": ["actions"]})["actions"]
