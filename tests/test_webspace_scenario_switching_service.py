@@ -47,7 +47,7 @@ async def test_async_ws_http_retries_share_cold_admission_without_cancelling_it(
     assert service._admissions == {}
 
 
-def _committed_open_fixture(webspace, request_id):
+def _committed_open_fixture(webspace, request_id, *, trial=False):
     from adaos.domain.application import ApplicationReleaseExpectation, SelectedRuntimeEdition
     from adaos.services.applications.runtime_channel import RuntimeChannelObservation, RuntimeChannelSnapshot
     from adaos.services.applications.runtime_selection import RuntimeAuthorityObservation
@@ -55,10 +55,11 @@ def _committed_open_fixture(webspace, request_id):
     from adaos.services.yjs import projection_convergence as convergence
 
     release = "sha256:" + "a" * 64
-    edition = SelectedRuntimeEdition("chat", "stable_installation", release, "workspace", 1)
+    edition = SelectedRuntimeEdition("chat", "local_trial" if trial else "stable_installation", release,
+                                    "trial:chat-candidate" if trial else "workspace", 1)
     placement = edition.place(webspace)
     fact = ReleaseComponentObservation("chat", release, "scenario:chat", "sha256:" + "b" * 64,
-                                       "stable", "candidate:chat", True, True)
+                                       "trial" if trial else "stable", "chat-candidate" if trial else "candidate:chat", True, True)
     logical = RuntimeAuthorityObservation(edition, RuntimeChannelObservation(
         RuntimeChannelSnapshot("chat", 1, edition, (), 0)), fact, None, webspace)
     actual = RuntimeAuthorityObservation(placement, RuntimeChannelObservation(
@@ -101,6 +102,55 @@ def _committed_open_fixture(webspace, request_id):
         convergence.publish(webspace, contract)
 
     return operations, options, actual, contract, publish_once
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trial_source", ["current", "changed_candidate", "changed_release", "missing", "corrupt"])
+async def test_bound_trial_open_keeps_exact_package_verification_without_rediscovery(monkeypatch, trial_source):
+    from adaos.services.applications import runtime_selection
+    from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
+    from adaos.services.scenario import webspace_runtime
+
+    webspace = f"isolated-bound-trial-{trial_source}"
+    operations, options, actual, _, _ = _committed_open_fixture(webspace, "nav:bound-trial", trial=True)
+    row = SimpleNamespace(effective_kind="workspace", effective_source_mode="workspace",
+                          effective_home_scenario="home", current_scenario_overlay="home")
+    operations.read_switch_snapshot = lambda _: asyncio.sleep(0, result=(
+        SimpleNamespace(current_scenario="home", effective_home_scenario="home"), row))
+    operations.describe_rebuild_state.return_value = {"status": "idle", "pending": False}
+    operations.materialization_scenario_from_rebuild_state = lambda _: "home"
+    operations.scenario_exists_for_switch = webspace_runtime._scenario_switch_operations(webspace).scenario_exists_for_switch
+    monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: object())
+    discovery = Mock(return_value=actual.authority)
+    component = Mock(return_value=object())
+    verify_source = Mock()
+    if trial_source == "corrupt":
+        verify_source.side_effect = TrialRuntimeUnavailable("Trial source differs from its package")
+    runtime = SimpleNamespace(candidate_id="another-candidate" if trial_source == "changed_candidate" else "chat-candidate",
+                              release_digest="sha256:" + "c" * 64 if trial_source == "changed_release" else actual.authority.release_digest,
+                              component=component,
+                              verified_source=verify_source)
+    current_trial = Mock(return_value=None if trial_source == "missing" else runtime)
+    monkeypatch.setattr(runtime_selection, "selected_application", discovery)
+    monkeypatch.setattr(runtime_selection, "selected_trial", current_trial)
+
+    result = await WebspaceScenarioSwitchingService().switch(operations, webspace, "chat", **options)
+
+    discovery.assert_not_called()
+    assert current_trial.call_args.args[1:] == (webspace, "scenario", "chat")
+    current_trial.assert_called_once()
+    if trial_source in {"current", "corrupt"}:
+        component.assert_called_once_with("scenario", "chat")
+        verify_source.assert_called_once_with(component.return_value)
+    else:
+        component.assert_not_called()
+        verify_source.assert_not_called()
+    if trial_source == "current":
+        assert result["accepted"] is True
+        operations.schedule_scenario_switch_rebuild.assert_called_once()
+    else:
+        assert result["error"] == "scenario_runtime_unavailable"
+        operations.schedule_scenario_switch_rebuild.assert_not_called()
 
 
 @pytest.mark.asyncio

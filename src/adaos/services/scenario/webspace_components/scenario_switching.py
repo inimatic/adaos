@@ -6,7 +6,9 @@ import time
 from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Mapping, TYPE_CHECKING
 
-from adaos.domain.application import ApplicationContractError, ApplicationReleaseChanged, ApplicationReleaseExpectation
+from adaos.domain.application import (
+    ApplicationContractError, ApplicationReleaseChanged, ApplicationReleaseExpectation, RuntimeSelection,
+)
 from adaos.services.runtime_executor import run_runtime_interactive
 
 from .state import WebspaceTaskState
@@ -604,8 +606,6 @@ class WebspaceScenarioSwitchingService:
             assert_current_navigation()
             operations.record_timing(timings_ms, "prepare_scenario_runtime", stage_started)
         if open_observation is not None and placement_error is None:
-            admitted = open_observation
-            admitted_digest = open_digest
             if placement_changed:
                 stage_started = time.perf_counter()
                 post = await run_runtime_interactive(operations.verify_scenario_release,
@@ -614,18 +614,18 @@ class WebspaceScenarioSwitchingService:
                 operations.record_timing(timings_ms, "verify_attached_runtime_authority", stage_started)
                 if not isinstance(post, RuntimeAuthorityObservation) or not open_observation.matches_attachment(post):
                     return await reject_preflight(ApplicationReleaseChanged.code)
-                admitted = post
-                admitted_digest = post.digest
+                open_observation = post
+                open_digest = post.digest
             from adaos.domain.application import SelectedRuntimeEdition
-            if isinstance(admitted.authority, SelectedRuntimeEdition):
+            if isinstance(open_observation.authority, SelectedRuntimeEdition):
                 # A logical edition is not the actual materialized placement.
                 return await reject_preflight(ApplicationReleaseChanged.code)
             if request_id:
                 try:
                     bound_runtime_authority = await navigation_fenced_call(
                         webspace_id, bind_navigation_runtime_authority,
-                        webspace_id, request_id, scenario_id, admitted_digest,
-                        component_cut=admitted.component_cut,
+                        webspace_id, request_id, scenario_id, open_digest,
+                        component_cut=open_observation.component_cut,
                     )
                 except ApplicationReleaseChanged:
                     return await reject_preflight(ApplicationReleaseChanged.code)
@@ -845,10 +845,15 @@ class WebspaceScenarioSwitchingService:
                 # Trial package/source verification remains separate.
                 scenario_exists = True
             else:
+                bound_selection = open_observation.authority if open_observation is not None else None
+                trial_options = ({"bound_trial": bound_selection}
+                                 if isinstance(bound_selection, RuntimeSelection)
+                                 and bound_selection.runtime_root_ref.startswith("trial:") else {})
                 scenario_exists = await run_runtime_interactive(
                     operations.scenario_exists_for_switch,
                     scenario_id,
                     space=loader_space,
+                    **trial_options,
                 )
         except (TrialRuntimeUnavailable, RuntimeChannelConflict) as exc:
             scenario_exists = False

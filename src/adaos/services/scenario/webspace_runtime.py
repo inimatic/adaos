@@ -3813,10 +3813,11 @@ def _load_scenario_switch_content(scenario_id: str, *, space: str) -> Dict[str, 
 
 
 def _scenario_exists_in_webspace(scenario_id: str, *, space: str, webspace_id: str | None = None,
-                                require_admission: bool = False, workspace_is_dev: bool | None = None) -> bool:
+                                require_admission: bool = False, workspace_is_dev: bool | None = None,
+                                bound_trial: RuntimeSelection | None = None) -> bool:
     # The switch transaction has already classified the manifest. DEV uses
     # mutable development sources and need not rediscover production channels.
-    if webspace_id and workspace_is_dev is not True:
+    if bound_trial is not None or (webspace_id and workspace_is_dev is not True):
         from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
         from adaos.services.applications.runtime_selection import (
             selected_application,
@@ -3825,14 +3826,19 @@ def _scenario_exists_in_webspace(scenario_id: str, *, space: str, webspace_id: s
 
         try:
             ctx = get_ctx()
-            classification = {"workspace_is_dev": workspace_is_dev} if workspace_is_dev is not None else {}
-            application = selected_application(ctx, webspace_id, "scenario", scenario_id, **classification)
-            runtime_root_ref = str(
-                getattr(application, "runtime_root_ref", "") or ""
-            ).strip()
-            if application is not None and runtime_root_ref == "workspace":
-                return True
+            if bound_trial is None:
+                classification = {"workspace_is_dev": workspace_is_dev} if workspace_is_dev is not None else {}
+                application = selected_application(ctx, webspace_id, "scenario", scenario_id, **classification)
+                if str(getattr(application, "runtime_root_ref", "") or "").strip() == "workspace":
+                    return True
+            elif bound_trial.webspace_id != webspace_id or workspace_is_dev is True:
+                raise TrialRuntimeUnavailable("Trial selection does not belong to this Workspace")
+            # The bound Open already identified the Application. The current
+            # Trial resolver still verifies selection, admission and ambiguity.
             selected = selected_trial(ctx, webspace_id, "scenario", scenario_id)
+            if bound_trial is not None and (selected is None or selected.release_digest != bound_trial.release_digest
+                    or f"trial:{selected.candidate_id}" != bound_trial.runtime_root_ref):
+                raise TrialRuntimeUnavailable("Trial selection changed before scenario source verification")
             if selected is not None:
                 selected.verified_source(selected.component("scenario", scenario_id))
                 return True
@@ -3842,7 +3848,9 @@ def _scenario_exists_in_webspace(scenario_id: str, *, space: str, webspace_id: s
             # An unavailable selected Trial is a degraded desktop, not a failed
             # catalog. Do not fall back to a same-named development source.
             return False
-        except AttributeError:
+        except AttributeError as exc:
+            if bound_trial is not None:
+                raise TrialRuntimeUnavailable("Trial scenario source is unavailable") from exc
             # Recovery/diagnostic callers may provide a deliberately minimal
             # context without Application paths. The scenario loader remains
             # the authoritative compatibility fallback in that environment.
@@ -10286,9 +10294,9 @@ def _scenario_switch_operations(
         copy_timing_map=_copy_timing_map,
         derive_phase_timings=_derive_phase_timings,
         finalize_timing_map=_finalize_timing_map,
-        scenario_exists_for_switch=lambda scenario_id, *, space: _scenario_exists_in_webspace(
+        scenario_exists_for_switch=lambda scenario_id, *, space, bound_trial=None: _scenario_exists_in_webspace(
             scenario_id, space=space, webspace_id=webspace_id, require_admission=True,
-            workspace_is_dev=(space == "dev")),
+            workspace_is_dev=(space == "dev"), bound_trial=bound_trial),
         set_rebuild_status=_set_webspace_rebuild_status,
         set_rebuild_status_if_current=_set_webspace_rebuild_status_if_current,
         sync_webspace_listing_target=_sync_webspace_listing_target,
