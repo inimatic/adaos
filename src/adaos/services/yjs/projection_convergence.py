@@ -73,6 +73,12 @@ class NavigationTarget:
 
 
 @dataclass(frozen=True, slots=True)
+class _StagedProjection:
+    generation: str
+    payload_hash: str
+
+
+@dataclass(frozen=True, slots=True)
 class _NavigationRequest:
     target: NavigationTarget | None = None
     settlement: str | _NavigationFailure | None = None
@@ -86,7 +92,7 @@ class _NavigationRequest:
     # Exact resolver generation already applied to the live/private document
     # before the owner append and post-append checks. A retry explanation,
     # never a projection publication, selector, or launch authority.
-    staged_generation: str | None = None
+    staged_projection: _StagedProjection | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -311,9 +317,10 @@ def navigation_runtime_authority_component_cut(
 def stage_navigation_generation(webspace: str, request_id: str, contract: Mapping[str, Any]) -> bool:
     """Remember the exact resolver target only while its bound Open is pending."""
     generation, scenario_id = contract.get("generation"), contract.get("scenario_id")
+    payload_hash = contract.get("payload_hash")
     if (not isinstance(generation, str) or not 1 <= len(generation) <= 200
             or contract.get("navigation_id") != request_id or contract.get("complete") is not True
-            or not contract.get("payload_hash")):
+            or not isinstance(payload_hash, str) or not payload_hash):
         return False
     with _lock:
         key = (webspace, request_id)
@@ -328,8 +335,9 @@ def stage_navigation_generation(webspace: str, request_id: str, contract: Mappin
             # The normal owner barriers still reject the changed release.
             # It must not be described as this request's exact pending cut.
             return False
-        if record.staged_generation != generation:
-            _navigation_requests[key] = replace(record, staged_generation=generation)
+        staged = _StagedProjection(generation, payload_hash)
+        if record.staged_projection != staged:
+            _navigation_requests[key] = replace(record, staged_projection=staged)
         return True
 
 
@@ -569,10 +577,10 @@ def reject_navigation_before_materialization(
         )
         reason = (
             "navigation_registry_unavailable"
-            if registry_unavailable and retained is None and record.staged_generation is None and not record.projected
+            if registry_unavailable and retained is None and record.staged_projection is None and not record.projected
             else "navigation_rejected"
         )
-        _navigation_requests[key] = replace(record, settlement=_NavigationFailure(reason, retained), staged_generation=None)
+        _navigation_requests[key] = replace(record, settlement=_NavigationFailure(reason, retained), staged_projection=None)
         return True
 
 
@@ -586,7 +594,7 @@ def fail_navigation_commit(webspace: str, request_id: str) -> bool:
         if record is None:
             return False
         _navigation_requests[key] = replace(
-            record, settlement=_NavigationFailure("navigation_commit_failed", None), staged_generation=None,
+            record, settlement=_NavigationFailure("navigation_commit_failed", None), staged_projection=None,
         )
         return True
 
@@ -795,7 +803,7 @@ def publish(
         navigation_id = contract.get("navigation_id")
         bound = _navigation_requests.get((webspace, navigation_id)) if navigation_id else None
         if (launch_surfaces is _UNOBSERVED and bound is not None and not bound.projected
-                and bound.staged_generation is not None and bound.settlement is None
+                and bound.staged_projection is not None and bound.settlement is None
                 and _navigations.get(webspace) == navigation_id):
             # A room observer may already see the exact staged YDoc while
             # the owner append/check is still running. Its bootstrap report
@@ -845,7 +853,7 @@ def publish(
                 # Retiring completed admission history must not depend on a
                 # still-resident projection. Projection and navigation caches
                 # have separate eviction lifecycles.
-                _navigation_requests[key] = replace(record, projected=True, staged_generation=None)
+                _navigation_requests[key] = replace(record, projected=True, staged_projection=None)
         while len(_projections) > _MAX_WEBSPACES:
             evicted, _ = _projections.popitem(last=False)
             _origin_recoveries.pop(evicted, None)
@@ -905,11 +913,20 @@ def workspace_selection_replaced_navigation(webspace: str, request_id: str) -> b
 def acknowledge(webspace: str, client: str, receipt: Mapping[str, Any]) -> dict[str, Any]:
     with _lock:
         current = _projections.get(webspace)
-        if not current:
-            return {"ok": False, "error": "projection_not_published"}
-        for key in ("generation", "scenario_id", "payload_hash"):
-            if not current.get(key) or receipt.get(key) != current[key]:
-                return {"ok": False, "error": "projection_identity_mismatch", "generation": current["generation"]}
+        if not current or any(not current.get(key) or receipt.get(key) != current[key]
+                              for key in ("generation", "scenario_id", "payload_hash")):
+            request_id = _navigations.get(webspace)
+            pending = (_navigation_requests.get((webspace, request_id))
+                       if request_id and receipt.get("navigation_id") == request_id else None)
+            staged = pending.staged_projection if pending is not None else None
+            if (staged is not None and pending.settlement is None and not pending.projected
+                    and pending.target is not None and pending.target.scenario_id == receipt.get("scenario_id")
+                    and receipt.get("complete") is True and receipt.get("generation") == staged.generation
+                    and receipt.get("payload_hash") == staged.payload_hash):
+                return {"ok": False, "error": "materialization_rebuilding", "generation": staged.generation}
+            if not current:
+                return {"ok": False, "error": "projection_not_published"}
+            return {"ok": False, "error": "projection_identity_mismatch", "generation": current["generation"]}
         if receipt.get("complete") is not True:
             return {"ok": False, "error": "projection_incomplete"}
         clients = current["clients"]
@@ -947,7 +964,8 @@ def invocation_surface(
             request_id = _navigations.get(webspace)
             pending = _navigation_requests.get((webspace, request_id)) if request_id else None
             if (pending is not None and not pending.projected and pending.settlement is None
-                    and pending.staged_generation == generation and pending.target is not None
+                    and pending.staged_projection is not None and pending.staged_projection.generation == generation
+                    and pending.target is not None
                     and pending.target.scenario_id == scenario_id
                     and committed_navigation_id in (None, request_id)):
                 # The exact observed new render can wait for its own commit.

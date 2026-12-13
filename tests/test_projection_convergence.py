@@ -349,6 +349,45 @@ def test_stale_generation_cannot_acknowledge_a_new_projection():
     assert convergence.acknowledge("desktop", "browser", contract("g2"))["ok"]
 
 
+@pytest.mark.parametrize("settlement", ["committed", "refused", "superseded"])
+def test_acknowledgement_of_an_exact_staged_navigation_waits_for_publication(settlement):
+    from adaos.domain.application import ApplicationReleaseExpectation
+
+    room, request = "desktop", "nav:staged"
+    expectation = ApplicationReleaseExpectation("applications", "sha256:" + "a" * 64)
+    target = convergence.NavigationTarget("applications", release_expectation=expectation)
+    convergence.publish(room, contract())
+    assert convergence.claim_navigation(room, request, target=target)
+    staged = contract("g2") | {"navigation_id": request, "identity": {
+        "schema": "adaos.materialization.identity.v1", "webspace_id": room, "scenario_id": target.scenario_id,
+        "application_id": expectation.application_id, "application_release_digest": expectation.release_digest,
+    }}
+    assert convergence.stage_navigation_generation(room, request, staged)
+
+    def acknowledge(receipt):
+        return convergence.acknowledge(room, "browser", receipt)
+
+    assert acknowledge(staged) == {"ok": False, "error": "materialization_rebuilding", "generation": "g2"}
+    for changed in ({"payload_hash": "different"}, {"scenario_id": "other"}, {"generation": "g3"},
+                    {"navigation_id": "nav:other"}, {"complete": False}):
+        assert acknowledge(staged | changed)["error"] == "projection_identity_mismatch"
+    assert convergence.acknowledge("other", "browser", staged)["error"] == "projection_not_published"
+    assert convergence.snapshot(room)["generation"] == "g1"
+    assert not convergence.snapshot(room)["clients"]
+
+    if settlement == "committed":
+        convergence.publish(room, staged, launch_surfaces=[])
+        assert acknowledge(staged) == {"ok": True, "state": "applied", "generation": "g2"}
+        assert convergence.snapshot(room)["state"] == "applied"
+    else:
+        if settlement == "refused":
+            assert convergence.fail_navigation_commit(room, request)
+        else:
+            assert convergence.claim_navigation(room, "nav:latest", target=target)
+        assert acknowledge(staged)["error"] == "projection_identity_mismatch"
+        assert not convergence.snapshot(room)["clients"]
+
+
 def test_idempotent_publish_keeps_ack_and_storage_is_bounded():
     convergence.publish("desktop", contract())
     convergence.acknowledge("desktop", "browser", contract())
