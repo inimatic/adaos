@@ -44,7 +44,12 @@ def test_runtime_ready_schedules_registry_sync_on_running_loop(monkeypatch) -> N
 
     asyncio.run(exercise())
 
-    assert calls == [(ctx, {"trigger": "sys.ready", "registry_notice": None, "preserve_dirty_development": True})]
+    assert len(calls) == 1
+    observed, options = calls[0]
+    assert observed is ctx
+    stop_requested = options.pop("stop_requested")
+    assert not stop_requested()
+    assert options == {"trigger": "sys.ready", "registry_notice": None, "preserve_dirty_development": True}
     assert len(bus.events) == 1
     assert bus.events[0].type == "applications.auto_update.completed"
     assert bus.events[0].payload["trigger"] == "sys.ready"
@@ -100,7 +105,8 @@ def test_verified_notice_survives_startup_and_a_failed_sync(monkeypatch):
     monkeypatch.setattr(runtime, "_startup_delay_s", lambda: 0)
     monkeypatch.setattr(source_policy, "source_policy", lambda: {"branch": "main", "confirmed": True})
 
-    def sync(_ctx, *, trigger, registry_notice, preserve_dirty_development):
+    def sync(_ctx, *, trigger, registry_notice, preserve_dirty_development, stop_requested):
+        assert not stop_requested()
         calls.append((trigger, registry_notice))
         if trigger == "sys.ready":
             raise OSError("temporarily disconnected")
@@ -216,6 +222,80 @@ def test_registry_synchronization_admission_precedes_development_git_scan(monkey
         ) == {"ok": False, "deferred": True, "reason": "runtime_unavailable"}
     finally:
         GATE.stop()
+
+
+@pytest.mark.parametrize("dribbles", [False, True], ids=["stalled", "trickling"])
+def test_cancelled_background_registry_download_releases_native_work(tmp_path, monkeypatch, dribbles):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    from adaos.services.git import archive, availability
+    from adaos.services.runtime_lifecycle import wait_for_runtime_work
+
+    entered, finish = threading.Event(), threading.Event()
+
+    class SlowArchive(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            self.wfile.write(b"x")
+            self.wfile.flush()
+            entered.set()
+            if not dribbles:
+                finish.wait(timeout=10)
+                return
+            for _ in range(100):
+                if finish.wait(timeout=0.1):
+                    break
+                try:
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                except OSError:
+                    break
+
+        def log_message(self, *_):
+            pass
+
+    bus = _Bus()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    existing = workspace / "registry.json"
+    existing.write_bytes(b"retained registry")
+    ctx = SimpleNamespace(
+        settings=SimpleNamespace(base_dir=tmp_path),
+        paths=SimpleNamespace(workspace_dir=lambda: workspace, state_dir=lambda: tmp_path / "state"),
+        git=SimpleNamespace(changed_files=lambda _path: []),
+        bus=bus,
+    )
+    monkeypatch.setattr(runtime, "get_ctx", lambda: ctx)
+    monkeypatch.setenv("ENV_TYPE", "dev")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.delenv("SRC_BRANCH", raising=False)
+    monkeypatch.setattr(availability, "get_git_availability", lambda **_: SimpleNamespace(enabled=False))
+
+    async def exercise():
+        work = asyncio.create_task(runtime._sync_once("sys.ready", None))
+        try:
+            assert await asyncio.to_thread(entered.wait, 6)
+            work.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await work
+            assert await asyncio.to_thread(wait_for_runtime_work, 5), "HTTP download kept the runtime worker alive"
+            assert existing.read_bytes() == b"retained registry"
+            assert bus.events == []
+        finally:
+            finish.set()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), SlowArchive) as server:
+        monkeypatch.setattr(archive, "github_zip_url", lambda *_, **__: f"http://127.0.0.1:{server.server_port}/")
+        listener = threading.Thread(target=server.serve_forever, daemon=True)
+        listener.start()
+        try:
+            asyncio.run(exercise())
+        finally:
+            server.shutdown()
+            listener.join()
 
 
 def test_registry_updates_queue_only_affected_applications(monkeypatch):

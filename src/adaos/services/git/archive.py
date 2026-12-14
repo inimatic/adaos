@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import os
 import re
@@ -7,13 +8,18 @@ import shutil
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Callable, Sequence
 
+import httpx
 import requests
 
 
 _GITHUB_HTTPS_RE = re.compile(r"^https?://github\.com/(?P<owner>[^/]+)/(?P<repo>[^/#?]+)")
 _GITHUB_SSH_RE = re.compile(r"^git@github\.com:(?P<owner>[^/]+)/(?P<repo>[^/#?]+)")
+
+
+class GithubArchiveCancelled(RuntimeError):
+    """The background owner retired before downloading its archive."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +88,43 @@ def _write_file(dest: Path, data: bytes) -> None:
     dest.write_bytes(data)
 
 
+async def _download_background_archive(url: str, timeout: float, stop_requested: Callable[[], bool]) -> io.BytesIO:
+    async def receive() -> io.BytesIO:
+        body = io.BytesIO()
+        async with asyncio.timeout(timeout), httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
+            async with client.stream("GET", url) as response:
+                response.raise_for_status()
+                async for chunk in response.aiter_bytes():
+                    body.write(chunk)
+        body.seek(0)
+        return body
+
+    if stop_requested():
+        raise GithubArchiveCancelled("registry archive download cancelled")
+    transfer = asyncio.create_task(receive())
+    try:
+        # This loop belongs to the synchronous registry worker. Cancel the
+        # actual socket read when its owner retires, even if bytes are still
+        # arriving too slowly to finish one archive.
+        while not transfer.done() and not stop_requested():
+            await asyncio.wait((transfer,), timeout=0.25)
+        if stop_requested():
+            raise GithubArchiveCancelled("registry archive download cancelled")
+        return await transfer
+    finally:
+        if not transfer.done():
+            transfer.cancel()
+        await asyncio.gather(transfer, return_exceptions=True)
+
+
+def _download_archive(url: str, timeout: float, stop_requested: Callable[[], bool] | None) -> io.BytesIO:
+    if stop_requested is not None:
+        return asyncio.run(_download_background_archive(url, timeout, stop_requested))
+    with requests.get(url, timeout=timeout) as response:
+        response.raise_for_status()
+        return io.BytesIO(response.content)
+
+
 def extract_github_zip_subpaths(
     *,
     repo_url: str,
@@ -89,6 +132,7 @@ def extract_github_zip_subpaths(
     dest_root: Path,
     subpaths: Sequence[str],
     timeout: float = 60.0,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> None:
     """
     Download a GitHub repo zip archive for the given branch and extract only the requested subpaths.
@@ -96,10 +140,7 @@ def extract_github_zip_subpaths(
     `subpaths` are paths *inside the repo root* (e.g. "skills/foo", "scenarios/bar").
     """
     url = github_zip_url(repo_url, branch=branch)
-    resp = requests.get(url, timeout=timeout)
-    resp.raise_for_status()
-
-    zdata = io.BytesIO(resp.content)
+    zdata = _download_archive(url, timeout, stop_requested)
     with zipfile.ZipFile(zdata) as zf:
         # Find the top-level prefix "<repo>-<branch>/".
         names = [n for n in zf.namelist() if n and not n.endswith("/")]
