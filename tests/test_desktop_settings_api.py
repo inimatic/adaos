@@ -63,12 +63,22 @@ def test_desktop_access_inventory_and_revoke_stay_within_target_scope(desktop_ap
 def test_home_choices_use_subnet_installation_identity_not_node_inventory(monkeypatch):
     apps=[SimpleNamespace(application_id=key,slug=key,display={'title':key},entrypoints=[{'entrypoint_id':'main','presentation_ref':'scenario:'+key}])
           for key in ['installed','removed','not-installed']]
+    installations = {
+        'installed': SimpleNamespace(application_id='installed', status='active', installed_release_digest='digest'),
+        'removed': SimpleNamespace(application_id='removed', status='removed'),
+    }
+
+    def get_installation(application_id):
+        if application_id not in installations:
+            raise FileNotFoundError(application_id)
+        return installations[application_id]
+
     store=SimpleNamespace(list_applications=lambda:pytest.fail('Home must not scan unrelated definitions'),
       get_application=lambda key: next(app for app in apps if app.application_id == key),
       get_verified_release_projection=lambda key, digest, **kwargs: {
           'entrypoint_status': 'exact', 'entrypoints': [{'entrypoint_id': 'main', 'presentation_ref': 'scenario:frozen'}],
           'component_keys': [('scenario', 'frozen')], 'catalog': {'title': 'Frozen edition'}},
-      list_installations=lambda:[SimpleNamespace(application_id='installed',status='active',installed_release_digest='digest'),SimpleNamespace(application_id='removed',status='removed')],
+      get_installation=get_installation, list_installations=lambda: list(installations.values()),
       list_runtime_selections=lambda:pytest.fail('Home must not scan runtime selections for unrelated desktops'))
     monkeypatch.setattr(desktop_applications,'get_application_service',lambda _:SimpleNamespace(store=store))
     items=desktop_applications.home_applications()
@@ -76,8 +86,13 @@ def test_home_choices_use_subnet_installation_identity_not_node_inventory(monkey
     assert items[1]['scenario_id'] == 'frozen'
     assert items[1]['title'] == 'Frozen edition'
     assert all('node_id' not in item for item in items)
-    with pytest.raises(ValueError):
+    monkeypatch.setattr(store, 'list_installations', lambda: pytest.fail('A selected Home is an exact installation read'))
+    assert desktop_applications.resolve_home_application('core:desktop') == items[0]
+    assert desktop_applications.resolve_home_application('installed') == items[1]
+    with pytest.raises(ValueError, match='home_application_unavailable'):
         desktop_applications.resolve_home_application('not-installed')
+    with pytest.raises(ValueError, match='home_application_unavailable'):
+        desktop_applications.resolve_home_application('removed')
 
 
 def test_creation_cannot_reuse_a_deleted_identity(desktop_api):
@@ -94,7 +109,15 @@ def test_home_change_does_not_navigate_the_shared_document(desktop_api,monkeypat
     from adaos.services.scenario import webspace_runtime
     index.set_workspace_current_scenario_overlay('b','current-application')
     choice={'application_id':'home-app','title':'Home','scenario_id':'home-entry'}
-    monkeypatch.setattr(desktop_applications,'home_applications',lambda *_:[choice])
+    installation = SimpleNamespace(application_id='home-app', status='active')
+
+    def get_installation(application_id):
+        if application_id != installation.application_id:
+            raise FileNotFoundError(application_id)
+        return installation
+
+    monkeypatch.setattr(desktop_applications, '_home_application_store', lambda: SimpleNamespace(get_installation=get_installation))
+    monkeypatch.setattr(desktop_applications, '_home_application_entry', lambda *_: choice)
     monkeypatch.setattr(webspace_runtime,'_scenario_exists_for_source_mode',lambda value,**_:bool(value) if value else None)
     async def unexpected(*_,**__): raise AssertionError('Home metadata must not navigate participants')
     monkeypatch.setattr(webspace_runtime,'switch_webspace_scenario',unexpected)

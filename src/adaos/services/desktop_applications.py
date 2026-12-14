@@ -10,48 +10,70 @@ from adaos.services.agent_context import get_ctx
 from adaos.services.applications import get_application_service
 
 if TYPE_CHECKING:
-    from adaos.domain.application import ApplicationRelease, RuntimeSelection, SelectedRuntimeEdition
+    from adaos.domain.application import ApplicationInstallation, ApplicationRelease, RuntimeSelection, SelectedRuntimeEdition
+    from adaos.services.applications.store import ApplicationStore
     from adaos.services.desktop_access import DesktopNavigationAccess, DesktopPrincipal
 
 
-def home_applications() -> list[dict]:
+_CORE_DESKTOP_HOME = {'application_id': 'core:desktop', 'title': 'Desktop', 'scenario_id': 'web_desktop'}
+
+
+def _home_application_store() -> ApplicationStore:
+    ctx = get_ctx()
+    state = Path(getattr(ctx, 'authority_state_dir', None) or ctx.paths.state_dir())
+    return get_application_service(state).store
+
+
+def _home_application_entry(store: ApplicationStore, installation: ApplicationInstallation) -> dict | None:
     from adaos.services.applications.presentation import effective_release_entrypoints, primary_scenario_entrypoint
     from adaos.services.applications.store import ApplicationStoreError
 
-    ctx = get_ctx()
-    state = Path(getattr(ctx, 'authority_state_dir', None) or ctx.paths.state_dir())
-    store = get_application_service(state).store
-    installed = [item for item in store.list_installations()
-                 if item.status in {'active', 'updating', 'degraded'}]
-    items = [{'application_id': 'core:desktop', 'title': 'Desktop', 'scenario_id': 'web_desktop'}]
-    for installation in sorted(installed, key=lambda item: item.application_id):
-        try:
-            app = store.get_application(installation.application_id)
-            release = store.get_verified_release_projection(
-                app.application_id, installation.installed_release_digest, include_components=True,
-            )
-        except (FileNotFoundError, ApplicationStoreError, ValueError):
-            # An unavailable installed edition cannot supply a Home launcher.
-            continue
-        entry = primary_scenario_entrypoint(effective_release_entrypoints(
-            app.entrypoints, status=release.get('entrypoint_status', 'legacy'),
-            release_entrypoints=release.get('entrypoints', ()),
-        ))
-        if entry is None:
-            continue  # Modal-only Applications cannot be a desktop's Home.
-        scenario_id = entry['presentation_ref'].split(':', 1)[1]
-        if ('scenario', scenario_id) not in release['component_keys']:
-            continue
-        items.append({'application_id': app.application_id,
-                      'title': str((release.get('catalog') or {}).get('title') or app.display.get('title') or app.slug),
-                      'scenario_id': scenario_id})
+    if installation.status not in {'active', 'updating', 'degraded'}:
+        return None
+    try:
+        app = store.get_application(installation.application_id)
+        release = store.get_verified_release_projection(
+            app.application_id, installation.installed_release_digest, include_components=True,
+        )
+    except (FileNotFoundError, ApplicationStoreError, ValueError):
+        return None
+    entry = primary_scenario_entrypoint(effective_release_entrypoints(
+        app.entrypoints, status=release.get('entrypoint_status', 'legacy'),
+        release_entrypoints=release.get('entrypoints', ()),
+    ))
+    if entry is None:
+        return None
+    scenario_id = entry['presentation_ref'].split(':', 1)[1]
+    if ('scenario', scenario_id) not in release['component_keys']:
+        return None
+    return {'application_id': app.application_id,
+            'title': str((release.get('catalog') or {}).get('title') or app.display.get('title') or app.slug),
+            'scenario_id': scenario_id}
+
+
+def home_applications() -> list[dict]:
+    store = _home_application_store()
+    items = [_CORE_DESKTOP_HOME.copy()]
+    for installation in sorted(store.list_installations(), key=lambda item: item.application_id):
+        entry = _home_application_entry(store, installation)
+        if entry is not None:
+            items.append(entry)
     return items
 
 
 def resolve_home_application(application_id: str) -> dict:
-    for entry in home_applications():
-        if entry['application_id'] == application_id:
-            return entry
+    from adaos.services.applications.store import ApplicationStoreError
+
+    if application_id == _CORE_DESKTOP_HOME['application_id']:
+        return _CORE_DESKTOP_HOME.copy()
+    store = _home_application_store()
+    try:
+        installation = store.get_installation(application_id)
+    except (FileNotFoundError, ApplicationStoreError, ValueError) as exc:
+        raise ValueError('home_application_unavailable') from exc
+    entry = _home_application_entry(store, installation)
+    if entry is not None:
+        return entry
     raise ValueError('home_application_unavailable')
 
 
