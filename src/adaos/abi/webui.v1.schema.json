@@ -1117,6 +1117,7 @@
     "queryToolbarInputs": {
       "type": "object", "additionalProperties": false, "required": ["controls"],
       "properties": {
+        "cursorStateKey": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
         "controls": {
           "type": "array", "minItems": 1, "maxItems": 12,
           "items": {
@@ -2203,6 +2204,8 @@
       ],
       "properties": {
         "actionsPresentation": {"enum": ["inline", "autoOverflow"]},
+        "cursorStateKey": { "type": "string", "minLength": 1 },
+        "cursorPageSizeStateKey": { "type": "string", "minLength": 1 },
         "variant": { "type": "string", "enum": ["list", "cards", "steps", "summary"] },
         "itemIdKey": { "$ref": "#/$defs/fieldPath" },
         "selectedStateKey": {

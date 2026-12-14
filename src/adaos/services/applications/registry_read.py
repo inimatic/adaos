@@ -51,6 +51,7 @@ PACKAGE_IMPACT_COMPONENT_PATTERN = r"^(skill|scenario):[a-z0-9][a-z0-9_.-]*$"
 _PACKAGE_COMPONENT = re.compile(PACKAGE_IMPACT_COMPONENT_PATTERN)
 _FILTERS = ("installed_only", "catalog_only", "available_only", "include_projects")
 _REQUEST_FIELDS = frozenset((*_FILTERS, "owner_application_id", "query", "webspace_id", "offset", "limit", "cursor", "view", "aggregate_only"))
+_MARKETPLACE_FIELDS = frozenset({"view", "webspace_id", "limit", "cursor", "title", "installed", "sort"})
 
 
 def application_registry_read_profile() -> dict[str, Any]:
@@ -231,6 +232,21 @@ class ApplicationRegistryReadProvider:
         if aggregate_only and offset:
             raise ValueError("aggregate_registry_requires_cursor")
         return {**options, "offset": offset, "limit": limit, "cursor": cursor or None, "aggregate_only": aggregate_only}
+
+    @classmethod
+    def _normalize_marketplace(cls, request: Mapping[str, Any]) -> dict[str, Any]:
+        if set(request) - _MARKETPLACE_FIELDS:
+            raise ValueError("unsupported_registry_query_field")
+        title, installed = request.get("title", ""), request.get("installed")
+        order = request.get("sort", "updated")
+        if (not isinstance(title, str) or len(title) > 200
+                or (installed is not None and type(installed) is not bool)
+                or order not in ("application", "updated")):
+            raise ValueError("invalid_marketplace_filter")
+        options = cls._normalize({"catalog_only": True, **{
+            field: request[field] for field in ("webspace_id", "limit", "cursor") if field in request
+        }})
+        return {**options, "marketplace": {"title": title.casefold(), "installed": installed, "sort": order}}
 
     def _change_binding(self, actor: ActorContext, scope: ScopeRef, visibility: str) -> dict[str, Any]:
         return {"profile": _AGGREGATE_COLLECTION, "actor": actor.to_dict(), "scope": scope.to_dict(),
@@ -433,7 +449,9 @@ class ApplicationRegistryReadProvider:
         if isinstance(request, Mapping) and request.get("view") == "installed_package_impact":
             return self._query_package_impact(request, actor=actor, scope=scope, read=read, policy=policy)
         try:
-            options = self._normalize(request)
+            options = (self._normalize_marketplace(request)
+                       if isinstance(request, Mapping) and request.get("view") == "marketplace"
+                       else self._normalize(request))
         except ValueError as exc:
             code = str(exc)
             return self._failure("unsupported" if code.startswith("unsupported_") else "invalid", code)

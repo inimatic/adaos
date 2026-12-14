@@ -1783,6 +1783,7 @@ def _indexed_summary_page(
     exact_project_id: str | None = None,
     include_workspace_compatibility: bool = True,
     after_application_id: str | None = None,
+    marketplace: Mapping[str, Any] | None = None,
 ):
     """One current Application membership cut, reused by SDK and registry port."""
     from adaos.services.applications.registry_catalog import CatalogSummaryPage
@@ -1806,6 +1807,7 @@ def _indexed_summary_page(
             exact_project_id=exact_project_id,
             include_workspace_compatibility=include_workspace_compatibility,
             after_application_id=after_application_id,
+            marketplace=marketplace,
         )
         if page is None:
             return None  # unprepared migration/standalone compatibility only

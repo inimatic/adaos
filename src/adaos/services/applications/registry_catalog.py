@@ -389,6 +389,7 @@ def catalog_candidates(
     exact_project_id: str | None = None,
     include_workspace_compatibility: bool = True,
     after_application_id: str | None = None,
+    marketplace: Mapping[str, Any] | None = None,
 ) -> CatalogCandidates:
     """Page membership in SQL, then decode only requested compatibility rows."""
     if exact_application_id is not None and exact_project_id is not None:
@@ -419,10 +420,25 @@ def catalog_candidates(
     if query:
         where.append(_substring_clause("a"))
         args.extend([query] * 4)
+    order_by = "a.application_id"
+    if marketplace is not None:
+        if not catalog_only or after_application_id is not None:
+            raise ValueError("Marketplace presentation requires the public catalog")
+        if marketplace["title"]:
+            where.append("instr(a.title_folded,?)>0")
+            args.append(marketplace["title"])
+        if marketplace["installed"] is True:
+            where.append("(a.installed=1 OR a.local_beta=1)")
+        elif marketplace["installed"] is False:
+            where.append("a.installed=0 AND a.local_beta=0")
+        order_by = (
+            "a.title_folded, a.application_id" if marketplace["sort"] == "application"
+            else "julianday(json_extract(a.payload_json,'$.application.updated_at')) DESC, a.application_id"
+        )
     clause = " AND ".join(where)
     application_rows = () if exact_project_id is not None else con.execute(
         f"""SELECT a.application_id,a.payload_json FROM application_index a WHERE {clause}
-            ORDER BY a.application_id LIMIT ? OFFSET ?""", (*args, limit, offset),
+            ORDER BY {order_by} LIMIT ? OFFSET ?""", (*args, limit, offset),
     ).fetchall()
     application_ids = tuple(row[0] for row in application_rows)
     # Prepare only the display references of the selected page, in its

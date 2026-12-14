@@ -38,6 +38,7 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_RESOURCE_REF_LENGTH,
 )
 from adaos.apps.api.auth import ensure_token, require_token, resolve_presented_token
+from adaos.apps.api.desktop_application_registry import router as desktop_application_registry_router
 from adaos.apps.api.desktop_access import (
     current_desktop_principal, current_verified_desktop_principal, require_desktop_caller, require_desktop_launch_caller,
 )
@@ -214,6 +215,7 @@ from adaos.services.yjs.store import get_ystore_for_webspace
 from adaos.services.yjs.webspace import coerce_webspace_id, default_webspace_id
 
 router = APIRouter()
+router.include_router(desktop_application_registry_router)
 _log = logging.getLogger("adaos.api.node_api")
 
 _RELIABILITY_SUMMARY_METRICS_LOCK = threading.RLock()

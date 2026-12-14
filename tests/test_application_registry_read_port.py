@@ -19,6 +19,7 @@ from adaos.services.root_mcp.registry_read import (
 )
 from test_application_registry_catalog import catalog, ready  # synthetic owner fixture
 from test_application_registry_navigation import application
+from test_desktop_access_ingress import authority, credential
 
 _ACTUAL_APPLICATION_ENRICHMENT = sdk._enrich_application_models
 
@@ -50,6 +51,102 @@ def reader(catalog, monkeypatch):
 def page(r, **request):
     return r.provider.query({"limit": 1, **request}, actor=r.actor, scope=r.scope,
                             read=RegistryReadConstraint())
+
+
+def test_marketplace_order_and_filters_precede_hydration_of_the_current_page(reader, monkeypatch):
+    from test_application_registry_navigation import release
+
+    for app_id, title, updated_at in (
+        ("a_recent", "Zulu", "2026-12-01T04:30:00+00:00"),
+        ("z_first", "Aardvark STRAẞE", "2026-12-01T10:00:00+06:00"),
+    ):
+        app = replace(application(app_id, app_id), display={"title": title},
+                      updated_at=updated_at, visibility="public")
+        reader.store.save_application(app, expected_revision=0)
+        published = reader.store.put_release(release(app, app_id))
+        reader.store.set_channel(app_id, "stable", published.release_digest, expected_release_digest=None)
+
+    calls = []
+    native = sdk._service().list_summary_models_for_ids
+
+    def observe(addresses, **kwargs):
+        calls.append(tuple(addresses))
+        return native(addresses, **kwargs)
+
+    monkeypatch.setattr(sdk._service(), "list_summary_models_for_ids", observe)
+    request = {"view": "marketplace", "sort": "application", "installed": False}
+    first = page(reader, **request)
+    assert first.records[0].resource_ref == "application:z_first"
+    assert calls == [("z_first", "a_recent")]
+    assert page(reader, **{**request, "cursor": first.next_cursor}).records[0].resource_ref == "application:a_recent"
+    assert page(reader, **{**request, "sort": "updated", "cursor": first.next_cursor}).status == "resync_required"
+    assert page(reader, **{**request, "sort": "updated"}).records[0].resource_ref == "application:a_recent"
+    assert page(reader, **{**request, "title": "strasse"}).records[0].resource_ref == "application:z_first"
+    assert page(reader, **{**request, "installed": True}).records[0].resource_ref == "application:alpha"
+    assert page(reader, **{**request, "available_only": True}).status == "unsupported"
+
+
+def test_browser_catalog_and_cbs_keep_owner_session_and_export_boundaries(reader, authority, monkeypatch):
+    from fastapi import Depends, FastAPI
+    from fastapi.testclient import TestClient
+    from adaos.apps.api import desktop_application_registry as api
+    from adaos.apps.api.auth import require_token
+    from adaos.apps.api.router_registry import mount_runtime_routers
+    from adaos.apps.api.server import admin_root_mcp_call
+    from adaos.services.desktop_access import DesktopPrincipal
+    from adaos.services.workspaces import index
+
+    target = "/api/node/yjs/webspaces/catalog-room/application-registry"
+    guest = SubjectRef("user", "catalog-guest")
+    owner = authority.access.owner
+    authority.share(DesktopPrincipal(owner), "catalog-room", guest)
+    paired = {"X-AdaOS-Desktop-Credential": credential(authority, owner)}
+    visitor = {"X-AdaOS-Desktop-Credential": credential(authority, guest)}
+    monkeypatch.setattr(api, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(api, "current_subnet_id", lambda: "subnet")
+    monkeypatch.setattr(index, "workspace_exists", lambda ident: ident == "catalog-room")
+    secret = "private-projection-details-should-stay-on-core"
+    revoke = False
+    observed = []
+    native = sdk._indexed_summary_page
+
+    def observe(**kwargs):
+        observed.append(kwargs)
+        result = native(**kwargs)
+        for model in result.models:
+            model["application"]["source_path"] = secret
+            model["attention"] = {"status": "current", "message": secret}
+            model["access_grants"] = [{"credential": secret}]
+        if revoke:
+            authority.access.revoke_session("session-" + owner.id, actor=owner)
+        return result
+
+    monkeypatch.setattr(sdk, "_indexed_summary_page", observe)
+    app = FastAPI()
+    mount_runtime_routers(app)
+    app.add_api_route("/api/admin/root_mcp/call", admin_root_mcp_call, methods=["POST"],
+                      dependencies=[Depends(require_token)])
+    client = TestClient(app)
+    assert client.get(target + "/catalog").status_code == 401
+    assert client.get(target + "/catalog", headers=visitor).status_code == 403
+    assert client.get(target.replace("catalog-room", "missing") + "/catalog", headers=paired).status_code == 403
+    assert client.post("/api/admin/root_mcp/call", headers=paired, json={
+        "tool_id": "applications.list", "arguments": {},
+    }).status_code == 403
+    assert observed == []
+    response = client.get(target + "/catalog", headers=paired, params={"view": "marketplace", "title": "strasse"})
+    assert response.status_code == 200 and response.headers["Cache-Control"] == "private, no-store"
+    assert [row["application"]["application_id"] for row in response.json()["items"]] == ["alpha"]
+    assert secret not in response.text
+    assert response.json()["pagination"] == {"cursor": "", "has_more": False, "next_cursor": None}
+    assert observed[0]["webspace_id"] == "catalog-room" and observed[0]["limit"] == 101
+
+    summary = client.get(target + "/alpha/cbs", headers=paired)
+    assert summary.status_code == 200 and summary.json() == sdk._get_application_cbs_summary("alpha")
+    assert client.get(target + "/alpha/cbs", headers=visitor).status_code == 403
+    revoke = True
+    rejected = client.get(target + "/catalog", headers=paired)
+    assert rejected.status_code == 403 and "items" not in rejected.json() and secret not in rejected.text
 
 
 def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_cut(catalog, tmp_path, monkeypatch):
