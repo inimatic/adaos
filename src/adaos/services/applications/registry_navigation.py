@@ -24,6 +24,7 @@ import json
 import logging
 import sqlite3
 from threading import Lock
+import time
 from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 import uuid
 
@@ -64,6 +65,7 @@ _log = logging.getLogger("adaos.applications.registry_navigation")
 NAVIGATION_PROFILE_VERSION = 20
 _CATALOG_FACTS = ("definition", "installation", "selection", "channels")
 _NAVIGATION_WITNESS_META_KEY = "application_navigation.startup_witness.v1"
+_NAVIGATION_PREPARATION_META_KEY = "application_navigation.preparation.v1"
 _WRITE_TIMEOUT_SEC = 1.0
 _READ_TIMEOUT_SEC = 0.25
 _LOOKUP_COUNTS: Counter[tuple[str, str, str]] = Counter()
@@ -1918,7 +1920,16 @@ class ApplicationNavigationProjection:
             if cancelled():
                 raise NavigationProjectionUnavailable("rebuild_cancelled")
 
+        phases_ms: dict[str, float] = {}
+
+        def finish_phase(name: str, started: float) -> float:
+            now = time.perf_counter()
+            phases_ms[name] = round((now - started) * 1000, 3)
+            return now
+
+        phase = time.perf_counter()
         with mutation_lock(store.lock_path, timeout_s=30.0):
+            phase = finish_phase("owner_lock_wait", phase)
             check_cancelled()
             with self._write() as con:
                 state = self._state(con)
@@ -1947,14 +1958,22 @@ class ApplicationNavigationProjection:
                     and all(isinstance(ref, list) and len(ref) == 2 and all(isinstance(value, str) for value in ref)
                             for ref in witness["release_refs"])
                 )
-            if reusable and store.navigation_source_digest(witness["release_refs"]) == witness["source_digest"]:
-                check_cancelled()
-                with self._write() as con:
-                    if int(self._state(con)["generation"]) != generation:
-                        raise NavigationProjectionUnavailable("authority_changed_during_rebuild")
-                    self._publish_navigation_generation(con, source_digest=witness["source_digest"],
-                                                        release_refs=witness["release_refs"])
-                return {"status": "ready", "generation": generation + 1, "reused": True}
+            phase = finish_phase("initial_projection_cut", phase)
+            if reusable:
+                source_matches = store.navigation_source_digest(witness["release_refs"]) == witness["source_digest"]
+                phase = finish_phase("source_witness_verification", phase)
+                if source_matches:
+                    check_cancelled()
+                    with self._write() as con:
+                        finish_phase("projection_write_wait", phase)
+                        if int(self._state(con)["generation"]) != generation:
+                            raise NavigationProjectionUnavailable("authority_changed_during_rebuild")
+                        self._publish_navigation_generation(
+                            con, source_digest=witness["source_digest"], release_refs=witness["release_refs"],
+                            preparation={"mode": "source_witness_reused", "catalog_headers_written": 0,
+                                         "phases_ms": phases_ms},
+                        )
+                    return {"status": "ready", "generation": generation + 1, "reused": True}
             definitions, definition_digests = store.read_navigation_definitions()
             installations = tuple(store.list_installations())
             grants = tuple(store.list_application_access_grants())
@@ -2002,7 +2021,9 @@ class ApplicationNavigationProjection:
             source_digest = store.navigation_source_digest(
                 release_refs, definition_digests=definition_digests, release_record_digests=release_record_digests,
             )
+            phase = finish_phase("native_sources", phase)
             with self._write() as con:
+                phase = finish_phase("projection_write_wait", phase)
                 check_cancelled()
                 if int(self._state(con)["generation"]) != generation:
                     raise NavigationProjectionUnavailable("authority_changed_during_rebuild")
@@ -2082,7 +2103,13 @@ class ApplicationNavigationProjection:
                 con.execute("""DELETE FROM application_navigation_intent
                     WHERE fact NOT LIKE 'operation:%' AND fact NOT LIKE 'authoring:%'
                     AND fact NOT LIKE 'distribution:%'""")
-                self._publish_navigation_generation(con, source_digest=source_digest, release_refs=release_refs)
+                finish_phase("projection_materialization", phase)
+                self._publish_navigation_generation(
+                    con, source_digest=source_digest, release_refs=release_refs,
+                    preparation={"mode": "reconciled_catalog" if reconcile_catalog else "full_rebuild",
+                                 "definitions_checked": len(definitions), "catalog_headers_written": catalog_writes,
+                                 "phases_ms": phases_ms},
+                )
             return {
                 "status": "ready", "generation": generation + 1, "definitions": len(definitions),
                 "selected_applications": len(selected),
@@ -2098,7 +2125,7 @@ class ApplicationNavigationProjection:
             }
 
     def _publish_navigation_generation(self, con: sqlite3.Connection, *, source_digest: str | None,
-                                       release_refs: Sequence[tuple[str, str]]) -> None:
+                                       release_refs: Sequence[tuple[str, str]], preparation: Mapping[str, Any]) -> None:
         from .registry_changes import reset_change_epoch
 
         reset_change_epoch(con)
@@ -2115,6 +2142,10 @@ class ApplicationNavigationProjection:
             "compiler_version": RELEASE_INTERFACE_COMPILER_VERSION,
             "source_digest": source_digest, "release_refs": release_refs,
         } if source_digest is not None else None)
+        self.registry._set_meta(con, _NAVIGATION_PREPARATION_META_KEY, {
+            **preparation, "schema": "adaos.application.navigation_preparation.v1",
+            "epoch_id": state["epoch_id"], "generation": state["generation"], "prepared_at": utc_now(),
+        })
 
     def recover_pending(self, store, *, limit: int = 16, older_than_seconds: float = 2.0,
                         cancelled: Callable[[], bool] = lambda: False) -> dict[str, int]:
@@ -2438,6 +2469,7 @@ class ApplicationNavigationProjection:
                 "profile_version": state["profile_version"],
                 "generation": state["generation"],
                 "epoch_id": state["epoch_id"],
+                "last_preparation": self.registry._get_meta(con, _NAVIGATION_PREPARATION_META_KEY),
                 "pending_intents": sum(row["count"] for row in pending),
                 "pending_by_family": {row["family"]: row["count"] for row in pending},
                 "oldest_pending_at": min((row["oldest"] for row in pending), default=None),

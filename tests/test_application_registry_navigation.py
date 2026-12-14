@@ -643,6 +643,36 @@ def test_clean_restart_reuses_navigation_only_for_exact_native_sources(registry,
     assert r.nav.work_state() == "operations_unprepared"
 
 
+def test_navigation_diagnostics_keep_the_preparation_cut_and_measured_phases(registry):
+    r = registry
+    previous = r.projection.start_epoch(runtime_instance_id="previous")
+    rebuilt = r.nav.rebuild(r.store)
+    last = r.nav.diagnostics()["last_preparation"]
+    assert last["mode"] == "full_rebuild"
+    assert last["epoch_id"] == previous["epoch_id"]
+    assert last["generation"] == rebuilt["generation"]
+    assert last["catalog_headers_written"] == rebuilt["definitions"]
+    assert last["phases_ms"]["native_sources"] >= 0
+    assert last["phases_ms"]["projection_materialization"] >= 0
+
+    r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+    current = r.projection.start_epoch(runtime_instance_id="restarted")
+    preparing = r.nav.diagnostics()
+    assert preparing["status"] == "unprepared" and preparing["epoch_id"] == current["epoch_id"]
+    assert preparing["last_preparation"] == last
+    with pytest.raises(NavigationProjectionUnavailable, match="rebuild_cancelled"):
+        r.nav.rebuild(r.store, only_if_unprepared=True, cancelled=lambda: True)
+    assert r.nav.diagnostics()["last_preparation"] == last
+    prepared = r.nav.rebuild(r.store, only_if_unprepared=True)
+    assert prepared["reused"] is True
+    receipt = r.nav.diagnostics()["last_preparation"]
+    assert receipt["mode"] == "source_witness_reused"
+    assert receipt["epoch_id"] == current["epoch_id"]
+    assert receipt["generation"] == prepared["generation"]
+    assert receipt["catalog_headers_written"] == 0
+    assert receipt["phases_ms"]["source_witness_verification"] >= 0
+
+
 @pytest.mark.parametrize("restart", ["graceful", "unsealed", "discarded"])
 def test_restart_reconciles_catalog_headers_only_from_a_closed_profile(registry, monkeypatch, restart):
     r = registry
