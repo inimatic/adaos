@@ -542,10 +542,28 @@ def test_page_runtime_qualification_reuses_the_launch_authority_reads(world, mon
 
     baseline = exercise_launch("g1")
     publish_native_host(world, "g2")
-    assert exercise_launch("g2") == baseline == (
+    assert baseline == (
         {"native_channel": 4, "immutable_release": 2},
         {"native_channel": 2, "immutable_release": 1},
     )
+    assert exercise_launch("g2") == (
+        {"native_channel": 2, "immutable_release": 1},
+        {"native_channel": 2, "immutable_release": 1},
+    )
+
+
+def test_bound_page_launch_rechecks_publication_after_reading_native_authority(world, monkeypatch):
+    publish_native_host(world, "g1")
+    selected = world.service.authority.selected
+
+    def select_and_replace_publication(*args, **kwargs):
+        current = selected(*args, **kwargs)
+        convergence.publish("desktop", {**world.contract, "generation": "g2"}, launch_surfaces=[])
+        return current
+
+    monkeypatch.setattr(world.service.authority, "selected", select_and_replace_publication)
+    with pytest.raises(InvocationAdmissionError, match="materialization_changed"):
+        world.service.issue(principal(), webspace_id="desktop", generation="g1", scenario_id="web_desktop")
 
 
 def test_first_reads_use_the_committed_navigation_while_rebuild_finishes(world, monkeypatch):

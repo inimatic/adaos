@@ -326,6 +326,7 @@ class ApplicationInvocationAuthority:
         self, webspace_id: str, presentation_ref: str, *,
         materialized_application_id: str | None = None,
         materialized_release_digest: str | None = None,
+        materialization: tuple[str, str] | None = None,
     ) -> SelectedAuthority:
         """Resolve a Core-observed presentation, not arbitrary client claims.
 
@@ -335,9 +336,14 @@ class ApplicationInvocationAuthority:
         """
         if (materialized_application_id is None) != (materialized_release_digest is None):
             raise InvocationAdmissionError("authority_invalid", "incomplete_materialization_owner")
+        if materialization is not None and (
+            materialized_application_id is None or presentation_ref != f"scenario:{materialization[0]}"
+        ):
+            raise InvocationAdmissionError("authority_invalid", "materialization_scope_mismatch")
         if materialized_application_id is not None:
             selected = self.selected(
                 webspace_id, materialized_application_id, release_digest=materialized_release_digest,
+                materialization=materialization,
             )
             if not self.presents(selected, presentation_ref):
                 raise InvocationAdmissionError("authority_invalid", "presentation_not_declared")

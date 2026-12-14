@@ -221,6 +221,7 @@ class InvocationContextService:
             **publication_scope,
         )
         self._check_subject(observation, principal)
+        materialization = None
         if observation.launcher is not None:
             presentation = observation.launcher.presentation_ref
             selected = self.authority.presentation(webspace_id, presentation)
@@ -229,10 +230,13 @@ class InvocationContextService:
             presentation = f"scenario:{scenario_id}"
             if not observation.application_id or not observation.application_release_digest:
                 raise InvocationAdmissionError("context_missing", "materialized_application_missing")
+            if observation.runtime_authority_digest is not None:
+                materialization = (scenario_id, observation.runtime_authority_digest)
             selected = self.authority.presentation(
                 webspace_id, presentation,
                 materialized_application_id=observation.application_id,
                 materialized_release_digest=observation.application_release_digest,
+                materialization=materialization,
             )
         self._check_claims(selected, claimed_application_id, claimed_release_digest)
         origin = InvocationOrigin(
@@ -243,15 +247,17 @@ class InvocationContextService:
             launcher_ref=observation.launcher.launcher_id if observation.launcher else None,
         )
         launch = InvocationLaunch(principal.actor, principal.subject, principal.session_ref, selected.identity, origin)
-        # Long immutable-package verification must not issue a reference for
-        # a navigation/selection that changed while the file was read.
+        # A bound scenario selection has already verified the published native
+        # authority digest. Recheck the resolver after native I/O in every case.
         latest = self.observe(
             webspace_id, generation, scenario_id, modal_id=origin.modal_ref, launcher_id=origin.launcher_ref,
             **publication_scope,
         )
         if latest.materialization_digest != observation.materialization_digest:
             raise InvocationAdmissionError("context_stale", "materialization_changed")
-        self._recheck_launch_authority(selected.identity, latest)
+        if materialization is None:
+            # A modal package verification can outlast the initial selection.
+            self._recheck_launch_authority(selected.identity, latest)
         return self.references.issue(self.namespace, launch, expires_at=session_expires_at)
 
     @staticmethod
