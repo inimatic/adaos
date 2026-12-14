@@ -289,14 +289,12 @@ def test_resolver_rejects_scenario_contributions_and_stale_pins(monkeypatch):
         desktop_scenarios=[("builder", "Builder", "construct-outline", "", "builder", "sha256:" + "a"*64)],
     ))
     apps = {item["id"]: item for item in resolved.catalog["apps"]}
-    assert set(apps) == {"scenario:builder", "modal-app", "node:member:scenario:editor"}
-    assert apps["scenario:builder"]["title"] == "Builder"
-    assert apps["scenario:builder"]["application_id"] == "builder"
-    assert apps["scenario:builder"]["application_release_digest"] == "sha256:" + "a"*64
+    assert set(apps) == {"modal-app", "node:member:scenario:editor"}
+    assert resolved.catalog["applicationLaunchers"] == "principal"
     assert "application_release_digest" not in apps["node:member:scenario:editor"]
 
 
-def test_only_prepared_launcher_advertises_release_observation_not_compatibility_trial_metadata(monkeypatch):
+def test_shared_catalog_omits_local_trial_metadata_from_both_release_paths(monkeypatch):
     monkeypatch.setattr(webspace_runtime, "_local_node_id", lambda: "local")
     runtime = webspace_runtime.WebspaceScenarioRuntime(get_ctx())
     earlier = "sha256:" + "a" * 64
@@ -311,15 +309,13 @@ def test_only_prepared_launcher_advertises_release_observation_not_compatibility
             webspace_id="desktop", scenario_id="web_desktop", source_mode="workspace",
             metadata={"trial_apps": [trial]}, desktop_scenarios=entries,
         ))
-        return next(item for item in result.catalog["apps"] if item["id"] == "scenario:builder")
+        return result.catalog
 
-    assert "application_release_digest" not in resolve([])
-    stale = resolve([("builder", "Builder", "construct-outline", "", "builder", current)])
-    assert stale["application_release_digest"] == current
-    assert "release_stage" not in stale
-    beta = resolve([("builder", "Builder", "construct-outline", "", "builder", earlier)])
-    assert (beta["application_release_digest"], beta["version"], beta["release_stage"]) == (earlier, "0.3.54", "beta")
-    assert beta["_adaos"]["componentUpdate"] == trial["component_update"]
+    for entries in ([], [("builder", "Builder", "construct-outline", "", "builder", current)],
+                    [("builder", "Builder", "construct-outline", "", "builder", earlier)]):
+        catalog = resolve(entries)
+        assert catalog["applicationLaunchers"] == "principal"
+        assert all(item["id"] != "scenario:builder" for item in catalog["apps"])
 
 
 def test_trial_launcher_publishes_one_primary_and_omits_missing_release_member(desktop_catalog, monkeypatch):

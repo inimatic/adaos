@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import copy
 import importlib
+import json
 import sys
 import threading
 import types
@@ -3214,6 +3215,26 @@ def test_node_yjs_desktop_state_endpoint_returns_snapshot(monkeypatch) -> None:
     assert result["desktop"]["topbar"][0]["id"] == "home"
     assert result["desktop"]["pageSchema"]["id"] == "desktop"
     assert result["runtime"]["webspace_id"] == "desktop"
+
+
+def test_scoped_launcher_catalog_reads_the_authenticated_desktop_without_materializing(monkeypatch) -> None:
+    from adaos.services import desktop_applications
+
+    principal = object()
+    seen = []
+
+    def observe(webspace_id, caller):
+        seen.append((webspace_id, caller))
+        return [{'id': 'scenario:editor'}]
+
+    monkeypatch.setattr(node_api_module, "current_desktop_principal", lambda: principal)
+    monkeypatch.setattr(desktop_applications, "desktop_application_launchers", observe)
+    monkeypatch.setattr(node_api_module, "load_config", lambda: pytest.fail("unexpected inventory read"))
+    response = asyncio.run(node_api_module.node_yjs_catalog_state("default", "apps", "application_launchers"))
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert json.loads(response.body)["items"] == [{'id': 'scenario:editor'}]
+    assert seen == [("desktop", principal)]
 
 
 def test_node_yjs_catalog_state_endpoint_returns_items_and_materialization(monkeypatch) -> None:

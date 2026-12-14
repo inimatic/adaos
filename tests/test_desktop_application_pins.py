@@ -33,7 +33,8 @@ def pins(tmp_path, monkeypatch):
         return SimpleNamespace(application_id=name, slug=name, lifecycle='active', kind='application',
             display={'title': name}, entrypoints=({'entrypoint_id': 'main', 'presentation_ref': 'scenario:' + name},))
     releases = {name: SimpleNamespace(application_id=name, permission_profile=profile, application_roles=(role,),
-        project_release=SimpleNamespace(catalog={}, components=(SimpleNamespace(key='scenario:' + name),)))
+        release_digest='sha256:' + ('a' if name == 'allowed' else 'b') * 64,
+        project_release=SimpleNamespace(catalog={}, version='1.0.0', components=(SimpleNamespace(key='scenario:' + name),)))
         for name in ['allowed', 'private', 'removed']}
     grants = [ApplicationAccessGrant(grant_id='appgrant', subject_ref='user:visitor', application_id='allowed',
         application_roles=('viewer',), permission_ceiling=('workspace.read',), explicit_denies=(), constraints={},
@@ -75,6 +76,21 @@ def pins(tmp_path, monkeypatch):
 def test_choices_are_installed_and_authorized_for_the_current_subject(pins):
     assert [item['application_id'] for item in desktop_applications.desktop_application_choices('desk', pins.user)] == ['allowed']
     assert [item['application_id'] for item in desktop_applications.desktop_application_choices('desk', pins.owner)] == ['allowed', 'private']
+
+
+def test_launcher_catalog_hides_exact_release_and_pin_from_other_participants(pins):
+    index.set_workspace_pinned_applications_overlay('desk', ['scenario:allowed', 'scenario:private'])
+    visitor = desktop_applications.desktop_application_launchers('desk', pins.user)
+    owner = desktop_applications.desktop_application_launchers('desk', pins.owner)
+    assert visitor == [{
+        'id': 'scenario:allowed', 'scenario_id': 'allowed', 'application_id': 'allowed',
+        'application_release_digest': 'sha256:' + 'a' * 64, 'title': 'allowed',
+        'icon': 'apps-outline', 'version': '1.0.0', 'release_stage': 'stable',
+        'installed': True, 'pinned': True,
+    }]
+    assert [row['application_id'] for row in owner] == ['allowed', 'private']
+    pins.grants[0] = replace(pins.grants[0], status='revoked')
+    assert desktop_applications.desktop_application_launchers('desk', pins.user) == []
 
 
 def test_pin_aliases_and_title_follow_the_exact_release_not_the_dev_definition(pins):

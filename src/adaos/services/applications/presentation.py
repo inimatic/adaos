@@ -47,6 +47,16 @@ def scenario_launcher_target(item: Mapping[str, Any]) -> str:
     return ''
 
 
+def is_local_release_launcher(item: Mapping[str, Any]) -> bool:
+    """Local immutable Application catalog entries use an unscoped scenario id."""
+    selection = item.get("runtime_selection")
+    return bool(str(item.get("id") or "").startswith("scenario:")
+                and item.get("application_id") and (
+                    item.get("application_release_digest")
+                    or (isinstance(selection, Mapping) and selection.get("release_digest"))
+                ))
+
+
 def icon_fallback(title: str) -> dict[str, str]:
     words = str(title or "").split()
     text = "".join(word[0] for word in words[:2]).upper()

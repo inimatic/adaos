@@ -232,12 +232,68 @@ def desktop_application_choices(webspace_id: str, principal) -> list[dict]:
     return list(_current_pin_observation(webspace_id, principal).choices)
 
 
-def _current_pin_observation(webspace_id: str, principal, *, application_id: str | None = None) -> _DesktopPinObservation:
+def desktop_application_launchers(webspace_id: str, principal) -> list[dict]:
+    """Project current launcher metadata for a verified Workspace participant."""
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.applications.store import ApplicationStoreError
+    from adaos.services.desktop_access import DesktopAccessService
+
+    policy = DesktopAccessService()
+    initial = policy.require_attachment_manifest(principal, webspace_id)
+    if initial.is_dev or initial.effective_source_mode != 'workspace':
+        return []
+    observation = _current_pin_observation(webspace_id, principal, addressed_access=True)
+    store = get_application_service(observation.state_dir).store
+    by_id = {candidate.release.application_id: candidate for candidate in observation.candidates}
+    current = policy.require_attachment_manifest(principal, webspace_id)
+    if current.is_dev or current.effective_source_mode != 'workspace':
+        raise DesktopPinChoicesUnavailable('desktop_launcher_scope_changed')
+    installed = current.installed_overlay or {}
+    pins = set(current.pinned_applications_overlay)
+    removed = set(installed.get('removedApps', ()))
+    rows = []
+    try:
+        with policy.access.read_batch():
+            policy.require_navigation(principal, webspace_id, administer=False)
+            for item in observation.choices:
+                reference = item['application_ref']
+                if not reference.startswith('scenario:'):
+                    continue
+                candidate = by_id[item['application_id']]
+                release = candidate.release
+                if not application_launcher_access_allowed(
+                    store, release, principal, policy, webspace_id,
+                    require_addressed=observation.prepared_cut is not None,
+                ):
+                    continue
+                rows.append({
+                    'id': reference,
+                    'scenario_id': reference.removeprefix('scenario:'),
+                    'application_id': release.application_id,
+                    'application_release_digest': release.release_digest,
+                    'title': item['title'],
+                    'icon': item['icon'],
+                    'version': release.project_release.version,
+                    'release_stage': ('beta' if candidate.selected is not None
+                                      and candidate.selected.source == 'local_trial' else 'stable'),
+                    'installed': True,
+                    'pinned': (bool(pins.intersection(item['aliases']))
+                               if current.has_pinned_applications_overlay else reference not in removed),
+                })
+    except (NavigationProjectionUnavailable, FileNotFoundError, ApplicationStoreError) as exc:
+        raise DesktopPinChoicesUnavailable('desktop_launcher_access_unavailable') from exc
+    _current_launcher_cut(observation)
+    return rows
+
+
+def _current_pin_observation(webspace_id: str, principal, *, application_id: str | None = None,
+                             addressed_access: bool = False) -> _DesktopPinObservation:
     from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.applications.store import ApplicationStoreError
 
     try:
-        return _observe_desktop_application_choices(webspace_id, principal, application_id=application_id)
+        return _observe_desktop_application_choices(webspace_id, principal, application_id=application_id,
+                                                    addressed_access=addressed_access)
     except NavigationProjectionUnavailable as exc:
         # Preserve the definitive pre-effect distinction at HTTP/SDK ingress.
         # The endpoint exposes a bounded public reason, not owner diagnostics.
@@ -247,7 +303,8 @@ def _current_pin_observation(webspace_id: str, principal, *, application_id: str
 
 
 def _observe_desktop_application_choices(webspace_id: str, principal, *,
-                                         application_id: str | None = None) -> _DesktopPinObservation:
+                                         application_id: str | None = None,
+                                         addressed_access: bool = False) -> _DesktopPinObservation:
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
     from adaos.services.applications.presentation import effective_release_entrypoints, primary_scenario_entrypoint
@@ -326,7 +383,7 @@ def _observe_desktop_application_choices(webspace_id: str, principal, *,
         release = store.get_release(app.application_id, digest)
         if not application_launcher_access_allowed(
             store, release, principal, policy, webspace_id,
-            require_addressed=application_id is not None and basis is not None,
+            require_addressed=(application_id is not None or addressed_access) and basis is not None,
         ):
             continue
         status, declared, _ = declared_release_entrypoints(release.project_release)

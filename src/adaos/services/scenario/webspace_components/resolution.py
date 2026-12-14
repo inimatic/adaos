@@ -1437,16 +1437,29 @@ class WebspaceResolutionService:
         routes = routing_dict.get("routes")
         routing_dict = {**routing_dict, "routes": operations.coerce_dict(routes)}
 
+        shared_catalog: dict[str, Any] = {
+            "apps": [dict(it) for it in merged_apps],
+            "widgets": [dict(it) for it in merged_widgets],
+            "resources": operations.clone_json_like(merged_resources),
+        }
+        if source_mode == "workspace":
+            # A room participant may inspect its whole Yjs document. Resolve
+            # exact local Application launchers through the authenticated
+            # catalog view, where Application grants can be applied.
+            from adaos.services.applications.presentation import is_local_release_launcher
+
+            shared_catalog["apps"] = [
+                item for item in shared_catalog["apps"]
+                if not is_local_release_launcher(item)
+            ]
+            shared_catalog["applicationLaunchers"] = "principal"
+
         resolved = operations.resolver_outputs_type(
             webspace_id=inputs.webspace_id,
             scenario_id=scenario_id,
             source_mode=source_mode,
             application=app_with_modals,
-            catalog={
-                "apps": [dict(it) for it in merged_apps],
-                "widgets": [dict(it) for it in merged_widgets],
-                "resources": operations.clone_json_like(merged_resources),
-            },
+            catalog=shared_catalog,
             registry={
                 "modals": list(merged_registry.get("modals") or []),
                 "widgets": list(merged_registry.get("widgets") or []),

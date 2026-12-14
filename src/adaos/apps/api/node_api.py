@@ -7910,14 +7910,33 @@ async def node_yjs_set_desktop_icon_media(webspace_id: str, payload: WebspaceIco
             "items": WebDesktopService().get_icon_media(target)}
 
 
-@router.get("/yjs/webspaces/{webspace_id}/catalog/{kind}", dependencies=[Depends(require_desktop_caller)])
-async def node_yjs_catalog_state(webspace_id: str, kind: str) -> dict[str, Any]:
-    conf = load_config()
+@router.get("/yjs/webspaces/{webspace_id}/catalog/{kind}", dependencies=[Depends(require_desktop_caller)], response_model=None)
+async def node_yjs_catalog_state(webspace_id: str, kind: str, view: str = "") -> dict[str, Any] | Response:
     target_webspace_id = _coerce_node_webspace_id(webspace_id)
     normalized_kind = "widgets" if str(kind or "").strip().lower() == "widgets" else "apps"
+    if view == "application_launchers" and normalized_kind == "apps":
+        from adaos.services.desktop_applications import DesktopPinChoicesUnavailable, desktop_application_launchers
+
+        principal = current_desktop_principal()
+        try:
+            items = await asyncio.to_thread(desktop_application_launchers, target_webspace_id, principal)
+        except DesktopPinChoicesUnavailable as exc:
+            raise HTTPException(status_code=409, detail={"error": "desktop_launchers_unavailable",
+                                                        "retryable": True}) from exc
+        return JSONResponse(
+            {"ok": True, "webspace_id": target_webspace_id, "kind": normalized_kind, "items": items},
+            headers={"Cache-Control": "no-store"},
+        )
+    conf = load_config()
     rebuild = describe_webspace_rebuild_state(target_webspace_id)
     materialization = await _describe_yjs_materialization(target_webspace_id, rebuild_state=rebuild)
     items = await _materialize_catalog_items(target_webspace_id, normalized_kind)
+    if normalized_kind == "apps":
+        from adaos.services.applications.presentation import is_local_release_launcher
+
+        # A retained payload from a prior Core can still contain the original
+        # shared catalog. This compatibility read has no Application grant cut.
+        items = [item for item in items if not is_local_release_launcher(item)]
     return {
         "ok": True,
         "accepted": True,
