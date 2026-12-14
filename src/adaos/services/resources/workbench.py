@@ -21,7 +21,7 @@ from adaos.services.runtime_paths import current_state_dir
 from adaos.services.resources.local import LocalCrudResourceService, LocalResourceConflict, LocalResourceReadObservation
 from adaos.services.resources.operation_receipts import OperationIntent, OperationIntentConflict, operation_intent
 from adaos.services.resources.prototype import PrototypeResourceConflict, PrototypeResourceService
-from adaos.services.resources.read_authority import ResourceReadAuthority
+from adaos.services.resources.read_authority import ResourceReadAuthority, invocation_resource_authority
 from adaos.services.resources.schema import packaged_schema, resource_validation_detail
 from adaos.services.resources.storage import ResourceStorage
 
@@ -53,6 +53,24 @@ def _mapping(value: Any) -> dict[str, Any]:
     if isinstance(value, Mapping):
         return dict(value)
     return {}
+
+
+def _invoked_local_resource_authority(resource_type: str) -> ResourceReadAuthority | None:
+    """Bring direct skill Workbench calls under the accepted Application policy."""
+    if not resource_type.startswith("skill."):
+        return None
+    from adaos.services.policy.invocation import current_envelope
+
+    envelope = current_envelope()
+    if envelope is None:
+        return None
+    skill_name = envelope.binding.component_ref.removeprefix("skill:")
+    if not resource_type.startswith(f"skill.{skill_name}."):
+        raise ResourceAccessDenied("resource_owner_scope_mismatch")
+    try:
+        return invocation_resource_authority(skill_name)
+    except PermissionError as exc:
+        raise ResourceAccessDenied(str(exc)) from exc
 
 
 def _trace_observation(trace: Mapping[str, Any]) -> dict[str, Any]:
@@ -810,6 +828,7 @@ class ResourceWorkbenchService:
 
     def definition(self, resource_type: str, *, read_authority: ResourceReadAuthority | None = None) -> dict[str, Any] | None:
         token = _text(resource_type)
+        read_authority = read_authority or _invoked_local_resource_authority(token)
         local_observation = None
         if token.startswith("prototype."):
             definition = self._prototypes().definition(token)
@@ -861,6 +880,7 @@ class ResourceWorkbenchService:
         return witness.declaration_digest
 
     def query(self, query: Mapping[str, Any], *, read_authority: ResourceReadAuthority | None = None) -> dict[str, Any]:
+        read_authority = read_authority or _invoked_local_resource_authority(_text(query.get("resource_type")))
         request = {
             "schema": RESOURCE_QUERY_SCHEMA,
             "filters": {},
@@ -1041,6 +1061,8 @@ class ResourceWorkbenchService:
 
     def operate(self, operation: Mapping[str, Any], *, recovery_key: str | None = None,
                 operation_authority: ResourceReadAuthority | None = None) -> dict[str, Any]:
+        inherited_authority = operation_authority is None
+        operation_authority = operation_authority or _invoked_local_resource_authority(_text(operation.get("resource_type")))
         request = _operation_request(operation, operation_authority)
         resource_type = _text(request.get("resource_type"))
         operation_id = _text(request.get("operation_id"))
@@ -1108,8 +1130,12 @@ class ResourceWorkbenchService:
                     if not observed["allowed"]:
                         raise ResourceAccessDenied(observed.get("reason") or "resource access denied")
 
-                if operation_authority.profile == "verified_skill_scope":
-                    legacy_intent = operation_intent({**request, **operation_authority.legacy_skill_operation_identity()})
+                if operation_authority.profile == "verified_skill_scope" and request.get("idempotency_key"):
+                    if inherited_authority:
+                        legacy_request = _operation_request(operation, None)
+                    else:
+                        legacy_request = {**request, **operation_authority.legacy_skill_operation_identity()}
+                    legacy_intent = operation_intent(legacy_request)
             result = self._operate(resource_type, operation_id, request, recovery_key=recovery_key,
                                    current_check=current_check, legacy_intent=legacy_intent,
                                    **({"expected_declaration_digest": expected_declaration_digest}
@@ -1212,6 +1238,7 @@ class ResourceWorkbenchService:
     def observe_operation(self, request: Mapping[str, Any], *,
                           operation_authority: ResourceReadAuthority | None = None) -> dict[str, Any]:
         """Observe a retained exact intent without entering the command path."""
+        operation_authority = operation_authority or _invoked_local_resource_authority(_text(request.get("resource_type")))
         if operation_authority is None:
             _validate("resource.operation.v1", request)
         else:

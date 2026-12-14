@@ -9,7 +9,7 @@ from adaos.domain.personalization_access import SubjectRef
 from adaos.sdk.core import SdkRuntimeNotInitialized
 from adaos.sdk.core.contracts import public_contract
 from adaos.sdk.data.context import get_current_skill
-from adaos.services.resources.read_authority import ResourceReadAuthority
+from adaos.services.resources.read_authority import ResourceReadAuthority, invocation_resource_authority
 from adaos.services.resources.workbench import ResourceWorkbenchService
 
 
@@ -32,30 +32,17 @@ def _owned_type(resource_type: str) -> tuple[str, dict[str, str]]:
 def _read_authority(actor: Mapping[str, str]) -> ResourceReadAuthority:
     from adaos.sdk import access
     from adaos.services.policy.caller import current_caller
-    from adaos.services.policy.invocation import current_envelope, current_accepted_executor_facts
+    from adaos.services.policy.invocation import current_envelope
     from adaos.services.policy.lifecycle import current_lifecycle_authority
 
     skill_name = actor["id"].removeprefix("skill:")
-    caller = current_caller()
     lifecycle = current_lifecycle_authority()
     if lifecycle is not None:
         service = SubjectRef("service", "skill_lifecycle")
         return ResourceReadAuthority.scoped_skill(skill_name, service, access.require, recheck=access._recheck_current)
-    envelope = current_envelope()
-    if envelope is not None:
-        if caller is None or caller != envelope.principal.actor:
-            raise PermissionError("resource_caller_required")
-        # A legacy resource without explicit read capabilities may be used
-        # inside the already admitted exact owner invocation. This is not a
-        # standalone caller grant for all tools or a different component.
-        # Explicit resource requirements still narrow that permission ceiling.
-        facts = current_accepted_executor_facts()
-        return ResourceReadAuthority.scoped_skill(
-            skill_name, caller, access.require, subject=envelope.principal.subject,
-            default_capability=envelope.permission_id,
-            recheck=access._recheck_current,
-            declaration_binding=facts.resource_declaration_binding if facts is not None else None,
-        )
+    if current_envelope() is not None:
+        return invocation_resource_authority(skill_name)
+    caller = current_caller()
     if caller is None:
         return ResourceReadAuthority.internal_skill(skill_name)
     return ResourceReadAuthority.scoped_skill(skill_name, caller, access.require, recheck=access._recheck_current)

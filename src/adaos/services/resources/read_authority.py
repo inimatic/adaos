@@ -85,3 +85,23 @@ class ResourceReadAuthority:
         if not self.skill_name:
             raise ValueError("resource skill identity required")
         return {"actor": {"id": f"skill:{self.skill_name}", "role": "member"}, "subject": {}}
+
+
+def invocation_resource_authority(skill_name: str) -> ResourceReadAuthority:
+    """Use the verified caller and exact executor's declaration for its own resources."""
+    from adaos.sdk import access
+    from adaos.services.policy.caller import current_caller
+    from adaos.services.policy.invocation import current_accepted_executor_facts, current_envelope
+
+    envelope = current_envelope()
+    caller = current_caller()
+    if envelope is None or caller is None or caller != envelope.principal.actor:
+        raise PermissionError("resource_caller_required")
+    if envelope.binding.component_ref != f"skill:{skill_name}":
+        raise PermissionError("resource_owner_scope_mismatch")
+    facts = current_accepted_executor_facts()
+    return ResourceReadAuthority.scoped_skill(
+        skill_name, caller, access.require, subject=envelope.principal.subject,
+        default_capability=envelope.permission_id, recheck=access._recheck_current,
+        declaration_binding=facts.resource_declaration_binding if facts is not None else None,
+    )

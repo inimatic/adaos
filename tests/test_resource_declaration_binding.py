@@ -210,9 +210,9 @@ def qualified(executor):
     return executor
 
 
-def read_resource(fixture, ref, name):
+def read_resource(fixture, ref, name, *, direct=False):
     response = fixture.client.post("/api/tools/call", headers=owner_headers(), json={
-        "tool": "worker:resource_read", "arguments": {"resource_type": resource_type(name)},
+        "tool": "worker:resource_read", "arguments": {"resource_type": resource_type(name), "direct": direct},
         "invocation_context_ref": ref, "context": {"webspace_id": "desktop"}, "intent": "read", "timeout": 30,
     })
     assert response.status_code == 200, response.text
@@ -286,7 +286,8 @@ def test_prepared_provider_waits_for_activation_through_the_exact_http_path(exec
     assert observed_during_activation == ["A"] * 4
 
 
-def test_actual_immutable_slot_and_accepted_sdk_use_same_declaration(qualified):
+@pytest.mark.parametrize("direct", [False, True], ids=["sdk", "direct-workbench"])
+def test_actual_immutable_slot_and_accepted_resource_call_use_same_declaration(qualified, direct):
     f = qualified
     ref = issue_modal(f.world).ref
     owner = LocalCrudResourceService(state_dir=f.ctx.paths.state_dir())
@@ -295,16 +296,22 @@ def test_actual_immutable_slot_and_accepted_sdk_use_same_declaration(qualified):
     assert {item.resource_type for item in binding.declarations} == {resource_type("notes"), resource_type("tasks")}
     assert binding.package_digest == f.world.release.project_release.components[0].digest
     for name in ("notes", "tasks"):
-        value = read_resource(f, ref, name)
+        value = read_resource(f, ref, name, direct=direct)
         assert value["ok"] and value["definition"]["title"] == name
         assert [row["id"] for row in value["items"]] == ["one", "two"]
+        if direct:
+            assert value["trace"]["actor"]["id"] == "user:owner"
+            assert value["trace"]["subject"]["id"] == "user:owner"
+            assert value["trace"]["access_decision"]["profile"] == "verified_skill_scope"
     request = dict(tool="resource_write", args={
         "resource_type": resource_type("notes"), "record_id": "one", "title": "Saved by exact package",
-        "expected_revision": 1,
+        "expected_revision": 1, "direct": direct,
     }, request_id="package-bound-resource-write")
     written = call(f, ref, **request)
     assert written.status_code == 200, written.text
     assert written.json()["result"]["result"]["record"]["revision"] == 2
+    assert written.json()["result"]["trace"]["actor"]["id"] == "user:owner"
+    assert written.json()["result"]["trace"]["subject"]["id"] == "user:owner"
     replay = call(f, ref, **request)
     assert replay.status_code == 200 and replay.headers["X-AdaOS-Idempotency-Replay"] == "1"
     before = owner.snapshot(resource_type("notes"))
@@ -325,15 +332,33 @@ def test_actual_immutable_slot_and_accepted_sdk_use_same_declaration(qualified):
     # A formerly declared, deliberately retained native collection is not
     # part of this prepared package's interface.
     owner.materialize(collection("retired"))
-    assert read_resource(f, ref, "retired") == {"ok": False, "reason": "resource_declaration_not_bound"}
+    assert read_resource(f, ref, "retired", direct=direct) == {"ok": False, "reason": "resource_declaration_not_bound"}
     owner.materialize(collection("notes", title="Another package declaration"))
-    assert read_resource(f, ref, "notes") == {"ok": False, "reason": "resource_owner_declaration_changed"}
+    assert read_resource(f, ref, "notes", direct=direct) == {"ok": False, "reason": "resource_owner_declaration_changed"}
     with pytest.raises(ResourceConflict, match="resource_owner_declaration_changed"):
         service.observe_operation(receipt_request, operation_authority=authority)
     assert owner.definition(resource_type("notes"))["title"] == "Another package declaration"
     owner.materialize(collection("notes"))
     assert owner.snapshot(resource_type("notes")) == before
-    assert read_resource(f, ref, "notes")["items"][0]["title"] == "Saved by exact package"
+    assert read_resource(f, ref, "notes", direct=direct)["items"][0]["title"] == "Saved by exact package"
+
+
+def test_direct_workbench_keeps_a_legacy_intent_from_executing_again(qualified):
+    f = qualified
+    key = "direct-workbench-previous-effect"
+    title = "Retained direct effect"
+    service = ResourceWorkbenchService(state_dir=f.ctx.paths.state_dir())
+    owner = LocalCrudResourceService(state_dir=f.ctx.paths.state_dir())
+    service.operate({"resource_type": resource_type("notes"), "operation_id": "update", "record_id": "one",
+                     "payload": {"title": title}, "idempotency_key": key,
+                     "actor": {"id": "skill:worker", "role": "owner"}})
+    previous = owner.snapshot(resource_type("notes"))
+    ref = issue_modal(f.world).ref
+    response = call(f, ref, tool="resource_write", args={"resource_type": resource_type("notes"),
+                    "record_id": "one", "title": title, "expected_revision": None, "direct": True}, request_id=key)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "outcome_unknown"
+    assert owner.snapshot(resource_type("notes")) == previous
 
 
 def test_exact_declaration_change_before_native_writer_never_replays(qualified, monkeypatch):

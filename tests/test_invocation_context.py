@@ -208,17 +208,29 @@ def read_attachment(ref):
     if resource_bundles is not None:
         with (handlers / "main.py").open("a", encoding="utf-8") as stream:
             stream.write("""
-def resource_read(resource_type, limit=10):
+def resource_read(resource_type, limit=10, direct=False):
     from adaos.sdk import resources
-    from adaos.services.resources import ResourceAccessDenied, ResourceConflict
+    from adaos.services.resources import ResourceAccessDenied, ResourceConflict, ResourceWorkbenchService
     try:
+        if direct:
+            service = ResourceWorkbenchService()
+            return service.query({"resource_type": resource_type, "limit": limit,
+                "actor": {"id": "skill:worker", "role": "owner"}})
         return {"ok": True, "definition": resources.definition(resource_type),
                 "items": resources.query(resource_type, limit=limit)["items"]}
     except (ResourceAccessDenied, ResourceConflict) as exc:
         return {"ok": False, "reason": str(exc)}
 
-def resource_write(resource_type, record_id, title, expected_revision):
+def resource_write(resource_type, record_id, title, expected_revision, direct=False):
     from adaos.sdk import resources
+    if direct:
+        from adaos.services.resources import ResourceWorkbenchService
+        return ResourceWorkbenchService().operate({
+            "resource_type": resource_type, "operation_id": "update", "record_id": record_id,
+            "payload": {"title": title}, "expected_revision": expected_revision,
+            "idempotency_key": access.invocation()["idempotency_key"],
+            "actor": {"id": "skill:worker", "role": "owner"},
+        })
     return resources.operate(resource_type, "update", record_id=record_id,
         payload={"title": title}, expected_revision=expected_revision,
         idempotency_key=access.invocation()["idempotency_key"])
