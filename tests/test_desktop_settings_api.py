@@ -194,7 +194,7 @@ def test_application_checklist_uses_the_authenticated_participant_and_pin_permis
 
 def test_unavailable_current_pin_choice_is_a_definitive_pre_effect_conflict(desktop_api, monkeypatch):
     client, _, owner, _ = desktop_api
-    def unavailable(*_args):
+    def unavailable(*_args, **_kwargs):
         raise desktop_applications.DesktopPinChoicesUnavailable('private owner diagnostic')
     monkeypatch.setattr(desktop_applications, '_observe_desktop_application_choices', unavailable)
     path = '/api/node/yjs/webspaces/b/desktop/pinned-applications'

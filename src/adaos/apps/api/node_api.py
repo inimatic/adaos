@@ -38,7 +38,9 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_RESOURCE_REF_LENGTH,
 )
 from adaos.apps.api.auth import ensure_token, require_token, resolve_presented_token
-from adaos.apps.api.desktop_access import current_desktop_principal, current_verified_desktop_principal, require_desktop_caller
+from adaos.apps.api.desktop_access import (
+    current_desktop_principal, current_verified_desktop_principal, require_desktop_caller, require_desktop_launch_caller,
+)
 from adaos.apps.api.invocation_context import (
     BrowserInvocationContextRequest, BrowserInvocationObservationRequest,
     issue_browser_invocation_context, observe_browser_invocation,
@@ -6859,7 +6861,7 @@ async def node_yjs_webspace_materialization_state(
     return result
 
 
-@router.post("/yjs/webspaces/{webspace_id}/invocation-context", dependencies=[Depends(require_desktop_caller)])
+@router.post("/yjs/webspaces/{webspace_id}/invocation-context", dependencies=[Depends(require_desktop_launch_caller)])
 async def node_yjs_webspace_invocation_context(
     webspace_id: str, payload: BrowserInvocationContextRequest, request: Request,
 ) -> Any:

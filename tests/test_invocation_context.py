@@ -877,7 +877,7 @@ def test_actual_resolution_and_apply_preserve_private_launch_receipt(world, monk
 @pytest.fixture
 def invocation_context_http(world, monkeypatch):
     from adaos.apps.api import invocation_context as api, node_api
-    from adaos.apps.api.desktop_access import require_desktop_caller
+    from adaos.apps.api.desktop_access import require_desktop_launch_caller
 
     ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: world.state))
     monkeypatch.setattr(node_api, "get_ctx", lambda: ctx)
@@ -885,31 +885,50 @@ def invocation_context_http(world, monkeypatch):
     app = FastAPI()
     path = "/api/node/yjs/webspaces/{webspace_id}/invocation-context"
     app.add_api_route(path, node_api.node_yjs_webspace_invocation_context, methods=["POST"],
-                      dependencies=[Depends(require_desktop_caller)])
+                      dependencies=[Depends(require_desktop_launch_caller)])
     url = path.replace("{webspace_id}", "desktop")
     with TestClient(app) as client:
         yield client, url
 
 
-def test_authenticated_context_http_is_not_shared_snapshot_cache(world, desktop_authority, invocation_context_http):
+def test_authenticated_context_http_is_not_shared_snapshot_cache(
+    world, desktop_authority, invocation_context_http, monkeypatch,
+):
+    from adaos.services.desktop_access import DesktopAccessService
+
+    attachments = []
+    require_attachment = DesktopAccessService.require_attachment
+
+    def observe_attachment(self, principal, desktop_id):
+        attachments.append(desktop_id)
+        return require_attachment(self, principal, desktop_id)
+
+    monkeypatch.setattr(DesktopAccessService, "require_attachment", observe_attachment)
     client, url = invocation_context_http
     request = {
         "projection_generation": "g1", "scenario_id": "web_desktop",
         "modal_id": world.surface.modal_id, "launcher_id": world.surface.launcher_id,
     }
     assert client.post(url, json=request).status_code == 401
+    assert attachments == []
     guest = SubjectRef("user", "guest-user")
     guest_token = credential(desktop_authority, guest)
     assert client.post(url, json=request, headers={"X-AdaOS-Desktop-Credential": guest_token}).status_code == 403
+    assert attachments == ["desktop"]
     result = client.post(url, json=request, headers={"X-AdaOS-Token": "owner-node-secret"})
     assert result.status_code == 200, result.text
     assert result.headers["cache-control"] == "no-store"
     assert {item.split(";")[0] for item in result.headers["server-timing"].split(", ")} == {
-        "ingress", "authentication-queue", "authentication", "attachment-queue", "attachment",
+        "ingress", "authentication-queue", "authentication",
         "control-queue", "principal", "authority", "total",
     }
+    assert attachments == ["desktop", "desktop"]
     assert result.json()["application_id"] == "modal-app"
     assert world.service.resolve(result.json()["invocation_context_ref"], principal(), webspace_id="desktop")
+    aliased = client.post(url.replace("/desktop/", "/default/"), json=request,
+                          headers={"X-AdaOS-Token": "owner-node-secret"})
+    assert aliased.status_code == 200
+    assert attachments[-2:] == ["default", "desktop"]
 
 
 @pytest.mark.parametrize("outcome", ["published", "revoked", "superseded", "reused_generation", "timeout"])
