@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import re
+import sqlite3
 from typing import Any
 
 from adaos.domain.application_access import canonical_payload_digest
@@ -26,6 +27,9 @@ from adaos.ports.resource_registry import (
 
 from .registry_catalog import CatalogSummaryPage
 from .registry_changes import CatalogChangeSlice
+from .registry_federation import (
+    FEDERATED_RELEASE_COLLECTION, FEDERATED_RELEASE_RESOURCE_KIND, FederatedReleaseAddress,
+)
 from .registry_navigation import NavigationProjectionUnavailable
 
 
@@ -55,6 +59,17 @@ def application_registry_read_profile() -> dict[str, Any]:
     )
 
 
+def federated_release_read_profile() -> dict[str, Any]:
+    return describe_current_registry_profile(
+        provider="applications", resource_kind=FEDERATED_RELEASE_RESOURCE_KIND, capability="applications.read",
+        collection=FEDERATED_RELEASE_COLLECTION, change_collection=None, snapshot_query=None,
+        explicit_subnet_scope=False, cut_binding="same_receiving_authority_release_actor_visibility_and_bundle",
+        covers=("signed_public_release", "signed_availability", "declared_channels"),
+        excludes=("selected_channels", "installation", "placement", "entitlement"),
+        supports_at_least=False, supports_query=False,
+    )
+
+
 def _read_current_page(**options) -> CatalogSummaryPage | None:
     from adaos.sdk.applications import _indexed_summary_page
 
@@ -65,6 +80,15 @@ def _read_catalog_changes(**options) -> CatalogChangeSlice | None:
     from adaos.sdk.applications import _current_catalog_changes
 
     return _current_catalog_changes(**options)
+
+
+def _read_federated_release(address: FederatedReleaseAddress) -> dict[str, Any]:
+    from adaos.sdk.applications import _state_dir
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    return ApplicationRegistryProjection(_state_dir()).federation.observe_release(
+        address.metadata_root_key_id, address.application_id, address.release_digest,
+    )
 
 
 class ApplicationRegistryReadProvider:
@@ -369,6 +393,8 @@ class ApplicationRegistryReadProvider:
         if view != "summary":
             return self._failure("unsupported", "unsupported_registry_view")
         prefix, separator, identity = str(resource_ref).partition(":")
+        if prefix == FEDERATED_RELEASE_RESOURCE_KIND:
+            return self._get_federated_release(resource_ref, actor=actor, scope=scope, read=read, policy=policy)
         if prefix not in {"application", "project"} or not separator or not _ID.fullmatch(identity):
             return self._failure("unsupported", "unsupported_registry_resource")
         options = self._normalize({"include_projects": True, "limit": 1})
@@ -378,6 +404,53 @@ class ApplicationRegistryReadProvider:
             exact_project_id=identity if prefix == "project" else None,
             exact_resource_ref=f"{prefix}:{identity}",
         )
+
+    def _get_federated_release(
+        self, resource_ref: str, *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        if read.mode not in {"current", "exact"}:
+            return self._failure("unsupported", "federated_release_read_mode_unsupported")
+        try:
+            address = FederatedReleaseAddress.from_resource_ref(resource_ref)
+        except ValueError:
+            return self._failure("invalid", "invalid_federated_release_address")
+        collection = FEDERATED_RELEASE_COLLECTION
+        if read.cut is not None and (read.cut.authority_ref, read.cut.collection_ref) != (self.authority_ref, collection):
+            return self._failure("resync_required", "registry_cut_mismatch")
+        try:
+            observation = _read_federated_release(address)
+        except (OSError, sqlite3.Error, RuntimeError, ValueError, KeyError, TypeError):
+            return self._failure("unavailable", "federated_release_read_failed")
+        current_policy = self._policy(actor, scope)
+        if not current_policy.allowed:
+            return self._failure("denied", "registry_access_denied")
+        if current_policy.visibility_ref != policy.visibility_ref:
+            return self._failure("resync_required", "registry_visibility_changed")
+        state = observation["state"]
+        if state == "changing":
+            return self._failure("unavailable", "federated_catalog_changed_during_read")
+        if state == "stale":
+            return self._failure("stale", "federated_release_expired")
+        if state != "current":
+            return self._failure("not_found", "federated_release_not_observed")
+
+        revision = observation["bundle_digest"]
+        binding = {"resource_ref": address.resource_ref, "actor": actor.to_dict(), "scope": scope.to_dict(),
+                   "authority_ref": self.authority_ref, "visibility": policy.visibility_ref}
+        try:
+            token = (self.cursor_codec.encode(
+                namespace="application.registry.federated-release.v1", offset=0, query=binding,
+                field_mask="public-release", content_digest=revision,
+            ) if self.cursor_codec is not None else canonical_payload_digest({
+                "schema": "adaos.application.federated_release_cut.v1", "binding": binding, "bundle": revision,
+            }))
+            cut = RegistryCut(self.authority_ref, collection, token)
+        except (OSError, RuntimeError, ValueError):
+            return self._failure("unavailable", "registry_cursor_unavailable")
+        if read.cut is not None and read.cut != cut:
+            return self._failure("resync_required", "registry_cut_changed")
+        return RegistryPage("ready", cut=cut, records=(RegistryRecord(address.resource_ref, revision, observation),))
 
     def changes(self, *, after: RegistryCut, actor: ActorContext, scope: ScopeRef,
                 limit: int) -> RegistryChangeBatch:

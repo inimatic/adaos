@@ -53,7 +53,8 @@ from adaos.services.applications import (
 from adaos.services.applications.configuration import ApplicationConfigurationStore
 from adaos.services.applications.conditions import enrich_application_conditions
 from adaos.services.applications.read_observation import observe_read, read_phase
-from adaos.services.applications.registry_read import application_registry_read_profile
+from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
+from adaos.services.applications.registry_read import application_registry_read_profile, federated_release_read_profile
 from adaos.services.applications.presentation import catalog_icon as _catalog_icon
 from adaos.services.applications.runtime_credentials import (
     ApplicationRuntimeCredentials,
@@ -149,6 +150,52 @@ class ApplicationCatalogEntryEnvelope(TypedDict, total=False):
     status: str
     dry_run: bool
     result: ApplicationCatalogEntryResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
+
+
+class FederatedApplicationRelease(TypedDict):
+    application_id: str
+    release_digest: str
+    publisher_ref: str
+    version: str
+    declared_channels: Annotated[list[str], {"maxItems": 16}]
+    status: Annotated[str, {"enum": list(FEDERATED_RELEASE_STATUSES)}]
+
+
+class FederatedApplicationReleaseObservation(TypedDict):
+    state: Literal["current"]
+    authority_ref: str
+    origin_ref: str
+    observed_at: str
+    expires_at: str
+    bundle_digest: str
+    release: FederatedApplicationRelease
+
+
+class FederatedApplicationReleaseMetadata(TypedDict):
+    resource_ref: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH}]
+    resource_revision: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    consistency: Literal["current"]
+    read_mode: Literal["current", "exact"]
+    cut: RegistryCutInput
+
+
+class FederatedApplicationReleaseResult(TypedDict):
+    observation: FederatedApplicationReleaseObservation
+    registry: FederatedApplicationReleaseMetadata
+
+
+class FederatedApplicationReleaseEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: FederatedApplicationReleaseResult
     error: ApplicationRegistryReadError
     audit_event_id: str
     meta: dict[str, Any]
@@ -2402,6 +2449,29 @@ def read_application_catalog_entry(
             "read": _registry_read_payload(read),
         },
     )
+
+
+@public_contract(
+    capabilities=("applications.read",), effects=("root_control_plane_read",),
+    errors=("registry_resync_required", "registry_read_unsupported", "application_registry_unavailable",
+            "invalid_request", "not_found", "forbidden"),
+    boundedness={"kind": "single_result"}, pagination={"supported": False, "arguments": []},
+    stability="experimental", since="1.5.0",
+    runtime_support={"registry_read_profile": federated_release_read_profile(), "registry_operation": "get"},
+)
+def read_federated_application_release(
+    application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}],
+    release_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}],
+    *,
+    metadata_root_key_id: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}],
+    read: RegistryReadInput = _DEFAULT_REGISTRY_READ,
+) -> FederatedApplicationReleaseEnvelope:
+    """Read one signed public release and its current cut from the receiving Core."""
+    address = FederatedReleaseAddress(metadata_root_key_id, application_id, release_digest)
+    return _call_application_registry_tool("applications.observe_federated_release", arguments={
+        "application_id": address.application_id, "release_digest": address.release_digest,
+        "metadata_root_key_id": address.metadata_root_key_id, "read": _registry_read_payload(read),
+    })
 
 
 @public_contract(
@@ -6309,6 +6379,7 @@ __all__ = [
     "read_application_catalog_changes",
     "read_application_catalog_entry",
     "read_application_catalog_page",
+    "read_federated_application_release",
     "list_system_application_summaries",
     "list_catalog",
     "list_development_projects",

@@ -59,8 +59,9 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     from adaos.services.root_mcp import tokens
     from adaos.apps.api import root_endpoints
     from adaos.services.applications.registry_read import application_registry_read_profile
+    from test_application_trusted_metadata import _authority, _records, _target
 
-    store, _projection, _service = catalog
+    store, projection, _service = catalog
     # The shared candidate fixture deliberately bypasses model enrichment.
     # This cross-surface output schema check must exercise its real owner
     # projection, including the required conditions/navigation fields.
@@ -82,7 +83,8 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     })
     assert listed.status_code == 200
     tools = {item["name"]: item for item in listed.json()["result"]["tools"]}
-    assert set(tools) == {"applications.list", "applications.show", "applications.changes"}
+    assert set(tools) == {"applications.list", "applications.show", "applications.changes",
+                          "applications.observe_federated_release"}
     for name, definition in tools.items():
         assert definition["inputSchema"] == mcp_service.get_tool_contract(name).input_schema
     calls = bridge_through_fixture_http(client, monkeypatch)
@@ -116,6 +118,17 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     assert [(item["resource_ref"], item["kind"], item["revision"]) for item in changes["changes"]] == [
         ("application:alpha", "upsert", 2),
     ]
+    authority = _authority(tmp_path)
+    root = authority.signers["root"].key_id
+    application, release = _records()
+    now = datetime.now(timezone.utc)
+    projection.federation.import_catalog(root, authority.publish((_target(authority),), now=now), now=now)
+    remote = read("applications.observe_federated_release", {
+        "application_id": application.application_id, "release_digest": release.release_digest,
+        "metadata_root_key_id": root,
+    })
+    assert remote["observation"]["release"]["publisher_ref"] == application.publisher_ref
+    assert remote["registry"]["cut"]["collection_ref"] == "applications:federated_releases"
 
     arguments = {"application_id": "absent", "view": "summary", "read": {"mode": "current"}}
     absent_rpc = client.post("/v1/root/mcp", headers=auth, json={
@@ -135,7 +148,7 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     assert error["details"] == {
         "reason_code": "application_not_found", "read_status": "not_found", "retryable": False,
     }
-    assert len(calls) == 4 and all(call[1] == "/v1/root/mcp/call" for call in calls)
+    assert len(calls) == 5 and all(call[1] == "/v1/root/mcp/call" for call in calls)
 
 
 def test_published_application_change_snapshot_query_is_the_actual_supported_profile(reader):
@@ -806,6 +819,100 @@ def test_sdk_application_read_crosses_local_http_and_root_dispatcher(
         "ApplicationsCatalogReader",
         "skill:mail_reader",
     )
+
+
+def test_federated_release_read_uses_authenticated_mcp_and_sdk(catalog, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from jsonschema import Draft202012Validator
+
+    from adaos.apps.api import server as api_server
+    from adaos.services import runtime_executor
+    from adaos.services.root_mcp.applications_plane import contracts
+    from test_application_trusted_metadata import NOW, _authority, _records, _target
+
+    store, projection, _ = catalog
+    original_applications = store.list_applications()
+    original_installations = store.list_installations()
+    _mcp_fixture(catalog, monkeypatch)
+    authority = _authority(tmp_path)
+    root = authority.signers["root"].key_id
+    application, release = _records()
+    now = datetime.now(timezone.utc)
+    private = dict(_target(authority), application_id="private_foreign", visibility="private")
+    projection.federation.import_catalog(root, authority.publish((_target(authority), private), now=now), now=now)
+
+    monkeypatch.setenv("ADAOS_TOKEN", "fixture-local-token")
+    monkeypatch.setattr(api_server, "get_ctx", lambda: SimpleNamespace(config=SimpleNamespace(subnet_id="publisher")))
+    monkeypatch.setattr(api_server, "invoke_root_mcp_tool", mcp_service.invoke_tool)
+
+    async def dispatch(function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_executor, "run_runtime_interactive", dispatch)
+    context = SimpleNamespace(skill_ctx=SimpleNamespace(get=lambda: SimpleNamespace(name="mail_reader")))
+    monkeypatch.setattr(sdk, "require_ctx", lambda *_args: context)
+    capabilities = []
+    monkeypatch.setattr(sdk, "require_skill_capability", lambda _ctx, capability: capabilities.append(capability))
+    client = TestClient(api_server.app)
+    tool_id = "applications.observe_federated_release"
+    arguments = {"application_id": application.application_id, "release_digest": release.release_digest,
+                 "metadata_root_key_id": root}
+
+    def call_http(tool_id, *, arguments, capability_profile, actor, **_kwargs):
+        response = client.post("/api/admin/root_mcp/call", headers={"X-AdaOS-Token": "fixture-local-token"},
+                               json={"tool_id": tool_id, "arguments": dict(arguments),
+                                     "capability_profile": capability_profile, "actor": actor})
+        assert response.status_code == 200
+        return response.json()
+
+    monkeypatch.setattr(sdk_root_mcp, "call_local_root_mcp_tool", call_http)
+    current = call_http(tool_id, arguments=arguments, capability_profile="ApplicationsCatalogReader",
+                        actor="skill:mail_reader")
+    assert current["response"]["ok"] is True
+    contract = next(item for item in contracts() if item.id == tool_id)
+    Draft202012Validator(contract.output_schema).validate(current["response"])
+    result = current["response"]["result"]
+    assert result["observation"]["release"] == {
+        "application_id": application.application_id, "release_digest": release.release_digest,
+        "publisher_ref": application.publisher_ref, "version": release.project_release.version,
+        "declared_channels": ["stable"], "status": "active",
+    }
+    cut = result["registry"]["cut"]
+    observed = sdk.read_federated_application_release(
+        application.application_id, release.release_digest, metadata_root_key_id=root,
+        read={"mode": "exact", "cut": cut})
+    assert observed["ok"] and observed["result"]["registry"]["cut"] == cut
+    assert capabilities == ["applications.read"]
+    assert store.list_installations() == original_installations
+    assert store.list_applications() == original_applications
+
+    missing = call_http(tool_id, arguments=arguments | {"application_id": "private_foreign"},
+                        capability_profile="ApplicationsCatalogReader", actor="skill:mail_reader")
+    assert missing["response"]["error"]["code"] == "not_found"
+    assert not missing["response"].get("result")
+    expired_authority = _authority(tmp_path / "expired")
+    expired_root = expired_authority.signers["root"].key_id
+    projection.federation.import_catalog(
+        expired_root, expired_authority.publish((_target(expired_authority),), now=NOW), now=NOW)
+    expired = call_http(tool_id, arguments=arguments | {"metadata_root_key_id": expired_root},
+                        capability_profile="ApplicationsCatalogReader", actor="skill:mail_reader")
+    assert expired["response"]["error"]["details"] == {
+        "reason_code": "federated_release_expired", "read_status": "stale", "retryable": False,
+    }
+    assert not expired["response"].get("result")
+
+    updated = authority.publish((_target(authority, status="yanked"),), now=now)
+    projection.federation.import_catalog(root, updated, now=now)
+    changed = call_http(tool_id, arguments=arguments | {"read": {"mode": "exact", "cut": cut}},
+                        capability_profile="ApplicationsCatalogReader", actor="skill:mail_reader")
+    assert changed["response"]["error"]["code"] == "registry_resync_required"
+    latest = call_http(tool_id, arguments=arguments, capability_profile="ApplicationsCatalogReader",
+                       actor="skill:mail_reader")
+    assert latest["response"]["result"]["observation"]["release"]["status"] == "yanked"
+    denied = client.post("/api/admin/root_mcp/call", headers={"X-AdaOS-Token": "invalid"},
+                         json={"tool_id": tool_id, "arguments": arguments,
+                               "capability_profile": "ApplicationsCatalogReader"})
+    assert denied.status_code == 401
 
 
 def test_issued_root_grant_revocation_during_hydration_does_not_return_records(catalog, monkeypatch):

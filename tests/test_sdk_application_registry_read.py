@@ -372,6 +372,24 @@ def test_sdk_registry_read_contract_exports_cut_and_resync_shapes():
     }
 
 
+def test_federated_release_sdk_describes_the_same_exact_read_as_mcp():
+    from jsonschema import Draft202012Validator
+    from adaos.services.root_mcp.applications_plane import contracts
+    from adaos.services.root_mcp.registry_read_schema import registry_read_profile_schema
+
+    name = "adaos.sdk.applications.read_federated_application_release"
+    tool = next(item for item in export(level="std", query="read_federated_application_release", limit=20)["tools"]
+                if item["name"] == name)
+    mcp = next(item for item in contracts() if item.id == "applications.observe_federated_release")
+    profile = tool["contract"]["runtime_support"]["registry_read_profile"]
+    assert profile == mcp.metadata["registry_read_profile"]
+    Draft202012Validator(registry_read_profile_schema()).validate(profile)
+    assert profile["read_modes"] == ["current", "exact"]
+    assert profile["page"]["supported"] is False
+    for field in ("metadata_root_key_id", "release_digest", "application_id"):
+        assert tool["input_schema"]["properties"][field]["pattern"] == mcp.input_schema["properties"][field]["pattern"]
+
+
 def test_sdk_application_read_bounds_match_root_mcp_contracts():
     from adaos.services.root_mcp.applications_plane import contracts as root_contracts
 

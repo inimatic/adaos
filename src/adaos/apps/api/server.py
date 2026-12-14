@@ -4194,6 +4194,7 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Resp
         "applications.reorder_home": "applications.apply",
         "applications.update_settings": "applications.apply",
         "applications.show": "applications.read",
+        "applications.observe_federated_release": "applications.read",
         "applications.access.show": "applications.read",
         "applications.access.users": "applications.read",
         "applications.access.reviews": "applications.read",

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Mapping, TYPE_CHECKING
 
 from adaos.domain.artifact_release import canonical_json_bytes, canonical_payload_digest
+from adaos.ports.resource_registry import MAX_REGISTRY_RESOURCE_REF_LENGTH
 from adaos.services.artifact_pipeline.storage import mutation_lock
 
 from .trusted_metadata import TrustedMetadataClient, TrustedMetadataError, VerifiedApplicationTargets
@@ -21,6 +23,12 @@ _PUBLISHER_REF = re.compile(r"subnet:[a-z0-9][a-z0-9_.-]{0,127}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _VERSION = re.compile(r"[0-9][A-Za-z0-9.+-]{0,127}")
 _RELEASE_FAMILY = "application_release"
+FEDERATED_RELEASE_RESOURCE_KIND = "federated-application-release"
+FEDERATED_RELEASE_COLLECTION = "applications:federated_releases"
+FEDERATED_RELEASE_STATUSES = ("active", "yanked", "revoked", "emergency_disabled", "publisher_key_revoked")
+_RELEASE_SUMMARY_FIELDS = frozenset({
+    "application_id", "release_digest", "publisher_ref", "version", "declared_channels", "status",
+})
 
 
 def _fact_id(authority: str, application_id: str, release_digest: str) -> str:
@@ -31,6 +39,31 @@ def _fact_id(authority: str, application_id: str, release_digest: str) -> str:
 
 def _field(pattern: re.Pattern[str], value: Any) -> bool:
     return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+@dataclass(frozen=True, slots=True)
+class FederatedReleaseAddress:
+    metadata_root_key_id: str
+    application_id: str
+    release_digest: str
+
+    def __post_init__(self) -> None:
+        if (not _field(_DIGEST, self.metadata_root_key_id) or not _field(_DIGEST, self.release_digest)
+                or not _field(_APPLICATION_ID, self.application_id)):
+            raise ValueError("invalid federated Application release address")
+
+    @property
+    def resource_ref(self) -> str:
+        return f"{FEDERATED_RELEASE_RESOURCE_KIND}:{self.metadata_root_key_id}:{self.application_id}:{self.release_digest}"
+
+    @classmethod
+    def from_resource_ref(cls, value: str) -> FederatedReleaseAddress:
+        if not isinstance(value, str) or len(value) > MAX_REGISTRY_RESOURCE_REF_LENGTH:
+            raise ValueError("invalid federated Application release address")
+        parts = value.split(":")
+        if len(parts) != 6 or parts[0] != FEDERATED_RELEASE_RESOURCE_KIND:
+            raise ValueError("invalid federated Application release address")
+        return cls(":".join(parts[1:3]), parts[3], ":".join(parts[4:]))
 
 
 def _public_releases(snapshot: VerifiedApplicationTargets) -> list[dict[str, Any]]:
@@ -139,7 +172,8 @@ class ApplicationFederationProjection:
         if (now or datetime.now(timezone.utc)).astimezone(timezone.utc) >= datetime.fromisoformat(row["expires_at"]):
             return {"state": "stale"}
         record = json.loads(row["payload_json"])
-        if (canonical_payload_digest(record) != row["payload_digest"]
+        if (not isinstance(record, dict) or set(record) != _RELEASE_SUMMARY_FIELDS
+                or canonical_payload_digest(record) != row["payload_digest"]
                 or record["application_id"] != application_id or record["release_digest"] != release_digest
                 or record["publisher_ref"] != row["origin_ref"]):
             raise TrustedMetadataError("federated Application release projection is invalid")

@@ -47,10 +47,13 @@ def registry_read_profile_schema() -> dict[str, object]:
         "at_least": {"enum": ["same_epoch_current_or_later", "unsupported"]},
         "retained_snapshots": {"const": False},
         "cut_binding": {"type": "string"},
-        "page": schema_object(properties={
+        "page": {"anyOf": [schema_object(properties={
             "collection_ref": collection, "maximum_items": {"const": MAX_REGISTRY_PAGE_ITEMS},
             "cursor": {"const": "current_cut_opaque"},
-        }, required=["collection_ref", "maximum_items", "cursor"]),
+        }, required=["collection_ref", "maximum_items", "cursor"]), schema_object(properties={
+            "collection_ref": collection, "supported": {"const": False},
+            "reason_code": {"const": "registry_query_unsupported"},
+        }, required=["collection_ref", "supported", "reason_code"])]},
         "changes": {"anyOf": [schema_object(properties={
             "collection_ref": collection, "maximum_items": {"const": MAX_REGISTRY_CHANGE_BATCH_ITEMS},
             "filtered": {"const": False}, "semantics": {"const": "invalidation"},
@@ -115,7 +118,9 @@ def registry_read_schema() -> dict[str, object]:
     )
 
 
-def registry_read_witness_properties(*, addressed: bool = False) -> dict[str, object]:
+def registry_read_witness_properties(
+    *, addressed: bool = False, resource_revision_schema: Mapping[str, object] | None = None,
+) -> dict[str, object]:
     """Return the common owner-issued witness fields on a successful read."""
     properties: dict[str, object] = {
         "consistency": {"const": "current"},
@@ -129,7 +134,8 @@ def registry_read_witness_properties(*, addressed: bool = False) -> dict[str, ob
                 "minLength": 1,
                 "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH,
             },
-            "resource_revision": {"type": "integer", "minimum": 1},
+            "resource_revision": dict(resource_revision_schema) if resource_revision_schema is not None
+            else {"type": "integer", "minimum": 1},
             **properties,
         }
     return properties

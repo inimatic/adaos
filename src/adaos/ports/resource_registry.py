@@ -59,7 +59,7 @@ def describe_current_registry_profile(
     explicit_subnet_scope: bool, cut_binding: str,
     covers: tuple[str, ...], excludes: tuple[str, ...],
     supports_at_least: bool = True, filtered_visibility: bool = False,
-    maximum_observed_addresses: int | None = None,
+    maximum_observed_addresses: int | None = None, supports_query: bool = True,
 ) -> dict[str, Any]:
     """Describe an implemented local read profile, not a capability grant.
 
@@ -68,7 +68,7 @@ def describe_current_registry_profile(
     reader nor claims that every RegistryReadPort supports these guarantees.
     """
     if ((change_collection is None) != (snapshot_query is None)
-            or change_collection is not None and not change_collection.strip()):
+            or change_collection is not None and (not change_collection.strip() or not supports_query)):
         raise ValueError("a change profile requires its collection and snapshot query")
     if filtered_visibility and (type(maximum_observed_addresses) is not int or maximum_observed_addresses < 1):
         raise ValueError("a filtered observation profile requires an explicit owner-work bound")
@@ -86,8 +86,9 @@ def describe_current_registry_profile(
         "at_least": "same_epoch_current_or_later" if supports_at_least else "unsupported",
         "retained_snapshots": False,
         "cut_binding": cut_binding,
-        "page": {"collection_ref": collection, "maximum_items": MAX_REGISTRY_PAGE_ITEMS,
-                 "cursor": "current_cut_opaque"},
+        "page": ({"collection_ref": collection, "maximum_items": MAX_REGISTRY_PAGE_ITEMS,
+                  "cursor": "current_cut_opaque"} if supports_query
+                 else {"collection_ref": collection, "supported": False, "reason_code": "registry_query_unsupported"}),
         "changes": ({"collection_ref": change_collection, "maximum_items": MAX_REGISTRY_CHANGE_BATCH_ITEMS,
                      "filtered": False, "semantics": "invalidation", "snapshot_query": dict(snapshot_query),
                      "resume": "complete_snapshot_cut"} if change_collection is not None
