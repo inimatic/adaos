@@ -2934,6 +2934,7 @@ def get_application(
                 development=_local_development_index(application_id=token),
                 webspace_id=webspace_id,
             )[0]
+            model = _with_application_runtime_facts(model, token, webspace_id)
             local = (
                 dict(model.get("local_development"))
                 if isinstance(model.get("local_development"), Mapping)
@@ -2998,10 +2999,18 @@ def get_application(
                     / ".adaos"
                     / "workspace.lock.json"
                 )
+                lifecycle = model.get("lifecycle")
+                runtime_admission = lifecycle.get("runtime") if isinstance(lifecycle, Mapping) else None
+                if not isinstance(runtime_admission, Mapping):
+                    runtime_admission = (
+                        {"admission": "unavailable", "reason": "RuntimeObservationUnavailable"}
+                        if isinstance(lifecycle, Mapping) and lifecycle.get("freshness") == "unavailable" else None
+                    )
                 model["cbs_lifecycle"] = cbs.lifecycle_projection(
                     f"application:{token}",
                     compatibility_application_ref=compatibility_application_ref,
                     runtime_selection=selection_value,
+                    runtime_admission=runtime_admission,
                     local_development=local,
                     workspace_lock=workspace_lock,
                 )
@@ -3009,7 +3018,7 @@ def get_application(
                 # Lightweight SDK contract tests may deliberately replace the
                 # Application store without bootstrapping an AgentContext.
                 pass
-            return _with_application_runtime_facts(model, token, webspace_id)
+            return model
     raise FileNotFoundError(f"Application not found: {token}")
 
 

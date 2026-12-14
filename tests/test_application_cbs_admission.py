@@ -721,6 +721,33 @@ def test_current_capability_binding_reads_committed_member_not_latest_admission(
         service.observe_current_binding(**address)
 
 
+def test_lifecycle_distinguishes_unreadable_native_admission_from_unresolved(tmp_path):
+    import hashlib
+
+    plan, packages = _release(tmp_path)
+    state = tmp_path / "state"
+    compilation = _compilation()
+    app_ref = compilation["application_ref"]
+    cbs = ApplicationCBSService(state)
+    cbs.register(compilation)
+    selected = {"source": "local_trial", "release_digest": plan.release.release_digest, "revision": 1}
+    before = cbs.lifecycle_projection(app_ref, runtime_selection=selected)
+    assert before["resolution"]["status"] == "unresolved"
+    service = NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW)
+    native = service.admit(application_ref=app_ref, compilation=compilation, release_plan=plan,
+                           package_store=packages, workspace_ref="trial:observed")
+    assert cbs.lifecycle_projection(app_ref, runtime_selection=selected)["resolution"]["status"] == "admitted"
+    key = hashlib.sha256(app_ref.encode()).hexdigest()
+    name = native["admission_digest"].removeprefix("sha256:") + ".json"
+    (service.root / key / "records" / name).write_text("{}", encoding="utf-8")
+
+    after = cbs.lifecycle_projection(app_ref, runtime_selection=selected)
+    assert after["requirement"]["status"] == "compiled"
+    assert after["resolution"]["status"] == "not_available"
+    assert after["resolution"]["reason"] == "native_admission_unavailable"
+    assert after["resolution"]["admission_digest"] is None
+
+
 def test_exact_cbs_admission_address_rejects_different_self_verified_record(tmp_path):
     plan, packages = _release(tmp_path)
     service = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW)

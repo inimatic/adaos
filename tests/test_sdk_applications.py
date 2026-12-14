@@ -772,6 +772,32 @@ def test_full_detail_observes_logical_beta_before_the_first_workspace_placement(
     assert projection["cbs_lifecycle"] == beta
 
 
+@pytest.mark.parametrize(('admission', 'same_release', 'status'), [
+    ('admitted', True, 'trial_active'), ('expiring', True, 'trial_expiring'),
+    ('expired', True, 'expired'), ('recovery_required', True, 'blocked'),
+    ('unavailable', True, 'not_available'), ('admitted', False, 'stale'),
+])
+def test_application_cbs_detail_reports_the_current_runtime_admission(tmp_path, monkeypatch, admission,
+                                                              same_release, status) -> None:
+    beta = {"source": "local_trial", "release_digest": "sha256:" + "a" * 64, "revision": 4}
+    model = {"application": {"application_id": "notes"}, "selected_edition": beta, "runtime_selections": []}
+    current = {**beta, "admission": admission, "reason": "ObservedAdmission", "selected": True}
+    if not same_release:
+        current["release_digest"] = "sha256:" + "b" * 64
+    monkeypatch.setattr(applications, "_application_models", lambda **_: [model])
+    monkeypatch.setattr(applications, "_local_development_index", lambda **_: {})
+    monkeypatch.setattr(applications, "_enrich_application_models", lambda models, **_: [dict(models[0])])
+    monkeypatch.setattr(applications, "_with_application_runtime_facts",
+                        lambda value, *_: {**value, "lifecycle": {"runtime": current}})
+    monkeypatch.setattr(applications, "_state_dir", lambda: tmp_path)
+    monkeypatch.setattr(applications, "require_ctx", lambda *_: SimpleNamespace(paths=SimpleNamespace(workspace_dir=lambda: tmp_path)))
+    projection = applications.get_application("notes", webspace_id="new-home")
+    activation = projection["cbs_lifecycle"]["activation"]
+    assert activation["status"] == status
+    assert activation["release_digest"] == beta["release_digest"]
+    assert activation["reason"] == ("ObservedAdmission" if same_release else "RuntimeSelectionChanged")
+
+
 def test_sdk_component_placement_plans_forward_exact_cas_context(monkeypatch) -> None:
     stub = _StubService()
     monkeypatch.setattr(applications, "_service", lambda: stub)

@@ -468,7 +468,10 @@ class ApplicationCBSService:
                     return None, False, exc.reason
             except (OSError, ValueError, KeyError, TypeError):
                 return None, False, "workspace_admission_unavailable"
-        return self._inspect_admission(canonical_ref, expected_release), False, None
+        try:
+            return self._inspect_admission(canonical_ref, expected_release), False, None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None, False, "native_admission_unavailable"
 
     def _lifecycle_requirement_source(
         self, requested: str, canonical_ref: str, expected_release: str, admission: Mapping[str, Any] | None,
@@ -613,6 +616,7 @@ class ApplicationCBSService:
         application_ref: str,
         *,
         runtime_selection: Mapping[str, Any] | None = None,
+        runtime_admission: Mapping[str, Any] | None = None,
         local_development: Mapping[str, Any] | None = None,
         workspace_lock: WorkspaceLock | Mapping[str, Any] | None = None,
         compatibility_application_ref: str | None = None,
@@ -647,7 +651,7 @@ class ApplicationCBSService:
             canonical_ref = fallback_ref
             compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission)
         if not expected_release:
-            admission = self._inspect_admission(canonical_ref, expected_release)
+            admission, _, admission_unavailable = self._inspect_lifecycle_admission(canonical_ref, "", None)
         development = dict(local_development or {})
         trial = (
             dict(development.get("trial"))
@@ -729,7 +733,10 @@ class ApplicationCBSService:
             resolution["basis"] = "workspace_lock"
         if admission_unavailable:
             resolution["reason"] = admission_unavailable
-            resolution["summary"] = "The active Workspace admission could not be verified"
+            resolution["summary"] = (
+                "The native CBS admission could not be verified" if admission_unavailable == "native_admission_unavailable"
+                else "The active Workspace admission could not be verified"
+            )
         admitted_plans = (
             list(admission.get("plans") or [])
             if resolution_admitted and admission is not None
@@ -772,6 +779,26 @@ class ApplicationCBSService:
             "release_digest": selection.get("release_digest"),
             "revision": selection.get("revision"),
         }
+        if runtime_admission is not None and expected_release:
+            observed_digest = runtime_admission.get("release_digest")
+            observed_source = runtime_admission.get("source")
+            if runtime_admission.get("selected") is False or (
+                observed_digest and (observed_digest != expected_release or observed_source != source)
+            ):
+                activation.update(status="stale", reason="RuntimeSelectionChanged",
+                                  summary="The selected release changed while reading Application detail")
+            else:
+                admission_status = runtime_admission.get("admission")
+                activation.update(admission=admission_status, reason=runtime_admission.get("reason"))
+                if not observed_digest or admission_status not in {"admitted", "expiring", "expired", "recovery_required"}:
+                    activation.update(status="not_available", summary="Current runtime admission could not be verified")
+                elif admission_status != "admitted":
+                    status, summary = {
+                        "expiring": ("trial_expiring", "The selected Beta Trial is expiring"),
+                        "expired": ("expired", "The selected Beta Trial has expired"),
+                        "recovery_required": ("blocked", "The runtime transition awaits recovery"),
+                    }[admission_status]
+                    activation.update(status=status, summary=summary)
 
         lock_value = workspace_lock.to_dict() if isinstance(workspace_lock, WorkspaceLock) else dict(workspace_lock or {})
         slots = (
