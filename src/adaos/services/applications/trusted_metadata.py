@@ -375,6 +375,32 @@ class TrustedMetadataClient:
             raise TrustedMetadataError(f"{role} metadata signature threshold is not met")
         return signed
 
+    @staticmethod
+    def _require_monotonic_roles(
+        state: Mapping[str, Any], versions: Mapping[str, int], role_digests: Mapping[str, str], bundle_digest: str,
+    ) -> None:
+        high_water = state.get("versions") or {}
+        accepted = state.get("role_digests")
+        if accepted is None:
+            trusted_root = state.get("trusted_root")
+            accepted = {"root": canonical_payload_digest(dict(trusted_root["signed"]))} if trusted_root else {}
+        elif not isinstance(accepted, Mapping) or set(accepted) != set(_ROLES):
+            raise TrustedMetadataError("metadata client role digests are corrupt")
+        for role, version in versions.items():
+            previous = int(high_water.get(role) or 0)
+            if version < previous:
+                raise TrustedMetadataError(f"{role} metadata rollback detected")
+            if version != previous:
+                continue
+            accepted_digest = accepted.get(role)
+            if accepted_digest is None:
+                # Legacy clients retained the full bundle digest and the root
+                # body. Identical replay can bind the remaining role digests.
+                if state.get("last_bundle_digest") != bundle_digest:
+                    raise TrustedMetadataError(f"{role} metadata version requires the accepted bundle")
+            elif accepted_digest != role_digests[role]:
+                raise TrustedMetadataError(f"{role} metadata version {version} has different content")
+
     def verify_release(
         self,
         bundle: Mapping[str, Any],
@@ -389,6 +415,8 @@ class TrustedMetadataClient:
         observed_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         with mutation_lock(self.lock_path, timeout_s=30.0):
             state = self._state()
+            if state.get("pinned_root_key_id", self.pinned_root_key_id) != self.pinned_root_key_id:
+                raise TrustedMetadataError("metadata client state belongs to another pinned root")
             root = bundle.get("root")
             if not isinstance(root, Mapping):
                 raise TrustedMetadataError("metadata bundle has no root")
@@ -413,11 +441,12 @@ class TrustedMetadataClient:
                     raise TrustedMetadataError(f"metadata bundle has no {role}")
                 keys, threshold = self._role_keys(root, role)
                 signed[role] = self._verify_envelope(envelope, role=role, keys=keys, threshold=threshold)
-            versions = {role: int(signed[role].get("version") or 0) for role in _ROLES}
-            high_water = state.get("versions") or {}
-            for role, version in versions.items():
-                if version < int(high_water.get(role) or 0):
-                    raise TrustedMetadataError(f"{role} metadata rollback detected")
+            versions = {role: signed[role].get("version") for role in _ROLES}
+            if any(type(version) is not int or version < 1 for version in versions.values()):
+                raise TrustedMetadataError("metadata role version is invalid")
+            role_digests = {role: canonical_payload_digest(dict(value)) for role, value in signed.items()}
+            bundle_digest = canonical_payload_digest(dict(bundle))
+            self._require_monotonic_roles(state, versions, role_digests, bundle_digest)
             snapshot_meta = signed["snapshot"].get("meta")
             freshness_snapshot = signed["freshness"].get("snapshot")
             if not isinstance(snapshot_meta, Mapping) or not isinstance(freshness_snapshot, Mapping):
@@ -439,6 +468,21 @@ class TrustedMetadataClient:
             raw_targets = signed["targets"].get("targets")
             if not isinstance(raw_targets, list):
                 raise TrustedMetadataError("targets metadata is invalid")
+            if not expired and (state.get("last_bundle_digest") != bundle_digest or "role_digests" not in state):
+                # Admission of the signed generation is independent of whether
+                # the requested release is still eligible in that generation.
+                atomic_write_json(
+                    self.state_path,
+                    {
+                        "schema": "adaos.application.metadata_client_state.v1",
+                        "pinned_root_key_id": self.pinned_root_key_id,
+                        "versions": versions,
+                        "role_digests": role_digests,
+                        "trusted_root": dict(root),
+                        "last_bundle_digest": bundle_digest,
+                        "updated_at": _iso(observed_at),
+                    },
+                )
             matches = [
                 item for item in raw_targets
                 if isinstance(item, Mapping)
@@ -473,16 +517,6 @@ class TrustedMetadataClient:
                     "expired_roles": expired,
                     "target": target,
                 }
-            atomic_write_json(
-                self.state_path,
-                {
-                    "schema": "adaos.application.metadata_client_state.v1",
-                    "versions": versions,
-                    "trusted_root": dict(root),
-                    "last_bundle_digest": canonical_payload_digest(dict(bundle)),
-                    "updated_at": _iso(observed_at),
-                },
-            )
             return {
                 "status": "verified",
                 "application_id": application_id,

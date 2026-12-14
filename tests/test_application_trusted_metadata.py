@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -124,6 +125,43 @@ def test_signed_metadata_bundle_verifies_and_rejects_rollback_and_mix(tmp_path: 
     mixed["targets"] = first["targets"]
     with pytest.raises(TrustedMetadataError, match="rollback|mix-and-match"):
         _verify(client, mixed, now=NOW + timedelta(minutes=2))
+
+
+@pytest.mark.parametrize("legacy_state", [False, True])
+def test_same_version_cannot_replace_the_committed_roles(tmp_path: Path, legacy_state: bool) -> None:
+    authority = _authority(tmp_path)
+    client = _client(tmp_path, authority)
+    first = authority.publish((_target(authority),), now=NOW)
+    _verify(client, first)
+
+    if legacy_state:
+        persisted = client._state()
+        persisted.pop("role_digests", None)
+        client.state_path.write_text(json.dumps(persisted), encoding="utf-8")
+
+    alternate = TrustedMetadataAuthority(tmp_path / "alternate", signers=authority.signers)
+    changed = alternate.publish(({**_target(authority), "channels": ["beta"]},), now=NOW)
+    previous = client.state_path.read_bytes()
+    with pytest.raises(TrustedMetadataError, match="version .*different content|accepted bundle"):
+        _verify(client, changed)
+    assert client.state_path.read_bytes() == previous
+
+    assert _verify(client, first)["target"]["channels"] == ["stable"]
+    assert set(client._state()["role_digests"]) == {"root", "targets", "snapshot", "freshness"}
+
+
+def test_rejected_release_cannot_hide_a_newer_authoritative_generation(tmp_path: Path) -> None:
+    authority = _authority(tmp_path)
+    client = _client(tmp_path, authority)
+    first = authority.publish((_target(authority),), now=NOW)
+    _verify(client, first)
+
+    next_time = NOW + timedelta(minutes=1)
+    yanked = authority.publish((_target(authority, status="yanked"),), now=next_time)
+    with pytest.raises(TrustedMetadataError, match="yanked"):
+        _verify(client, yanked, now=next_time)
+    with pytest.raises(TrustedMetadataError, match="rollback"):
+        _verify(client, first, now=next_time)
 
 
 def test_metadata_rejects_wrong_publisher_size_yank_revocation_and_disable(tmp_path: Path) -> None:
