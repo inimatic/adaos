@@ -281,6 +281,51 @@ def test_prepared_pin_basis_uses_exact_release_access_and_unplaced_logical_trial
     assert r.store.read_application_runtime_channel('family_tasks') == r.native
 
 
+def test_sdk_single_beta_pin_only_observes_its_addressed_release(prepared_pins, monkeypatch):
+    from adaos.sdk import applications
+    from adaos.services import desktop_access
+    from adaos.services.policy.caller import verified_caller
+
+    r = prepared_pins
+    monkeypatch.setattr(desktop_access, 'require_sdk_desktop', lambda *_args, **_kwargs: r.pins.user)
+    native_release = r.store.get_release
+    reads = []
+
+    def read(application_id, digest):
+        reads.append((application_id, digest))
+        return native_release(application_id, digest)
+
+    monkeypatch.setattr(r.store, 'get_release', read)
+    with verified_caller(r.pins.user.actor):
+        result = applications.set_home_pinned('family_tasks', pinned=True, webspace_id='desk')
+
+    assert result['pinned'] and result['application_ref'] == 'scenario:family_tasks'
+    assert reads == [('family_tasks', r.beta.release_digest)]
+    assert r.pins.writes[-1] == ('pinned', ['scenario:private', 'scenario:family_tasks'], 'desk')
+    assert r.store.read_application_runtime_channel('family_tasks') == r.native
+
+
+def test_single_pin_recognizes_pending_changes_only_on_its_application(prepared_pins):
+    r = prepared_pins
+    target_id = r.beta.application_id
+    original_cut = r.nav.desktop_catalog_cut(space='workspace', application_id=target_id)
+    other = r.store.get_application('stable_pin')
+    r.nav.begin_definition(other.application_id, replace(other, revision=other.revision + 1))
+    with pytest.raises(desktop_applications.DesktopPinChoicesUnavailable):
+        desktop_applications.desktop_application_choices('desk', r.pins.user)
+
+    assert r.nav.desktop_catalog_cut(space='workspace', application_id=target_id) == original_cut
+    assert desktop_applications.set_desktop_application_pin('desk', target_id, pinned=True, principal=r.pins.user)['pinned']
+    assert r.store.read_application_runtime_channel(target_id) == r.native
+
+    target = r.store.get_application(target_id)
+    r.nav.begin_definition(target_id, replace(target, revision=target.revision + 1))
+    before = list(r.pins.writes)
+    with pytest.raises(desktop_applications.DesktopPinChoicesUnavailable):
+        desktop_applications.set_desktop_application_pin('desk', target_id, pinned=False, principal=r.pins.user)
+    assert r.pins.writes == before
+
+
 def test_prepared_pin_basis_dirty_or_changed_refuses_before_effect(prepared_pins, monkeypatch):
     r = prepared_pins
     intent = r.nav.begin_selection(r.native, r.nav.prepare_selection_interface(r.native))

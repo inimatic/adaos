@@ -4087,19 +4087,10 @@ def set_home_pinned(
     from adaos.services.policy.caller import current_caller
     if current_caller() is not None:
         from adaos.services.desktop_access import DesktopAccessService, require_sdk_desktop
-        from adaos.services.desktop_applications import desktop_application_choices, set_desktop_application_pins
+        from adaos.services.desktop_applications import set_desktop_application_pin
         principal = require_sdk_desktop(webspace, capability="desktop.applications.pin")
         if not DesktopAccessService().allowed(principal, webspace, administer=True):
-            choices = desktop_application_choices(webspace, principal)
-            choice = next((item for item in choices if item['application_id'] == application_id), None)
-            if choice is None:
-                raise PermissionError("desktop_application_unavailable")
-            selected = {item['application_id'] for item in choices if item['pinned']}
-            if pinned:
-                selected.add(application_id)
-            else:
-                selected.discard(application_id)
-            set_desktop_application_pins(webspace, sorted(selected), principal)
+            choice = set_desktop_application_pin(webspace, application_id, pinned=pinned, principal=principal)
             return {"schema": "adaos.application.home_projection.v1", "application_id": application_id,
                     "application_ref": choice['application_ref'], "webspace_id": webspace,
                     "installed": True, "pinnable": True, "pinned": bool(pinned), "status": "ready"}

@@ -1235,9 +1235,23 @@ class ApplicationNavigationProjection:
                 con, state, after=after, limit=max(1, min(int(limit), MAX_REGISTRY_CHANGE_BATCH_ITEMS))
             )
 
-    def desktop_catalog_cut(self, *, space: str) -> str | None:
-        from .registry_catalog import desktop_catalog_cut, desktop_projection_pending
+    @staticmethod
+    def _launcher_cut(con: sqlite3.Connection, state: sqlite3.Row, *, space: str,
+                      application_id: str | None = None) -> str:
+        from .registry_catalog import application_launcher_witness, desktop_catalog_cut, desktop_projection_pending
 
+        if desktop_projection_pending(con, application_id):
+            raise NavigationProjectionUnavailable("desktop_catalog_projection_pending")
+        if application_id is None:
+            return desktop_catalog_cut(state, space=space, profile_version=NAVIGATION_PROFILE_VERSION)
+        return canonical_payload_digest({
+            "profile": NAVIGATION_PROFILE_VERSION,
+            "epoch": state["epoch_id"],
+            "application_id": application_id,
+            "launcher": application_launcher_witness(con, application_id),
+        })
+
+    def desktop_catalog_cut(self, *, space: str, application_id: str | None = None) -> str | None:
         outcome = "unavailable"
         try:
             with self._read() as con:
@@ -1245,9 +1259,7 @@ class ApplicationNavigationProjection:
                 if state is None:
                     outcome = "unprepared_fallback"
                     return None
-                if desktop_projection_pending(con):
-                    raise NavigationProjectionUnavailable("desktop_catalog_projection_pending")
-                result = desktop_catalog_cut(state, space=space, profile_version=NAVIGATION_PROFILE_VERSION)
+                result = self._launcher_cut(con, state, space=space, application_id=application_id)
                 outcome = "indexed"
                 return result
         finally:
@@ -1283,21 +1295,20 @@ class ApplicationNavigationProjection:
         current = self.materialization_cut(space=space)
         return current is not None and cut.same_identity(current)
 
-    def _desktop_launcher_view(self, *, space: str, webspace_id: str, include_inventory: bool):
-        from .registry_catalog import (
-            desktop_catalog_cut, desktop_inventory, desktop_launcher_basis, desktop_projection_pending,
-        )
+    def _desktop_launcher_view(self, *, space: str, webspace_id: str, include_inventory: bool,
+                               application_id: str | None = None):
+        from .registry_catalog import desktop_inventory, desktop_launcher_basis
 
         try:
             with self._read() as con:
                 state = self._current_state(con)
                 if state is None:
                     return None
-                if desktop_projection_pending(con):
-                    raise NavigationProjectionUnavailable("desktop_catalog_projection_pending")
-                read = desktop_inventory if include_inventory else desktop_launcher_basis
-                return read(con, space=space, webspace_id=webspace_id,
-                    cut=desktop_catalog_cut(state, space=space, profile_version=NAVIGATION_PROFILE_VERSION))
+                cut = self._launcher_cut(con, state, space=space, application_id=application_id)
+                if include_inventory:
+                    return desktop_inventory(con, space=space, webspace_id=webspace_id, cut=cut)
+                return desktop_launcher_basis(con, space=space, webspace_id=webspace_id, cut=cut,
+                                              application_id=application_id)
         except (sqlite3.DatabaseError, ValueError, KeyError, TypeError) as exc:
             raise NavigationProjectionUnavailable("desktop_inventory_inconsistent") from exc
 
@@ -1306,9 +1317,11 @@ class ApplicationNavigationProjection:
         return self._desktop_launcher_view(space=space, webspace_id=webspace_id, include_inventory=True)
 
     @observe_read("application_registry.desktop_launcher_basis")
-    def desktop_launcher_basis(self, *, space: str = "workspace", webspace_id: str = ""):
+    def desktop_launcher_basis(self, *, space: str = "workspace", webspace_id: str = "",
+                               application_id: str | None = None):
         """Current candidate membership only; no authority grant or Project hydration."""
-        return self._desktop_launcher_view(space=space, webspace_id=webspace_id, include_inventory=False)
+        return self._desktop_launcher_view(space=space, webspace_id=webspace_id, include_inventory=False,
+                                           application_id=application_id)
 
     @observe_read("application_registry.lifecycle_definition_facts")
     def lifecycle_definition_facts(self):

@@ -440,11 +440,13 @@ def catalog_candidates(
     return CatalogCandidates(application_ids, projects, local_definition, generation, tuple(sorted(release_refs)))
 
 
-def desktop_projection_pending(con: sqlite3.Connection) -> bool:
+def desktop_projection_pending(con: sqlite3.Connection, application_id: str | None = None) -> bool:
     """An unrelated unpublished definition/release is not a launcher change."""
+    scope = "i.application_id=? AND " if application_id is not None else ""
+    params = (application_id,) if application_id is not None else ()
     return con.execute(
-        """SELECT 1 FROM application_navigation_intent i
-           WHERE i.fact IN ('installation','selection')
+        f"""SELECT 1 FROM application_navigation_intent i
+           WHERE {scope}(i.fact IN ('installation','selection')
               OR (i.fact IN ('definition','channels') AND (
                   EXISTS(SELECT 1 FROM application_installation_index a WHERE a.application_id=i.application_id)
                   OR EXISTS(SELECT 1 FROM application_selected_release_index s WHERE s.application_id=i.application_id)))
@@ -452,13 +454,14 @@ def desktop_projection_pending(con: sqlite3.Connection) -> bool:
                   EXISTS(SELECT 1 FROM application_installation_index a WHERE a.application_id=i.application_id
                          AND i.fact='release:'||a.release_digest)
                   OR EXISTS(SELECT 1 FROM application_selected_release_index s WHERE s.application_id=i.application_id
-                         AND i.fact='release:'||s.release_digest)))
-           LIMIT 1"""
+                         AND i.fact='release:'||s.release_digest))))
+           LIMIT 1""", params,
     ).fetchone() is not None
 
 
 def workspace_selection_records(
     con: sqlite3.Connection, webspace_id: str, *, known_editions: Mapping[str, SelectedRuntimeEdition] | None = None,
+    application_id: str | None = None,
 ) -> tuple[RuntimeSelection, ...]:
     """Hydrate only the matching row from each addressed current channel."""
     from .registry_navigation import NavigationProjectionUnavailable
@@ -467,13 +470,15 @@ def workspace_selection_records(
     # The placement relation carries its actual payload, not an index into
     # the entire channel's aggregate JSON. Both the SQL and domain read are
     # scoped to one Workspace.
-    for row in con.execute("""SELECT p.application_id,p.webspace_id AS placement_webspace_id,
+    scope = " AND p.application_id=?" if application_id is not None else ""
+    params = (webspace_id, application_id) if application_id is not None else (webspace_id,)
+    for row in con.execute(f"""SELECT p.application_id,p.webspace_id AS placement_webspace_id,
         p.revision AS placement_revision,p.payload_json AS placement_json,s.release_digest,
         e.edition_revision,e.payload_json AS edition_json
         FROM application_selected_placement_index p
         LEFT JOIN application_selected_release_index s ON s.application_id=p.application_id
         LEFT JOIN application_selected_edition_index e ON e.application_id=p.application_id
-        WHERE p.webspace_id=? ORDER BY p.application_id""", (webspace_id,)):
+        WHERE p.webspace_id=?{scope} ORDER BY p.application_id""", params):
         edition = (selected_edition_from_row(row) if known_editions is None
                    else known_editions.get(row["application_id"]))
         if edition is None or (edition.release_digest, edition.revision) != (row["release_digest"], row["edition_revision"]):
@@ -598,24 +603,31 @@ def _desktop_releases(con: sqlite3.Connection, refs: set[tuple[str, str]]) -> di
 
 def desktop_launcher_basis(
     con: sqlite3.Connection, *, space: str, webspace_id: str, cut: str,
+    application_id: str | None = None,
 ) -> DesktopLauncherBasis:
     """Discover installed/selected launcher identities without catalog payloads."""
+    params = (application_id,) if application_id is not None else ()
+    installation_scope = " WHERE application_id=?" if params else ""
+    edition_scope = " WHERE s.application_id=?" if params else ""
+    pending_scope = " AND application_id=?" if params else ""
     installations = tuple(DesktopInstallationFact(
         row["application_id"], row["release_digest"], row["revision"], row["status"],
-    ) for row in con.execute("SELECT * FROM application_installation_index ORDER BY application_id"))
+    ) for row in con.execute(
+        f"SELECT * FROM application_installation_index{installation_scope} ORDER BY application_id", params))
     # Trial admission is Application-wide. Only an actual addressed placement
     # is decoded as RuntimeSelection; no representative room is needed.
-    editions = tuple(selected_edition_from_row(row) for row in con.execute("""
+    editions = tuple(selected_edition_from_row(row) for row in con.execute(f"""
         SELECT s.application_id,s.release_digest,e.edition_revision,e.payload_json AS edition_json
         FROM application_selected_release_index s LEFT JOIN application_selected_edition_index e
-          ON e.application_id=s.application_id ORDER BY s.application_id"""))
+          ON e.application_id=s.application_id{edition_scope} ORDER BY s.application_id""", params))
     selections = (workspace_selection_records(con, webspace_id,
-                   known_editions={item.application_id: item for item in editions}) if webspace_id else ())
+                   known_editions={item.application_id: item for item in editions},
+                   application_id=application_id) if webspace_id else ())
     visible_editions = tuple(item for item in editions
                              if not webspace_id or (space != "dev" and item.source == "local_trial"))
     channel_ids = tuple(item.application_id for item in editions)
     pending = frozenset(row[0] for row in con.execute(
-        "SELECT application_id FROM application_selected_edition_index WHERE transition_pending=1"
+        f"SELECT application_id FROM application_selected_edition_index WHERE transition_pending=1{pending_scope}", params,
     ))
     return DesktopLauncherBasis(installations, selections, visible_editions, channel_ids, pending, cut)
 
