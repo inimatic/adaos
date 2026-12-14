@@ -22,6 +22,9 @@ from test_application_registry_navigation import digest
 from test_invocation_abi import validate
 
 
+MEMBER_LINK_REF = "member-link:" + "a" * 32
+
+
 def fresh(envelope):
     identifier = "inv:" + uuid4().hex
     return replace(envelope, invocation_id=identifier, root_invocation_id=identifier,
@@ -61,7 +64,7 @@ def _crash_after_member_dispatch(state, envelope):
     attempt = member_attempt(envelope)
     if not journal.reserve(envelope, attempt, digest("member-intent")).owner:
         os._exit(90)
-    journal.record_member_dispatch(envelope, attempt.attempt_id)
+    journal.record_member_dispatch(envelope, attempt.attempt_id, member_link_ref=MEMBER_LINK_REF)
     os._exit(23)
 
 
@@ -305,15 +308,20 @@ def test_member_dispatch_can_be_recorded_once_and_unconfirmed_delivery_cannot_fa
     local_attempt, local_receipt = reserve(journal, local)
     assert local_receipt.owner
     with pytest.raises(InvocationAdmissionError, match="member_dispatch_requires_member_target"):
-        journal.record_member_dispatch(local, local_attempt.snapshot().attempt_id)
+        journal.record_member_dispatch(local, local_attempt.snapshot().attempt_id, member_link_ref=MEMBER_LINK_REF)
 
     envelope = member_envelope(graph)
     envelope = replace(envelope, control=replace(envelope.control, idempotency_key="member-only"))
     attempt = member_attempt(envelope)
     assert journal.reserve(envelope, attempt, digest("member-intent")).owner
-    dispatched = journal.record_member_dispatch(envelope, attempt.attempt_id)
+    dispatched = journal.record_member_dispatch(envelope, attempt.attempt_id, member_link_ref=MEMBER_LINK_REF)
+    assert journal.require_current_member_dispatch(envelope.invocation_id, attempt.attempt_id, envelope.digest,
+        executor_node_ref=envelope.executor_node_ref, member_link_ref=MEMBER_LINK_REF) == envelope
+    with pytest.raises(InvocationAdmissionError, match="current_member_dispatch_required"):
+        journal.require_current_member_dispatch(envelope.invocation_id, attempt.attempt_id, envelope.digest,
+            executor_node_ref=envelope.executor_node_ref, member_link_ref="member-link:" + "b" * 32)
     with pytest.raises(InvocationAdmissionError, match="member_attempt_already_dispatched"):
-        journal.record_member_dispatch(envelope, attempt.attempt_id)
+        journal.record_member_dispatch(envelope, attempt.attempt_id, member_link_ref=MEMBER_LINK_REF)
     with pytest.raises(InvocationAdmissionError, match="invocation_terminal_invalid"):
         journal.finish(envelope, replace(dispatched, outcome="failed", finished_at=time.time(),
                                         failure_code="execution_failed"))

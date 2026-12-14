@@ -347,6 +347,45 @@ def test_member_rpc_rejects_non_allowlisted_tools_before_context_access() -> Non
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace_during_check", [False, True])
+async def test_member_authorization_replies_only_on_the_original_physical_link(monkeypatch, replace_during_check):
+    from adaos.services.applications import member_invocation
+
+    websocket = _FakeWebSocket()
+    link = SimpleNamespace(invocation_link_ref="member-link:" + "a" * 32, send_json=websocket.send_json)
+    current_link = link
+    observed = []
+
+    async def current(node_id):
+        assert node_id == "member-1"
+        return current_link
+
+    def authorize(_ctx, request, **authority):
+        nonlocal current_link
+        observed.append((request, authority))
+        if replace_during_check:
+            current_link = SimpleNamespace(invocation_link_ref="member-link:" + "b" * 32)
+        return {"schema": member_invocation.MEMBER_AUTHORIZATION_RESULT_SCHEMA}
+
+    monkeypatch.setattr(link_ws, "get_hub_link_manager", lambda: SimpleNamespace(_get_link=current))
+    monkeypatch.setattr(member_invocation, "authorize_member_dispatch", authorize)
+    request = member_invocation.MemberAuthorizationRequest(
+        "inv:" + "1" * 32, "attempt:" + "2" * 32, "sha256:" + "3" * 64,
+    )
+    request_id = "rpc_" + "4" * 32
+    await link_ws._handle_member_rpc_request(node_id="member-1", link=link, message={
+        "id": request_id, "method": "distributed.application.authorize", "params": request.to_dict(),
+    })
+    assert observed == [(request, {"authenticated_member_id": "member-1",
+                                   "member_link_ref": link.invocation_link_ref, "request_id": request_id})]
+    if replace_during_check:
+        assert websocket.sent == []
+    else:
+        assert websocket.sent == [{"t": "rpc.res", "id": request_id, "ok": True,
+                                   "result": {"schema": member_invocation.MEMBER_AUTHORIZATION_RESULT_SCHEMA}}]
+
+
 def test_member_rpc_allows_desktop_owned_connection_prepare() -> None:
     assert (
         "web_desktop_runtime_skill:prepare_connection"

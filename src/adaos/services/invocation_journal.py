@@ -216,8 +216,9 @@ class InvocationJournal:
         return db.execute("SELECT * FROM invocation_records WHERE invocation_id=?", (invocation_id,)).fetchone()
 
     @staticmethod
-    def _observation(row: sqlite3.Row) -> InvocationObservation:
-        envelope = InvocationEnvelope.from_mapping(json.loads(row["envelope_json"]))
+    def _observation(row: sqlite3.Row, envelope: InvocationEnvelope | None = None) -> InvocationObservation:
+        if envelope is None:
+            envelope = InvocationEnvelope.from_mapping(json.loads(row["envelope_json"]))
         attempt = _attempt(row["attempt_json"])
         projection = envelope.projection()
         if (
@@ -315,7 +316,8 @@ class InvocationJournal:
             raise InvocationAdmissionError("cancelled", "invocation_reservation_retired")
         return prior
 
-    def record_member_dispatch(self, envelope: InvocationEnvelope, attempt_id: str) -> InvocationAttempt:
+    def record_member_dispatch(self, envelope: InvocationEnvelope, attempt_id: str, *,
+                               member_link_ref: str) -> InvocationAttempt:
         """Persist the member send boundary before delivery can become uncertain."""
         if envelope.executor_node_ref == envelope.admitted_by:
             raise InvocationAdmissionError("authority_invalid", "member_dispatch_requires_member_target")
@@ -327,9 +329,27 @@ class InvocationJournal:
             deadline = envelope.control.deadline_at
             if deadline is None or now >= deadline:
                 raise InvocationAdmissionError("deadline_exceeded", "deadline_before_dispatch")
-            updated = replace(prior, dispatched_at=now)
+            updated = replace(prior, dispatched_at=now, member_link_ref=member_link_ref)
             self._update(db, updated, "dispatched")
             return updated
+
+    def require_current_member_dispatch(self, invocation_id: str, attempt_id: str, envelope_digest: str, *,
+                                        executor_node_ref: str, member_link_ref: str) -> InvocationEnvelope:
+        """Resolve one private dispatched intent for its authenticated peer."""
+        with self._read() as db:
+            row = self._row(db, invocation_id) if db is not None else None
+            if row is not None and row["envelope_digest"] == envelope_digest:
+                envelope = InvocationEnvelope.from_mapping(json.loads(row["envelope_json"]))
+                observed = self._observation(row, envelope)
+                attempt = observed.attempt
+                if (envelope.executor_node_ref == executor_node_ref and attempt.attempt_id == attempt_id
+                        and attempt.outcome == "started" and attempt.dispatched_at is not None
+                        and attempt.member_link_ref == member_link_ref and self.now() < observed.deadline_at):
+                    active = db.execute("SELECT invocation_id FROM invocation_intents WHERE address=?",
+                                        (row["intent_address"],)).fetchone()
+                    if active is not None and active["invocation_id"] == invocation_id:
+                        return envelope
+        raise InvocationAdmissionError("not_authorized", "current_member_dispatch_required")
 
     def accept(self, envelope: InvocationEnvelope, attempt: InvocationAttempt) -> None:
         with self._write() as db:

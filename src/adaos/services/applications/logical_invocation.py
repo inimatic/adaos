@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.invocation import (
@@ -93,6 +93,24 @@ def observe_local_logical_target(
     acquire a different caller. It remains unavailable until remote IIA is
     qualified. No route record or bearer token is created.
     """
+    return _observe_logical_target(ctx, application, address, binding,
+                                   expected_binding_digest=expected_binding_digest, transport="local")
+
+
+def observe_member_logical_target(
+    ctx: Any, application: ApplicationExecutionIdentity, address: LogicalOperationAddress,
+    binding: ComponentBinding | ActiveApplicationBindingObservation, *, expected_binding_digest: str,
+) -> LogicalInvocationTarget:
+    """Resolve the same operation at the current addressed member."""
+    return _observe_logical_target(ctx, application, address, binding,
+                                   expected_binding_digest=expected_binding_digest, transport="member")
+
+
+def _observe_logical_target(
+    ctx: Any, application: ApplicationExecutionIdentity, address: LogicalOperationAddress,
+    binding: ComponentBinding | ActiveApplicationBindingObservation, *, expected_binding_digest: str,
+    transport: Literal["local", "member"],
+) -> LogicalInvocationTarget:
     runtime = _runtime(ctx, application)
     try:
         observation = _observe_logical_service_owner(
@@ -115,6 +133,9 @@ def observe_local_logical_target(
             and current.operation_entry_point == binding.entry_point
             and binding.provider.runtime_root_ref == "workspace"
         )
+        if transport == "member":
+            matches = (matches and current.operation_policy is not None
+                       and canonical_payload_digest(current.operation_policy.runtime_contract()) == binding.contract_digest)
     else:
         # Pre-routing semantics must still match the active native binding.
         # This is not a physical slot or an alternate source of authority.
@@ -130,13 +151,15 @@ def observe_local_logical_target(
     candidate = observation.selected
     if candidate is None:
         raise InvocationAdmissionError("binding_unavailable", "logical_service_unavailable")
-    if candidate.transport != "local" or candidate.node_id != runtime.local_node_id:
-        raise InvocationAdmissionError("binding_unavailable", "logical_remote_invocation_not_qualified")
+    selected_locally = candidate.node_id == runtime.local_node_id
+    if candidate.transport != transport or selected_locally != (transport == "local"):
+        reason = "logical_remote_invocation_not_qualified" if transport == "local" else "logical_member_route_changed"
+        raise InvocationAdmissionError("binding_unavailable", reason)
     exact_address = LogicalOperationAddress(
         observation.group_id, address.capability_ref, address.operation_id, observation.requirement_ref,
     )
     route_digest = canonical_payload_digest({
-        "schema": "adaos.invocation.local_logical_route.v1",
+        "schema": f"adaos.invocation.{transport}_logical_route.v1",
         "address": {
             "group_id": exact_address.group_id, "capability_ref": exact_address.capability_ref,
             "operation_id": exact_address.operation_id, "requirement_ref": exact_address.requirement_ref,
@@ -156,14 +179,26 @@ def observe_local_logical_target(
 
 def verify_current_logical_invocation(ctx: Any, envelope: InvocationEnvelope) -> None:
     """Recheck at the current executor/replay access fence, never re-dispatch."""
+    _verify_current_logical_target(ctx, envelope, transport="local")
+
+
+def verify_current_member_logical_invocation(ctx: Any, envelope: InvocationEnvelope) -> None:
+    if envelope.executor_node_ref == envelope.admitted_by:
+        raise InvocationAdmissionError("binding_unavailable", "member_execution_required")
+    _verify_current_logical_target(ctx, envelope, transport="member")
+
+
+def _verify_current_logical_target(ctx: Any, envelope: InvocationEnvelope, *,
+                                   transport: Literal["local", "member"]) -> None:
     target = envelope.logical_target
     if target is None:
         return
-    current = observe_local_logical_target(
+    current = _observe_logical_target(
         ctx, envelope.application,
         replace(target.address, group_id=None) if target.group_resolution == "unique_binding" else target.address,
         envelope.binding,
         expected_binding_digest=target.binding_digest,
+        transport=transport,
     )
     if current != target:
         raise InvocationAdmissionError("binding_mismatch", "logical_route_changed_before_acceptance")

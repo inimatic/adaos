@@ -29,7 +29,7 @@ async def _handle_member_rpc_request(
         return
     method = str(message.get("method") or "").strip()
     params = message.get("params")
-    if method != "tools.call" or not isinstance(params, dict):
+    if method not in {"tools.call", "distributed.application.authorize"} or not isinstance(params, dict):
         await link.send_json(
             {"t": "rpc.res", "id": request_id, "ok": False, "error": "unknown_method"}
         )
@@ -39,15 +39,28 @@ async def _handle_member_rpc_request(
     if not isinstance(arguments, dict):
         arguments = {}
     try:
-        from adaos.services.subnet.member_rpc import run_member_tool
+        if method == "distributed.application.authorize":
+            from adaos.services.applications.member_invocation import MemberAuthorizationRequest, authorize_member_dispatch
 
-        result = await asyncio.to_thread(
-            run_member_tool,
-            node_id=node_id,
-            tool=tool,
-            arguments=arguments,
-            timeout=params.get("timeout"),
-        )
+            manager = get_hub_link_manager()
+            if await manager._get_link(node_id) is not link:
+                return
+            result = await asyncio.to_thread(
+                authorize_member_dispatch, get_ctx(), MemberAuthorizationRequest.from_mapping(params),
+                authenticated_member_id=node_id, member_link_ref=link.invocation_link_ref, request_id=request_id,
+            )
+            if await manager._get_link(node_id) is not link:
+                return
+        else:
+            from adaos.services.subnet.member_rpc import run_member_tool
+
+            result = await asyncio.to_thread(
+                run_member_tool,
+                node_id=node_id,
+                tool=tool,
+                arguments=arguments,
+                timeout=params.get("timeout"),
+            )
         await link.send_json(
             {"t": "rpc.res", "id": request_id, "ok": True, "result": result}
         )

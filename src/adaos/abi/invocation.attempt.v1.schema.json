@@ -59,6 +59,7 @@
       "type": "number",
       "exclusiveMinimum": 0
     },
+    "member_link_ref": {"type": "string", "pattern": "^member-link:[a-f0-9]{32}$"},
     "accepted_at": {
       "anyOf": [
         {
@@ -122,6 +123,7 @@
       ]
     }
   },
+  "dependentRequired": {"dispatched_at": ["member_link_ref"], "member_link_ref": ["dispatched_at"]},
   "allOf": [
     {
       "if": {

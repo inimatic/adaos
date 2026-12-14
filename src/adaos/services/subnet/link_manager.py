@@ -589,6 +589,7 @@ class HubMemberLink:
     roles: list[str] = field(default_factory=list)
     node_names: list[str] = field(default_factory=list)
     connected_at: float = field(default_factory=lambda: time.time())
+    invocation_link_ref: str = field(default_factory=lambda: "member-link:" + uuid.uuid4().hex, init=False)
     last_message_at: float = field(default_factory=lambda: time.time())
     last_hub_event_at: float | None = None
     last_hub_event_type: str | None = None

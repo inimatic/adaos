@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 import json
 from pathlib import Path
+import time
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -546,6 +547,72 @@ def test_revocation_during_current_route_read_is_not_a_reusable_grant(logical_ex
     assert response.status_code == 403, response.text
     assert response.json()["detail"]["reason"] == "application_grant_set_changed"
     assert response.json()["detail"]["attempt"]["accepted"] is False
+    assert not count_path(f).exists()
+
+
+def test_member_authorization_binds_live_grant_route_and_connection(logical_executor, monkeypatch):
+    from uuid import uuid4
+
+    from adaos.domain.invocation import InvocationAdmissionError, InvocationAttempt
+    from adaos.services.applications.logical_invocation import observe_member_logical_target
+    from adaos.services.applications.member_invocation import MemberAuthorizationRequest, authorize_member_dispatch
+    from adaos.services.policy.invocation import current_envelope
+
+    f = logical_executor
+    original = f.manager.run_tool
+    observed = []
+
+    def observe(*args, **kwargs):
+        observed.append(current_envelope())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(f.manager, "run_tool", observe)
+    ref = issue_modal(f.world).ref
+    admitted = logical_call(f, ref)
+    assert admitted.status_code == 200, admitted.text
+    source, = observed
+    assert source.logical_target.node_ref == source.admitted_by
+    drain(f)
+    member_target = observe_member_logical_target(f.ctx, source.application, source.logical_target.address,
+        source.binding, expected_binding_digest=source.logical_target.binding_digest)
+    invocation_id = "inv:" + uuid4().hex
+    envelope = replace(source, invocation_id=invocation_id, root_invocation_id=invocation_id,
+        logical_target=member_target, created_at=time.time(), control=replace(source.control,
+            idempotency_key="dispatched-member-authority", deadline_at=time.time() + 40))
+    attempt = InvocationAttempt("attempt:" + uuid4().hex, invocation_id, 1, "node:member", "workspace", time.time())
+    journal = InvocationJournal(f.world.state)
+    assert journal.reserve(envelope, attempt, envelope.digest).owner
+    link_ref = "member-link:" + "a" * 32
+    request = MemberAuthorizationRequest(invocation_id, attempt.attempt_id, envelope.digest)
+    assert MemberAuthorizationRequest.from_mapping(request.to_dict()) == request
+
+    def authorize(node="member", link=link_ref):
+        return authorize_member_dispatch(f.ctx, request, authenticated_member_id=node,
+            member_link_ref=link, request_id="rpc_" + "a" * 32)
+
+    with pytest.raises(InvocationAdmissionError, match="current_member_dispatch_required"):
+        authorize()
+    journal.record_member_dispatch(envelope, attempt.attempt_id, member_link_ref=link_ref)
+    current = authorize()
+    assert current["envelope_digest"] == envelope.digest
+    assert (current["admitted_by"], current["executor_node_ref"]) == ("node:local", "node:member")
+    assert journal.current(invocation_id).attempt.accepted_at is None
+    with pytest.raises(InvocationAdmissionError, match="current_member_dispatch_required"):
+        authorize(node="other")
+    with pytest.raises(InvocationAdmissionError, match="current_member_dispatch_required"):
+        authorize(link="member-link:" + "b" * 32)
+    with monkeypatch.context() as member_context:
+        member_context.setattr(f.ctx.config, "role", "member")
+        with pytest.raises(InvocationAdmissionError, match="current_member_dispatch_required"):
+            authorize()
+
+    restore(f)
+    with pytest.raises(InvocationAdmissionError, match="logical_member_route_changed"):
+        authorize()
+    f.access.revoke_access(f.grant.grant_id, expected_revision=f.grant.revision, issuer_ref="user:owner")
+    with pytest.raises(InvocationAdmissionError, match="application_grant_set_changed"):
+        authorize()
+    assert len(observed) == 1
     assert not count_path(f).exists()
 
 

@@ -763,6 +763,7 @@ class InvocationAttempt:
     failure_code: str | None = None
     result_digest: str | None = None
     dispatched_at: float | None = None
+    member_link_ref: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("attempt_id", "invocation_id", "node_ref", "runtime_root_ref"):
@@ -781,6 +782,13 @@ class InvocationAttempt:
             value is not None and value < self.dispatched_at for value in (self.accepted_at, self.finished_at)
         ):
             raise InvocationContractError("attempt dispatch ordering invalid")
+        if (self.dispatched_at is None) != (self.member_link_ref is None) or (
+            self.member_link_ref is not None and (
+                not isinstance(self.member_link_ref, str)
+                or not re.fullmatch(r"member-link:[a-f0-9]{32}", self.member_link_ref)
+            )
+        ):
+            raise InvocationContractError("invalid attempt member link identity")
         if self.accepted_at is not None and self.finished_at is not None and self.accepted_at > self.finished_at:
             raise InvocationContractError("attempt acceptance ordering invalid")
         if self.outcome not in {"started", "accepted", "completed", "failed", "cancelled", "outcome_unknown"}:
@@ -812,15 +820,17 @@ class InvocationAttempt:
         result = {"schema": ATTEMPT_SCHEMA, **asdict(self)}
         if self.dispatched_at is None:
             result.pop("dispatched_at")
+            result.pop("member_link_ref")
         return result
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "InvocationAttempt":
-        expected = {"schema", *[item.name for item in fields(cls) if item.name != "dispatched_at"]}
-        if isinstance(value, Mapping) and "dispatched_at" in value:
-            if value["dispatched_at"] is None:
-                raise InvocationContractError("invalid attempt dispatch time")
-            expected.add("dispatched_at")
+        delivery = {"dispatched_at", "member_link_ref"}
+        expected = {"schema", *[item.name for item in fields(cls) if item.name not in delivery]}
+        if isinstance(value, Mapping) and delivery.intersection(value):
+            if any(value.get(field) is None for field in delivery):
+                raise InvocationContractError("invalid attempt member dispatch")
+            expected.update(delivery)
         document = _wire_fields(value, expected, "attempt")
         if document.pop("schema") != ATTEMPT_SCHEMA:
             raise InvocationContractError("invalid attempt schema")
