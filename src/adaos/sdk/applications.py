@@ -2955,12 +2955,18 @@ def get_application(
 
             try:
                 state_dir = _state_dir()
-                try:
-                    selection = _service().store.get_runtime_selection(
-                        str(webspace_id or "desktop"), token
-                    )
-                    selection_value = selection.to_dict()
-                except FileNotFoundError:
+                # The full model already observes the Application-wide edition.
+                # An unplaced Beta still owns that edition on a new Workspace.
+                edition = model.get("selected_edition")
+                selection_value = dict(edition) if isinstance(edition, Mapping) else None
+                if "selected_edition" not in model:
+                    try:
+                        selection_value = _service().store.get_runtime_selection(
+                            str(webspace_id or "desktop"), token,
+                        ).to_dict()
+                    except FileNotFoundError:
+                        pass
+                if selection_value is None:
                     installation = (
                         dict(model.get("installation") or {})
                         if isinstance(model.get("installation"), Mapping)

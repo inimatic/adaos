@@ -747,6 +747,31 @@ def test_prepared_component_owner_query_reads_only_matching_installations(tmp_pa
         applications.get_component_application_owners("skill:push")
 
 
+def test_full_detail_observes_logical_beta_before_the_first_workspace_placement(tmp_path, monkeypatch) -> None:
+    from adaos.services.applications.cbs import ApplicationCBSService
+
+    beta = {"source": "local_trial", "release_digest": "sha256:" + "a" * 64, "revision": 4}
+    model = {
+        "application": {"application_id": "notes"},
+        "selected_edition": beta,
+        "installation": {"status": "active", "installed_release_digest": "sha256:" + "b" * 64},
+        "runtime_selections": [],
+    }
+    monkeypatch.setattr(applications, "_application_models", lambda **_: [model])
+    monkeypatch.setattr(applications, "_local_development_index", lambda **_: {})
+    monkeypatch.setattr(applications, "_enrich_application_models", lambda models, **_: [dict(models[0])])
+    monkeypatch.setattr(applications, "_with_application_runtime_facts", lambda value, *_: value)
+    monkeypatch.setattr(applications, "_state_dir", lambda: tmp_path)
+    monkeypatch.setattr(applications, "require_ctx", lambda *_: SimpleNamespace(paths=SimpleNamespace(workspace_dir=lambda: tmp_path)))
+    monkeypatch.setattr(applications, "_service", lambda: pytest.fail("the logical edition is already observed"))
+    monkeypatch.setattr(
+        ApplicationCBSService, "lifecycle_projection",
+        lambda _service, _ref, *, runtime_selection, **_: dict(runtime_selection),
+    )
+    projection = applications.get_application("notes", webspace_id="new-home")
+    assert projection["cbs_lifecycle"] == beta
+
+
 def test_sdk_component_placement_plans_forward_exact_cas_context(monkeypatch) -> None:
     stub = _StubService()
     monkeypatch.setattr(applications, "_service", lambda: stub)
