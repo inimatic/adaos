@@ -153,6 +153,30 @@ def test_prepared_project_uniqueness_uses_only_the_addressed_definition(registry
     assert r.nav.definition_ids(legacy_project_id=new.legacy_project_id) == (new.application_id,)
 
 
+def test_private_release_registration_uses_the_prepared_project_owner(registry, monkeypatch):
+    from adaos.services.applications.release_links import ApplicationReleaseLinks, ReleaseLinkError
+    from adaos.services.applications.service import ApplicationService
+
+    r = registry
+    links = ApplicationReleaseLinks(
+        ApplicationService(r.store), state_dir=r.state, release_provider=None,
+        root=SimpleNamespace(verify=True, cert=None), source_branch="dev2027",
+    )
+    archive = SimpleNamespace(read=lambda *_: pytest.fail("the fixture has no downloaded packages"))
+    plan = SimpleNamespace(release=r.beta.project_release)
+    persisted = []
+    monkeypatch.setattr(links.releases, "put_release", lambda value: persisted.append(value))
+    monkeypatch.setattr(r.store, "list_applications",
+                        lambda: pytest.fail("private release registration scanned unrelated definitions"))
+
+    conflict = replace(r.app, application_id="another_app")
+    with pytest.raises(ReleaseLinkError, match="already uses this Project identity"):
+        links._register(conflict, r.beta, plan, archive, {}, None)
+    assert not persisted
+    links._register(r.app, r.beta, plan, archive, {}, None)
+    assert persisted == [plan]
+
+
 def test_project_uniqueness_uses_actual_definition_while_its_projection_is_pending(registry, monkeypatch):
     r = registry
     committed = application("pending", "pending_screen")
