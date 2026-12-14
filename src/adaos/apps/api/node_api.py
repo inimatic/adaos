@@ -596,13 +596,17 @@ def _coerce_node_webspace_id(value: Any = None) -> str:
     return coerce_webspace_id(value, fallback=default_webspace_id())
 
 
-def _read_ydoc_json_path(ydoc: Any, path: str) -> tuple[bool, Any]:
+def _read_ydoc_json_path(ydoc: Any, path: str, *, shared_workspace_catalog: bool = False) -> tuple[bool, Any]:
     segments = [segment for segment in str(path or "").split("/") if segment]
     if len(segments) < 2:
         return False, None
     current: Any = effective_branch(ydoc, *segments[:2])
     if current is None:
         return False, None
+    if shared_workspace_catalog and segments[:2] == ["data", "catalog"]:
+        from adaos.services.applications.presentation import shared_workspace_launcher_catalog
+
+        current = shared_workspace_launcher_catalog(_coerce_dict(current))
     for segment in segments[2:]:
         getter = getattr(current, "get", None)
         if callable(getter):
@@ -6937,8 +6941,10 @@ async def node_yjs_webspace_materialization_snapshot(
             # every request instead.
             return Response(content=cached_result, media_type="application/json")
     degraded = False
+    source_mode = "workspace"
     try:
         operational_state = await describe_webspace_operational_state(target_webspace_id)
+        source_mode = getattr(operational_state, "source_mode", "workspace")
         expected_effective_scenario = (
             str(getattr(operational_state, "current_scenario", None) or "").strip()
             or str(getattr(operational_state, "effective_home_scenario", None) or "").strip()
@@ -7110,6 +7116,14 @@ async def node_yjs_webspace_materialization_snapshot(
             "failed to attach exact application authority to materialization snapshot",
             exc_info=True,
         )
+    if source_mode == "workspace":
+        from adaos.services.applications.presentation import shared_workspace_launcher_catalog
+
+        # Disk, detached fallback and live first-paint snapshots share this
+        # read boundary. Apply the current catalog rule before encoding any.
+        data = _coerce_dict((snapshot or {}).get("data"))
+        if isinstance(data.get("catalog"), Mapping):
+            snapshot = {**snapshot, "data": {**data, "catalog": shared_workspace_launcher_catalog(data["catalog"])}}
     result = {
         "ok": True,
         "accepted": True,
@@ -7159,11 +7173,21 @@ async def node_yjs_webspace_path(
             detail="path must address a child of data, ui, registry, or runtime",
         )
 
+    from adaos.services.yjs_projection_codec import PROJECTIONS_KEY
+
+    shared_catalog = False
+    if segments[:2] in (["data", "catalog"], ["ui", PROJECTIONS_KEY]):
+        from adaos.services.workspaces.index import observe_workspace_manifest
+
+        manifest = await asyncio.to_thread(observe_workspace_manifest, target_webspace_id)
+        shared_catalog = manifest is None or manifest.effective_source_mode == "workspace"
+        if shared_catalog and segments[0] == "ui":
+            raise HTTPException(status_code=400, detail="path must address an effective branch")
     async with async_read_ydoc(
         target_webspace_id,
         prefer_live_room=True,
     ) as ydoc:
-        found, value = _read_ydoc_json_path(ydoc, normalized_path)
+        found, value = _read_ydoc_json_path(ydoc, normalized_path, shared_workspace_catalog=shared_catalog)
 
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     payload_bytes = len(encoded)

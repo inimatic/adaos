@@ -2294,7 +2294,8 @@ def test_node_yjs_webspace_materialization_snapshot_returns_live_branches(monkey
         ),
         "data": _FakeMap(
             {
-                "catalog": {"apps": [{"id": "app-1"}], "widgets": [{"id": "w1"}]},
+                "catalog": {"apps": [{"id": "app-1"}, {"id": "scenario:beta", "application_id": "beta",
+                    "runtime_selection": {"release_digest": "sha256:" + "b" * 64}}], "widgets": [{"id": "w1"}]},
                 "desktop": {"installed": {"apps": ["app-1"], "widgets": ["w1"]}},
                 "installed": {"apps": ["app-1"], "widgets": ["w1"]},
                 "nodes": {"hub-1": {"weather": {"current": {"city": "Moscow"}}}},
@@ -2384,6 +2385,8 @@ def test_node_yjs_webspace_materialization_snapshot_returns_live_branches(monkey
     assert result["snapshot"]["ui"]["application"]["desktop"]["pageSchema"]["id"] == "desktop"
     assert "application_projections" not in result["snapshot"]["ui"]
     assert result["snapshot"]["data"]["catalog"]["widgets"][0]["id"] == "w1"
+    assert result["snapshot"]["data"]["catalog"]["apps"] == [{"id": "app-1"}]
+    assert result["snapshot"]["data"]["catalog"]["applicationLaunchers"] == "principal"
     assert result["snapshot"]["data"]["installed"]["widgets"] == ["w1"]
     assert result["snapshot"]["registry"]["scenarios"]["hub-1"]["web_desktop"]["title"] == "Desktop"
     assert result["snapshot"]["runtime"]["environment"]["materialization"]["identity"]["application_id"] == "web_desktop"
@@ -2510,6 +2513,27 @@ def test_node_yjs_webspace_path_omits_oversized_value(monkeypatch) -> None:
     assert result["found"] is True
     assert result["value"] is None
     assert result["payload_bytes"] > result["max_bytes"]
+
+
+def test_workspace_path_reads_only_the_effective_launcher_catalog(monkeypatch) -> None:
+    from fastapi import HTTPException
+    from adaos.services.workspaces import index
+
+    exact = {"id": "scenario:beta", "application_id": "beta", "application_release_digest": "sha256:" + "b" * 64}
+    ambient = {"id": "scenario:ambient"}
+    state = {"ui": _FakeMap({"application_projections": {"retained": exact}}),
+             "data": _FakeMap({"catalog": {"apps": [ambient, exact]}})}
+    monkeypatch.setattr(node_api_module, "async_read_ydoc", lambda *_args, **_kwargs: _FakeAsyncDoc(state))
+    monkeypatch.setattr(index, "observe_workspace_manifest", lambda *_: SimpleNamespace(effective_source_mode="workspace"))
+    parent = asyncio.run(node_api_module.node_yjs_webspace_path("desktop", path="data/catalog", max_bytes=4096))
+    items = asyncio.run(node_api_module.node_yjs_webspace_path("desktop", path="data/catalog/apps", max_bytes=4096))
+    assert parent["value"] == {"apps": [ambient], "applicationLaunchers": "principal"}
+    assert items["value"] == [ambient]
+    with pytest.raises(HTTPException, match="path must address an effective branch"):
+        asyncio.run(node_api_module.node_yjs_webspace_path("desktop", path="ui/application_projections", max_bytes=4096))
+    monkeypatch.setattr(index, "observe_workspace_manifest", lambda *_: SimpleNamespace(effective_source_mode="dev"))
+    development = asyncio.run(node_api_module.node_yjs_webspace_path("desktop", path="data/catalog/apps", max_bytes=4096))
+    assert development["value"] == [ambient, exact]
 
 
 def test_node_yjs_webspace_materialization_snapshot_returns_degraded_on_timeout(monkeypatch) -> None:

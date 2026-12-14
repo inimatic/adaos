@@ -40,6 +40,39 @@ def set_effective_branch(doc: Any, txn: Any, root: str, key: str, value: Any) ->
     return True
 
 
+def protect_shared_workspace_launcher_catalogs(doc: Any, txn: Any) -> None:
+    """Apply the current export rule to every generated catalog before sync."""
+    from adaos.services.applications.presentation import shared_workspace_launcher_catalog
+
+    data = doc.get_map("data")
+    direct = data.get("catalog")
+    if isinstance(direct, Y.YMap):
+        direct = json.loads(direct.to_json())
+    if isinstance(direct, Mapping):
+        catalog = shared_workspace_launcher_catalog(direct)
+        if catalog != direct:
+            set_map_value_if_changed(data, txn, "catalog", catalog)
+    ui = doc.get_map("ui")
+    projections = ui.get(PROJECTIONS_KEY)
+    if not isinstance(projections, Y.YMap):
+        return
+    _, active = active_projection(ui)
+    active_scenario = ui.get("current_scenario") if active is not None else None
+    for scenario_id, node in projections.items():
+        if not isinstance(node, Y.YMap):
+            continue
+        retained = decode_projection_branch(node.get("data.catalog"))
+        if not isinstance(retained, Mapping):
+            continue
+        catalog = shared_workspace_launcher_catalog(retained)
+        if catalog == retained or not write_projection_branch(node, txn, "data.catalog", catalog):
+            continue
+        if scenario_id == active_scenario:
+            notify_projection_write(doc, txn, node)
+        else:
+            _save_projection_size(node, txn)
+
+
 def has_effective_branch(doc: Any, root: str, key: str) -> bool:
     target, name = effective_branch_target(doc, root, key)
     if target is None:

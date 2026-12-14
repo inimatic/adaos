@@ -29,6 +29,24 @@ def test_materialized_disk_cache_owns_storage_and_invalidation(tmp_path, monkeyp
     assert cache.load_record("second", identity=second, cache_mode="payload_only") is not None
 
 
+def test_disk_cache_refuses_old_shared_release_catalog(tmp_path, monkeypatch) -> None:
+    from adaos.services.applications.presentation import shared_workspace_launcher_catalog
+
+    monkeypatch.setenv("ADAOS_WEBSPACE_MATERIALIZATION_CACHE_DIR", str(tmp_path))
+    cache = MaterializedWebspaceDiskCache()
+    identity = {"webspace_id": "desktop"}
+    legacy = {"apps": [{"id": "scenario:beta", "application_id": "beta",
+                        "application_release_digest": "sha256:" + "b" * 64}]}
+    record = {"identity": identity, "cache_mode": "payload_only", "materialized_payload": {
+        "source_mode": "workspace", "catalog": legacy,
+    }}
+    assert cache.store_record("legacy", record)
+    assert cache.load_record("legacy", identity=identity, cache_mode="payload_only") is None
+    record["materialized_payload"]["catalog"] = shared_workspace_launcher_catalog(legacy)
+    assert cache.store_record("current", record)
+    assert cache.load_record("current", identity=identity, cache_mode="payload_only") is not None
+
+
 def test_disk_cache_cannot_relabel_stale_application_payload(tmp_path, monkeypatch) -> None:
     from adaos.services.scenario.webspace_runtime import canonical_materialization_identity
 

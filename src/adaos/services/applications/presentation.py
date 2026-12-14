@@ -57,6 +57,17 @@ def is_local_release_launcher(item: Mapping[str, Any]) -> bool:
                 ))
 
 
+def shared_workspace_launcher_catalog(catalog: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep the shared projection independent of the current Application grants."""
+    result = dict(catalog)
+    apps = result.get("apps")
+    if isinstance(apps, list):
+        result["apps"] = [item for item in apps
+                          if not isinstance(item, Mapping) or not is_local_release_launcher(item)]
+        result["applicationLaunchers"] = "principal"
+    return result
+
+
 def icon_fallback(title: str) -> dict[str, str]:
     words = str(title or "").split()
     text = "".join(word[0] for word in words[:2]).upper()

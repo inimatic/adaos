@@ -1446,13 +1446,9 @@ class WebspaceResolutionService:
             # A room participant may inspect its whole Yjs document. Resolve
             # exact local Application launchers through the authenticated
             # catalog view, where Application grants can be applied.
-            from adaos.services.applications.presentation import is_local_release_launcher
+            from adaos.services.applications.presentation import shared_workspace_launcher_catalog
 
-            shared_catalog["apps"] = [
-                item for item in shared_catalog["apps"]
-                if not is_local_release_launcher(item)
-            ]
-            shared_catalog["applicationLaunchers"] = "principal"
+            shared_catalog = shared_workspace_launcher_catalog(shared_catalog)
 
         resolved = operations.resolver_outputs_type(
             webspace_id=inputs.webspace_id,

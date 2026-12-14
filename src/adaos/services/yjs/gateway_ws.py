@@ -71,7 +71,9 @@ from adaos.services.yjs.projection_convergence import (
     navigation_selector_persistence, retained_projection_contract, runtime_refresh_basis, runtime_refresh_status_write_async,
     workspace_selection_can_retire_navigation,
 )
-from adaos.services.yjs.scenario_projection import active_projection, effective_branch, has_effective_branch
+from adaos.services.yjs.scenario_projection import (
+    active_projection, effective_branch, has_effective_branch, protect_shared_workspace_launcher_catalogs,
+)
 from adaos.services.yjs.store import (
     YStoreSnapshotValidationDeferred,
     current_ystore_write_metadata,
@@ -7494,6 +7496,8 @@ class WorkspaceWebsocketServer(WebsocketServer):
                         # Retired catalogs can still be present in durable Yjs
                         # snapshots. Sanitize before the first sync frame.
                         with room.ydoc.begin_transaction() as txn:
+                            if space == "workspace":
+                                protect_shared_workspace_launcher_catalogs(room.ydoc, txn)
                             data = room.ydoc.get_map("data")
                             previous = data.get("webspaces")
                             raw = json.loads(previous.to_json()) if hasattr(previous, "to_json") else previous
@@ -8569,11 +8573,22 @@ async def _apply_room_materialized_payload(
     try:
         import y_py as Y  # pylint: disable=import-outside-toplevel
         from adaos.services.scenario.webspace_runtime import (  # pylint: disable=import-outside-toplevel
-            WebspaceScenarioRuntime, commit_materialization_publication,
+            WebspaceScenarioRuntime, _MATERIALIZED_PAYLOAD_BRANCH_FINGERPRINTS_KEY, commit_materialization_publication,
             _raise_if_rebuild_request_superseded, validate_materialization_publication,
             require_current_navigation_release, prepare_live_materialized_projection,
         )
 
+        catalog = payload.get("catalog")
+        if (payload.get("source_mode") == "workspace" and isinstance(catalog, Mapping)
+                and catalog.get("applicationLaunchers") != "principal" and isinstance(catalog.get("apps"), list)):
+            from adaos.services.applications.presentation import shared_workspace_launcher_catalog
+
+            payload = {**payload, "catalog": shared_workspace_launcher_catalog(catalog)}
+            fingerprints = payload.get(_MATERIALIZED_PAYLOAD_BRANCH_FINGERPRINTS_KEY)
+            if isinstance(fingerprints, Mapping):
+                payload[_MATERIALIZED_PAYLOAD_BRANCH_FINGERPRINTS_KEY] = {
+                    key: value for key, value in fingerprints.items() if key != "data.catalog"
+                }
         runtime = WebspaceScenarioRuntime()
         # Publish the selector authority before mutating the room.  The room
         # observer fans YDoc updates out asynchronously; without this ordering

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import time
 import traceback
 import uuid
@@ -18,6 +19,50 @@ from adaos.services.scenario.webspace_runtime import (
 )
 from adaos.services.yjs.gateway_ws import _room_effective_top_level_ready
 from adaos.services.yjs.scenario_projection import active_projection, effective_branch, effective_map_snapshot, migrate_effective_branches
+
+
+def test_workspace_first_sync_only_exposes_current_catalog_profile_for_retained_nodes():
+    from adaos.services.yjs import scenario_projection as projection
+
+    release = 'sha256:' + 'b' * 64
+    restricted = {'id': 'scenario:beta', 'application_id': 'beta', 'application_release_digest': release}
+    ambient = {'id': 'scenario:workspace_home'}
+    legacy = {'apps': [restricted, ambient], 'widgets': []}
+    doc = Y.YDoc()
+    with doc.begin_transaction() as txn:
+        ui = doc.get_map('ui')
+        ui.set(txn, 'current_scenario', 'web_desktop')
+        nodes, current = projection.open_projection(ui, txn, 'web_desktop', 'owner-cut')
+        projection.write_projection_branch(current, txn, 'data.catalog', legacy)
+        projection.commit_projection(doc, txn, 'web_desktop', nodes, current, 'exact-home-hash')
+        nodes.set(txn, 'older', Y.YMap({'scope': 'owner-cut'}))
+        projection.write_projection_branch(nodes.get('older'), txn, 'data.catalog', {
+            **legacy, 'resources': {'opaque': 'x' * 4000},
+        })
+        doc.get_map('data').set(txn, 'catalog', legacy)
+        doc.get_map('data').set(txn, 'personal_value', 'keep')
+
+    assert release.encode() in Y.encode_state_as_update(doc)
+    with doc.begin_transaction() as txn:
+        projection.protect_shared_workspace_launcher_catalogs(doc, txn)
+    update = Y.encode_state_as_update(doc)
+    assert release.encode() not in update
+    replica = Y.YDoc()
+    Y.apply_update(replica, update)
+    catalog = {'apps': [ambient], 'widgets': [], 'applicationLaunchers': 'principal'}
+    assert json.loads(replica.get_map('data').get('catalog').to_json()) == catalog
+    assert replica.get_map('data').get('personal_value') == 'keep'
+    assert projection.effective_branch(replica, 'data', 'catalog') == catalog
+    ui = replica.get_map('ui')
+    retained = ui.get('application_projections').get('older')
+    assert projection.decode_projection_branch(retained.get('data.catalog')) == {
+        **catalog, 'resources': {'opaque': 'x' * 4000},
+    }
+    assert ui.get('current_scenario') == 'web_desktop'
+    assert ui.get('active_projection')['payload_hash'] == 'exact-home-hash'
+    with doc.begin_transaction() as txn:
+        projection.protect_shared_workspace_launcher_catalogs(doc, txn)
+    assert Y.encode_state_as_update(doc) == update
 
 
 def test_exact_resident_compressed_branch_is_not_recompressed_or_rewritten(monkeypatch):

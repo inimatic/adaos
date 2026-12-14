@@ -44,9 +44,17 @@ def _materialized_record_matches(
     record: Mapping[str, Any], *, identity: Mapping[str, Any], cache_mode: str,
 ) -> bool:
     stored = record.get("identity")
+    payload = record.get("materialized_payload")
+    if isinstance(payload, Mapping) and payload.get("source_mode") == "workspace":
+        catalog = payload.get("catalog")
+        if isinstance(catalog, Mapping) and catalog.get("applicationLaunchers") != "principal":
+            from adaos.services.applications.presentation import shared_workspace_launcher_catalog
+
+            if shared_workspace_launcher_catalog(catalog).get("apps") != catalog.get("apps"):
+                return False
     return (isinstance(stored, Mapping) and dict(stored) == dict(identity)
             and record.get("cache_mode") == cache_mode
-            and materialized_payload_release_matches(identity, record.get("materialized_payload")))
+            and materialized_payload_release_matches(identity, payload))
 
 
 def materialized_payload_release_matches(identity: Mapping[str, Any], payload: Any) -> bool:
