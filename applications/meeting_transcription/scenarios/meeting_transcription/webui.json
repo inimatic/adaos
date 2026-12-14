@@ -218,7 +218,12 @@
                 "resultPath": "clip",
                 "params": {"job_id": "$state.jobId", "reply_id": "$state.replyId"}
               },
-              "inputs": {"mediaKey": "audio", "presentation": "media"}
+              "inputs": {
+                "mediaKey": "audio",
+                "mediaKindKey": "kind",
+                "presentation": "media",
+                "fields": [{"key": "interval", "label": "Интервал"}]
+              }
             },
             {
               "id": "meeting-edit-reply",

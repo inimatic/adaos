@@ -225,7 +225,14 @@ def listen(job_id: str = "", reply_id: int = 0) -> dict:
     first = max(0, row["start_ms"] - 250)
     last = min(recording["duration_ms"], row["end_ms"] + 250, first + 30_000)
     content = preview_bytes(store.recording_path(recording), first, last)
-    return {"ok": True, "clip": {"audio": "data:audio/wav;base64," + b64encode(content).decode("ascii")}}
+    return {
+        "ok": True,
+        "clip": {
+            "kind": "audio",
+            "audio": "data:audio/wav;base64," + b64encode(content).decode("ascii"),
+            "interval": f"{timestamp(first)} – {timestamp(last)}",
+        },
+    }
 
 
 @tool(summary="Сохранить проверенный текст и говорящего.", side_effects="local_write")
