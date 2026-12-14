@@ -306,7 +306,8 @@ def test_prepared_pin_basis_uses_exact_release_access_and_unplaced_logical_trial
     assert r.store.read_application_runtime_channel('family_tasks') == r.native
 
 
-def test_paired_launcher_catalog_addresses_only_grant_bearing_applications(prepared_pins, monkeypatch):
+@pytest.mark.parametrize('operation', ['launchers', 'choices', 'pin'])
+def test_paired_desktop_addresses_only_grant_bearing_applications(prepared_pins, monkeypatch, operation):
     r = prepared_pins
     get_release = r.store.get_release
     releases = []
@@ -320,12 +321,24 @@ def test_paired_launcher_catalog_addresses_only_grant_bearing_applications(prepa
         application_id=r.stable.application_id, subject_ref='user:other', revision=1))
     r.nav.begin_access_grant(replace(r.grant, grant_id='uninstalled-grant',
         application_id='uninstalled', revision=1))
-    rows = desktop_applications.desktop_application_launchers('desk', r.pins.user)
-    assert [row['application_release_digest'] for row in rows] == [r.beta.release_digest]
+
+    def observe_choices():
+        if operation == 'launchers':
+            return desktop_applications.desktop_application_launchers('desk', r.pins.user)
+        if operation == 'choices':
+            return desktop_applications.desktop_application_choices('desk', r.pins.user)
+        return desktop_applications.set_desktop_application_pins('desk', [r.beta.application_id], r.pins.user)
+
+    rows = observe_choices()
+    assert [row['application_id'] for row in rows] == [r.beta.application_id]
+    if operation == 'launchers':
+        assert rows[0]['application_release_digest'] == r.beta.release_digest
     assert releases == [r.beta.application_id]
+    writes = list(r.pins.writes)
     r.nav.begin_access_grant(replace(r.grant, status='revoked', revision=r.grant.revision + 1))
     with pytest.raises(desktop_applications.DesktopPinChoicesUnavailable, match='addressed_grant_projection_pending'):
-        desktop_applications.desktop_application_launchers('desk', r.pins.user)
+        observe_choices()
+    assert r.pins.writes == writes
 
 
 def test_paired_launcher_reads_one_cut_for_session_and_bound_subject(prepared_pins, monkeypatch):

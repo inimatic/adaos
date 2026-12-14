@@ -231,7 +231,7 @@ def _require_current_pin_effect(observation: _DesktopPinObservation, principal, 
                     raise CallerAccessDenied('desktop_application_unavailable')
                 if not application_launcher_access_allowed(
                     store, candidate.release, principal, policy, webspace_id,
-                    require_addressed=observation.application_id is not None and observation.prepared_cut is not None,
+                    require_addressed=observation.prepared_cut is not None,
                 ):
                     raise CallerAccessDenied('desktop_application_unavailable')
     except NavigationProjectionUnavailable as exc:
@@ -331,7 +331,7 @@ def desktop_application_launchers(webspace_id: str, principal) -> list[dict]:
         owner_launchers = _prepared_owner_launchers(webspace_id, principal, policy)
         if owner_launchers is not None:
             return owner_launchers
-    observation = _current_pin_observation(webspace_id, principal, addressed_access=True)
+    observation = _current_pin_observation(webspace_id, principal)
     store = get_application_service(observation.state_dir).store
     by_id = {candidate.release.application_id: candidate for candidate in observation.candidates}
     current = policy.require_attachment_manifest(principal, webspace_id)
@@ -375,14 +375,13 @@ def desktop_application_launchers(webspace_id: str, principal) -> list[dict]:
     return rows
 
 
-def _current_pin_observation(webspace_id: str, principal, *, application_id: str | None = None,
-                             addressed_access: bool = False) -> _DesktopPinObservation:
+def _current_pin_observation(webspace_id: str, principal, *,
+                             application_id: str | None = None) -> _DesktopPinObservation:
     from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.applications.store import ApplicationStoreError
 
     try:
-        return _observe_desktop_application_choices(webspace_id, principal, application_id=application_id,
-                                                    addressed_access=addressed_access)
+        return _observe_desktop_application_choices(webspace_id, principal, application_id=application_id)
     except NavigationProjectionUnavailable as exc:
         # Preserve the definitive pre-effect distinction at HTTP/SDK ingress.
         # The endpoint exposes a bounded public reason, not owner diagnostics.
@@ -392,8 +391,7 @@ def _current_pin_observation(webspace_id: str, principal, *, application_id: str
 
 
 def _observe_desktop_application_choices(webspace_id: str, principal, *,
-                                         application_id: str | None = None,
-                                         addressed_access: bool = False) -> _DesktopPinObservation:
+                                         application_id: str | None = None) -> _DesktopPinObservation:
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
     from adaos.services.applications.presentation import effective_release_entrypoints, primary_scenario_entrypoint
@@ -445,7 +443,7 @@ def _observe_desktop_application_choices(webspace_id: str, principal, *,
     grant_subjects = None
     launcher_scope = frozenset(application_ids)
     grant_applications = None
-    if addressed_access and basis is not None:
+    if basis is not None and application_id is None:
         subjects = policy._subjects(principal)
         if policy.access.owner not in subjects:
             grant_subjects = frozenset(subject.ref() for subject in subjects)
@@ -483,7 +481,7 @@ def _observe_desktop_application_choices(webspace_id: str, principal, *,
         release = store.get_release(app.application_id, digest)
         if not application_launcher_access_allowed(
             store, release, principal, policy, webspace_id,
-            require_addressed=(application_id is not None or addressed_access) and basis is not None,
+            require_addressed=basis is not None,
         ):
             continue
         status, declared, _ = declared_release_entrypoints(release.project_release)
