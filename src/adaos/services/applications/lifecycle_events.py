@@ -11,6 +11,9 @@ import sqlite3
 from adaos.domain.artifact_release import canonical_payload_digest
 
 
+_DIGEST_LOOKUP_BATCH_SIZE = 200
+
+
 class LifecycleEvents:
     def __init__(self, state: Path):
         self.path = Path(state) / "applications/lifecycle-observations.sqlite3"
@@ -25,6 +28,7 @@ class LifecycleEvents:
                     for application_id, observation in observations]
         if not prepared:
             return 0
+        application_ids = tuple(dict.fromkeys(application_id for application_id, _, _ in prepared))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         changed = 0
         with closing(sqlite3.connect(self.path, timeout=.25)) as db, db:
@@ -34,15 +38,22 @@ class LifecycleEvents:
             # Compare and publish within one owner transaction, preventing a
             # concurrent observer from duplicating an unchanged event.
             db.execute("BEGIN IMMEDIATE")
+            previous_digests = {}
+            for offset in range(0, len(application_ids), _DIGEST_LOOKUP_BATCH_SIZE):
+                batch = application_ids[offset:offset + _DIGEST_LOOKUP_BATCH_SIZE]
+                placeholders = ",".join("?" for _ in batch)
+                previous_digests.update(db.execute(
+                    f"SELECT application_id,digest FROM observations WHERE application_id IN ({placeholders})", batch,
+                ))
             for application_id, digest, observation in prepared:
-                previous = db.execute("SELECT digest FROM observations WHERE application_id=?", (application_id,)).fetchone()
-                if previous and previous[0] == digest:
+                if previous_digests.get(application_id) == digest:
                     continue
                 payload = {"schema": "adaos.application.lifecycle_event.v1", "application_id": application_id,
                            "observed_at": observed_at, "observation": observation}
                 raw = json.dumps(payload)
                 db.execute("INSERT INTO events(application_id,payload) VALUES (?,?)", (application_id, raw))
                 db.execute("INSERT OR REPLACE INTO observations VALUES (?,?,?)", (application_id, digest, raw))
+                previous_digests[application_id] = digest
                 changed += 1
         return changed
 

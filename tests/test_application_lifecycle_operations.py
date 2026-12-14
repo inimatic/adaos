@@ -994,17 +994,24 @@ def test_lifecycle_event_batch_preserves_exact_changed_events_and_one_transactio
     events = lifecycle_events.LifecycleEvents(tmp_path)
     records = [(f"app-{i:03}", {"revision": 1}) for i in range(487)]
     connections = []
+    statements = []
     original = lifecycle_events.sqlite3.connect
     def connect(*args, **kwargs):
         connections.append(args[0])
-        return original(*args, **kwargs)
+        db = original(*args, **kwargs)
+        db.set_trace_callback(statements.append)
+        return db
     monkeypatch.setattr(lifecycle_events.sqlite3, "connect", connect)
     when = "2026-12-10T00:00:00+00:00"
     assert events.record_batch(records, observed_at=when) == 487
     assert len(connections) == 1
     first = events.poll(limit=1)
     assert first["events"][0]["application_id"] == "app-000"
+    statements.clear()
     assert events.record_batch(records, observed_at=when) == 0
+    lookups = [statement for statement in statements if statement.startswith("SELECT")]
+    assert 0 < len(lookups) <= 3
+    assert all("WHERE application_id IN (" in statement for statement in lookups)
     changed = [*records[:-1], (records[-1][0], {"revision": 2})]
     assert events.record_batch(changed, observed_at=when) == 1
     observed = events.poll(cursor=first["observation_cursor"])
@@ -1012,6 +1019,10 @@ def test_lifecycle_event_batch_preserves_exact_changed_events_and_one_transactio
         ("app-486", {"revision": 2}),
     ]
     assert events.poll(application_id="app-000", cursor=first["observation_cursor"])["events"] == []
+    assert events.record_batch([("app-486", {"revision": revision}) for revision in (2, 3, 3, 2)],
+                               observed_at=when) == 2
+    history = events.poll(application_id="app-486")["events"]
+    assert [item["observation"]["revision"] for item in history] == [1, 2, 3, 2]
 
 
 def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_owner_collections(tmp_path, monkeypatch):
