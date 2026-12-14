@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -33,6 +34,45 @@ class ApplicationCBSConflict(ValueError):
 
 def _key(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _retained_evidence_summary(admission: Mapping[str, Any], observed_at: datetime) -> dict[str, Any]:
+    """Report declared age and retained assessments for the selected evidence pairs."""
+    from .lifecycle import timestamp
+
+    unavailable = {"status": "not_available"}
+    observed: dict[tuple[str, str], tuple[datetime, bool]] = {}
+    try:
+        claims = {item["claim_digest"]: item for item in admission["evidence"]}
+        assessments = {item["assessment_digest"]: item for item in admission["evidence_assessments"]}
+        for resolution in admission["resolutions"]:
+            for link in resolution["evidence"]:
+                claim_digest = link["claim_digest"]
+                assessment_digest = link["assessment_digest"]
+                claim, assessment = claims[claim_digest], assessments[assessment_digest]
+                status = assessment["status"]
+                if (link["claim_ref"] != claim["claim_ref"] or assessment["claim_ref"] != claim["claim_ref"]
+                        or assessment["claim_digest"] != claim_digest or link["status"] != status
+                        or status not in {"admissible", "stale"}):
+                    return unavailable
+                issued_at = timestamp(claim["issued_at"])
+                maximum_age = claim["freshness"]["max_age_seconds"]
+                if (issued_at is None or not isinstance(maximum_age, int)
+                        or isinstance(maximum_age, bool) or maximum_age < 0):
+                    return unavailable
+                deadline = issued_at + timedelta(seconds=maximum_age)
+                observed[claim_digest, assessment_digest] = (deadline, status == "stale" or observed_at > deadline)
+    except (KeyError, OverflowError, TypeError, ValueError):
+        return unavailable
+    if not observed:
+        return {"status": "none_selected", "count": 0, "stale_count": 0}
+    stale = sum(is_stale for _, is_stale in observed.values())
+    return {
+        "status": "stale" if stale else "assessed",
+        "count": len(observed),
+        "stale_count": stale,
+        "declared_valid_until": min(deadline for deadline, _ in observed.values()).isoformat(),
+    }
 
 
 @dataclass(slots=True)
@@ -620,6 +660,7 @@ class ApplicationCBSService:
         local_development: Mapping[str, Any] | None = None,
         workspace_lock: WorkspaceLock | Mapping[str, Any] | None = None,
         compatibility_application_ref: str | None = None,
+        observed_at: datetime | None = None,
     ) -> dict[str, Any]:
         """Build the compact read-only CBS lifecycle shown by Applications.
 
@@ -701,6 +742,11 @@ class ApplicationCBSService:
             if resolution_admitted and admission is not None
             else []
         )
+        evidence = (
+            _retained_evidence_summary(admission, observed_at or datetime.now(timezone.utc))
+            if resolution_admitted and admission is not None
+            else {"status": "not_available"}
+        )
         resolution = {
             "status": "admitted" if resolution_admitted else resolution_status,
             "summary": (
@@ -728,7 +774,10 @@ class ApplicationCBSService:
                 if matching_admission and admission is not None
                 else requirement["count"]
             ),
+            "evidence": evidence,
         }
+        if evidence["status"] == "stale":
+            resolution["summary"] += ". Retained release evidence needs revalidation."
         if workspace_admission and matching_admission:
             resolution["basis"] = "workspace_lock"
         if admission_unavailable:

@@ -1137,19 +1137,45 @@ def test_exact_application_release_admits_every_requirement_and_plan(
     monkeypatch.setattr(NativeApplicationCBSAdmissionService, "find_by_project_release", observe_admission)
     cbs = ApplicationCBSService(tmp_path / "state")
     selection = {"source": "local_trial", "release_digest": plan.release.release_digest, "revision": 1}
-    projection = cbs.lifecycle_projection("scenario:mail_client", runtime_selection=selection)
+    deadline = FIXED_NOW + timedelta(days=30)
+    projection = cbs.lifecycle_projection("scenario:mail_client", runtime_selection=selection, observed_at=deadline)
     assert projection["resolution"]["status"] == "admitted"
     assert projection["resolution"]["requirements_resolved"] == 2
+    assert projection["resolution"]["evidence"] == {
+        "status": "assessed", "count": 2, "stale_count": 0, "declared_valid_until": deadline.isoformat(),
+    }
     assert projection["plan"]["status"] == "ready"
     assert exact_reads == [("scenario:mail_client", plan.release.release_digest)]
 
     exact_reads.clear()
     assert cbs.lifecycle_projection(
-        "application:mail_client", compatibility_application_ref="scenario:mail_client", runtime_selection=selection,
+        "application:mail_client", compatibility_application_ref="scenario:mail_client",
+        runtime_selection=selection, observed_at=deadline,
     ) == projection
     assert exact_reads == [
         ("application:mail_client", plan.release.release_digest), ("scenario:mail_client", plan.release.release_digest),
     ]
+
+    exact_reads.clear()
+    expired = cbs.lifecycle_projection(
+        "scenario:mail_client", runtime_selection=selection, observed_at=deadline + timedelta(seconds=1),
+    )
+    assert expired["resolution"]["status"] == "admitted"
+    assert expired["resolution"]["evidence"] == {
+        "status": "stale", "count": 2, "stale_count": 2, "declared_valid_until": deadline.isoformat(),
+    }
+    assert "evidence needs revalidation" in expired["resolution"]["summary"]
+    assert expired["stages"][1]["evidence"] == expired["resolution"]["evidence"]
+    assert exact_reads == [("scenario:mail_client", plan.release.release_digest)]
+
+    # Older retained admissions may lack one of the pinned assessment records.
+    incomplete = {key: value for key, value in admitted.items() if key != "admission_digest"}
+    incomplete["evidence_assessments"] = []
+    incomplete["admission_digest"] = canonical_payload_digest(incomplete)
+    service._put(incomplete)
+    unavailable = cbs.lifecycle_projection("scenario:mail_client", runtime_selection=selection, observed_at=deadline)
+    assert unavailable["resolution"]["status"] == "admitted"
+    assert unavailable["resolution"]["evidence"] == {"status": "not_available"}
 
 
 def test_exact_release_publishes_and_imports_shared_semantic_registry(
