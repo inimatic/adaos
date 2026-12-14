@@ -15,7 +15,8 @@ const knownReasons = new Set([
   'deadline_before_dispatch', 'deadline_before_handler', 'invocation_deadline_exceeded',
 ])
 const timingFields = new Set([
-  'runtime-selection', 'application-admission', 'application-decision', 'action-admission',
+  'runtime-selection', 'application-admission', 'application-decision',
+  'application-decision-queue', 'application-decision-work', 'action-admission',
   'executor-binding', 'skill-dispatch', 'control-queue', 'principal', 'authority', 'publication-wait', 'total',
   'ingress', 'authentication-queue', 'authentication', 'attachment-queue', 'attachment',
 ])
