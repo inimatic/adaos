@@ -163,6 +163,13 @@ class DeliveryCandidates:
         return tuple(item.application_id for item in self.authorities)
 
 
+@dataclass(frozen=True, slots=True)
+class InstalledPackageImpactPage:
+    epoch_id: str
+    generation: int
+    applications: tuple[dict[str, Any], ...]
+
+
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -1637,12 +1644,7 @@ class ApplicationNavigationProjection:
                     return None
                 app_filter = " AND application_id=?" if application_id else ""
                 app_args = (application_id,) if application_id else ()
-                if con.execute(
-                    """SELECT 1 FROM application_navigation_dirty_ref
-                       WHERE view='delivery' AND presentation_ref IN (?, '*')""" + app_filter + " LIMIT 1",
-                    (component_ref, *app_args),
-                ).fetchone():
-                    raise NavigationProjectionUnavailable("addressed_projection_pending")
+                self._require_current_delivery_edges(con, component_ref, application_id=application_id)
                 selected_scope = (
                     """ AND EXISTS(SELECT 1 FROM application_selected_placement_index p
                                     WHERE p.application_id=s.application_id AND p.webspace_id=?)"""
@@ -1698,6 +1700,62 @@ class ApplicationNavigationProjection:
         finally:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "delivery", outcome)] += 1
+
+    @staticmethod
+    def _require_current_delivery_edges(con: sqlite3.Connection, component_ref: str, *, application_id: str = "") -> None:
+        app_filter = " AND application_id=?" if application_id else ""
+        args = (component_ref, application_id) if application_id else (component_ref,)
+        if con.execute(
+            """SELECT 1 FROM application_navigation_dirty_ref
+               WHERE view='delivery' AND presentation_ref IN (?, '*')""" + app_filter + " LIMIT 1", args,
+        ).fetchone():
+            raise NavigationProjectionUnavailable("addressed_projection_pending")
+
+    @observe_read("application_registry.installed_package_impact")
+    def installed_package_impact(
+        self, component_ref: str, package_digest: str, *, offset: int, limit: int,
+    ) -> InstalledPackageImpactPage | None:
+        """Page current installed references from the existing component delivery relation."""
+        try:
+            with self._read() as con:
+                state = self._current_state(con)
+                if state is None:
+                    return None
+                self._require_current_delivery_edges(con, component_ref)
+                if con.execute(
+                    """SELECT 1 FROM application_installation_index
+                       WHERE status='active' AND delivery_status='unresolved' LIMIT 1""",
+                ).fetchone():
+                    raise NavigationProjectionUnavailable("active_release_unresolved")
+                # The indexed component relation supplies candidates. Only a
+                # candidate's exact installed descriptor is joined and examined.
+                rows = con.execute(
+                    """SELECT d.application_id,d.relation,i.release_digest,i.revision,
+                              p.descriptor_digest AS interface_digest
+                       FROM application_active_delivery_index d
+                       CROSS JOIN application_installation_index i ON i.application_id=d.application_id
+                       LEFT JOIN application_release_interface p ON p.application_id=i.application_id
+                           AND p.release_digest=i.release_digest AND p.compiler_version=?
+                       WHERE d.component_ref=? AND d.source='installed' AND i.status='active'
+                       AND (p.descriptor_digest IS NULL OR EXISTS(
+                           SELECT 1 FROM json_each(p.payload_json,
+                               CASE d.relation WHEN 'component' THEN '$.components' ELSE '$.dependencies' END) member
+                           WHERE json_extract(member.value,'$.component_ref')=d.component_ref
+                             AND json_extract(member.value,'$.package_digest')=?
+                       ))
+                       ORDER BY d.application_id LIMIT ? OFFSET ?""",
+                    (RELEASE_INTERFACE_COMPILER_VERSION, component_ref, package_digest, limit, offset),
+                ).fetchall()
+                if any(row["interface_digest"] is None for row in rows):
+                    raise NavigationProjectionUnavailable("active_release_unresolved")
+                return InstalledPackageImpactPage(
+                    state["epoch_id"], int(state["generation"]), tuple({
+                        "application_id": row["application_id"], "release_digest": row["release_digest"],
+                        "installation_revision": row["revision"], "relation": row["relation"],
+                    } for row in rows),
+                )
+        except sqlite3.DatabaseError as exc:
+            raise NavigationProjectionUnavailable("registry_read_failed") from exc
 
     @observe_read("application_registry.installed_component_candidates")
     def installed_component_candidates(

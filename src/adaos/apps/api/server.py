@@ -4197,6 +4197,7 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Resp
         "applications.observe_federated_release": "applications.read",
         "applications.observe_cbs": "applications.read",
         "applications.list_cbs_requirements": "applications.read",
+        "applications.list_package_impact": "applications.read",
         "applications.access.show": "applications.read",
         "applications.access.users": "applications.read",
         "applications.access.reviews": "applications.read",

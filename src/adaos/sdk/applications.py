@@ -55,7 +55,9 @@ from adaos.services.applications.conditions import enrich_application_conditions
 from adaos.services.applications.read_observation import observe_read, read_phase
 from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
 from adaos.services.applications.registry_read import (
+    PACKAGE_IMPACT_COMPONENT_PATTERN,
     application_registry_read_profile, cbs_requirements_read_profile, cbs_summary_read_profile, federated_release_read_profile,
+    package_impact_read_profile,
 )
 from adaos.services.applications.presentation import catalog_icon as _catalog_icon
 from adaos.services.applications.runtime_credentials import (
@@ -250,6 +252,34 @@ class ApplicationCBSRequirementPageEnvelope(TypedDict, total=False):
     status: str
     dry_run: bool
     result: ApplicationCBSRequirementPageResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
+
+
+class ApplicationPackageImpactRow(TypedDict):
+    application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}]
+    release_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    installation_revision: Annotated[int, {"minimum": 1}]
+    relation: Literal["component", "dependency"]
+
+
+class ApplicationPackageImpactResult(TypedDict):
+    component_ref: Annotated[str, {"pattern": PACKAGE_IMPACT_COMPONENT_PATTERN, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH}]
+    package_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    applications: Annotated[list[ApplicationPackageImpactRow], {"maxItems": MAX_REGISTRY_PAGE_ITEMS}]
+    page: ApplicationCatalogPageMetadata
+
+
+class ApplicationPackageImpactEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: ApplicationPackageImpactResult
     error: ApplicationRegistryReadError
     audit_event_id: str
     meta: dict[str, Any]
@@ -3046,6 +3076,30 @@ def list_application_cbs_requirements(
     if cursor is not None:
         arguments["cursor"] = cursor
     return _call_application_registry_tool("applications.list_cbs_requirements", arguments=arguments)
+
+
+@public_contract(
+    capabilities=("applications.read",), effects=("root_control_plane_read",),
+    errors=("registry_resync_required", "registry_read_unsupported", "application_registry_unavailable",
+            "invalid_request", "forbidden"),
+    boundedness={"kind": "bounded_page", "maximum_items": MAX_REGISTRY_PAGE_ITEMS},
+    pagination={"supported": True, "arguments": ["limit", "cursor"], "cursor": "opaque"},
+    stability="experimental", since="1.5.0",
+    runtime_support={"registry_read_profile": package_impact_read_profile(), "registry_operation": "query"},
+)
+def list_application_package_impact(
+    component_ref: Annotated[str, {"pattern": PACKAGE_IMPACT_COMPONENT_PATTERN, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH}],
+    package_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}],
+    *, limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
+    cursor: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_CURSOR_LENGTH}] | None = None,
+    read: RegistryReadInput = _DEFAULT_REGISTRY_READ,
+) -> ApplicationPackageImpactEnvelope:
+    """List installed Applications that deliver or depend on the exact component package."""
+    arguments = {"component_ref": component_ref, "package_digest": package_digest, "limit": limit,
+                 "read": _registry_read_payload(read)}
+    if cursor is not None:
+        arguments["cursor"] = cursor
+    return _call_application_registry_tool("applications.list_package_impact", arguments=arguments)
 
 
 def _get_application_cbs_summary(application_id: str) -> dict[str, Any]:
@@ -6496,6 +6550,7 @@ __all__ = [
     "read_federated_application_release",
     "read_application_cbs_summary",
     "list_application_cbs_requirements",
+    "list_application_package_impact",
     "list_system_application_summaries",
     "list_catalog",
     "list_development_projects",

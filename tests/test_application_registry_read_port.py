@@ -85,7 +85,7 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     tools = {item["name"]: item for item in listed.json()["result"]["tools"]}
     assert set(tools) == {"applications.list", "applications.show", "applications.changes",
                           "applications.observe_federated_release", "applications.observe_cbs",
-                          "applications.list_cbs_requirements"}
+                          "applications.list_cbs_requirements", "applications.list_package_impact"}
     for name, definition in tools.items():
         assert definition["inputSchema"] == mcp_service.get_tool_contract(name).input_schema
     calls = bridge_through_fixture_http(client, monkeypatch)
@@ -143,6 +143,11 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     old_component_release = semantic["summary"]["selected_release_digest"]
     no_semantics = read("applications.list_cbs_requirements", {"application_id": "alpha", "release_digest": old_component_release})
     assert no_semantics["requirements"] == [] and no_semantics["page"]["has_more"] is False
+    installed = store.get_installation("alpha")
+    primary = store.get_release("alpha", installed.installed_release_digest).project_release.components[0]
+    impact = read("applications.list_package_impact", {"component_ref": primary.key, "package_digest": primary.digest})
+    assert impact["applications"] == [{"application_id": "alpha", "release_digest": installed.installed_release_digest,
+                                       "installation_revision": installed.revision, "relation": "component"}]
 
     arguments = {"application_id": "absent", "view": "summary", "read": {"mode": "current"}}
     absent_rpc = client.post("/v1/root/mcp", headers=auth, json={
@@ -162,7 +167,65 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     assert error["details"] == {
         "reason_code": "application_not_found", "read_status": "not_found", "retryable": False,
     }
-    assert len(calls) == 8 and all(call[1] == "/v1/root/mcp/call" for call in calls)
+    assert len(calls) == 9 and all(call[1] == "/v1/root/mcp/call" for call in calls)
+
+
+def test_package_impact_pages_only_current_installed_exact_package_relationships(reader, monkeypatch):
+    from adaos.domain.artifact_release import ResolvedDependency
+    from test_application_registry_navigation import digest, installation, release, selection
+
+    def prepare(identity, *, version="1.0.0", consumer=False, status="active"):
+        value = reader.store.save_application(application(identity, identity), expected_revision=0)
+        exact = release(value, identity, version=version,
+                        supporting=() if consumer else (component,),
+                        dependencies=(ResolvedDependency("skill", "shared", version, digest(f"{component}:{version}")),)
+                        if consumer else ())
+        reader.store.put_release(exact)
+        if status == "trial":
+            reader.store.save_runtime_selection(selection(exact, room="desktop"), expected_revision=0)
+        else:
+            reader.store.save_installation(installation(exact, status=status), expected_revision=0)
+        return exact
+
+    component = "skill:shared"
+    package = digest(f"{component}:1.0.0")
+    first_release = prepare("impact_a")
+    second_release = prepare("impact_b", consumer=True)
+    prepare("impact_c", version="1.0.1")
+    prepare("impact_removed", status="removed")
+    prepare("impact_trial", status="trial")
+    request = {"view": "installed_package_impact", "component_ref": component, "package_digest": package, "limit": 1}
+
+    def read(options, constraint=RegistryReadConstraint()):
+        with monkeypatch.context() as no_scan:
+            for name in ("list_applications", "list_installations", "get_release", "list_releases"):
+                no_scan.setattr(reader.store, name, lambda *_a, **_kw: pytest.fail("impact must use current indexed delivery facts"))
+            return reader.provider.query(options, actor=reader.actor, scope=reader.scope, read=constraint)
+
+    first = read(request)
+    assert first.status == "ready" and first.next_cursor
+    assert first.records[0].value == {"application_id": "impact_a", "release_digest": first_release.release_digest,
+                                     "installation_revision": 1, "relation": "component"}
+    exact = RegistryReadConstraint("exact", first.cut)
+    next_page = {**request, "cursor": first.next_cursor}
+    second = read(next_page, exact)
+    assert second.status == "ready" and second.cut == first.cut and second.next_cursor is None
+    assert second.records[0].value == {"application_id": "impact_b", "release_digest": second_release.release_digest,
+                                      "installation_revision": 1, "relation": "dependency"}
+    assert read({**next_page, "package_digest": digest(f"{component}:1.0.1")}).reason_code == "registry_cursor_mismatch"
+    empty = read({**request, "package_digest": digest("unobserved")})
+    assert empty.status == "ready" and empty.records == ()
+
+    removed = replace(reader.store.get_installation("impact_a"), status="removed", revision=2)
+    reader.projection.navigation.begin_installation(removed)
+    pending = read(request)
+    assert pending.status == "unavailable" and pending.reason_code == "addressed_projection_pending" and pending.records == ()
+    reader.store.save_installation(removed, expected_revision=1)
+    stale = read(next_page, exact)
+    assert stale.status == "resync_required" and stale.reason_code == "registry_cut_changed" and stale.records == ()
+    assert [row.resource_ref for row in read(request).records] == ["application:impact_b"]
+    reader.policy["allowed"] = False
+    assert read(request).status == "denied"
 
 
 def test_native_cbs_requirement_pages_are_exact_and_do_not_disclose_binding_payloads(catalog, tmp_path, monkeypatch):
@@ -212,14 +275,12 @@ def test_native_cbs_requirement_pages_are_exact_and_do_not_disclose_binding_payl
     client = TestClient(api_server.app)
     tool_id = "applications.list_cbs_requirements"
     request = {"application_id": app.application_id, "release_digest": release.release_digest, "limit": 1}
-    schema = Draft202012Validator(mcp_service.get_tool_contract(tool_id).output_schema)
-
     def call_http(tool_id, *, arguments, capability_profile="ApplicationsCatalogReader", actor="skill:mail_reader", **_):
         response = client.post("/api/admin/root_mcp/call", headers={"X-AdaOS-Token": "fixture-local-token"},
                                json={"tool_id": tool_id, "arguments": dict(arguments), "dry_run": True,
                                      "capability_profile": capability_profile, "actor": actor})
         assert response.status_code == 200
-        schema.validate(response.json()["response"])
+        Draft202012Validator(mcp_service.get_tool_contract(tool_id).output_schema).validate(response.json()["response"])
         return response.json()
 
     monkeypatch.setattr(sdk_root_mcp, "call_local_root_mcp_tool", call_http)
@@ -246,6 +307,11 @@ def test_native_cbs_requirement_pages_are_exact_and_do_not_disclose_binding_payl
     assert all(value is None for value in rejected["provenance"].values())
     assert second["result"]["page"]["offset"] == 1 and not second["result"]["page"]["has_more"]
     assert second["result"]["page"]["cut"] == exact["cut"]
+    primary = release.project_release.components[0]
+    impact = sdk.list_application_package_impact(primary.key, primary.digest, limit=1)
+    assert impact["ok"] and capabilities == ["applications.read", "applications.read"]
+    assert impact["result"]["applications"] == [{"application_id": app.application_id, "release_digest": release.release_digest,
+                                                  "installation_revision": installed.revision, "relation": "component"}]
 
     now[0] += timedelta(seconds=30)
     requalified = native.admit(**(facts | {"workspace_ref": "trial:mail-client-requalified"}))
