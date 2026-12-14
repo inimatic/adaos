@@ -1444,6 +1444,7 @@ def test_home_pin_batch_replaces_complete_desktop_selection(monkeypatch) -> None
         "targets": [
             {"webspace_id": "desktop", "pinned": True, "installed": True},
             {"webspace_id": "family", "pinned": False, "installed": True},
+            {"webspace_id": "untouched", "pinned": False, "installed": True},
         ],
     }
     snapshots = {

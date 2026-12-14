@@ -4395,6 +4395,31 @@ def update_application_credential(
     }
 
 
+def _application_home_pin_facts(application_id: str, *, webspace_id: str | None = None) -> tuple[tuple[str, ...], bool]:
+    """One exact definition and installed or selected edition for Home controls."""
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+    try:
+        navigation = ApplicationRegistryProjection(_state_dir()).navigation
+        basis = navigation.desktop_launcher_basis(application_id=application_id)
+    except SdkRuntimeNotInitialized:
+        basis = None
+    if basis is not None:
+        try:
+            app = _service().store.get_application(application_id)
+        except FileNotFoundError:
+            pass  # The Workspace compatibility profile owns older Projects.
+        else:
+            installed = (any(item.status != "removed" for item in basis.installations)
+                         or any(item.source == "local_trial" for item in basis.selected_editions))
+            if navigation.desktop_catalog_cut(space="workspace", application_id=application_id) != basis.cut:
+                raise NavigationProjectionUnavailable("desktop_pin_basis_changed")
+            return _application_home_aliases({"application": app.to_dict()}), installed
+
+    model = get_application(application_id, webspace_id=webspace_id)
+    return _application_home_aliases(model), bool(model.get("installed"))
+
+
 def set_home_pinned(
     application_id: str,
     *,
@@ -4420,7 +4445,7 @@ def set_home_pinned(
     snapshot = _durable_home_snapshot(webspace)
     token = str(application_id or "").strip()
     try:
-        model = get_application(token, webspace_id=webspace)
+        aliases, installed_model = _application_home_pin_facts(token, webspace_id=webspace)
     except FileNotFoundError:
         known_refs = {
             *snapshot.installed.apps,
@@ -4428,12 +4453,8 @@ def set_home_pinned(
         }
         if token not in known_refs:
             raise
-        model = None
         aliases = (token,)
         installed_model = token in set(snapshot.installed.apps)
-    else:
-        aliases = _application_home_aliases(model)
-        installed_model = bool(model.get("installed"))
     if not installed_model:
         raise ValueError("Only installed Applications can be pinned to Home")
     if not aliases:
@@ -4495,14 +4516,10 @@ def list_home_targets(application_id: str) -> dict[str, Any]:
     if not token:
         raise ValueError("application_id is required")
     try:
-        model = get_application(token)
+        aliases, installed_model = _application_home_pin_facts(token)
     except FileNotFoundError:
-        model = None
         aliases = (token,)
         installed_model = None
-    else:
-        aliases = _application_home_aliases(model)
-        installed_model = bool(model.get("installed"))
     alias_set = set(aliases)
     targets: list[dict[str, Any]] = []
     pinned_webspace_ids: list[str] = []
@@ -4579,27 +4596,20 @@ def set_home_pinned_many(
             "Application is not installed for desktops: " + ", ".join(unavailable)
         )
 
-    service = WebDesktopService()
-    before = {
-        str(item["webspace_id"]): _durable_home_snapshot(str(item["webspace_id"]))
-        for item in targets
-    }
+    desired = set(requested)
+    changes = {workspace_id: workspace_id in desired for workspace_id, item in known.items()
+               if bool(item.get("pinned")) != (workspace_id in desired)}
+    before = {workspace_id: _durable_home_snapshot(workspace_id) for workspace_id in changes}
     changed: list[dict[str, Any]] = []
+    attempted: list[str] = []
     try:
-        for item in targets:
-            webspace_id = str(item["webspace_id"])
-            desired = webspace_id in requested
-            if bool(item.get("pinned")) == desired:
-                continue
-            changed.append(
-                set_home_pinned(
-                    application_id,
-                    pinned=desired,
-                    webspace_id=webspace_id,
-                )
-            )
+        for webspace_id, pinned in changes.items():
+            attempted.append(webspace_id)
+            changed.append(set_home_pinned(application_id, pinned=pinned, webspace_id=webspace_id))
     except Exception:
-        for webspace_id, snapshot in before.items():
+        service = WebDesktopService()
+        for webspace_id in reversed(attempted):
+            snapshot = before[webspace_id]
             service.set_installed_with_live_room(snapshot.installed, webspace_id)
             service.set_pinned_applications_with_live_room(
                 list(snapshot.pinned_applications), webspace_id

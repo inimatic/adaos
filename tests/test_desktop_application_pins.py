@@ -429,6 +429,31 @@ def test_sdk_single_beta_pin_only_observes_its_addressed_release(prepared_pins, 
     assert r.store.read_application_runtime_channel('family_tasks') == r.native
 
 
+def test_owner_home_targets_read_exact_stable_and_unplaced_beta_without_dashboard(prepared_pins, monkeypatch):
+    from adaos.sdk import applications
+
+    r = prepared_pins
+    native = r.store.get_application
+    definitions = []
+
+    def definition(application_id):
+        definitions.append(application_id)
+        return native(application_id)
+
+    monkeypatch.setattr(applications, '_service', lambda: SimpleNamespace(store=r.store))
+    monkeypatch.setattr(r.store, 'get_application', definition)
+    monkeypatch.setattr(r.store, 'get_release', lambda *_: pytest.fail('pin target read hydrated a release'))
+    monkeypatch.setattr(applications, 'get_application', lambda *_args, **_kwargs: pytest.fail('pin targets hydrated the Dashboard'))
+    index.set_workspace_pinned_applications_overlay('desk', ['scenario:private', 'scenario:family_tasks'])
+
+    for application_id, pinned in (('family_tasks', True), ('stable_pin', False)):
+        targets = applications.list_home_targets(application_id)
+        target = next(item for item in targets['targets'] if item['webspace_id'] == 'desk')
+        assert target['installed'] and target['pinned'] is pinned
+
+    assert definitions == ['family_tasks', 'stable_pin']
+
+
 def test_single_pin_recognizes_pending_changes_only_on_its_application(prepared_pins):
     r = prepared_pins
     target_id = r.beta.application_id
