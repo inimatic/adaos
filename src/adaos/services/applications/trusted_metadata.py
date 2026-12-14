@@ -301,6 +301,23 @@ class TrustedMetadataAuthority:
         return payload
 
 
+@dataclass(frozen=True, slots=True)
+class VerifiedApplicationTargets:
+    bundle_digest: str
+    observed_at: datetime
+    expires_at: datetime
+    targets: tuple[Mapping[str, Any], ...]
+    revoked_publisher_keys: frozenset[str]
+    disabled_applications: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedGeneration:
+    state: dict[str, Any]
+    targets: VerifiedApplicationTargets
+    expired_roles: tuple[str, ...]
+
+
 class TrustedMetadataClient:
     """Verifies metadata generations and persists monotonic trust state."""
 
@@ -319,6 +336,8 @@ class TrustedMetadataClient:
         payload = json.loads(self.state_path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict) or payload.get("schema") != "adaos.application.metadata_client_state.v1":
             raise TrustedMetadataError("metadata client state is corrupt")
+        if payload.get("pinned_root_key_id", self.pinned_root_key_id) != self.pinned_root_key_id:
+            raise TrustedMetadataError("metadata client state belongs to another pinned root")
         return payload
 
     @staticmethod
@@ -401,6 +420,107 @@ class TrustedMetadataClient:
             elif accepted_digest != role_digests[role]:
                 raise TrustedMetadataError(f"{role} metadata version {version} has different content")
 
+    def _verify_generation(
+        self, bundle: Mapping[str, Any], state: Mapping[str, Any], observed_at: datetime,
+    ) -> _VerifiedGeneration:
+        if bundle.get("schema") != "adaos.application.metadata_bundle.v1":
+            raise TrustedMetadataError("unsupported Application metadata bundle")
+        root = bundle.get("root")
+        if not isinstance(root, Mapping):
+            raise TrustedMetadataError("metadata bundle has no root")
+        trusted_root = state.get("trusted_root")
+        bootstrap_keys, bootstrap_threshold = self._role_keys(trusted_root or root, "root")
+        if trusted_root is None:
+            if self.pinned_root_key_id not in bootstrap_keys:
+                raise TrustedMetadataError("root metadata does not contain the pinned root key")
+            bootstrap_keys = {self.pinned_root_key_id: bootstrap_keys[self.pinned_root_key_id]}
+            bootstrap_threshold = 1
+        root_signed = self._verify_envelope(root, role="root", keys=bootstrap_keys, threshold=bootstrap_threshold)
+        if type(root_signed.get("version")) is not int:
+            raise TrustedMetadataError("root metadata version is invalid")
+        if trusted_root is not None and root_signed["version"] > trusted_root["signed"]["version"]:
+            new_keys, new_threshold = self._role_keys(root, "root")
+            self._verify_envelope(root, role="root", keys=new_keys, threshold=new_threshold)
+        signed: dict[str, Mapping[str, Any]] = {"root": root_signed}
+        for role in ("targets", "snapshot", "freshness"):
+            envelope = bundle.get(role)
+            if not isinstance(envelope, Mapping):
+                raise TrustedMetadataError(f"metadata bundle has no {role}")
+            keys, threshold = self._role_keys(root, role)
+            signed[role] = self._verify_envelope(envelope, role=role, keys=keys, threshold=threshold)
+        versions = {role: signed[role].get("version") for role in _ROLES}
+        if any(type(version) is not int or version < 1 for version in versions.values()):
+            raise TrustedMetadataError("metadata role version is invalid")
+        role_digests = {role: canonical_payload_digest(dict(value)) for role, value in signed.items()}
+        bundle_digest = canonical_payload_digest(dict(bundle))
+        self._require_monotonic_roles(state, versions, role_digests, bundle_digest)
+        snapshot_meta = signed["snapshot"].get("meta")
+        freshness_snapshot = signed["freshness"].get("snapshot")
+        if not isinstance(snapshot_meta, Mapping) or not isinstance(freshness_snapshot, Mapping):
+            raise TrustedMetadataError("metadata snapshot bindings are invalid")
+        for role in ("root", "targets"):
+            binding = snapshot_meta.get(role)
+            if (
+                not isinstance(binding, Mapping)
+                or binding.get("version") != versions[role]
+                or binding.get("digest") != canonical_payload_digest(bundle[role])
+            ):
+                raise TrustedMetadataError(f"metadata mix-and-match detected for {role}")
+        if (
+            freshness_snapshot.get("version") != versions["snapshot"]
+            or freshness_snapshot.get("digest") != canonical_payload_digest(bundle["snapshot"])
+        ):
+            raise TrustedMetadataError("metadata freshness snapshot mismatch")
+        expiries = {
+            role: _time(str(signed[role].get("expires_at") or ""), field=f"{role}.expires_at")
+            for role in _ROLES
+        }
+        expired = tuple(role for role, expiry in expiries.items() if observed_at >= expiry)
+        payload = signed["targets"]
+        targets = payload.get("targets")
+        revoked = payload.get("revoked_publisher_keys", [])
+        disabled = payload.get("emergency_disabled_applications", [])
+        if (not isinstance(targets, list) or not all(isinstance(item, Mapping) for item in targets)
+                or not isinstance(revoked, list) or not all(isinstance(item, str) for item in revoked)
+                or not isinstance(disabled, list) or not all(isinstance(item, str) for item in disabled)):
+            raise TrustedMetadataError("targets metadata is invalid")
+        return _VerifiedGeneration(
+            state={
+                "schema": "adaos.application.metadata_client_state.v1",
+                "pinned_root_key_id": self.pinned_root_key_id,
+                "versions": versions,
+                "role_digests": role_digests,
+                "trusted_root": dict(root),
+                "last_bundle_digest": bundle_digest,
+                "updated_at": _iso(observed_at),
+            },
+            targets=VerifiedApplicationTargets(
+                bundle_digest, observed_at, min(expiries.values()), tuple(targets), frozenset(revoked), frozenset(disabled),
+            ),
+            expired_roles=expired,
+        )
+
+    def _remember_generation(self, state: Mapping[str, Any], generation: _VerifiedGeneration) -> None:
+        # Trust advancement is independent of eligibility of any one release.
+        if not generation.expired_roles and (
+            state.get("last_bundle_digest") != generation.targets.bundle_digest or "role_digests" not in state
+        ):
+            atomic_write_json(self.state_path, generation.state)
+
+    def accepted_bundle_digest(self) -> str | None:
+        state = self._state()
+        return state.get("last_bundle_digest") if state.get("pinned_root_key_id") == self.pinned_root_key_id else None
+
+    def verify_catalog(self, bundle: Mapping[str, Any], *, now: datetime | None = None) -> VerifiedApplicationTargets:
+        observed_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        with mutation_lock(self.lock_path, timeout_s=30.0):
+            state = self._state()
+            generation = self._verify_generation(bundle, state, observed_at)
+            if generation.expired_roles:
+                raise TrustedMetadataError("Application metadata is stale: " + ", ".join(generation.expired_roles))
+            self._remember_generation(state, generation)
+            return generation.targets
+
     def verify_release(
         self,
         bundle: Mapping[str, Any],
@@ -415,88 +535,21 @@ class TrustedMetadataClient:
         observed_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         with mutation_lock(self.lock_path, timeout_s=30.0):
             state = self._state()
-            if state.get("pinned_root_key_id", self.pinned_root_key_id) != self.pinned_root_key_id:
-                raise TrustedMetadataError("metadata client state belongs to another pinned root")
-            root = bundle.get("root")
-            if not isinstance(root, Mapping):
-                raise TrustedMetadataError("metadata bundle has no root")
-            trusted_root = state.get("trusted_root")
-            bootstrap_keys, bootstrap_threshold = self._role_keys(root, "root")
-            if trusted_root is None:
-                if self.pinned_root_key_id not in bootstrap_keys:
-                    raise TrustedMetadataError("root metadata does not contain the pinned root key")
-                bootstrap_keys = {self.pinned_root_key_id: bootstrap_keys[self.pinned_root_key_id]}
-                bootstrap_threshold = 1
-            else:
-                old_keys, bootstrap_threshold = self._role_keys(trusted_root, "root")
-                bootstrap_keys = old_keys
-            root_signed = self._verify_envelope(root, role="root", keys=bootstrap_keys, threshold=bootstrap_threshold)
-            if trusted_root is not None and int(root_signed.get("version") or 0) > int((trusted_root.get("signed") or {}).get("version") or 0):
-                new_keys, new_threshold = self._role_keys(root, "root")
-                self._verify_envelope(root, role="root", keys=new_keys, threshold=new_threshold)
-            signed: dict[str, Mapping[str, Any]] = {"root": root_signed}
-            for role in ("targets", "snapshot", "freshness"):
-                envelope = bundle.get(role)
-                if not isinstance(envelope, Mapping):
-                    raise TrustedMetadataError(f"metadata bundle has no {role}")
-                keys, threshold = self._role_keys(root, role)
-                signed[role] = self._verify_envelope(envelope, role=role, keys=keys, threshold=threshold)
-            versions = {role: signed[role].get("version") for role in _ROLES}
-            if any(type(version) is not int or version < 1 for version in versions.values()):
-                raise TrustedMetadataError("metadata role version is invalid")
-            role_digests = {role: canonical_payload_digest(dict(value)) for role, value in signed.items()}
-            bundle_digest = canonical_payload_digest(dict(bundle))
-            self._require_monotonic_roles(state, versions, role_digests, bundle_digest)
-            snapshot_meta = signed["snapshot"].get("meta")
-            freshness_snapshot = signed["freshness"].get("snapshot")
-            if not isinstance(snapshot_meta, Mapping) or not isinstance(freshness_snapshot, Mapping):
-                raise TrustedMetadataError("metadata snapshot bindings are invalid")
-            for role in ("root", "targets"):
-                binding = snapshot_meta.get(role)
-                if (
-                    not isinstance(binding, Mapping)
-                    or int(binding.get("version") or 0) != versions[role]
-                    or binding.get("digest") != canonical_payload_digest(bundle[role])
-                ):
-                    raise TrustedMetadataError(f"metadata mix-and-match detected for {role}")
-            if (
-                int(freshness_snapshot.get("version") or 0) != versions["snapshot"]
-                or freshness_snapshot.get("digest") != canonical_payload_digest(bundle["snapshot"])
-            ):
-                raise TrustedMetadataError("metadata freshness snapshot mismatch")
-            expired = [role for role in _ROLES if observed_at >= _time(str(signed[role].get("expires_at") or ""), field=f"{role}.expires_at")]
-            raw_targets = signed["targets"].get("targets")
-            if not isinstance(raw_targets, list):
-                raise TrustedMetadataError("targets metadata is invalid")
-            if not expired and (state.get("last_bundle_digest") != bundle_digest or "role_digests" not in state):
-                # Admission of the signed generation is independent of whether
-                # the requested release is still eligible in that generation.
-                atomic_write_json(
-                    self.state_path,
-                    {
-                        "schema": "adaos.application.metadata_client_state.v1",
-                        "pinned_root_key_id": self.pinned_root_key_id,
-                        "versions": versions,
-                        "role_digests": role_digests,
-                        "trusted_root": dict(root),
-                        "last_bundle_digest": bundle_digest,
-                        "updated_at": _iso(observed_at),
-                    },
-                )
+            generation = self._verify_generation(bundle, state, observed_at)
+            self._remember_generation(state, generation)
+            metadata = generation.targets
             matches = [
-                item for item in raw_targets
-                if isinstance(item, Mapping)
-                and item.get("application_id") == application_id
-                and item.get("release_digest") == release_digest
+                item for item in metadata.targets
+                if item.get("application_id") == application_id and item.get("release_digest") == release_digest
             ]
             if len(matches) != 1:
                 raise TrustedMetadataError("exact Application release target is unavailable")
             target = dict(matches[0])
             if target.get("publisher_ref") != publisher_ref:
                 raise TrustedMetadataError("Application release publisher is unknown")
-            if application_id in set(signed["targets"].get("emergency_disabled_applications") or []):
+            if application_id in metadata.disabled_applications:
                 raise TrustedMetadataError("Application is emergency disabled")
-            if target.get("publisher_key_id") in set(signed["targets"].get("revoked_publisher_keys") or []):
+            if target.get("publisher_key_id") in metadata.revoked_publisher_keys:
                 raise TrustedMetadataError("Application publisher release key is revoked")
             if target.get("status") in {"yanked", "revoked"}:
                 raise TrustedMetadataError(f"Application release is {target.get('status')}")
@@ -507,21 +560,21 @@ class TrustedMetadataClient:
             }
             if expected_packages != {str(key): int(value) for key, value in observed_packages.items()}:
                 raise TrustedMetadataError("Application package size/digest set is inconsistent")
-            if expired:
+            if generation.expired_roles:
                 if not allow_stale_installed:
-                    raise TrustedMetadataError("Application metadata is stale: " + ", ".join(expired))
+                    raise TrustedMetadataError("Application metadata is stale: " + ", ".join(generation.expired_roles))
                 return {
                     "status": "stale_metadata_installed_only",
                     "application_id": application_id,
                     "release_digest": release_digest,
-                    "expired_roles": expired,
+                    "expired_roles": list(generation.expired_roles),
                     "target": target,
                 }
             return {
                 "status": "verified",
                 "application_id": application_id,
                 "release_digest": release_digest,
-                "versions": versions,
+                "versions": generation.state["versions"],
                 "target": target,
             }
 
@@ -532,4 +585,5 @@ __all__ = [
     "TrustedMetadataAuthority",
     "TrustedMetadataClient",
     "TrustedMetadataError",
+    "VerifiedApplicationTargets",
 ]

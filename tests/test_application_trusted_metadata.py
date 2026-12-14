@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -278,3 +279,88 @@ def test_root_and_online_role_rotation_requires_old_and_new_trust(tmp_path: Path
     assert client._state()["trusted_root"]["signed"]["roles"]["root"]["key_ids"] == [
         replacement["root"].key_id
     ]
+
+
+def test_federated_catalog_keeps_only_signed_public_release_facts(tmp_path: Path) -> None:
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.store import ApplicationStore
+
+    authority = _authority(tmp_path)
+    root = authority.signers["root"].key_id
+    public = {**_target(authority), "private_detail": "synthetic private endpoint and token"}
+    private = {**public, "application_id": "subscriber_recipes", "visibility": "link"}
+    bundle = authority.publish((public, private), now=NOW, freshness_hours=1)
+    state = tmp_path / "receiving-core"
+    registry = ApplicationRegistryProjection(state)
+
+    assert registry.federation.import_catalog(root, bundle, now=NOW) == 1
+    value = registry.federation.observe_release(root, public["application_id"], public["release_digest"], now=NOW)
+    assert value["state"] == "current" and value["origin_ref"] == public["publisher_ref"]
+    assert value["authority_ref"] == f"metadata-root:{root}"
+    assert value["release"] == {
+        key: public[key] for key in ("application_id", "publisher_ref", "release_digest", "version", "status")
+    } | {"declared_channels": ["stable"]}
+    assert registry.federation.observe_release(
+        root, private["application_id"], private["release_digest"], now=NOW,
+    ) == {"state": "not_observed"}
+    assert registry.federation.observe_release(
+        root, public["application_id"], public["release_digest"], now=NOW + timedelta(hours=1),
+    ) == {"state": "stale"}
+    assert registry.federation.import_catalog(root, bundle, now=NOW + timedelta(minutes=5)) == 1
+    assert registry.federation.observe_release(
+        root, public["application_id"], public["release_digest"], now=NOW + timedelta(minutes=5),
+    ) == value
+    with pytest.raises(FileNotFoundError):
+        ApplicationStore(state).get_application(public["application_id"])
+
+
+def test_federated_projection_cannot_outlive_the_receiving_cores_trust_cut(tmp_path: Path) -> None:
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+    authority = _authority(tmp_path)
+    root = authority.signers["root"].key_id
+    registry = ApplicationRegistryProjection(tmp_path / "receiver")
+    federation = registry.federation
+    public = _target(authority)
+    first = authority.publish((public,), now=NOW)
+    assert federation.import_catalog(root, first, now=NOW) == 1
+    later = NOW + timedelta(minutes=1)
+    removed = authority.publish(({**public, "status": "yanked"},), now=later)
+    with pytest.raises(TrustedMetadataError, match="yanked"):
+        _verify(federation.metadata_client(root), removed, now=later)
+    assert federation.observe_release(root, public["application_id"], public["release_digest"], now=later) == {
+        "state": "not_observed",
+    }
+    with pytest.raises(TrustedMetadataError, match="rollback"):
+        federation.import_catalog(root, first, now=later)
+    with closing(registry._connect()) as con, con:
+        con.execute("""CREATE TRIGGER reject_refresh BEFORE INSERT ON federated_application_fact
+                       BEGIN SELECT RAISE(ABORT, 'fixture projection write failure'); END""")
+    with pytest.raises(NavigationProjectionUnavailable, match="registry_write_failed"):
+        federation.import_catalog(root, removed, now=later)
+    assert federation.observe_release(root, public["application_id"], public["release_digest"], now=later) == {
+        "state": "not_observed",
+    }
+    with closing(registry._connect()) as con, con:
+        con.execute("DROP TRIGGER reject_refresh")
+    assert federation.import_catalog(root, removed, now=later) == 1
+    withdrawn = federation.observe_release(root, public["application_id"], public["release_digest"], now=later)
+    assert withdrawn["state"] == "current" and withdrawn["release"]["status"] == "yanked"
+
+
+def test_federated_public_facts_require_the_pinned_root_and_an_unambiguous_target(tmp_path: Path) -> None:
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    authority = _authority(tmp_path)
+    root = authority.signers["root"].key_id
+    foreign = TrustedMetadataAuthority(tmp_path / "foreign")
+    public = _target(authority)
+    federation = ApplicationRegistryProjection(tmp_path / "receiver").federation
+    with pytest.raises(TrustedMetadataError, match="pinned root key"):
+        federation.import_catalog(root, foreign.publish((public,), now=NOW), now=NOW)
+    with pytest.raises(TrustedMetadataError, match="ambiguous"):
+        federation.import_catalog(root, authority.publish((public, {**public, "visibility": "private"}), now=NOW), now=NOW)
+    assert federation.observe_release(root, public["application_id"], public["release_digest"], now=NOW) == {
+        "state": "not_observed",
+    }

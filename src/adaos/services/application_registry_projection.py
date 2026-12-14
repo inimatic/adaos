@@ -287,6 +287,12 @@ class ApplicationRegistryProjection:
         return ApplicationNavigationProjection(self)
 
     @property
+    def federation(self):
+        from .applications.registry_federation import ApplicationFederationProjection
+
+        return ApplicationFederationProjection(self)
+
+    @property
     def root(self) -> Path:
         return self.state_dir / "applications"
 
