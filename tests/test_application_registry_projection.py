@@ -580,6 +580,56 @@ def test_invalid_manifest_report_retains_last_known_good_source_digest(tmp_path:
     assert repeated_report["last_known_good_digest"] == prior_source["content_digest"]
 
 
+def test_exact_dev_source_diagnostics_compare_live_manifest_with_retained_validation(tmp_path, monkeypatch):
+    projects = tmp_path / "projects"
+    _write_project(projects, _project("target", "scenario:target"))
+    _write_project(projects, _project("unrelated", "scenario:unrelated"))
+    service = ApplicationRegistryProjection(tmp_path / "state")
+    _rebuild(service, projects)
+    monkeypatch.setattr(compositions, "_root_parent", lambda: projects)
+    monkeypatch.setattr(compositions, "_registry_state_dir", lambda: service.state_dir)
+    manifest = projects / "target" / "project.yaml"
+    source_reads = []
+    parse_calls = []
+    original_read = Path.read_bytes
+    original_parse = compositions._parse_project
+
+    def read(path):
+        if path.name == "project.yaml":
+            source_reads.append(path)
+        return original_read(path)
+
+    def parse(raw, schema):
+        parse_calls.append(raw)
+        return original_parse(raw, schema)
+
+    monkeypatch.setattr(Path, "read_bytes", read)
+    monkeypatch.setattr(compositions, "_parse_project", parse)
+    current = compositions.inspect_registry_project_source("target")
+    assert current["project_ref"] == "project:target"
+    assert current["source"]["status"] == "valid" and current["source"]["basis"] == "retained_report"
+    assert current["projection"]["status"] == "current"
+    assert source_reads == [manifest] and parse_calls == []
+    last_good = current["source"]["content_digest"]
+
+    manifest.write_text("id: [unterminated\n", encoding="utf-8")
+    changed = compositions.inspect_registry_project_source("target")
+    assert changed["source"]["status"] == "invalid" and changed["source"]["errors"]
+    assert changed["projection"] == {
+        "status": "stale", "validation_status": "valid", "checked_digest": last_good,
+        "last_known_good_digest": last_good,
+    }
+    assert source_reads == [manifest, manifest] and len(parse_calls) == 1
+    assert service.get_development_project("target") is not None
+
+    assert _rebuild(service, projects)["invalid"] == 1
+    parse_calls.clear()
+    quarantined = compositions.inspect_registry_project_source("target")
+    assert quarantined["source"]["status"] == "invalid" and quarantined["source"]["basis"] == "retained_report"
+    assert quarantined["projection"]["status"] == "current"
+    assert quarantined["projection"]["last_known_good_digest"] == last_good and parse_calls == []
+
+
 def test_registry_snapshot_trust_requires_closed_graceful_epoch(tmp_path: Path) -> None:
     service = ApplicationRegistryProjection(tmp_path / "state")
     absent = service.snapshot_trust_state()

@@ -278,8 +278,20 @@ def registry_discard_snapshot(
 @app.command("registry-diagnostics")
 def registry_diagnostics(
     json_output: bool = typer.Option(False, "--json"),
+    project_id: str | None = typer.Option(None, "--project-id", help="Observe one DEV Project manifest and its validation report."),
 ) -> None:
     """Show private Application registry projection diagnostics."""
+
+    if project_id is not None:
+        result = compositions.inspect_registry_project_source(project_id)
+        if json_output:
+            _echo(result, json_output=True)
+        else:
+            source, projection = result["source"], result["projection"]
+            typer.echo(f"{result['project_ref']} source={source['status']} projection={projection['status']}")
+            for error in source.get("errors", ()):
+                typer.echo(error)
+        return
 
     result = _registry_diagnostics()
     if json_output:

@@ -2200,6 +2200,78 @@ class ApplicationRegistryProjection:
             ).fetchone()
         return deepcopy(_load_json(row["payload_json"], {})) if row else None
 
+    def inspect_development_project_source(
+        self,
+        manifest_path: Path,
+        *,
+        parser: Callable[[bytes, bytes], Mapping[str, Any]],
+        schema_bytes: bytes,
+        validator_version: str = APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
+    ) -> dict[str, Any]:
+        """Compare one current DEV manifest with its retained validation report."""
+        source_id = _source_identity(DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND, manifest_path)
+        projection: dict[str, Any] = {"status": "unavailable"}
+        retained = None
+        if self.db_path.exists():
+            try:
+                with closing(self._connect()) as con:
+                    retained = con.execute(
+                        """
+                        SELECT ps.source_ref, ps.content_digest, ps.schema_digest, ps.validation_status,
+                               vr.validator_version, vr.checked_digest, vr.status AS report_status,
+                               vr.errors_json, vr.last_known_good_digest
+                        FROM projection_source ps
+                        LEFT JOIN validation_report vr ON vr.report_id=(
+                            SELECT report_id FROM validation_report WHERE source_id=ps.source_id
+                            ORDER BY checked_at DESC, rowid DESC LIMIT 1
+                        )
+                        WHERE ps.source_id=?
+                        """,
+                        (source_id,),
+                    ).fetchone()
+            except sqlite3.DatabaseError:
+                projection["reason"] = "registry_projection_unavailable"
+        if retained is not None:
+            last_good = retained["last_known_good_digest"]
+            if (not last_good and retained["validation_status"] == retained["report_status"] == "valid"
+                    and retained["checked_digest"] == retained["content_digest"]):
+                last_good = retained["checked_digest"]
+            projection = {
+                "status": "stale",
+                "validation_status": retained["validation_status"],
+                "checked_digest": retained["checked_digest"],
+                "last_known_good_digest": last_good,
+            }
+        result = {"schema": "adaos.application.registry_project_source_diagnostics.v1", "projection": projection}
+        source: dict[str, Any] = {"basis": "source"}
+        try:
+            raw = manifest_path.read_bytes()
+            digest = _project_projection_source_digest(manifest_path, raw)
+        except FileNotFoundError:
+            return {**result, "source": {**source, "status": "missing"}}
+        except OSError as exc:
+            return {**result, "source": {**source, "status": "unavailable", "errors": [_bounded_error(exc)]}}
+        except ApplicationRegistryProjectionError as exc:
+            return {**result, "source": {**source, "status": "invalid", "errors": [_bounded_error(exc)]}}
+        source["content_digest"] = digest
+        if (retained is not None and retained["content_digest"] == digest and retained["checked_digest"] == digest
+                and retained["schema_digest"] == _digest_bytes(schema_bytes)
+                and retained["validator_version"] == validator_version
+                and retained["report_status"] == retained["validation_status"]
+                and retained["report_status"] in {"valid", "invalid"}):
+            projection["status"] = "current"
+            source.update(status=retained["report_status"], basis="retained_report",
+                          source_ref=retained["source_ref"], errors=_load_json(retained["errors_json"], []))
+        else:
+            try:
+                project = parser(raw, schema_bytes)
+            except Exception as exc:
+                source.update(status="invalid", errors=[_bounded_error(exc)])
+            else:
+                project_id = str(project.get("id") or manifest_path.parent.name).strip()
+                source.update(status="valid", source_ref=f"project:{project_id}", errors=[])
+        return {**result, "source": source}
+
     def project_for_component(self, component_ref: str) -> list[dict[str, Any]]:
         token = str(component_ref or "").strip()
         if not token:

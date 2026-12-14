@@ -168,6 +168,16 @@ def rebuild_registry_projection(
     )
 
 
+def inspect_registry_project_source(project_id: str) -> dict[str, Any]:
+    """Observe validation and projection freshness for the exact DEV Project source."""
+    token = _project_id(project_id)
+    manifest_path = resolve_root(token, required=False) / "project.yaml"
+    observation = _registry_projection().inspect_development_project_source(
+        manifest_path, parser=_parse_project, schema_bytes=_schema_path().read_bytes(),
+    )
+    return {**observation, "project_ref": f"project:{token}"}
+
+
 def _ensure_registry_projection():
     registry = _registry_projection()
     parent = _root_parent()
@@ -1429,6 +1439,7 @@ __all__ = [
     "prepare_candidate",
     "project_for_component",
     "rebuild_registry_projection",
+    "inspect_registry_project_source",
     "release_versions",
     "review_composition",
     "resolve_presentation",

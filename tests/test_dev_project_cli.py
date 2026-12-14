@@ -181,6 +181,19 @@ def test_dev_project_registry_diagnostics_outputs_projection_payload(monkeypatch
     assert '"trusted_snapshot": true' in result.output
 
 
+def test_dev_project_registry_diagnostics_can_observe_one_project_without_global_diagnostics(monkeypatch) -> None:
+    def unexpected():
+        pytest.fail("exact source diagnostics enumerated the registry")
+
+    observation = {"project_ref": "project:kanban", "source": {"status": "invalid"}, "projection": {"status": "stale"}}
+    monkeypatch.setattr(dev_project, "_registry_diagnostics", unexpected)
+    monkeypatch.setattr(dev_project.compositions, "inspect_registry_project_source",
+                        lambda target: observation if target == "kanban" else pytest.fail(target))
+    result = CliRunner().invoke(dev_project.app, ["registry-diagnostics", "--project-id", "kanban", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == observation
+
+
 def test_dev_project_create_can_adopt_existing_primary_component(monkeypatch) -> None:
     calls: list[dict[str, object]] = []
 
