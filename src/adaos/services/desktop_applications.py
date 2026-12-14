@@ -353,6 +353,17 @@ def _observe_desktop_application_choices(webspace_id: str, principal, *,
     application_ids = set(installed) | set(trials)
     if application_id is not None:
         application_ids.intersection_update((application_id,))
+    grant_subjects = None
+    launcher_scope = frozenset(application_ids)
+    grant_applications = None
+    if addressed_access and basis is not None:
+        subjects = policy._subjects(principal)
+        if policy.access.owner not in subjects:
+            grant_subjects = frozenset(subject.ref() for subject in subjects)
+            grant_applications = navigation.access_grant_application_ids(grant_subjects, launcher_scope)
+            if grant_applications is None:
+                raise NavigationProjectionUnavailable('access_grant_index_unprepared')
+            application_ids.intersection_update(grant_applications)
     items = []
     candidates = []
     for candidate_id in sorted(application_ids):
@@ -416,6 +427,11 @@ def _observe_desktop_application_choices(webspace_id: str, principal, *,
         # decisions above still read the exact current application facts;
         # neither this cut nor pin membership grants invocation.
         current = policy.require_attachment_manifest(principal, webspace_id)
+        if grant_subjects is not None and (
+            frozenset(subject.ref() for subject in policy._subjects(principal)) != grant_subjects
+            or navigation.access_grant_application_ids(grant_subjects, launcher_scope) != grant_applications
+        ):
+            raise NavigationProjectionUnavailable('desktop_launcher_grant_scope_changed')
         if navigation.desktop_catalog_cut(space='workspace', application_id=application_id) != basis.cut:
             raise NavigationProjectionUnavailable('desktop_pin_basis_changed')
         pins = set(current.pinned_applications_overlay if current.has_pinned_applications_overlay

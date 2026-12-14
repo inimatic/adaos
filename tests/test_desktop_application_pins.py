@@ -305,6 +305,28 @@ def test_prepared_pin_basis_uses_exact_release_access_and_unplaced_logical_trial
     assert r.store.read_application_runtime_channel('family_tasks') == r.native
 
 
+def test_paired_launcher_catalog_addresses_only_grant_bearing_applications(prepared_pins, monkeypatch):
+    r = prepared_pins
+    get_release = r.store.get_release
+    releases = []
+
+    def observe(application_id, release_digest):
+        releases.append(application_id)
+        return get_release(application_id, release_digest)
+
+    monkeypatch.setattr(r.store, 'get_release', observe)
+    r.nav.begin_access_grant(replace(r.grant, grant_id='unrelated-grant',
+        application_id=r.stable.application_id, subject_ref='user:other', revision=1))
+    r.nav.begin_access_grant(replace(r.grant, grant_id='uninstalled-grant',
+        application_id='uninstalled', revision=1))
+    rows = desktop_applications.desktop_application_launchers('desk', r.pins.user)
+    assert [row['application_release_digest'] for row in rows] == [r.beta.release_digest]
+    assert releases == [r.beta.application_id]
+    r.nav.begin_access_grant(replace(r.grant, status='revoked', revision=r.grant.revision + 1))
+    with pytest.raises(desktop_applications.DesktopPinChoicesUnavailable, match='addressed_grant_projection_pending'):
+        desktop_applications.desktop_application_launchers('desk', r.pins.user)
+
+
 def test_sdk_single_beta_pin_only_observes_its_addressed_release(prepared_pins, monkeypatch):
     from adaos.sdk import applications
     from adaos.services import desktop_access

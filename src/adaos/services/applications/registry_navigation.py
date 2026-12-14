@@ -1050,6 +1050,30 @@ class ApplicationNavigationProjection:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "access_grant", outcome)] += 1
 
+    @observe_read("application_registry.access_grant_application_ids")
+    def access_grant_application_ids(
+        self, subjects: frozenset[str], applications: frozenset[str],
+    ) -> frozenset[str] | None:
+        """Find grant-bearing Applications within the requested subject and Application scopes."""
+        arguments = (_json(sorted(subjects)), _json(sorted(applications)))
+        with self._read() as con:
+            if self._current_state(con) is None:
+                return None
+            if con.execute(
+                """SELECT 1 FROM application_navigation_dirty_ref
+                   WHERE view='access_grant_subject'
+                     AND presentation_ref IN (SELECT value FROM json_each(?))
+                     AND application_id IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                arguments,
+            ).fetchone():
+                raise NavigationProjectionUnavailable("addressed_grant_projection_pending")
+            return frozenset(row[0] for row in con.execute(
+                """SELECT DISTINCT application_id FROM application_access_grant_ref
+                   WHERE subject_ref IN (SELECT value FROM json_each(?))
+                     AND application_id IN (SELECT value FROM json_each(?))""",
+                arguments,
+            ))
+
     def invocation_launch_profile(
         self, webspace_id: str, scenario_id: str, identity: Mapping[str, Any],
         surfaces: list[dict[str, str]],
