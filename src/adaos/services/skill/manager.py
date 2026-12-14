@@ -4037,6 +4037,7 @@ class SkillManager:
                     "application_entry_cpu_ms=%.1f application_entry_off_cpu_ms=%.1f "
                     "application_selections_ms=%.1f application_pending_selections_ms=%.1f "
                     "application_component_membership_ms=%.1f application_channel_fence_ms=%.1f "
+                    "application_channel_lease_ms=%.1f application_release_authority_ms=%.1f "
                     "runner_admission_ms=%.1f module_lock_ms=%.1f module_load_ms=%.1f "
                     "handler_setup_ms=%.1f handler_invoke_ms=%.1f handler_invoke_cpu_ms=%.1f "
                     "handler_invoke_off_cpu_ms=%.1f invocation_id=%s trace_id=%s source_message_id=%s",
@@ -4061,6 +4062,8 @@ class SkillManager:
                     float(call_timings.get("application_pending_selections_ms") or 0.0),
                     float(call_timings.get("application_component_membership_ms") or 0.0),
                     float(call_timings.get("application_channel_fence_ms") or 0.0),
+                    float(call_timings.get("application_channel_lease_ms") or 0.0),
+                    float(call_timings.get("application_release_authority_ms") or 0.0),
                     float(call_timings.get("runner_admission_ms") or 0.0),
                     float(call_timings.get("module_lock_ms") or 0.0),
                     float(call_timings.get("module_load_ms") or 0.0),

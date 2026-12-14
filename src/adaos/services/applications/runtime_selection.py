@@ -1400,6 +1400,7 @@ def application_execution(ctx: AgentContext, skill_name: str, *, timings: dict[s
         authority = ApplicationInvocationAuthority(state_dir)
         try:
             with ExitStack() as stack:
+                fence_started = phase_started
                 leased_channels = {}
                 for application_id, identity in sorted(identities.items()):
                     fence = (
@@ -1411,11 +1412,14 @@ def application_execution(ctx: AgentContext, skill_name: str, *, timings: dict[s
                     leased_channels[application_id] = stack.enter_context(
                         channel.execution(identity.runtime_root_ref, identity.release_digest, **fence)
                     )
+                mark_phase("application_channel_lease_ms")
                 current = {
                     application_id: authority._recheck_for_execution(identity, leased_channels[application_id])
                     for application_id, identity in identities.items()
                 }
-                mark_phase("application_channel_fence_ms")
+                mark_phase("application_release_authority_ms")
+                if timings is not None:
+                    timings["application_channel_fence_ms"] = (phase_started - fence_started) * 1000.0
                 if isinstance(provider, RuntimeClosureProviderIdentity):
                     # This dependency belongs to the committed physical
                     # closure, not to another selected Application channel.
