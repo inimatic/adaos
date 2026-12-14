@@ -856,6 +856,8 @@ def list_workbench_projects(
     include_archived: bool = False,
     service: BuilderProjectCatalogService = Depends(_get_project_catalog_service),
 ) -> list[dict[str, Any]]:
+    from adaos.services.application_registry_projection import DevelopmentCatalogPreparing
+
     try:
         return service.list_projects(
             kind=kind,
@@ -866,6 +868,10 @@ def list_workbench_projects(
             webspace_id=webspace_id,
             include_archived=include_archived,
         )
+    except DevelopmentCatalogPreparing as exc:
+        raise HTTPException(
+            status_code=409, detail={"code": exc.reason_code, "retryable": True},
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -19,6 +19,7 @@ from adaos.domain.application_access import (
     normalize_application_roles,
 )
 from adaos.services.artifact_pipeline.storage import mutation_lock
+from adaos.services.mutation_lock import MutationLockTimeout
 
 
 APPLICATION_REGISTRY_PROJECTION_SCHEMA_VERSION = 1
@@ -38,6 +39,10 @@ ApplicationRegistryStartupStatus = Literal[
 
 class ApplicationRegistryProjectionError(RuntimeError):
     pass
+
+
+class DevelopmentCatalogPreparing(ApplicationRegistryProjectionError):
+    reason_code = "development_catalog_preparing"
 
 
 def _now() -> str:
@@ -605,6 +610,19 @@ class ApplicationRegistryProjection:
         except sqlite3.OperationalError:
             return default
         return _load_json(row["value_json"], default) if row else default
+
+    def _project_source_generation(self, con: sqlite3.Connection, source_kind: str) -> int:
+        row = con.execute(
+            "SELECT value_json FROM projection_meta WHERE key=?", (f"project_source_generation:{source_kind}",),
+        ).fetchone()
+        value = _load_json(row[0], None) if row is not None else 0
+        if type(value) is not int or value < 0:
+            raise ApplicationRegistryProjectionError("Invalid Project source generation")
+        return value
+
+    def _advance_project_source_generation(self, con: sqlite3.Connection, source_kind: str) -> None:
+        current = self._project_source_generation(con, source_kind)
+        self._set_meta(con, f"project_source_generation:{source_kind}", current + 1)
 
     def start_epoch(
         self,
@@ -1271,6 +1289,38 @@ class ApplicationRegistryProjection:
             manifest_source_kind=DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND,
         )
 
+    def prepare_development_catalog(
+        self,
+        projects_root: Path,
+        *,
+        parser: Callable[[bytes, bytes], Mapping[str, Any]],
+        read_schema: Callable[[], bytes],
+        require_trusted_runtime_start: bool,
+    ) -> None:
+        """Share one cold preparation among current DEV catalog consumers."""
+        def ready() -> bool:
+            return self.development_projects_ready(
+                projects_root, require_trusted_runtime_start=require_trusted_runtime_start,
+            )
+
+        if ready():
+            return
+        # Source commits use their own admission and may continue during the
+        # scan. The source generation fences the eventual projection commit.
+        try:
+            with mutation_lock(self.root / ".development-catalog-preparation.lock", timeout_s=30.0):
+                if ready():
+                    return
+                trust = self.runtime_start_snapshot_trust_state()
+                result = self.rebuild_development_projects(
+                    projects_root, parser=parser, schema_bytes=read_schema(),
+                    allow_reuse=not require_trusted_runtime_start or bool(trust.get("trusted_snapshot")),
+                )
+                if result.get("status") != "completed" and not ready():
+                    raise DevelopmentCatalogPreparing("Development catalog sources changed during preparation")
+        except MutationLockTimeout as exc:
+            raise DevelopmentCatalogPreparing("Development catalog preparation is waiting for its owner") from exc
+
     def rebuild_workspace_projects(
         self,
         projects_root: Path,
@@ -1316,6 +1366,8 @@ class ApplicationRegistryProjection:
         op_id = str(operation_id or _operation_id("rebuild")).strip()
         started_at = _now()
         schema_digest = _digest_bytes(bytes(schema_bytes))
+        with closing(self._connect()) as con:
+            generation = self._project_source_generation(con, manifest_source_kind)
         self._record_journal(
             op_id,
             action=action,
@@ -1377,6 +1429,7 @@ class ApplicationRegistryProjection:
                     action=action,
                     application_source_kind=application_source_kind,
                     manifest_source_kind=manifest_source_kind,
+                    source_generation=generation,
                 )
             scanned += 1
             source_id = _source_identity(manifest_source_kind, manifest_path)
@@ -1582,6 +1635,7 @@ class ApplicationRegistryProjection:
             action=action,
             application_source_kind=application_source_kind,
             manifest_source_kind=manifest_source_kind,
+            source_generation=generation,
         )
 
     def refresh_development_manifest(
@@ -1677,6 +1731,7 @@ class ApplicationRegistryProjection:
                         last_known_good_digest=source_digest,
                     ),
                 )
+                self._advance_project_source_generation(con, DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND)
                 if previous is None or previous[0] != payload_digest:
                     from .applications.registry_catalog import advance_desktop_cut
 
@@ -1697,13 +1752,15 @@ class ApplicationRegistryProjection:
                     (DEVELOPMENT_PROJECT_SOURCE_KIND, token),
                 ).fetchone()
                 self._delete_development_project(con, token)
-                con.execute(
+                removed_source = con.execute(
                     """
                     DELETE FROM projection_source
                     WHERE source_kind=? AND source_ref=?
                     """,
                     (DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND, f"project:{token}"),
-                )
+                ).rowcount
+                if previous is not None or removed_source:
+                    self._advance_project_source_generation(con, DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND)
                 if previous is not None:
                     from .applications.registry_catalog import advance_desktop_cut
 
@@ -2901,6 +2958,7 @@ class ApplicationRegistryProjection:
         rows: Sequence[Mapping[str, Any]],
         validation_rows: Sequence[Mapping[str, Any]],
         payload: Mapping[str, Any],
+        source_generation: int,
         action: str = "rebuild_development_projects",
         application_source_kind: str = DEVELOPMENT_PROJECT_SOURCE_KIND,
         manifest_source_kind: str = DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND,
@@ -2908,6 +2966,11 @@ class ApplicationRegistryProjection:
         with mutation_lock(self.lock_path):
             with self._connect() as con:
                 con.execute("BEGIN IMMEDIATE")
+                if status == "completed" and self._project_source_generation(con, manifest_source_kind) != source_generation:
+                    # A newer addressed commit or another completed rebuild
+                    # wins over the observations collected during this scan.
+                    status = "superseded"
+                    payload = {**payload, "reason": "project_registry_sources_changed", "indexed": 0}
                 if status == "completed":
                     self.invalidate_closed_epoch(con)
                     from .applications.registry_catalog import advance_desktop_cut, project_launcher_witness
@@ -2977,6 +3040,7 @@ class ApplicationRegistryProjection:
                         )
                     for report in validation_rows:
                         self._insert_validation_report(con, report)
+                    self._advance_project_source_generation(con, manifest_source_kind)
                     if previous_projects != project_launcher_witness(con, application_source_kind):
                         advance_desktop_cut(con, development=application_source_kind == DEVELOPMENT_PROJECT_SOURCE_KIND)
                         if application_source_kind == WORKSPACE_PROJECT_SOURCE_KIND:

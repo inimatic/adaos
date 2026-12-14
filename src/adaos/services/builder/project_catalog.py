@@ -411,14 +411,12 @@ class BuilderProjectCatalogService:
     @contextmanager
     def _project_registry(self, parent: Path, *, query: str = "", batch_size: int = 100):
         registry = ApplicationRegistryProjection(self.state_dir)
-        if not registry.development_projects_ready(parent, require_trusted_runtime_start=True):
-            startup_trust = registry.runtime_start_snapshot_trust_state()
-            registry.rebuild_development_projects(
-                parent,
-                parser=project_compositions._parse_project,
-                schema_bytes=project_compositions._schema_path().read_bytes(),
-                allow_reuse=bool(startup_trust.get("trusted_snapshot")),
-            )
+        registry.prepare_development_catalog(
+            parent,
+            parser=project_compositions._parse_project,
+            read_schema=lambda: project_compositions._schema_path().read_bytes(),
+            require_trusted_runtime_start=True,
+        )
         with closing(registry.iter_development_catalog_candidates(query=query, batch_size=batch_size)) as rows:
             roots = ((Path(str(item.get("source_path") or parent / str(item.get("id") or ""))), item) for item in rows)
             yield ((root, root / "project.yaml", item) for root, item in roots)

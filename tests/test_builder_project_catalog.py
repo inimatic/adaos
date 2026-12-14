@@ -361,6 +361,22 @@ def test_project_catalog_sdk_facade_delegates(monkeypatch) -> None:
     assert calls == [{"kind": "project", "limit": 5}]
 
 
+def test_project_catalog_api_exposes_a_retryable_preparation_condition():
+    from adaos.services.application_registry_projection import DevelopmentCatalogPreparing
+
+    class _Catalog:
+        def list_projects(self, **kwargs):
+            raise DevelopmentCatalogPreparing("Concurrent source change")
+
+    app = FastAPI()
+    app.include_router(builder_api.router, prefix="/api/builder")
+    app.dependency_overrides[require_token] = lambda: None
+    app.dependency_overrides[builder_api._get_project_catalog_service] = _Catalog
+    result = TestClient(app).get("/api/builder/workbench/projects")
+    assert result.status_code == 409
+    assert result.json() == {"detail": {"code": "development_catalog_preparing", "retryable": True}}
+
+
 def test_project_catalog_includes_composition_projects(tmp_path: Path) -> None:
     projects = tmp_path / "projects"
     projects.mkdir()

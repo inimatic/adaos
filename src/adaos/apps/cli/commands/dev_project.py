@@ -221,18 +221,20 @@ def registry_rebuild(
     result = compositions.rebuild_registry_projection()
     if json_output:
         _echo(result, json_output=True)
-        return
-    typer.echo(
-        " ".join(
-            str(item)
-            for item in (
-                result.get("status"),
-                f"scanned={result.get('scanned', 0)}",
-                f"indexed={result.get('indexed', 0)}",
-                f"invalid={result.get('invalid', 0)}",
+    else:
+        typer.echo(
+            " ".join(
+                str(item)
+                for item in (
+                    result.get("status"),
+                    f"scanned={result.get('scanned', 0)}",
+                    f"indexed={result.get('indexed', 0)}",
+                    f"invalid={result.get('invalid', 0)}",
+                )
             )
         )
-    )
+    if result.get("status") == "superseded":
+        raise typer.Exit(1)
 
 
 @app.command("registry-recover")

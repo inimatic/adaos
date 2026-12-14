@@ -141,18 +141,16 @@ def _projection_has_runtime_start(startup_trust: Mapping[str, Any]) -> bool:
 
 def _projection_requires_trusted_runtime_start(
     registry: Any,
-) -> tuple[bool, dict[str, Any]]:
+) -> bool:
     startup_trust = registry.runtime_start_snapshot_trust_state()
     if _projection_has_runtime_start(startup_trust):
-        return True, dict(startup_trust)
+        return True
     snapshot_trust = registry.snapshot_trust_state()
     reason = str(snapshot_trust.get("reason") or "").strip()
-    if (
+    return (
         not bool(snapshot_trust.get("trusted_snapshot"))
         and reason not in _ABSENT_PROJECTION_REASONS
-    ):
-        return True, dict(startup_trust)
-    return False, dict(startup_trust)
+    )
 
 
 def rebuild_registry_projection(
@@ -211,18 +209,12 @@ def recover_registry_project_source(project_id: str) -> dict[str, Any]:
 def _ensure_registry_projection():
     registry = _registry_projection()
     parent = _root_parent()
-    require_trust, startup_trust = _projection_requires_trusted_runtime_start(registry)
-    if not registry.development_projects_ready(
+    registry.prepare_development_catalog(
         parent,
-        require_trusted_runtime_start=require_trust,
-    ):
-        registry.rebuild_development_projects(
-            parent,
-            parser=_parse_project,
-            schema_bytes=_schema_path().read_bytes(),
-            allow_reuse=not require_trust
-            or bool(startup_trust.get("trusted_snapshot")),
-        )
+        parser=_parse_project,
+        read_schema=lambda: _schema_path().read_bytes(),
+        require_trusted_runtime_start=_projection_requires_trusted_runtime_start(registry),
+    )
     return registry
 
 

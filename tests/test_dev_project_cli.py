@@ -11,6 +11,14 @@ from typer.testing import CliRunner
 from adaos.apps.cli.commands import dev_project
 
 
+def test_registry_rebuild_reports_superseded_source_scan_as_incomplete(monkeypatch):
+    outcome = {"status": "superseded", "reason": "project_registry_sources_changed", "indexed": 0}
+    monkeypatch.setattr(dev_project.compositions, "rebuild_registry_projection", lambda: outcome)
+    result = CliRunner().invoke(dev_project.app, ["registry-rebuild", "--json"])
+    assert result.exit_code == 1
+    assert json.loads(result.output) == outcome
+
+
 def test_application_registry_cli_repairs_observations_without_reexecuting_owner_effects(tmp_path, monkeypatch):
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications.store import ApplicationStore

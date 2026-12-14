@@ -275,6 +275,115 @@ def test_development_catalog_candidate_batches_keep_one_projection_snapshot(tmp_
         assert list(pages) == [first]
 
 
+def test_development_rebuild_preserves_addressed_mutations_committed_during_scan(tmp_path):
+    from adaos.services.development_source_admission import source_write_admission
+
+    projects = tmp_path / "projects"
+    projection = ApplicationRegistryProjection(tmp_path / "state")
+    schema = compositions._schema_path().read_bytes()
+    for project_id in ("edit", "remove"):
+        _write_project(projects, _project(project_id, f"scenario:{project_id}"))
+    _rebuild(projection, projects)
+    committed = []
+
+    def mutate(progress):
+        if progress["scanned"] != 2:
+            return
+        with source_write_admission(projects):
+            corrected = _project("edit", "scenario:edit")
+            corrected["catalog"]["title"] = "Current owner title"
+            _write_project(projects, corrected)
+            _write_project(projects, _project("insert", "scenario:insert"))
+            for project_id in ("edit", "insert"):
+                projection.refresh_development_manifest(
+                    projects / project_id / "project.yaml", parser=compositions._parse_project, schema_bytes=schema,
+                )
+            (projects / "remove" / "project.yaml").unlink()
+            projection.remove_development_project("remove")
+        committed.extend(projection.list_development_projects())
+
+    interrupted = projection.rebuild_development_projects(
+        projects, parser=compositions._parse_project, schema_bytes=schema, allow_reuse=False, progress=mutate,
+    )
+    assert {row["id"] for row in committed} == {"edit", "insert"}
+    assert projection.list_development_projects() == committed
+    assert interrupted["status"] == "superseded"
+    assert next(row for row in committed if row["id"] == "edit")["title"] == "Current owner title"
+    assert _rebuild(projection, projects)["status"] == "completed"
+    assert projection.list_development_projects() == committed
+
+
+def test_workspace_projection_commit_does_not_supersede_a_development_rebuild(tmp_path):
+    development, workspace = tmp_path / "development", tmp_path / "workspace"
+    projection = ApplicationRegistryProjection(tmp_path / "state")
+    schema = compositions._schema_path().read_bytes()
+    _write_project(development, _project("dev", "scenario:dev"))
+    _write_project(workspace, _project("ordinary", "scenario:ordinary"))
+
+    def observe_workspace(_):
+        result = projection.rebuild_workspace_projects(workspace, parser=compositions._parse_project, schema_bytes=schema)
+        assert result["status"] == "completed"
+
+    result = projection.rebuild_development_projects(
+        development, parser=compositions._parse_project, schema_bytes=schema, progress=observe_workspace,
+    )
+    assert result["status"] == "completed"
+    assert [row["id"] for row in projection.list_development_projects()] == ["dev"]
+    assert [row["id"] for row in projection.list_workspace_projects()] == ["ordinary"]
+
+
+def test_cold_catalog_consumers_share_one_native_preparation(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event
+
+    from adaos.services import application_registry_projection as apreg
+
+    projects = tmp_path / "projects"
+    projection = ApplicationRegistryProjection(tmp_path / "state")
+    _write_project(projects, _project("shared"))
+    schema = compositions._schema_path().read_bytes()
+    parsing, joining, release = Event(), Event(), Event()
+    calls = []
+    lock_attempts = []
+    native_lock = apreg.mutation_lock
+
+    @contextmanager
+    def observe_lock(path, **kwargs):
+        if path.name == ".development-catalog-preparation.lock":
+            lock_attempts.append(path)
+            if len(lock_attempts) == 2:
+                joining.set()
+        with native_lock(path, **kwargs):
+            yield
+
+    def parse(raw, actual_schema):
+        calls.append(raw)
+        parsing.set()
+        assert release.wait(5)
+        return compositions._parse_project(raw, actual_schema)
+
+    def read_catalog():
+        projection.prepare_development_catalog(
+            projects, parser=parse, read_schema=lambda: schema, require_trusted_runtime_start=True,
+        )
+        return projection.list_development_projects()
+
+    monkeypatch.setattr(apreg, "mutation_lock", observe_lock)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(read_catalog)
+        try:
+            assert parsing.wait(5)
+            second = workers.submit(read_catalog)
+            assert joining.wait(5)
+        finally:
+            release.set()
+        first_result = first.result(timeout=10)
+        assert first_result == second.result(timeout=10)
+    assert [row["id"] for row in first_result] == ["shared"]
+    assert len(calls) == 1
+
+
 def test_registry_startup_creates_source_index_on_new_and_existing_databases(tmp_path: Path) -> None:
     projects = tmp_path / "projects"
     _write_project(projects, _project("cached", "scenario:cached"))
