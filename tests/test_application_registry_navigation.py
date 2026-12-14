@@ -629,20 +629,42 @@ def test_navigation_rebuild_reads_definition_once_and_preserves_source_digest(re
     expected = r.store.navigation_source_digest([("sample", r.beta.release_digest)])
     assert expected is not None
     native_open = Path.open
+    native_stat = Path.stat
     reads = []
+    metadata_probes = []
 
     def observe_open(path, mode="r", *args, **kwargs):
         if path == current and mode in {"r", "rb"}:
             reads.append(mode)
         return native_open(path, mode, *args, **kwargs)
 
+    def observe_stat(path, *args, **kwargs):
+        if path == current:
+            metadata_probes.append(path)
+        return native_stat(path, *args, **kwargs)
+
     monkeypatch.setattr(Path, "open", observe_open)
+    monkeypatch.setattr(Path, "stat", observe_stat)
     rebuilt = r.nav.rebuild(r.store)
     assert rebuilt["definitions"] == 1
     assert len(reads) == 1
+    assert metadata_probes == []
     with r.nav._read() as con:
         assert r.projection._get_meta(con, registry_navigation._NAVIGATION_WITNESS_META_KEY)["source_digest"] == expected
     assert r.nav.lookup("scenario:editor", runtime=False) == ("sample",)
+
+
+def test_navigation_rebuild_refuses_a_misplaced_current_definition(registry):
+    from adaos.services.applications.store import ApplicationStoreError
+
+    r = registry
+    current = r.store._current_path("definitions", "sample")
+    misplaced = r.store._current_path("definitions", "other")
+    misplaced.parent.mkdir()
+    misplaced.write_bytes(current.read_bytes())
+    with pytest.raises(ApplicationStoreError, match="Application path identity mismatch"):
+        r.nav.rebuild(r.store)
+    assert r.nav.interactive_navigation_readiness(require_prepared=True) == "preparing"
 
 
 def test_current_catalog_and_explicit_repair_use_the_same_application_source(tmp_path):

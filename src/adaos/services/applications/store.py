@@ -256,8 +256,28 @@ class ApplicationStore:
     def read_navigation_definitions(self) -> tuple[tuple[Application, ...], dict[Path, str]]:
         """Read definition records and their exact byte digests under the owner lock."""
         digests: dict[Path, str] = {}
-        definitions = [Application.from_mapping(_read(path, source_digests=digests))
-                       for path in (self.root / "definitions").glob("*/current.json")]
+        definitions = []
+        try:
+            entries = os.scandir(self.root / "definitions")
+        except FileNotFoundError:
+            return (), digests
+        with entries:
+            for entry in entries:
+                if not entry.is_dir():
+                    continue
+                path = Path(entry.path) / "current.json"
+                try:
+                    payload = _read(path, source_digests=digests)
+                except ApplicationStoreError as exc:
+                    # A directory can retain older records without a current
+                    # definition. Opening the file is the presence check.
+                    if isinstance(exc.__cause__, FileNotFoundError):
+                        continue
+                    raise
+                definition = Application.from_mapping(payload)
+                if os.path.normcase(entry.name) != os.path.normcase(_key(definition.application_id)):
+                    raise ApplicationStoreError("Application path identity mismatch")
+                definitions.append(definition)
         definitions.sort(key=lambda item: item.application_id)
         return tuple(definitions), digests
 
