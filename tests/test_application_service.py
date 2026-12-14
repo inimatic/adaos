@@ -26,6 +26,7 @@ from adaos.domain.artifact_release import (
     ResolvedDependency,
     canonical_payload_digest,
 )
+from adaos.services.application_registry_projection import ApplicationRegistryProjection
 from adaos.services.applications import (
     ApplicationPlanConflict,
     ApplicationRevisionConflict,
@@ -251,7 +252,10 @@ def test_same_release_restoration_does_not_rebind_other_applications_or_read_unr
     _, _, installed = _admission_rejected_update(service)
     release = service.store.get_release('app_recipes', installed.installed_release_digest)
     monkeypatch.setattr(service, '_release_package_refs', lambda *_: pytest.fail('No provider release changed'))
-    assert service._shared_dependency_rebindings('app_recipes', release, service._release_components(release)) == ()
+    review = service.plan_operation('app_recipes', 'update', release_digest=release.release_digest,
+        expected_revision=installed.revision, actor_ref='user:owner', subnet_ref='subnet:sn_home',
+        capability='applications.plan', idempotency_key='same-release-restore')
+    assert review.plan['shared_dependency_rebindings'] == []
 
 
 def test_historical_snapshot_error_with_retained_admission_rejection_can_reconcile(service):
@@ -1704,9 +1708,13 @@ def test_reviewed_install_materializes_exact_approved_access_for_user(
 
 
 def test_install_plans_exact_shared_dependencies_and_reuses_active_reference(
-    service: ApplicationService,
+    service: ApplicationService, monkeypatch,
 ) -> None:
     publisher_release = service.register_release(_release(with_shared_dependency=True))
+    navigation = ApplicationRegistryProjection(service.store.state_dir).navigation
+    navigation.rebuild(service.store)
+    monkeypatch.setattr(service.store, "list_installations",
+                        lambda: pytest.fail("a prepared install plan must address its component owners"))
     publisher_plan = service.plan_operation(
         "app_recipes",
         "install",
@@ -1767,7 +1775,7 @@ def test_install_plans_exact_shared_dependencies_and_reuses_active_reference(
 
 
 def test_provider_update_rebinds_compatible_shared_project_consumers(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch,
 ) -> None:
     service = ApplicationService(
         ApplicationStore(tmp_path),
@@ -1947,6 +1955,10 @@ def test_provider_update_rebinds_compatible_shared_project_consumers(
     )
 
     provider_v11 = service.register_release(provider_release("1.1.0", DIGEST_B))
+    navigation = ApplicationRegistryProjection(service.store.state_dir).navigation
+    navigation.rebuild(service.store)
+    monkeypatch.setattr(service.store, "list_installations",
+                        lambda: pytest.fail("a prepared update plan must address its component owners"))
     update = service.plan_operation(
         "provider_app",
         "update",
@@ -2002,6 +2014,11 @@ def test_provider_update_rebinds_compatible_shared_project_consumers(
     assert applied.result["shared_dependency_rebindings"][0]["application_id"] == (
         "consumer_app"
     )
+    changes = navigation.catalog_changes(after=0, limit=10)
+    assert [(item.application_id, item.kind) for item in changes.changes] == [
+        ("consumer_app", "upsert"), ("provider_app", "upsert"),
+    ]
+    assert navigation.diagnostics()["pending_intents"] == 0
 
     provider_v12 = service.register_release(provider_release("1.2.0", DIGEST_D))
     second_update = service.plan_operation(

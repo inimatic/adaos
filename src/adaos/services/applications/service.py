@@ -976,11 +976,18 @@ class ApplicationService:
             "result": result,
         }
 
+    def _installed_component_owners(self, component_refs: frozenset[str]) -> tuple[ApplicationInstallation, ...]:
+        if not component_refs:
+            return ()
+        installations = self.store.addressed_component_installations(component_refs)
+        if installations is None:
+            return self.store.list_installations()
+        return installations
+
     def component_references(self, *, component_refs: Iterable[str] | None = None) -> dict[str, Any]:
         requested = frozenset(component_refs) if component_refs is not None else None
-        installations = self.store.addressed_component_installations(requested) if requested is not None else None
-        if installations is None:
-            installations = self.store.list_installations()
+        installations = (self.store.list_installations() if requested is None
+                         else self._installed_component_owners(requested))
         references: dict[str, list[dict[str, Any]]] = {}
         for installation in installations:
             if installation.status == "removed":
@@ -1057,35 +1064,28 @@ class ApplicationService:
             for item in composition.project_dependencies
         )
 
+    @staticmethod
     def _shared_component_materialization(
-        self,
-        application_id: str,
         components: list[dict[str, Any]],
+        other_installations: Sequence[ApplicationInstallation],
         *,
         allow_reuse: bool,
     ) -> list[dict[str, Any]]:
-        references = self.component_references()["components"]
+        providers: dict[tuple[str, str], set[str]] = {}
+        for installation in other_installations:
+            for component in installation.component_refs:
+                identity = (component["component_ref"], component["package_digest"])
+                providers.setdefault(identity, set()).add(installation.application_id)
         result: list[dict[str, Any]] = []
-        for raw in components:
-            item = dict(raw)
-            providers = [
-                ref
-                for ref in references.get(item["component_ref"], ())
-                if ref.get("application_id") != application_id
-                and ref.get("package_digest") == item["package_digest"]
-            ]
-            reusable = bool(
-                allow_reuse and item.get("lifecycle") == "shared" and providers
-            )
-            item["materialization"] = "reuse" if reusable else "activate"
-            item["reused_from_application_ids"] = sorted(
-                {
-                    str(ref.get("application_id") or "")
-                    for ref in providers
-                    if str(ref.get("application_id") or "")
-                }
-            )
-            result.append(item)
+        for component in components:
+            identity = (component["component_ref"], component["package_digest"])
+            provider_ids = sorted(providers.get(identity, ()))
+            reusable = allow_reuse and component["lifecycle"] == "shared" and provider_ids
+            result.append({
+                **component,
+                "materialization": "reuse" if reusable else "activate",
+                "reused_from_application_ids": provider_ids,
+            })
         return result
 
     def _release_package_refs(
@@ -1149,10 +1149,10 @@ class ApplicationService:
                     missing.remove(package.key)
         return result
 
+    @staticmethod
     def _component_conflicts(
-        self,
-        application_id: str,
         components: list[dict[str, Any]],
+        other_installations: Sequence[ApplicationInstallation],
         *,
         admitted_rebindings: tuple[Mapping[str, Any], ...] = (),
     ) -> list[dict[str, Any]]:
@@ -1167,12 +1167,7 @@ class ApplicationService:
             for item in admitted_rebindings
         }
         conflicts: list[dict[str, Any]] = []
-        for installation in self.store.list_installations():
-            if (
-                installation.application_id == application_id
-                or installation.status == "removed"
-            ):
-                continue
+        for installation in other_installations:
             for current in installation.component_refs:
                 requested = target.get(current["component_ref"])
                 if requested and requested != current["package_digest"]:
@@ -1203,6 +1198,7 @@ class ApplicationService:
         application_id: str,
         release: ApplicationRelease,
         components: list[dict[str, Any]],
+        other_installations: Sequence[ApplicationInstallation],
     ) -> tuple[dict[str, Any], ...]:
         """Find consumers that can follow a compatible provider release.
 
@@ -1212,6 +1208,20 @@ class ApplicationService:
         version range must admit the provider's target version and its current
         local binding must still point at the provider's active package.
         """
+
+        target_by_ref = {item["component_ref"]: item["package_digest"] for item in components}
+        consumer_changes: list[tuple[ApplicationInstallation, tuple[Mapping[str, Any], ...]]] = []
+        for installation in other_installations:
+            changes = tuple(
+                current for current in installation.component_refs
+                if current["lifecycle"] == "shared"
+                and current["component_ref"] in target_by_ref
+                and current["package_digest"] != target_by_ref[current["component_ref"]]
+            )
+            if changes:
+                consumer_changes.append((installation, changes))
+        if not consumer_changes:
+            return ()
 
         try:
             provider_installation = self.store.get_installation(application_id)
@@ -1237,19 +1247,11 @@ class ApplicationService:
         target_project_digest = str(target_project.release_digest or "")
         if not current_project_digest or not target_project_digest:
             return ()
-        target_by_ref = {
-            item["component_ref"]: item["package_digest"] for item in components
-        }
         current_packages = self._release_package_refs(provider_release)
         target_packages = self._release_package_refs(release)
         provider_ref = f"project:{target_project.project_id}"
         result: list[dict[str, Any]] = []
-        for installation in self.store.list_installations():
-            if (
-                installation.application_id == application_id
-                or installation.status == "removed"
-            ):
-                continue
+        for installation, changes in consumer_changes:
             try:
                 consumer_release = self.store.get_release(
                     installation.application_id,
@@ -1290,18 +1292,12 @@ class ApplicationService:
                 item.key: item
                 for item in consumer_release.project_release.resolved_dependencies
             }
-            for current in installation.component_refs:
+            for current in changes:
                 component_ref = str(current["component_ref"])
-                requested = target_by_ref.get(component_ref)
+                requested = target_by_ref[component_ref]
                 dependency = resolved.get(component_ref)
                 current_package = current_packages.get(component_ref)
                 target_package = target_packages.get(component_ref)
-                if (
-                    not requested
-                    or requested == current["package_digest"]
-                    or current["lifecycle"] != "shared"
-                ):
-                    continue
                 project_compatible = False
                 if (
                     immutable_lock is not None
@@ -1844,18 +1840,21 @@ class ApplicationService:
                     raise ApplicationServiceError(
                         "Trial access redemption does not authorize this installation"
                     )
+            components = self._release_components(release)
+            component_refs = frozenset(item["component_ref"] for item in components)
+            other_installations = tuple(
+                installation for installation in self._installed_component_owners(component_refs)
+                if installation.application_id != application_id and installation.status != "removed"
+            )
             components = self._shared_component_materialization(
-                application_id,
-                self._release_components(release),
-                allow_reuse=operation_kind == "install",
+                components, other_installations, allow_reuse=operation_kind == "install",
             )
             if operation_kind == "update":
                 shared_dependency_rebindings = self._shared_dependency_rebindings(
-                    application_id, release, components
+                    application_id, release, components, other_installations,
                 )
             conflicts = self._component_conflicts(
-                application_id,
-                components,
+                components, other_installations,
                 admitted_rebindings=shared_dependency_rebindings,
             )
             compatibility = self._compatibility_summary(release)
@@ -2670,7 +2669,9 @@ class ApplicationService:
         self, application_id: str, *, data_policy: str = "retain"
     ) -> dict[str, Any]:
         installation = self.store.get_installation(application_id)
-        index = self.component_references()["components"]
+        index = self.component_references(
+            component_refs=(item["component_ref"] for item in installation.component_refs),
+        )["components"]
         components: list[dict[str, Any]] = []
         for component in installation.component_refs:
             others = [
