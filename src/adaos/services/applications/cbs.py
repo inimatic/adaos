@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest
 from adaos.domain.capability_binding_state import (
     ApplicationRequirement,
     CapabilityContract,
@@ -448,6 +448,28 @@ class ApplicationCBSService:
             return None
         return service.inspect(canonical_ref)
 
+    def _inspect_lifecycle_admission(
+        self, canonical_ref: str, expected_release: str, lock: WorkspaceLock | None,
+    ) -> tuple[dict[str, Any] | None, bool, str | None]:
+        if lock is not None:
+            from .cbs_activation import CurrentCBSBindingUnavailable, NativeApplicationCBSActivationService
+
+            try:
+                admission, _, _ = NativeApplicationCBSActivationService.observe_workspace_admission(
+                    NativeApplicationCBSAdmissionService(self.state_dir), lock,
+                    application_ref=canonical_ref, project_release_digest=expected_release,
+                )
+                return admission, True, None
+            except CurrentCBSBindingUnavailable as exc:
+                if exc.reason not in {
+                    "workspace_cbs_not_active", "application_slot_changed",
+                    "native_resolution_set_required", "application_resolution_absent",
+                }:
+                    return None, False, exc.reason
+            except (OSError, ValueError, KeyError, TypeError):
+                return None, False, "workspace_admission_unavailable"
+        return self._inspect_admission(canonical_ref, expected_release), False, None
+
     def semantic_viability(
         self,
         application_ref: str,
@@ -582,7 +604,7 @@ class ApplicationCBSService:
         *,
         runtime_selection: Mapping[str, Any] | None = None,
         local_development: Mapping[str, Any] | None = None,
-        workspace_lock: Mapping[str, Any] | None = None,
+        workspace_lock: WorkspaceLock | Mapping[str, Any] | None = None,
         compatibility_application_ref: str | None = None,
     ) -> dict[str, Any]:
         """Build the compact read-only CBS lifecycle shown by Applications.
@@ -594,14 +616,24 @@ class ApplicationCBSService:
 
         selection = dict(runtime_selection or {})
         expected_release = str(selection.get("release_digest") or "").strip()
+        source = str(selection.get("source") or "")
+        active_lock = workspace_lock if (
+            isinstance(workspace_lock, WorkspaceLock) and source == "stable_installation" and expected_release
+        ) else None
         canonical_ref = self.resolve_application_ref(application_ref)
-        admission = self._inspect_admission(canonical_ref, expected_release) if expected_release else None
+        admission, workspace_admission, admission_unavailable = (
+            self._inspect_lifecycle_admission(canonical_ref, expected_release, active_lock)
+            if expected_release else (None, False, None)
+        )
         compilation = self._inspect_requirement_source(application_ref, canonical_ref, expected_release, admission)
-        if compilation is None and compatibility_application_ref and compatibility_application_ref != application_ref:
+        if (compilation is None and not workspace_admission and not admission_unavailable
+                and compatibility_application_ref and compatibility_application_ref != application_ref):
             application_ref = compatibility_application_ref
             fallback_ref = self.resolve_application_ref(application_ref)
             if expected_release and fallback_ref != canonical_ref:
-                admission = self._inspect_admission(fallback_ref, expected_release)
+                admission, workspace_admission, admission_unavailable = self._inspect_lifecycle_admission(
+                    fallback_ref, expected_release, active_lock,
+                )
             canonical_ref = fallback_ref
             compilation = self._inspect_requirement_source(application_ref, canonical_ref, expected_release, admission)
         if not expected_release:
@@ -647,6 +679,8 @@ class ApplicationCBSService:
             semantic_revision_digest = compilation.get("semantic_revision_digest")
             compilation_digest = compilation.get("compilation_digest")
 
+        if admission_unavailable:
+            resolution_status = "not_available"
         resolution_admitted = resolution_status in {"accepted", "admitted", "resolved"}
         admitted_resolutions = (
             list(admission.get("resolutions") or [])
@@ -681,6 +715,11 @@ class ApplicationCBSService:
                 else requirement["count"]
             ),
         }
+        if workspace_admission and matching_admission:
+            resolution["basis"] = "workspace_lock"
+        if admission_unavailable:
+            resolution["reason"] = admission_unavailable
+            resolution["summary"] = "The active Workspace admission could not be verified"
         admitted_plans = (
             list(admission.get("plans") or [])
             if resolution_admitted and admission is not None
@@ -702,7 +741,6 @@ class ApplicationCBSService:
             "plan_digests": [item.get("plan_digest") for item in admitted_plans],
         }
 
-        source = str(selection.get("source") or "")
         if source == "local_trial":
             activation_status = "trial_active"
             activation_summary = "An isolated beta Trial is selected"
@@ -725,7 +763,7 @@ class ApplicationCBSService:
             "revision": selection.get("revision"),
         }
 
-        lock_value = dict(workspace_lock or {})
+        lock_value = workspace_lock.to_dict() if isinstance(workspace_lock, WorkspaceLock) else dict(workspace_lock or {})
         slots = (
             dict(lock_value.get("slots") or {})
             if isinstance(lock_value.get("slots"), Mapping)

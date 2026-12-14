@@ -643,6 +643,27 @@ def test_current_capability_binding_reads_committed_member_not_latest_admission(
     monkeypatch.setattr(LocalIdentityStore, "by_digest",
         lambda *_, **__: pytest.fail("current binding searched identity history"))
     assert service.observe_current_binding(**address) == initial
+    cbs = ApplicationCBSService(state)
+    cbs.register(compilation)
+    selected = {"source": "stable_installation", "release_digest": plan.release.release_digest, "revision": 1}
+    lifecycle = cbs.lifecycle_projection(
+        address["application_ref"], runtime_selection=selected, workspace_lock=activation.activation.workspace_lock,
+    )
+    assert lifecycle["resolution"]["admission_digest"] == admitted["admission_digest"]
+    assert lifecycle["resolution"]["basis"] == "workspace_lock"
+    assert lifecycle["lock"]["status"] == "committed"
+
+    def unavailable_member(*_):
+        raise OSError("fixture resolution set unavailable")
+
+    with monkeypatch.context() as guard:
+        guard.setattr(NativeApplicationCBSActivationService, "_load_current_members", staticmethod(unavailable_member))
+        unavailable = cbs.lifecycle_projection(
+            address["application_ref"], runtime_selection=selected, workspace_lock=activation.activation.workspace_lock,
+        )
+    assert unavailable["resolution"]["status"] == "not_available"
+    assert unavailable["resolution"]["reason"] == "workspace_admission_unavailable"
+    assert unavailable["admission_digest"] is None
     with pytest.raises(CurrentCBSBindingUnavailable, match="capability_operation_absent"):
         service.observe_current_binding(**(address | {"operation_id": "unknown"}))
     with pytest.raises(CurrentCBSBindingUnavailable, match="logical_binding_absent"):

@@ -3003,11 +3003,7 @@ def get_application(
                     compatibility_application_ref=compatibility_application_ref,
                     runtime_selection=selection_value,
                     local_development=local,
-                    workspace_lock=(
-                        workspace_lock.to_dict()
-                        if workspace_lock is not None
-                        else None
-                    ),
+                    workspace_lock=workspace_lock,
                 )
             except SdkRuntimeNotInitialized:
                 # Lightweight SDK contract tests may deliberately replace the
