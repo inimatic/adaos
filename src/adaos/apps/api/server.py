@@ -2181,10 +2181,13 @@ def _start_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any]
         previous_trust, forced_stop_marker,
     )
     runtime = _runtime_identity_public_payload()
+    committed_trust: dict[str, Any] = {}
     epoch = service.start_epoch(
         runtime_instance_id=runtime.get("runtime_instance_id"),
         previous_snapshot_trust=previous_trust,
+        startup_trust_sink=committed_trust,
     )
+    previous_trust = committed_trust
     payload = {
         "schema": "adaos.application.registry_projection.runtime_start.v1",
         "previous_snapshot_trust": previous_trust,

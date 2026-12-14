@@ -607,6 +607,33 @@ def test_serving_core_requires_current_registry_even_if_epoch_open_fails(monkeyp
     assert app.state.ctx.application_registry_profile_required is True
 
 
+def test_application_registry_start_reports_a_snapshot_discarded_after_preflight(monkeypatch, tmp_path):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    service = ApplicationRegistryProjection(tmp_path)
+    epoch_id = service.start_epoch(runtime_instance_id="runtime.previous")["epoch_id"]
+    service.seal_epoch(epoch_id)
+    start_epoch = service.start_epoch
+
+    def discard_then_start(**kwargs):
+        assert kwargs["previous_snapshot_trust"]["trusted_snapshot"] is True
+        assert service.discard_snapshot(epoch_id)["status"] == "discarded"
+        return start_epoch(**kwargs)
+
+    monkeypatch.setattr(service, "start_epoch", discard_then_start)
+    monkeypatch.setattr(api_server, "_application_registry_projection_service", lambda: service)
+    monkeypatch.setattr(api_server, "_runtime_identity_public_payload", lambda: {"runtime_instance_id": "runtime.next"})
+    monkeypatch.delenv("ADAOS_RUNTIME_FORCED_STOP_MARKER", raising=False)
+    app = FastAPI()
+    startup = api_server._start_application_registry_projection_epoch(app)
+    persisted = service.runtime_start_snapshot_trust_state()
+
+    assert startup["previous_snapshot_trust"]["trusted_snapshot"] is False
+    assert startup["previous_snapshot_trust"]["reason"] == persisted["reason"] == "discarded_by_operator"
+    assert app.state.application_registry_projection_previous_snapshot_trust == startup["previous_snapshot_trust"]
+    assert persisted["projection_status"] == "untrusted_rebuild"
+
+
 def test_application_registry_start_consumes_stale_forced_stop_marker_without_distrust(
     monkeypatch, tmp_path,
 ) -> None:

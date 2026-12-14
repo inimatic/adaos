@@ -612,6 +612,7 @@ class ApplicationRegistryProjection:
         runtime_instance_id: str | None = None,
         previous_snapshot_trust: Mapping[str, Any] | None = None,
         validator_version: str = APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
+        startup_trust_sink: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         startup_trust = (
             deepcopy(dict(previous_snapshot_trust))
@@ -628,33 +629,33 @@ class ApplicationRegistryProjection:
             "state": "open",
             "started_at": _now(),
         }
-        start_trust_payload = {
-            "schema": "adaos.application.registry_projection.runtime_start_snapshot_trust.v1",
-            "epoch_id": epoch_id,
-            "runtime_instance_id": payload["runtime_instance_id"],
-            "started_at": payload["started_at"],
-            "trusted_snapshot": bool(startup_trust.get("trusted_snapshot")),
-            "reason": str(startup_trust.get("reason") or "").strip() or None,
-            "projection_status": str(
-                startup_trust.get("projection_status") or ""
-            ).strip()
-            or None,
-            "trust": startup_trust,
-        }
         with mutation_lock(self.lock_path):
             with self._connect() as con:
                 closed_navigation_epoch = None
                 if startup_trust.get("reason") in {"trusted", "seal_incomplete"}:
-                    prior = con.execute(
-                        "SELECT epoch_id, schema_version, validator_version, state, shutdown_kind, seal_status "
-                        "FROM projection_epoch ORDER BY started_at DESC, rowid DESC LIMIT 1"
-                    ).fetchone()
-                    if (prior is not None and prior["epoch_id"] == startup_trust.get("epoch_id")
+                    prior = self._latest_epoch_row(con)
+                    same_epoch = prior is not None and prior["epoch_id"] == startup_trust.get("epoch_id")
+                    if (same_epoch
                             and prior["state"] == "closed" and prior["shutdown_kind"] == "graceful"
                             and prior["schema_version"] == APPLICATION_REGISTRY_PROJECTION_SCHEMA_VERSION
                             and prior["validator_version"] == validator_version
-                            and prior["seal_status"] in {"complete", "verification_deferred"}):
+                            and (prior["seal_status"] == "verification_deferred"
+                                 or (prior["seal_status"] == "complete" and prior["trusted"]))):
                         closed_navigation_epoch = prior["epoch_id"]
+                    else:
+                        reason = self._snapshot_seal_rejection(prior, validator_version) if same_epoch else None
+                        startup_trust.update(trusted_snapshot=False, reason=reason or "projection_epoch_changed",
+                                             projection_status="untrusted_rebuild")
+                start_trust_payload = {
+                    "schema": "adaos.application.registry_projection.runtime_start_snapshot_trust.v1",
+                    "epoch_id": epoch_id,
+                    "runtime_instance_id": payload["runtime_instance_id"],
+                    "started_at": payload["started_at"],
+                    "trusted_snapshot": bool(startup_trust.get("trusted_snapshot")),
+                    "reason": str(startup_trust.get("reason") or "").strip() or None,
+                    "projection_status": str(startup_trust.get("projection_status") or "").strip() or None,
+                    "trust": startup_trust,
+                }
                 con.execute(
                     """
                     INSERT INTO projection_epoch(
@@ -678,13 +679,19 @@ class ApplicationRegistryProjection:
                 )
                 self.navigation.start_epoch(con, epoch_id, closed_epoch_id=closed_navigation_epoch)
                 con.commit()
+        if startup_trust_sink is not None:
+            startup_trust_sink.update(startup_trust)
         return payload
+
+    @staticmethod
+    def _latest_epoch_row(con: sqlite3.Connection) -> sqlite3.Row | None:
+        return con.execute(
+            "SELECT * FROM projection_epoch ORDER BY started_at DESC, rowid DESC LIMIT 1"
+        ).fetchone()
 
     def latest_epoch(self) -> dict[str, Any] | None:
         with self._connect() as con:
-            row = con.execute(
-                "SELECT payload_json FROM projection_epoch ORDER BY started_at DESC, rowid DESC LIMIT 1"
-            ).fetchone()
+            row = self._latest_epoch_row(con)
         return _load_json(row["payload_json"], {}) if row else None
 
     def snapshot_trust_state(
@@ -714,14 +721,7 @@ class ApplicationRegistryProjection:
             with closing(connection) as con:
                 phase_started = time.perf_counter()
                 try:
-                    row = con.execute(
-                        """
-                        SELECT *
-                        FROM projection_epoch
-                        ORDER BY started_at DESC, rowid DESC
-                        LIMIT 1
-                        """
-                    ).fetchone()
+                    row = self._latest_epoch_row(con)
                 finally:
                     sqlite_epoch_query_ms = round(
                         (time.perf_counter() - phase_started) * 1000.0, 3
@@ -797,6 +797,8 @@ class ApplicationRegistryProjection:
             return "schema_incompatible"
         if str(row["validator_version"]) != str(validator_version):
             return "validator_incompatible"
+        if row["seal_status"] == "discarded_by_operator":
+            return "discarded_by_operator"
         if str(row["state"]) != "closed":
             return f"epoch_{row['state']}"
         if str(row["shutdown_kind"] or "") != "graceful":
@@ -878,23 +880,50 @@ class ApplicationRegistryProjection:
 
     def invalidate_closed_epoch(self, con: sqlite3.Connection) -> None:
         """Invalidate a previous seal in the same transaction as new facts."""
-        row = con.execute(
-            "SELECT epoch_id,state,trusted,payload_json FROM projection_epoch "
-            "ORDER BY started_at DESC,rowid DESC LIMIT 1"
-        ).fetchone()
-        if row is None or row["state"] != "closed" or not row["trusted"]:
-            return
+        row = self._latest_epoch_row(con)
+        if row is not None and row["state"] == "closed" and row["trusted"]:
+            self._invalidate_epoch_seal(con, row, seal_status="superseded_by_mutation")
+
+    @staticmethod
+    def _invalidate_epoch_seal(con: sqlite3.Connection, row: sqlite3.Row, *, seal_status: str) -> dict[str, Any]:
         payload = {
             **_load_json(row["payload_json"], {}),
             "state": "dirty",
             "trusted": False,
-            "seal_status": "superseded_by_mutation",
+            "seal_status": seal_status,
             "invalidated_at": _now(),
         }
         con.execute(
             "UPDATE projection_epoch SET state='dirty',trusted=0,seal_status=?,payload_json=? WHERE epoch_id=?",
             (payload["seal_status"], _json_pretty(payload), row["epoch_id"]),
         )
+        return payload
+
+    def discard_snapshot(self, epoch_id: str) -> dict[str, Any]:
+        """Revoke startup reuse of the addressed closed epoch and retain its rows."""
+        if not str(epoch_id or "").strip():
+            raise ValueError("An exact projection epoch id is required.")
+        result = {"schema": "adaos.application.registry_snapshot_discard.v1", "epoch_id": epoch_id}
+        if not self.db_path.exists():
+            return {**result, "status": "unavailable", "reason": "registry_projection_absent"}
+        with mutation_lock(self.lock_path):
+            with closing(self._connect()) as con, con:
+                row = self._latest_epoch_row(con)
+                if row is None:
+                    return {**result, "status": "unavailable", "reason": "projection_epoch_absent"}
+                if row["epoch_id"] != epoch_id:
+                    return {**result, "status": "conflict", "reason": "projection_epoch_changed",
+                            "current_epoch_id": row["epoch_id"]}
+                if row["seal_status"] == "discarded_by_operator":
+                    epoch = _load_json(row["payload_json"], {})
+                    return {**result, "status": "discarded", "changed": False, "invalidated_at": epoch.get("invalidated_at")}
+                if row["state"] == "open":
+                    return {**result, "status": "conflict", "reason": "projection_epoch_open"}
+                if (row["state"] != "closed" or row["shutdown_kind"] != "graceful"
+                        or not (row["trusted"] or row["seal_status"] == "verification_deferred")):
+                    return {**result, "status": "unavailable", "reason": "snapshot_not_reusable"}
+                epoch = self._invalidate_epoch_seal(con, row, seal_status="discarded_by_operator")
+                return {**result, "status": "discarded", "changed": True, "invalidated_at": epoch["invalidated_at"]}
 
     def seal_epoch(
         self,

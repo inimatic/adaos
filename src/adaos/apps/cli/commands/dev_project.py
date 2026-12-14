@@ -253,6 +253,28 @@ def registry_recover(
                    f"pending_total={diagnostics.get('pending_intents', 0)}")
 
 
+@app.command("registry-discard-snapshot")
+def registry_discard_snapshot(
+    epoch_id: str = typer.Option(..., "--epoch-id", help="Exact closed epoch from registry-diagnostics."),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Require a rebuild on next start while retaining the registry records."""
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    if not epoch_id.strip():
+        raise typer.BadParameter("An exact projection epoch id is required.", param_hint="--epoch-id")
+    registry = ApplicationRegistryProjection(_shared_registry_state())
+    result = registry.discard_snapshot(epoch_id.strip())
+    if json_output:
+        _echo(result, json_output=True)
+    elif result["status"] == "discarded":
+        typer.echo(f"snapshot=discarded epoch={result['epoch_id']} changed={result['changed']}")
+    else:
+        typer.echo(f"snapshot={result['status']} epoch={result['epoch_id']} reason={result['reason']}")
+    if result["status"] != "discarded":
+        raise typer.Exit(1)
+
+
 @app.command("registry-diagnostics")
 def registry_diagnostics(
     json_output: bool = typer.Option(False, "--json"),

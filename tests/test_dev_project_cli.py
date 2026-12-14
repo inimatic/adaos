@@ -4,6 +4,7 @@ from dataclasses import replace
 import json
 from types import SimpleNamespace
 
+import pytest
 from click import unstyle
 from typer.testing import CliRunner
 
@@ -45,6 +46,47 @@ def test_candidate_runtime_cannot_repair_shared_application_registry(monkeypatch
     result = CliRunner().invoke(dev_project.app, ["registry-recover", "--json"])
     assert result.exit_code != 0
     assert "Shared Application repair denied" in result.output
+    result = CliRunner().invoke(dev_project.app, ["registry-discard-snapshot", "--epoch-id", "apreg.epoch.test", "--json"])
+    assert result.exit_code != 0 and "Shared Application repair denied" in result.output
+
+
+@pytest.mark.parametrize("verify_snapshot", (True, False))
+def test_registry_cli_discards_only_the_addressed_closed_snapshot(tmp_path, monkeypatch, verify_snapshot):
+    from adaos.services import runtime_identity
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    registry = ApplicationRegistryProjection(tmp_path)
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    monkeypatch.setattr(dev_project, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    epoch = registry.start_epoch(runtime_instance_id="runtime.previous")
+    epoch_id = epoch["epoch_id"]
+    runner = CliRunner()
+
+    def discard(target):
+        response = runner.invoke(dev_project.app, ["registry-discard-snapshot", "--epoch-id", target, "--json"])
+        return response.exit_code, json.loads(response.output)
+
+    code, denied = discard(epoch_id)
+    assert code == 1 and denied["reason"] == "projection_epoch_open"
+    seal = registry.seal_epoch(epoch_id, verify_snapshot=verify_snapshot)
+    prior = registry.snapshot_trust_state(for_startup=True)
+    code, denied = discard("apreg.epoch.other")
+    assert code == 1 and denied["reason"] == "projection_epoch_changed"
+    assert registry.latest_epoch() == seal
+
+    code, discarded = discard(epoch_id)
+    assert code == 0 and discarded["status"] == "discarded" and discarded["changed"] is True
+    assert registry.latest_epoch()["projection_digest"] == seal["projection_digest"]
+    assert registry.snapshot_trust_state(for_startup=True)["reason"] == "discarded_by_operator"
+    code, retried = discard(epoch_id)
+    assert code == 0 and retried == {**discarded, "changed": False}
+
+    committed = {}
+    registry.start_epoch(runtime_instance_id="runtime.next", previous_snapshot_trust=prior, startup_trust_sink=committed)
+    assert committed["trusted_snapshot"] is False and committed["reason"] == "discarded_by_operator"
+    assert registry.runtime_start_snapshot_trust_state()["projection_status"] == "untrusted_rebuild"
+    assert registry.navigation.interactive_navigation_readiness(require_prepared=True) == "preparing"
 
 
 def test_registry_cli_exposes_separate_placement_observation_repair(tmp_path, monkeypatch):
