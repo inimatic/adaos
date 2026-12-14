@@ -110,8 +110,11 @@ class ApplicationInvocationAuthority:
                 raise InvocationAdmissionError("context_stale", "selection_missing")
             if release_digest is not None and selection.release_digest != release_digest:
                 raise InvocationAdmissionError("context_stale", "selection_release_changed")
+            # A bound materialization includes the pending transition ledger in
+            # its native cut. Use that same cut for admission and its digest.
             return self._observe_placement_authority(
                 selection, snapshot.placement_generation(webspace_id),
+                transition_pending=channel.transition_pending if materialization is not None else None,
                 materialization=(channel, *materialization) if materialization is not None else None,
             )
         except InvocationAdmissionError:

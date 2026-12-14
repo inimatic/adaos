@@ -559,9 +559,34 @@ def test_page_runtime_qualification_reuses_the_launch_authority_reads(world, mon
         {"native_channel": 2, "immutable_release": 1},
     )
     assert exercise_launch("g2") == (
-        {"native_channel": 2, "immutable_release": 1},
-        {"native_channel": 2, "immutable_release": 1},
+        {"native_channel": 1, "immutable_release": 1},
+        {"native_channel": 1, "immutable_release": 1},
     )
+
+
+def test_bound_page_launch_uses_the_transition_fence_from_its_native_cut(world, monkeypatch):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
+    from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition, TransitionStep
+
+    publish_native_host(world, "g1")
+    issued = world.service.issue(principal(), webspace_id="desktop", generation="g1", scenario_id="web_desktop")
+    channel = ApplicationRuntimeChannel(world.state, world.host.application_id)
+    snapshot = channel.read_snapshot()
+    with pytest.raises(RuntimeChannelConflict):
+        ApplicationRuntimeTransition(channel).run(
+            "bound-launch-pending", contract_digest=digest("launch-transition"), expected=snapshot.placements,
+            expected_channel=snapshot.review_payload(), target=snapshot.selected_edition,
+            steps=[TransitionStep("verify", lambda _: {"ok": False})],
+        )
+
+    def unexpected_reopen(_owner):
+        pytest.fail("Exact launch reopened the native channel's transition ledger")
+
+    monkeypatch.setattr(ApplicationRuntimeChannel, "pending_transitions", unexpected_reopen)
+    with pytest.raises(InvocationAdmissionError, match="runtime_admission_unavailable"):
+        world.service.issue(principal(), webspace_id="desktop", generation="g1", scenario_id="web_desktop")
+    with pytest.raises(InvocationAdmissionError, match="runtime_admission_unavailable"):
+        world.service.resolve(issued.ref, principal(), webspace_id="desktop")
 
 
 def test_bound_page_launch_rechecks_publication_after_reading_native_authority(world, monkeypatch):
