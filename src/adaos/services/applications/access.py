@@ -114,6 +114,13 @@ def _decision_input_signature(store: Any, application_id: str, release_digest: s
     return tuple(values)
 
 
+def _read_access_declarations(store: Any, application_id: str, release_digest: str):
+    read = getattr(store, "get_release_access_declarations", None)
+    if callable(read):
+        return read(application_id, release_digest, verify_release_record=True)
+    return store.get_release(application_id, release_digest)
+
+
 def _decision_inputs(
     store: Any,
     application_id: str,
@@ -131,7 +138,7 @@ def _decision_inputs(
             # for it (the marker exists only for unprepared compatibility).
             with _DECISION_INPUT_CACHE_LOCK:
                 _DECISION_INPUT_CACHE_STATS["prepared_owner_bypass_total"] += 1
-            return store.get_release(application_id, release_digest), addressed
+            return _read_access_declarations(store, application_id, release_digest), addressed
     if not hasattr(store, "root") or not callable(getattr(store, "_release_path", None)):
         with _DECISION_INPUT_CACHE_LOCK:
             _DECISION_INPUT_CACHE_STATS["uncacheable_store_bypass_total"] += 1
@@ -651,7 +658,7 @@ class ApplicationAccessService:
         constraints: Mapping[str, Any] | None = None,
         expires_at: str | None = None,
     ) -> ApplicationAccessGrant:
-        release = self.store.get_release(application_id, release_digest)
+        release = _read_access_declarations(self.store, application_id, release_digest)
         profile = release.permission_profile
         role_map = {item.role_id: item for item in release.application_roles}
         role_ids = set(role_map)
@@ -792,7 +799,7 @@ class ApplicationAccessService:
             from .store import ApplicationRevisionConflict
 
             raise ApplicationRevisionConflict(expected=expected_revision, observed=current.revision)
-        release = self.store.get_release(current.application_id, release_digest)
+        release = _read_access_declarations(self.store, current.application_id, release_digest)
         profile = release.permission_profile
         role_map = {item.role_id: item for item in release.application_roles}
         unknown_roles = sorted(set(application_roles) - set(role_map))
@@ -950,7 +957,7 @@ class ApplicationAccessService:
         if fresh_inputs:
             # Explicit launch admission verifies the current owner records,
             # not a time-windowed allow or a collection-marker cache hit.
-            release = self.store.get_release(application_id, release_digest)
+            release = _read_access_declarations(self.store, application_id, release_digest)
             subject_grants = tuple(self.store.list_application_access_grants(
                 application_id, subject_ref=subject_ref, require_addressed=True,
             ))
@@ -961,11 +968,12 @@ class ApplicationAccessService:
                 release_digest,
                 subject_ref,
             )
+        profile_digest = release.permission_profile.digest
         grant = next(
             (
                 item
                 for item in subject_grants
-                if item.reviewed_permission_profile_digest == release.permission_profile.digest
+                if item.reviewed_permission_profile_digest == profile_digest
             ),
             subject_grants[0] if subject_grants else None,
         )
@@ -994,7 +1002,7 @@ class ApplicationAccessService:
             "permission_id": decision.permission_id,
             "app_capability": decision.app_capability,
             "approval_id": decision.approval_id,
-            "reviewed_permission_profile_digest": release.permission_profile.digest,
+            "reviewed_permission_profile_digest": profile_digest,
             "actor_chain": dict(decision.actor_chain),
         }
         if observation is not None:

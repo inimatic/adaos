@@ -925,8 +925,13 @@ class ApplicationStore:
     def get_release(self, application_id: str, release_digest: str) -> ApplicationRelease:
         return copy.deepcopy(self._verified_release(application_id, release_digest))
 
-    def get_release_access_declarations(self, application_id: str, release_digest: str) -> ReleaseAccessDeclarations:
+    def get_release_access_declarations(
+        self, application_id: str, release_digest: str, *, verify_release_record: bool = False,
+    ) -> ReleaseAccessDeclarations:
         """Return detached declarations from fresh verified release bytes."""
+        if verify_release_record:
+            release = self._verified_release(application_id, release_digest)
+            return copy.deepcopy(ReleaseAccessDeclarations.from_release(release))
         path, content, key = self._release_record_bytes(application_id, release_digest)
         cached = self._cached_release_entry(application_id, release_digest, key)
         if cached is not None and cached.declarations is not None:

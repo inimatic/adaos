@@ -249,6 +249,16 @@ def test_unprepared_profile_is_not_a_false_empty_grant_set(tmp_path):
 def test_same_policy_evaluator_uses_fresh_addressed_receipt(grants, monkeypatch):
     monkeypatch.setattr(grants.store, "_list_current",
                         lambda *a, **kw: pytest.fail("policy must hydrate only addressed grants"))
+    monkeypatch.setattr(grants.store, "get_release",
+                        lambda *a, **kw: pytest.fail("policy must read only the addressed release declarations"))
+    reads = []
+    original = grants.store._release_record_bytes
+
+    def observe_release(application_id, release_digest):
+        reads.append((application_id, release_digest))
+        return original(application_id, release_digest)
+
+    monkeypatch.setattr(grants.store, "_release_record_bytes", observe_release)
     args = dict(
         release_digest=grants.release_digest, subject_ref="user:alice",
         permission_id="workspace.write", app_capability="app.write",
@@ -261,3 +271,4 @@ def test_same_policy_evaluator_uses_fresh_addressed_receipt(grants, monkeypatch)
     second = grants.access.decide_observed("family_tasks", **args)
     assert second.decision.decision == "deny" and second.decision.reason_code == "grant_revoked"
     assert second.grant_set_digest != first.grant_set_digest
+    assert reads == [("family_tasks", grants.release_digest)] * 2

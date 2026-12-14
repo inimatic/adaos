@@ -2880,16 +2880,7 @@ async def _authorize_application_tool_call(
         "external_provider_ref": _first_text(payload.get(provider_argument)) if provider_argument else "",
     }
     stage_started = time.perf_counter()
-    decision_key = (
-        str(state_dir),
-        runtime["application_id"],
-        runtime["release_digest"],
-        subject_ref,
-        permission_id,
-        app_capability,
-        json.dumps(actor_chain, sort_keys=True, separators=(",", ":"), default=str),
-        tuple(component_capabilities),
-    )
+
     def evaluate_current_access():
         evaluate = management.access.decide_observed if prepared_invocation is not None else management.access.decide
         return evaluate(
@@ -2914,13 +2905,31 @@ async def _authorize_application_tool_call(
         from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
         from adaos.services.applications.store import ApplicationStoreError
 
+        def evaluate_fresh_access():
+            started = time.perf_counter()
+            receipt = evaluate_current_access()
+            return receipt, (started - submitted) * 1000.0, (time.perf_counter() - started) * 1000.0
+
+        submitted = time.perf_counter()
         try:
-            access_receipt = await asyncio.to_thread(evaluate_current_access)
+            access_receipt, queue_ms, work_ms = await asyncio.to_thread(evaluate_fresh_access)
         except (NavigationProjectionUnavailable, ApplicationStoreError) as exc:
             raise InvocationAdmissionError("authority_invalid", "application_grant_index_unavailable") from exc
+        admission_timings["application_access_queue_ms"] = queue_ms
+        admission_timings["application_access_work_ms"] = work_ms
         decision = access_receipt.decision
     else:
         access_receipt = None
+        decision_key = (
+            str(state_dir),
+            runtime["application_id"],
+            runtime["release_digest"],
+            subject_ref,
+            permission_id,
+            app_capability,
+            json.dumps(actor_chain, sort_keys=True, separators=(",", ":"), default=str),
+            tuple(component_capabilities),
+        )
         decision = await _cached_thread_singleflight(
             cache=_APPLICATION_ACCESS_ASYNC_CACHE,
             inflight=_APPLICATION_ACCESS_ASYNC_INFLIGHT,
@@ -4713,6 +4722,8 @@ async def _execute_exact_local_invocation(
         f"runtime-selection;dur={float(phase_timings.get('runtime_selection_ms') or 0):.1f}",
         f"application-admission;dur={float(phase_timings.get('application_admission_ms') or 0):.1f}",
         f"application-decision;dur={float(phase_timings.get('application_access_decision_ms') or 0):.1f}",
+        f"application-decision-queue;dur={float(phase_timings.get('application_access_queue_ms') or 0):.1f}",
+        f"application-decision-work;dur={float(phase_timings.get('application_access_work_ms') or 0):.1f}",
         f"action-admission;dur={float(phase_timings.get('action_admission_ms') or 0):.1f}",
         f"executor-binding;dur={executor_binding_ms:.1f}",
         f"skill-dispatch;dur={(time.perf_counter() - dispatch_started) * 1000:.1f}",
