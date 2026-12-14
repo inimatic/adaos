@@ -1744,7 +1744,7 @@ class ApplicationAccessManagementService:
             declarations = self.store.get_release_access_declarations(application_id, release_digest)
         else:
             candidate = self._verification_release(application_id, release_digest, candidate_release=candidate_release)
-            declarations = ReleaseAccessDeclarations(candidate.permission_profile, candidate.application_roles)
+            declarations = ReleaseAccessDeclarations.from_release(candidate)
         declared = set(declarations.permission_profile.flat_permissions)
         observed = {
             str(item).strip().lower()

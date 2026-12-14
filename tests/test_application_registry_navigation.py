@@ -104,6 +104,69 @@ def installation(value, *, revision=1, status="active"):
     )
 
 
+def test_release_access_declarations_use_only_byte_bound_exact_index_rows(tmp_path, monkeypatch):
+    from collections import OrderedDict
+    from adaos.services.application_registry_projection import APPLICATION_STORE_SOURCE_KIND
+
+    store = ApplicationStore(tmp_path)
+    app = store.save_application(application(), expected_revision=0)
+    fixture = release(app, supporting=tuple(f"skill:worker{i}" for i in range(24)))
+    project = replace(fixture.project_release, release_digest=None, permissions=("workspace.read",)).seal()
+    value = replace(fixture, project_release=project, provenance_refs=(project.release_digest,),
+        permission_profile={"schema": "adaos.application.permission_profile.v1",
+                            "required": [{"id": "workspace.read", "purpose": "Чтение данных"}], "optional": []},
+        application_roles=({"id": "reader", "title": "Читатель", "grants": ["app.view"],
+                            "requires_permissions": ["workspace.read"], "assignable_to": ["owner"]},))
+    store.put_release(value)
+    projection = ApplicationRegistryProjection(tmp_path)
+    projection.navigation.rebuild(store)
+    projection.rebuild_application_store(store, operation_id="exact-permission-projection-repair")
+    path = store._release_path(app.application_id, value.release_digest)
+    raw = path.read_bytes()
+    address = (APPLICATION_STORE_SOURCE_KIND, app.application_id, value.release_digest)
+    with projection._connect() as con:
+        indexed = con.execute("""SELECT payload_digest FROM application_permission_profile_index
+                                 WHERE source_kind=? AND application_id=? AND release_key=?""", address).fetchone()
+    assert indexed["payload_digest"] == "sha256:" + hashlib.sha256(raw).hexdigest()
+
+    parsed = []
+    parse = ApplicationStore._parse_release_record
+
+    def observe_parse(application_id, release_digest, *args):
+        parsed.append(release_digest)
+        return parse(application_id, release_digest, *args)
+
+    monkeypatch.setattr(ApplicationStore, "_parse_release_record", staticmethod(observe_parse))
+    monkeypatch.setattr(store_module, "_VERIFIED_RELEASE_CACHE", OrderedDict())
+    actual = store.get_release_access_declarations(app.application_id, value.release_digest)
+    assert actual.permission_profile == value.permission_profile and actual.application_roles == value.application_roles
+    assert parsed == []
+    repeated = store.get_release_access_declarations(app.application_id, value.release_digest)
+    assert repeated == actual and repeated is not actual and parsed == []
+    assert store.get_release(app.application_id, value.release_digest).to_dict() == json.loads(raw)
+    assert parsed == [value.release_digest]
+
+    path.write_bytes(b"!" + raw[1:])
+    with pytest.raises(ApplicationStoreError, match="cannot read Application record"):
+        store.get_release_access_declarations(app.application_id, value.release_digest)
+    assert parsed == [value.release_digest] * 2
+    path.write_bytes(raw)
+    store_module._VERIFIED_RELEASE_CACHE.clear()
+    with projection._connect() as con:
+        con.execute("DELETE FROM application_role_index WHERE source_kind=? AND application_id=? AND release_key=?", address)
+    repaired_from_source = store.get_release_access_declarations(app.application_id, value.release_digest)
+    assert repaired_from_source == actual and parsed == [value.release_digest] * 3
+    store.put_release(value)
+    store_module._VERIFIED_RELEASE_CACHE.clear()
+    assert store.get_release_access_declarations(app.application_id, value.release_digest) == actual
+    assert parsed == [value.release_digest] * 3
+
+    (path.parent / "legacy-alias.json").write_bytes(raw)
+    source_digests = {}
+    assert len(store.list_releases(app.application_id, source_digests=source_digests)) == 2
+    assert value.release_digest not in source_digests
+
+
 @pytest.fixture
 def registry(tmp_path):
     store = ApplicationStore(tmp_path)

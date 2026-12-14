@@ -736,7 +736,7 @@ def test_component_placement_changes_are_reviewed_and_revision_guarded(
 
 
 def test_update_permission_review_requires_only_added_or_elevated_permissions(
-    service: ApplicationService,
+    service: ApplicationService, monkeypatch,
 ) -> None:
     first = service.register_release(_release())
     install = service.plan_operation(
@@ -768,6 +768,15 @@ def test_update_permission_review_requires_only_added_or_elevated_permissions(
         )
     )
 
+    full_reads = []
+    get_release = service.store.get_release
+
+    def observe_full_release(application_id, release_digest):
+        full_reads.append(release_digest)
+        return get_release(application_id, release_digest)
+
+    monkeypatch.setattr(service.store, "get_release", observe_full_release)
+
     unchanged_plan = service.plan_operation(
         "app_recipes",
         "update",
@@ -793,6 +802,8 @@ def test_update_permission_review_requires_only_added_or_elevated_permissions(
     assert expanded_plan.plan["permission_review"]["approval_permissions"] == [
         "network.fetch"
     ]
+    assert unchanged_plan.plan["source_version"] == expanded_plan.plan["source_version"] == first.project_release.version
+    assert first.release_digest not in full_reads
 
 
 def test_local_builder_beta_updates_display_flag_without_joining_public_testing(

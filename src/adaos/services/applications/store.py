@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import base64
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 import copy
 from dataclasses import dataclass
 from functools import lru_cache
@@ -80,10 +80,24 @@ class ReleaseComponentObservation:
 class ReleaseAccessDeclarations:
     permission_profile: ApplicationPermissionProfile
     application_roles: tuple[ApplicationRoleDeclaration, ...]
+    version: str
+
+    @classmethod
+    def from_release(cls, release: ApplicationRelease) -> ReleaseAccessDeclarations:
+        return cls(release.permission_profile, release.application_roles, release.project_release.version)
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedReleaseEntry:
+    """Detached access data and full verification have separate parsed forms."""
+
+    byte_count: int
+    release: ApplicationRelease | None = None
+    declarations: ReleaseAccessDeclarations | None = None
 
 
 _T = TypeVar("_T")
-_VERIFIED_RELEASE_CACHE: OrderedDict[tuple[str, bytes], tuple[ApplicationRelease, int]] = OrderedDict()
+_VERIFIED_RELEASE_CACHE: OrderedDict[tuple[str, bytes], _ParsedReleaseEntry] = OrderedDict()
 _VERIFIED_RELEASE_CACHE_LOCK = threading.RLock()
 _VERIFIED_RELEASE_CACHE_LIMIT = 256
 _VERIFIED_RELEASE_CACHE_BYTES = 16 * 1024 * 1024
@@ -698,34 +712,34 @@ class ApplicationStore:
     def _release_path(self, application_id: str, release_digest: str) -> Path:
         return application_release_record_path(self.state_dir, application_id, release_digest)
 
-    def _persist_release_interface(self, value: ApplicationRelease, *, create: bool) -> None:
+    def _persist_release_interface(self, value: ApplicationRelease, payload: Mapping[str, Any], *,
+                                   existing_source_digest: str | None = None) -> None:
         """Prepare immutable declarations at the release owner boundary.
 
         Replaying the same immutable release also repairs an interrupted
         projection; it does not construct a second release or grant.
         """
-        from .registry_navigation import NavigationProjectionUnavailable
         from .release_interface import prepare_release_interface
         from adaos.domain.application_access import canonical_payload_digest
 
         projection = self._navigation_projection()
-        if not create:
+        if existing_source_digest is not None:
             # The caller already validated the exact persisted immutable
             # release. An identical prepared interface requires no new
             # intent or compiler run; a pending/missing one is repaired.
-            try:
-                prepared = projection.release_interface(
-                    value.application_id, value.release_digest, current_source=True,
-                )
-            except NavigationProjectionUnavailable:
-                prepared = None
-            if prepared is not None and prepared["source_record_digest"] == canonical_payload_digest(value.to_dict()):
+            if projection.prepared_release_access_declarations(value.application_id, value.release_digest,
+                    source_bytes_digest=existing_source_digest, source_record_digest=canonical_payload_digest(payload),
+                    require_ready=False) is not None:
                 return
         descriptor = prepare_release_interface(value)
         intent = projection.begin_release(descriptor)
-        if create:
-            atomic_write_json(self._release_path(value.application_id, value.release_digest), value.to_dict())
-        projection.finish_release(intent, descriptor)
+        source_digest = existing_source_digest
+        if source_digest is None:
+            source_digest = atomic_write_json(self._release_path(value.application_id, value.release_digest),
+                                              payload, content_digest=True)
+        if source_digest is None:
+            raise ApplicationStoreError("Application release source digest was not recorded")
+        projection.finish_release(intent, descriptor, release=value, source_bytes_digest=source_digest)
 
     def put_release(self, value: ApplicationRelease) -> ApplicationRelease:
         application = self.get_application(value.application_id)
@@ -739,12 +753,12 @@ class ApplicationStore:
         release_usage_locks(value.project_release, application_ref="application:" + value.application_id)
         with mutation_lock(self.lock_path, timeout_s=30.0):
             if path.is_file():
-                existing = ApplicationRelease.from_mapping(_read(path))
+                existing, source_digest = self._verified_release_record(value.application_id, value.release_digest)
                 if existing.to_dict() != payload:
                     raise ApplicationStoreError("immutable ApplicationRelease conflict")
-                self._persist_release_interface(value, create=False)
+                self._persist_release_interface(value, payload, existing_source_digest=source_digest)
             else:
-                self._persist_release_interface(value, create=True)
+                self._persist_release_interface(value, payload)
         # Replaying put repairs a crash between release persistence and this
         # rebuildable usage index. Legacy releases have no usage evidence.
         from adaos.services.contract_evolution.service import ContractEvolutionService
@@ -838,17 +852,15 @@ class ApplicationStore:
             )
             release_payload = release.to_dict()
             if release_path.is_file():
-                existing_release = ApplicationRelease.from_mapping(
-                    _read(release_path)
-                )
+                existing_release, source_digest = self._verified_release_record(application.application_id, release.release_digest)
                 if existing_release.to_dict() != release_payload:
                     raise ApplicationStoreError(
                         "immutable registry ApplicationRelease conflict"
                     )
-                self._persist_release_interface(release, create=False)
+                self._persist_release_interface(release, release_payload, existing_source_digest=source_digest)
                 release_status = "unchanged"
             else:
-                self._persist_release_interface(release, create=True)
+                self._persist_release_interface(release, release_payload)
                 release_status = "imported"
 
             channels_path = self._channel_path(application.application_id)
@@ -904,8 +916,22 @@ class ApplicationStore:
 
     def get_release_access_declarations(self, application_id: str, release_digest: str) -> ReleaseAccessDeclarations:
         """Return detached declarations from fresh verified release bytes."""
-        release = self._verified_release(application_id, release_digest)
-        return copy.deepcopy(ReleaseAccessDeclarations(release.permission_profile, release.application_roles))
+        path, content, key = self._release_record_bytes(application_id, release_digest)
+        cached = self._cached_release_entry(application_id, release_digest, key)
+        if cached is not None and cached.declarations is not None:
+            return copy.deepcopy(cached.declarations)
+        release = cached.release if cached is not None else None
+        if release is None:
+            prepared = self._navigation_projection().prepared_release_access_declarations(
+                application_id, release_digest, source_bytes_digest="sha256:" + key[1].hex(),
+            )
+            if prepared is not None:
+                # The exact-byte entry remains usable for declaration reads.
+                # An execution call still requires a fully verified release.
+                self._remember_release_entry(key, _ParsedReleaseEntry(len(content), declarations=prepared))
+                return copy.deepcopy(prepared)
+            release = self._parse_release_record(application_id, release_digest, path, content, key)
+        return copy.deepcopy(ReleaseAccessDeclarations.from_release(release))
 
     def release_component_keys(self, application_id: str, release_digest: str) -> tuple[tuple[str, str], ...]:
         """Fresh verified membership, without copying permission/contract trees."""
@@ -1006,7 +1032,7 @@ class ApplicationStore:
     def _verified_release(self, application_id: str, release_digest: str) -> ApplicationRelease:
         return self._verified_release_record(application_id, release_digest)[0]
 
-    def _verified_release_record(self, application_id: str, release_digest: str) -> tuple[ApplicationRelease, str]:
+    def _release_record_bytes(self, application_id: str, release_digest: str) -> tuple[Path, bytes, tuple[str, bytes]]:
         path = self._release_path(application_id, release_digest)
         # Re-read exact bytes on every admission. Cache only validated parsing,
         # never a runtime selection or authority decision; byte changes force
@@ -1017,14 +1043,35 @@ class ApplicationStore:
             if isinstance(exc, FileNotFoundError) or not path.is_file():
                 raise FileNotFoundError(f"ApplicationRelease not found: {application_id}@{release_digest}") from exc
             raise ApplicationStoreError(f"cannot read Application record {path.name}") from exc
-        key = (str(path), hashlib.sha256(content).digest())
+        return path, content, (str(path), hashlib.sha256(content).digest())
+
+    @staticmethod
+    def _cached_release_entry(application_id: str, release_digest: str, key: tuple[str, bytes]) -> _ParsedReleaseEntry | None:
         with _VERIFIED_RELEASE_CACHE_LOCK:
             cached = _VERIFIED_RELEASE_CACHE.get(key)
             if cached is not None:
-                if cached[0].application_id != application_id or cached[0].release_digest != release_digest:
+                release = cached.release
+                if release is not None and (release.application_id != application_id or release.release_digest != release_digest):
                     raise ApplicationStoreError("ApplicationRelease path identity mismatch")
                 _VERIFIED_RELEASE_CACHE.move_to_end(key)
-                return cached[0], "sha256:" + key[1].hex()
+            return cached
+
+    @staticmethod
+    def _remember_release_entry(key: tuple[str, bytes], entry: _ParsedReleaseEntry) -> None:
+        with _VERIFIED_RELEASE_CACHE_LOCK:
+            previous = _VERIFIED_RELEASE_CACHE.get(key)
+            if previous is not None and previous.release is not None and entry.release is None:
+                return
+            _VERIFIED_RELEASE_CACHE[key] = entry
+            _VERIFIED_RELEASE_CACHE.move_to_end(key)
+            while len(_VERIFIED_RELEASE_CACHE) > _VERIFIED_RELEASE_CACHE_LIMIT or sum(
+                item.byte_count for item in _VERIFIED_RELEASE_CACHE.values()
+            ) > _VERIFIED_RELEASE_CACHE_BYTES:
+                _VERIFIED_RELEASE_CACHE.popitem(last=False)
+
+    @staticmethod
+    def _parse_release_record(application_id: str, release_digest: str, path: Path,
+                              content: bytes, key: tuple[str, bytes]) -> ApplicationRelease:
         try:
             payload = json.loads(content)
         except json.JSONDecodeError as exc:
@@ -1034,14 +1081,15 @@ class ApplicationStore:
         value = ApplicationRelease.from_mapping(payload)
         if value.application_id != application_id or value.release_digest != release_digest:
             raise ApplicationStoreError("ApplicationRelease path identity mismatch")
-        with _VERIFIED_RELEASE_CACHE_LOCK:
-            # The verified object stays private. Public readers copy only the fields they return.
-            _VERIFIED_RELEASE_CACHE[key] = (value, len(content))
-            _VERIFIED_RELEASE_CACHE.move_to_end(key)
-            while len(_VERIFIED_RELEASE_CACHE) > _VERIFIED_RELEASE_CACHE_LIMIT or sum(
-                item[1] for item in _VERIFIED_RELEASE_CACHE.values()
-            ) > _VERIFIED_RELEASE_CACHE_BYTES:
-                _VERIFIED_RELEASE_CACHE.popitem(last=False)
+        ApplicationStore._remember_release_entry(key, _ParsedReleaseEntry(len(content), release=value))
+        return value
+
+    def _verified_release_record(self, application_id: str, release_digest: str) -> tuple[ApplicationRelease, str]:
+        path, content, key = self._release_record_bytes(application_id, release_digest)
+        cached = self._cached_release_entry(application_id, release_digest, key)
+        value = cached.release if cached is not None else None
+        if value is None:
+            value = self._parse_release_record(application_id, release_digest, path, content, key)
         return value, "sha256:" + key[1].hex()
 
     def get_release_summary(self, application_id: str, release_digest: str) -> dict[str, Any]:
@@ -1070,13 +1118,24 @@ class ApplicationStore:
         return tuple(sorted("sha256:" + path.stem for path in parent.glob("*.json")
                             if len(path.stem) == 64 and all(char in "0123456789abcdef" for char in path.stem)))
 
-    def list_releases(self, application_id: str) -> tuple[ApplicationRelease, ...]:
+    def list_releases(self, application_id: str, *, source_digests: dict[str, str] | None = None) -> tuple[ApplicationRelease, ...]:
         parent = self.root / "releases" / _key(application_id)
         if not parent.is_dir():
             return ()
-        values = [ApplicationRelease.from_mapping(_read(path)) for path in parent.glob("*.json")]
-        if any(item.application_id != application_id for item in values):
-            raise ApplicationStoreError("ApplicationRelease collection identity mismatch")
+        observed_source_digests: dict[Path, str] | None = {} if source_digests is not None else None
+        exact_source_digests: dict[str, str] = {}
+        values = []
+        for path in parent.glob("*.json"):
+            value = ApplicationRelease.from_mapping(_read(path, source_digests=observed_source_digests))
+            if value.application_id != application_id:
+                raise ApplicationStoreError("ApplicationRelease collection identity mismatch")
+            if observed_source_digests is not None and path == self._release_path(application_id, value.release_digest):
+                exact_source_digests[value.release_digest] = "sha256:" + observed_source_digests[path]
+            values.append(value)
+        if source_digests is not None:
+            counts = Counter(value.release_digest for value in values)
+            source_digests.update({digest: fingerprint for digest, fingerprint in exact_source_digests.items()
+                                   if counts[digest] == 1})
         return tuple(sorted(values, key=lambda item: (item.project_release.version, item.release_digest)))
 
     def _channel_path(self, application_id: str) -> Path:

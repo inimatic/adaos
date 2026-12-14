@@ -28,7 +28,9 @@ import time
 from typing import Any, Callable, Iterator, Literal, Mapping, Sequence, TYPE_CHECKING
 import uuid
 
-from adaos.domain.application import Application, ApplicationInstallation, ApplicationOperation, RuntimeSelection, SelectedRuntimeEdition, utc_now
+from adaos.domain.application import (
+    Application, ApplicationInstallation, ApplicationOperation, ApplicationRelease, RuntimeSelection, SelectedRuntimeEdition, utc_now,
+)
 from adaos.domain.application_access import ApplicationAccessGrant, canonical_payload_digest
 from adaos.ports.resource_registry import MAX_REGISTRY_CHANGE_BATCH_ITEMS
 from adaos.services.artifact_pipeline.storage import mutation_lock
@@ -63,6 +65,7 @@ from .registry_owner_operations import (
 
 if TYPE_CHECKING:
     from .registry_catalog import LifecycleDefinitionView
+    from .store import ReleaseAccessDeclarations
 
 
 _log = logging.getLogger("adaos.applications.registry_navigation")
@@ -776,6 +779,54 @@ class ApplicationNavigationProjection:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "release_summary", outcome)] += 1
 
+    def prepared_release_access_declarations(
+        self, application_id: str, release_digest: str, *, source_bytes_digest: str,
+        source_record_digest: str | None = None, require_ready: bool = True,
+    ) -> ReleaseAccessDeclarations | None:
+        """Use the existing permission and role rows only for the freshly observed native bytes."""
+        from adaos.domain.application_access import ApplicationPermissionProfile, normalize_application_roles
+        from .store import ReleaseAccessDeclarations
+
+        outcome = "exact_authority_fallback"
+        try:
+            with self._read() as con:
+                if con is None or (require_ready and self._current_state(con) is None):
+                    return None
+                address = (APPLICATION_STORE_SOURCE_KIND, application_id, release_digest, release_digest, source_bytes_digest)
+                profile_row = con.execute(
+                    """SELECT permission_profile_digest,payload_json FROM application_permission_profile_index
+                       WHERE source_kind=? AND application_id=? AND release_key=? AND release_digest=?
+                         AND payload_digest=? AND validation_status='valid'""", address,
+                ).fetchone()
+                if profile_row is None:
+                    return None
+                descriptor = self._release_interface_in_cut(con, application_id, release_digest,
+                                                            current_source=source_record_digest is not None)
+                if (descriptor is None or profile_row["permission_profile_digest"] != descriptor["permission_profile_digest"]
+                        or source_record_digest is not None and descriptor["source_record_digest"] != source_record_digest):
+                    return None
+                role_rows = con.execute(
+                    """SELECT role_id,payload_json FROM application_role_index
+                       WHERE source_kind=? AND application_id=? AND release_key=? AND release_digest=?
+                         AND payload_digest=? ORDER BY role_id""", address,
+                ).fetchall()
+                if [row["role_id"] for row in role_rows] != descriptor["role_ids"]:
+                    return None
+            profile = ApplicationPermissionProfile.from_mapping(json.loads(profile_row["payload_json"]))
+            roles = normalize_application_roles((json.loads(row["payload_json"]) for row in role_rows),
+                                                known_permissions=profile.flat_permissions)
+            if (profile.digest != descriptor["permission_profile_digest"]
+                    or canonical_payload_digest([role.to_dict() for role in roles]) != descriptor["role_model_digest"]):
+                return None
+            outcome = "indexed"
+            return ReleaseAccessDeclarations(profile, roles, descriptor["version"])
+        except (sqlite3.DatabaseError, ValueError, TypeError, KeyError, NavigationProjectionUnavailable):
+            return None
+        finally:
+            if require_ready:
+                with _LOOKUP_LOCK:
+                    _LOOKUP_COUNTS[(str(self.registry.db_path), "release_access_declarations", outcome)] += 1
+
     def _replace_selected_edges(self, con: sqlite3.Connection, application_id: str,
                                 release_digest: str, descriptor: Mapping[str, Any] | None) -> None:
         mode = str(descriptor["entrypoint_status"]) if descriptor is not None else "unresolved"
@@ -821,9 +872,17 @@ class ApplicationNavigationProjection:
                  application_id),
             )
 
-    def finish_release(self, intent: NavigationIntent, descriptor: Mapping[str, Any]) -> None:
+    def finish_release(self, intent: NavigationIntent, descriptor: Mapping[str, Any], *,
+                       release: ApplicationRelease, source_bytes_digest: str) -> None:
         def apply(con: sqlite3.Connection) -> None:
             self._put_interface(con, descriptor)
+            address = {"source_kind": APPLICATION_STORE_SOURCE_KIND, "application_id": release.application_id,
+                       "release_digest": release.release_digest, "release_key": release.release_digest,
+                       "payload_digest": source_bytes_digest}
+            self.registry._insert_permission_profile(con, profile=release.permission_profile, **address)
+            con.execute("DELETE FROM application_role_index WHERE source_kind=? AND application_id=? AND release_key=?",
+                        (APPLICATION_STORE_SOURCE_KIND, release.application_id, release.release_digest))
+            self.registry._insert_application_roles(con, roles=release.application_roles, **address)
             self._refresh_referenced_delivery(con, intent.application_id, str(descriptor["release_digest"]), descriptor)
         self._finish(intent, apply)
 

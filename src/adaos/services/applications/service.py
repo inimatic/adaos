@@ -28,7 +28,7 @@ from adaos.services.artifact_pipeline.trial_activation import (
 )
 from adaos.services.mutation_lock import mutation_lock
 
-from .store import ApplicationStore
+from .store import ApplicationStore, ReleaseAccessDeclarations
 from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot
 from .read_observation import read_phase
 
@@ -1574,7 +1574,7 @@ class ApplicationService:
     def _permission_review(
         release: ApplicationRelease,
         *,
-        previous_release: ApplicationRelease | None = None,
+        previous_declarations: ReleaseAccessDeclarations | None = None,
     ) -> dict[str, Any]:
         profile = release.permission_profile
         items = [
@@ -1587,11 +1587,11 @@ class ApplicationService:
         ]
         diff = None
         approval_permissions = list(profile.flat_permissions)
-        if previous_release is not None:
+        if previous_declarations is not None:
             diff = classify_access_profile_diff(
-                previous_release.permission_profile,
+                previous_declarations.permission_profile,
                 profile,
-                old_roles=previous_release.application_roles,
+                old_roles=previous_declarations.application_roles,
                 new_roles=release.application_roles,
             )
             changes = diff["permission_changes"]
@@ -1815,7 +1815,7 @@ class ApplicationService:
         conflicts: list[dict[str, Any]] = []
         shared_dependency_rebindings: tuple[dict[str, Any], ...] = ()
         compatibility: dict[str, Any] = {}
-        previous_release: ApplicationRelease | None = None
+        previous_declarations: ReleaseAccessDeclarations | None = None
         if operation_kind in {"install", "update"}:
             if not release_digest:
                 effective = self.effective_release(
@@ -1867,9 +1867,9 @@ class ApplicationService:
             )
             compatibility = self._compatibility_summary(release)
             if operation_kind == "update" and current is not None:
-                previous_release = self.store.get_release(
-                    application_id, current.installed_release_digest
-                )
+                previous_declarations = (ReleaseAccessDeclarations.from_release(release)
+                    if current.installed_release_digest == release.release_digest
+                    else self.store.get_release_access_declarations(application_id, current.installed_release_digest))
         removal = (
             self.simulate_removal(application_id, data_policy=data_policy)
             if operation_kind == "remove"
@@ -1955,6 +1955,8 @@ class ApplicationService:
                     else None
                 ),
             }
+        restores_baseline = (previous_declarations is not None and current is not None and release is not None
+                             and current.installed_release_digest == release.release_digest)
         plan = {
             "schema": "adaos.application.operation_plan.v1",
             "application_id": application_id,
@@ -1970,13 +1972,12 @@ class ApplicationService:
             "release_digest": release_digest,
             "review_summary": (
                 f"Restore the installed release of Application {application_id}; its version will not change."
-                if previous_release and release and previous_release.release_digest == release.release_digest
+                if restores_baseline
                 else f"Review {operation_kind} for Application {application_id}."
             ),
-            "purpose": "restore_runtime" if previous_release and release
-                and previous_release.release_digest == release.release_digest else operation_kind,
+            "purpose": "restore_runtime" if restores_baseline else operation_kind,
             "can_apply": not conflicts,
-            "source_version": previous_release.project_release.version if previous_release is not None else None,
+            "source_version": previous_declarations.version if previous_declarations is not None else None,
             "target_version": release.project_release.version if release is not None else None,
             "required_apply_capability": "applications.apply",
             "permissions": (
@@ -1985,7 +1986,7 @@ class ApplicationService:
             "permission_review": (
                 self._permission_review(
                     release,
-                    previous_release=previous_release,
+                    previous_declarations=previous_declarations,
                 )
                 if release is not None
                 else None

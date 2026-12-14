@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -80,17 +81,23 @@ def replace_with_retry(source: Path, target: Path, *, attempts: int = 8) -> None
             time.sleep(min(0.01 * (2**attempt), 0.25))
 
 
-def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+def atomic_write_json(path: Path, payload: Mapping[str, Any], *, content_digest: bool = False) -> str | None:
+    """Publish the JSON file and optionally return the digest of its UTF-8 bytes."""
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     temporary = Path(temporary_name)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+        with os.fdopen(descriptor, "w+" if content_digest else "w", encoding="utf-8", newline="\n") as handle:
             json.dump(payload, handle, ensure_ascii=False, indent=2)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
+            digest = None
+            if content_digest:
+                handle.seek(0)
+                digest = "sha256:" + hashlib.sha256(handle.read().encode("utf-8")).hexdigest()
         replace_with_retry(temporary, path)
+        return digest
     finally:
         temporary.unlink(missing_ok=True)
 

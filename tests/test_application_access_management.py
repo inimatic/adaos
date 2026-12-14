@@ -915,12 +915,12 @@ def test_profiler_reuses_verified_declarations_for_update_diff(tmp_path: Path, m
     expected = management.update_review(
         "family_tasks", old_release_digest=previous.release_digest, new_release_digest=current.release_digest,
     )
-    native = applications.store._verified_release_record
+    native = applications.store._release_record_bytes
     verified = []
     full_releases = []
     get_release = applications.store.get_release
 
-    def observe_verified(application_id, release_digest):
+    def observe_source_bytes(application_id, release_digest):
         verified.append(release_digest)
         return native(application_id, release_digest)
 
@@ -928,7 +928,7 @@ def test_profiler_reuses_verified_declarations_for_update_diff(tmp_path: Path, m
         full_releases.append(release_digest)
         return get_release(application_id, release_digest)
 
-    monkeypatch.setattr(applications.store, "_verified_release_record", observe_verified)
+    monkeypatch.setattr(applications.store, "_release_record_bytes", observe_source_bytes)
     monkeypatch.setattr(applications.store, "get_release", observe_full)
     profile = management.permission_profiler(
         "family_tasks", release_digest=current.release_digest, previous_release_digest=previous.release_digest,

@@ -1826,6 +1826,9 @@ class ApplicationRegistryProjection:
         operation_id: str | None,
         validator_version: str,
     ) -> dict[str, Any]:
+        from .applications.store import ApplicationStore
+
+        native_store = isinstance(store, ApplicationStore)
         op_id = str(operation_id or _operation_id("store_rebuild")).strip()
         started_at = _now()
         source_root = str(
@@ -1895,12 +1898,15 @@ class ApplicationRegistryProjection:
             finally:
                 channel_read_ms += (time.perf_counter() - phase_started) * 1000.0
             phase_started = time.perf_counter()
+            release_source_digests: dict[str, str] = {}
             try:
+                releases = (store.list_releases(application_id, source_digests=release_source_digests)
+                            if native_store else store.list_releases(application_id))
                 releases_payload = [
                     payload
                     for payload in (
                         _record_payload(item)
-                        for item in store.list_releases(application_id)
+                        for item in releases
                     )
                     if payload is not None
                 ]
@@ -2007,6 +2013,7 @@ class ApplicationRegistryProjection:
                     "payload": payload,
                     "payload_digest": payload_digest,
                     "source_id": source_id,
+                    "release_source_digests": release_source_digests,
                 }
             )
         row_transform_inclusive_ms = round(
@@ -2073,6 +2080,7 @@ class ApplicationRegistryProjection:
                         con,
                         row["payload"],
                         payload_digest=str(row["payload_digest"]),
+                        release_source_digests=row["release_source_digests"],
                     )
                 for report in validation_rows:
                     self._insert_validation_report(con, report)
@@ -3832,6 +3840,7 @@ class ApplicationRegistryProjection:
         payload: Mapping[str, Any],
         *,
         payload_digest: str,
+        release_source_digests: Mapping[str, str],
     ) -> None:
         application_id = str(payload.get("application_id") or "").strip()
         con.execute(
@@ -3856,6 +3865,7 @@ class ApplicationRegistryProjection:
                 known_permissions=profile.flat_permissions,
             )
             release_key = release_digest or ""
+            declaration_source_digest = release_source_digests.get(release_key, payload_digest)
             ApplicationRegistryProjection._insert_permission_profile(
                 con,
                 source_kind=APPLICATION_STORE_SOURCE_KIND,
@@ -3863,7 +3873,7 @@ class ApplicationRegistryProjection:
                 release_digest=release_digest,
                 release_key=release_key,
                 profile=profile,
-                payload_digest=payload_digest,
+                payload_digest=declaration_source_digest,
             )
             ApplicationRegistryProjection._insert_application_roles(
                 con,
@@ -3872,7 +3882,7 @@ class ApplicationRegistryProjection:
                 release_digest=release_digest,
                 release_key=release_key,
                 roles=roles,
-                payload_digest=payload_digest,
+                payload_digest=declaration_source_digest,
             )
 
     @staticmethod
