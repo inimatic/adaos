@@ -6229,7 +6229,10 @@ def simulate_removal(
 
 
 def explain_plan(operation_id: str) -> dict[str, Any]:
+    from adaos.services.applications.execution_outcome import execution_error
+
     operation = _service().store.get_operation(operation_id)
+    error = execution_error(operation.result)
     return {
         "operation_id": operation.operation_id,
         "plan_digest": operation.plan_digest,
@@ -6238,6 +6241,7 @@ def explain_plan(operation_id: str) -> dict[str, Any]:
         "requires_snapshot": bool(
             (operation.plan.get("snapshot") or {}).get("required")
         ),
+        **({"current_blocker": error} if error and error["phase"] == "review" else {}),
     }
 
 

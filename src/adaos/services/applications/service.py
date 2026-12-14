@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from time import monotonic
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
@@ -52,6 +54,7 @@ ApplicationOperationPublisher = Callable[[Mapping[str, Any]], Any]
 # materially different reviewed plan (for example after adding native CBS
 # rebinding evidence). Existing operations remain immutable audit records.
 APPLICATION_OPERATION_PLANNER_REVISION = "resolved-dependency-cbs-rebinding-edition-cut.v3"
+_OPERATION_LEASE_TIMEOUT = 900.0
 
 
 def _require_authority(
@@ -984,6 +987,15 @@ class ApplicationService:
             return self.store.list_installations()
         return installations
 
+    def _other_component_installations(
+        self, application_id: str, components: Sequence[Mapping[str, Any]],
+    ) -> tuple[ApplicationInstallation, ...]:
+        refs = frozenset(item["component_ref"] for item in components)
+        return tuple(
+            installation for installation in self._installed_component_owners(refs)
+            if installation.application_id != application_id and installation.status != "removed"
+        )
+
     def component_references(self, *, component_refs: Iterable[str] | None = None) -> dict[str, Any]:
         requested = frozenset(component_refs) if component_refs is not None else None
         installations = (self.store.list_installations() if requested is None
@@ -1151,7 +1163,7 @@ class ApplicationService:
 
     @staticmethod
     def _component_conflicts(
-        components: list[dict[str, Any]],
+        components: Sequence[Mapping[str, Any]],
         other_installations: Sequence[ApplicationInstallation],
         *,
         admitted_rebindings: tuple[Mapping[str, Any], ...] = (),
@@ -1841,11 +1853,7 @@ class ApplicationService:
                         "Trial access redemption does not authorize this installation"
                     )
             components = self._release_components(release)
-            component_refs = frozenset(item["component_ref"] for item in components)
-            other_installations = tuple(
-                installation for installation in self._installed_component_owners(component_refs)
-                if installation.application_id != application_id and installation.status != "removed"
-            )
+            other_installations = self._other_component_installations(application_id, components)
             components = self._shared_component_materialization(
                 components, other_installations, allow_reuse=operation_kind == "install",
             )
@@ -2142,7 +2150,7 @@ class ApplicationService:
             raise ApplicationServiceError("Use the Core lifecycle apply boundary for this reviewed operation")
         token = hashlib.sha256(operation.application_id.encode("utf-8")).hexdigest()
         lease = self.store.root / "operation-leases" / f"{token}.lock"
-        with mutation_lock(lease, timeout_s=900.0):
+        with mutation_lock(lease, timeout_s=_OPERATION_LEASE_TIMEOUT):
             return self._apply_operation_locked(
                 operation_id,
                 plan_digest=plan_digest,
@@ -2196,6 +2204,77 @@ class ApplicationService:
         conflicts = list(operation.plan.get("conflicts") or [])
         if conflicts:
             raise ApplicationPlanConflict(conflicts)
+
+        with self.component_effect_lease(operation):
+            return self._apply_reviewed_operation(operation)
+
+    @contextmanager
+    def component_effect_lease(self, operation: ApplicationOperation, *,
+                               timeout_s: float = _OPERATION_LEASE_TIMEOUT) -> Iterator[None]:
+        """Keep the shared component review current through one local effect."""
+        refs = {item["component_ref"] for item in operation.plan.get("components") or ()}
+        placement = operation.plan.get("placement_change") or {}
+        if placement.get("component_ref"):
+            refs.add(placement["component_ref"])
+        if operation.kind in {"update", "remove"}:
+            try:
+                previous = self.store.get_installation(operation.application_id)
+            except FileNotFoundError:
+                pass  # the operation's revision check will report the missing installation
+            else:
+                refs.update(item["component_ref"] for item in previous.component_refs)
+
+        deadline = monotonic() + timeout_s
+        with ExitStack() as locks:
+            for ref in sorted(refs):
+                identity = hashlib.sha256(ref.encode("utf-8")).hexdigest()
+                lease = self.store.root / "operation-leases" / f"component-{identity}.lock"
+                locks.enter_context(mutation_lock(lease, timeout_s=max(0.0, deadline - monotonic())))
+            yield
+
+    def _reject_review_change(self, operation: ApplicationOperation, reason: str,
+                              **details: Any) -> ApplicationOperation:
+        return self._transition_operation(operation, "failed", recovery_reason=reason,
+            result={"ok": False, "status": "blocked", "error": reason, "effects_started": False, **details})
+
+    def _removal_review_blockers(self, operation: ApplicationOperation) -> list[dict[str, Any]]:
+        removal = operation.plan.get("removal") or {}
+        reviewed = {item["component_ref"]: item.get("remove_package", True) for item in removal.get("components") or ()}
+        current = self.simulate_removal(operation.application_id)
+        return [item for item in current["components"]
+                if reviewed.get(item["component_ref"], True) and not item["remove_package"]]
+
+    def _recheck_component_review(self, operation: ApplicationOperation) -> ApplicationOperation | None:
+        if operation.kind == "remove":
+            retained = self._removal_review_blockers(operation)
+            if retained:
+                return self._reject_review_change(operation, "component_removal_review_changed", components=retained)
+            return None
+        if operation.kind not in {"install", "update"}:
+            return None
+
+        components = list(operation.plan.get("components") or ())
+        other_installations = self._other_component_installations(operation.application_id, components)
+        rebindings = tuple(operation.plan.get("shared_dependency_rebindings") or ())
+        conflicts = self._component_conflicts(components, other_installations, admitted_rebindings=rebindings)
+        if conflicts:
+            return self._reject_review_change(operation, "component_conflicts_review_changed", conflicts=conflicts)
+
+        reused = [item for item in components if item.get("materialization") == "reuse"]
+        if reused:
+            current = self._shared_component_materialization(reused, other_installations, allow_reuse=True)
+            unavailable = [item for item in current if item["materialization"] != "reuse"]
+            if unavailable:
+                return self._reject_review_change(operation, "component_reuse_review_changed", components=unavailable)
+        if rebindings:
+            try:
+                self._prepare_shared_dependency_rebindings(rebindings)
+            except (ApplicationServiceError, FileNotFoundError, ValueError):
+                return self._reject_review_change(operation, "shared_dependency_rebinding_review_changed",
+                    consumer_application_ids=sorted({item["consumer_application_id"] for item in rebindings}))
+        return None
+
+    def _apply_reviewed_operation(self, operation: ApplicationOperation) -> ApplicationOperation:
         if operation.kind in {"install", "update", "remove"}:
             try:
                 current_installation = self.store.get_installation(
@@ -2241,9 +2320,7 @@ class ApplicationService:
             if not matches:
                 if operation.kind == "remove":
                     raise ApplicationServiceError("Selected Application runtime changed; review a new uninstall plan")
-                return self._transition_operation(operation, "failed", recovery_reason="runtime_channel_review_changed",
-                    result={"ok": False, "status": "blocked", "error": "runtime_channel_review_changed",
-                            "effects_started": False})
+                return self._reject_review_change(operation, "runtime_channel_review_changed")
         if operation.kind == "select_track":
             raw_subscription = operation.plan.get("subscription_change")
             if not isinstance(raw_subscription, Mapping):
@@ -2263,6 +2340,9 @@ class ApplicationService:
             raise ApplicationServiceError(
                 "Application operation executor is not configured"
             )
+        changed_review = self._recheck_component_review(operation)
+        if changed_review is not None:
+            return changed_review
         if operation.kind == "remove":
             from .aggregate_removal import apply_reviewed_removal
             return apply_reviewed_removal(self, operation)
@@ -2608,8 +2688,8 @@ class ApplicationService:
                         else None
                     ),
                     runtime_target=raw_runtime_target,
-                    actor_ref=actor_ref,
-                    subnet_ref=subnet_ref,
+                    actor_ref=operation.actor_ref,
+                    subnet_ref=operation.subnet_ref,
                     workspace_activation=(result.get("workspace_activation")
                         if isinstance(result.get("workspace_activation"), Mapping) else None),
                     expected_channel=operation.plan.get("expected_channel"),

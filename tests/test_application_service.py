@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import json
 from pathlib import Path
+from threading import Event
 
 import jsonschema
 import pytest
@@ -123,6 +126,7 @@ def _release(
     permissions: tuple[str, ...] = ("workspace.read", "workspace.write"),
     with_worker: bool = False,
     with_shared_dependency: bool = False,
+    scenario_id: str = "recipes",
 ) -> ApplicationRelease:
     source = ArtifactSourceRef(
         forge="github",
@@ -132,7 +136,7 @@ def _release(
     )
     package = ArtifactPackageRef(
         kind="scenario",
-        artifact_id="recipes",
+        artifact_id=scenario_id,
         version=version,
         digest=package_digest,
         manifest_digest=DIGEST_C,
@@ -1773,6 +1777,18 @@ def test_install_plans_exact_shared_dependencies_and_reuses_active_reference(
     assert consumer_dependency["materialization"] == "reuse"
     assert consumer_dependency["reused_from_application_ids"] == ["app_recipes"]
 
+    remove_provider = service.plan_operation("app_recipes", "remove", actor_ref="user:owner",
+        subnet_ref="subnet:sn_home", capability="applications.plan", idempotency_key="retire-shared-provider",
+        expected_revision=1)
+    service.executor = lambda _plan: {"ok": True, "status": "removed"}
+    assert _apply_reviewed(service, remove_provider).status == "succeeded"
+    service.executor = lambda _plan: pytest.fail("a removed provider cannot be reused")
+    blocked = _apply_reviewed(service, consumer_plan)
+    assert blocked.status == "failed"
+    assert blocked.recovery_reason == "component_reuse_review_changed"
+    assert blocked.result["effects_started"] is False
+    assert [item["component_ref"] for item in blocked.result["components"]] == ["skill:shared-mail-provider"]
+
 
 def test_provider_update_rebinds_compatible_shared_project_consumers(
     tmp_path: Path, monkeypatch,
@@ -2093,6 +2109,20 @@ def test_provider_update_rebinds_compatible_shared_project_consumers(
             "reason": "side_by_side_component_versions_not_supported",
         }
     ]
+
+    provider_v13 = service.register_release(provider_release("1.3.0", DIGEST_C))
+    stale = service.plan_operation("provider_app", "update", actor_ref="user:owner", subnet_ref="subnet:sn_home",
+        capability="applications.plan", idempotency_key="update-provider-v13", expected_revision=3,
+        release_digest=provider_v13.release_digest)
+    assert stale.plan["shared_dependency_rebindings"][0]["expected_consumer_revision"] == 3
+    service.store.save_installation(replace(rebound_again, revision=4), expected_revision=3)
+    service.executor = lambda _plan: pytest.fail("a changed consumer must not dispatch the provider update")
+    result = _apply_reviewed(service, stale)
+    assert result.status == "failed"
+    assert result.recovery_reason == "shared_dependency_rebinding_review_changed"
+    assert result.result["effects_started"] is False
+    assert result.result["consumer_application_ids"] == ["consumer_app"]
+    assert service.store.get_installation("provider_app").installed_release_digest == provider_v12.release_digest
 
 
 def test_provider_update_rebinds_compatible_direct_component_consumers(
@@ -2689,6 +2719,170 @@ def test_shared_component_conflict_is_reported_before_apply(tmp_path: Path) -> N
             subnet_ref="subnet:sn_home",
             capability="applications.apply",
         )
+
+
+def test_install_rechecks_component_conflicts_after_review(service, monkeypatch):
+    from adaos.sdk import applications as sdk
+
+    service.register(_application("app_other", "other"))
+    first = service.register_release(_release())
+    conflicting = service.register_release(
+        _release(application_id="app_other", project_id="other", package_digest=DIGEST_B)
+    )
+    ApplicationRegistryProjection(service.store.state_dir).navigation.rebuild(service.store)
+    authority = dict(actor_ref="user:owner", subnet_ref="subnet:sn_home", capability="applications.plan")
+    stale = service.plan_operation("app_other", "install", release_digest=conflicting.release_digest,
+        expected_revision=0, idempotency_key="reviewed-before-conflict", **authority)
+    assert stale.plan["can_apply"]
+    current = service.plan_operation("app_recipes", "install", release_digest=first.release_digest,
+        expected_revision=0, idempotency_key="competing-owner", **authority)
+    assert _apply_reviewed(service, current).status == "succeeded"
+
+    dispatched = []
+
+    def execute(plan):
+        dispatched.append(plan["application_id"])
+        return {"ok": True, "status": "succeeded"}
+
+    service.executor = execute
+    result = _apply_reviewed(service, stale)
+
+    assert result.status == "failed"
+    assert result.recovery_reason == "component_conflicts_review_changed"
+    assert result.result["effects_started"] is False
+    assert result.result["conflicts"] == [{
+        "component_ref": "scenario:recipes", "requested_digest": DIGEST_B,
+        "active_digest": DIGEST_A, "active_application_id": "app_recipes",
+        "reason": "side_by_side_component_versions_not_supported",
+    }]
+    assert dispatched == []
+    with pytest.raises(FileNotFoundError):
+        service.store.get_installation("app_other")
+    assert service.store.list_application_access_grants("app_other") == ()
+    monkeypatch.setattr(sdk, "_service", lambda: service)
+    explained = sdk.explain_plan(result.operation_id)
+    assert explained["conflicts"] == []
+    assert explained["current_blocker"]["code"] == result.recovery_reason
+    assert explained["current_blocker"]["conflicts"] == result.result["conflicts"]
+    retained = sdk.get_operation(result.operation_id)
+    assert retained["task"]["error"] == explained["current_blocker"]["message"]
+    assert retained["task"]["status"] == "failed"
+
+
+@pytest.mark.parametrize("recovery", ["none", "interrupted_preflight", "interrupted_abort"])
+def test_remove_refuses_to_delete_a_package_acquired_by_another_application_after_review(service, monkeypatch, recovery):
+    from adaos.services.applications import aggregate_removal
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
+
+    service.register(_application("app_other", "other"))
+    provider = service.register_release(_release(with_shared_dependency=True))
+    consumer = service.register_release(_release(application_id="app_other", project_id="other", with_shared_dependency=True))
+    ApplicationRegistryProjection(service.store.state_dir).navigation.rebuild(service.store)
+    authority = dict(actor_ref="user:owner", subnet_ref="subnet:sn_home", capability="applications.plan")
+    install = service.plan_operation("app_recipes", "install", release_digest=provider.release_digest,
+        expected_revision=0, idempotency_key="install-original-provider", **authority)
+    assert _apply_reviewed(service, install).status == "succeeded"
+    stale = service.plan_operation("app_recipes", "remove", expected_revision=1,
+        idempotency_key="reviewed-last-owner", **authority)
+    assert all(item["remove_package"] for item in stale.plan["removal"]["components"])
+    if recovery != "none":
+        def preflight_interrupted(*_):
+            raise RuntimeChannelConflict("interrupted before removing packages")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(aggregate_removal, "assert_idle_jobs", preflight_interrupted)
+            with pytest.raises(RuntimeChannelConflict, match="interrupted before removing packages"):
+                _apply_reviewed(service, stale)
+        stale = service.store.get_operation(stale.operation_id)
+        assert stale.status == "unknown"
+        channel = ApplicationRuntimeChannel(service.store.state_dir, "app_recipes")
+        assert channel.pending_transitions()
+    attach = service.plan_operation("app_other", "install", release_digest=consumer.release_digest,
+        expected_revision=0, idempotency_key="attach-new-consumer", **authority)
+    assert _apply_reviewed(service, attach).status == "succeeded"
+    consumer_before = service.store.get_installation("app_other")
+
+    dispatched = []
+
+    def execute(plan):
+        dispatched.append(plan["removal"])
+        return {"ok": True, "status": "removed"}
+
+    service.executor = execute
+    if recovery == "interrupted_abort":
+        def lose_status(*_args, **_kwargs):
+            raise RuntimeError("failed status was interrupted after the verified abort")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "_reject_review_change", lose_status)
+            with service.component_effect_lease(stale), pytest.raises(RuntimeError, match="after the verified abort"):
+                aggregate_removal.apply_reviewed_removal(service, stale, recover=True)
+        assert not channel.pending_transitions()
+        assert service.store.get_operation(stale.operation_id) == stale
+    if recovery != "none":
+        with service.component_effect_lease(stale):
+            blocked = aggregate_removal.apply_reviewed_removal(service, stale, recover=True)
+        assert not channel.pending_transitions()
+    else:
+        blocked = _apply_reviewed(service, stale)
+    assert blocked.status == "failed"
+    assert blocked.recovery_reason == "component_removal_review_changed"
+    assert blocked.result["effects_started"] is False
+    if recovery == "interrupted_abort":
+        assert blocked.result["component_count"] == 2
+        assert blocked.result["blocker_digest"].startswith("sha256:")
+    else:
+        assert all(item["retained_by_applications"] == ["app_other"] for item in blocked.result["components"])
+    assert dispatched == []
+    assert service.store.get_installation("app_recipes").status == "active"
+    assert service.store.get_installation("app_other") == consumer_before
+
+    retained = service.plan_operation("app_recipes", "remove", expected_revision=1,
+        idempotency_key="review-with-shared-consumers", **authority)
+    assert _apply_reviewed(service, retained).status == "succeeded"
+    assert all(not item["remove_package"] for item in dispatched[0]["components"])
+    assert service.store.get_installation("app_other") == consumer_before
+
+
+def test_overlapping_operations_recheck_after_the_first_effect_and_disjoint_work_can_continue(service):
+    service.register(_application("app_other", "other"))
+    service.register(replace(_application("app_unrelated", "unrelated"),
+        entrypoints=({"entrypoint_id": "main", "presentation_ref": "scenario:unrelated"},)))
+    releases = [
+        service.register_release(_release()),
+        service.register_release(_release(application_id="app_other", project_id="other", package_digest=DIGEST_B)),
+        service.register_release(_release(application_id="app_unrelated", project_id="unrelated", scenario_id="unrelated")),
+    ]
+    ApplicationRegistryProjection(service.store.state_dir).navigation.rebuild(service.store)
+    plans = [service.plan_operation(edition.application_id, "install", release_digest=edition.release_digest,
+        expected_revision=0, idempotency_key=f"parallel-{edition.application_id}", actor_ref="user:owner",
+        subnet_ref="subnet:sn_home", capability="applications.plan") for edition in releases]
+    assert all(plan.plan["can_apply"] for plan in plans)
+
+    provider_dispatched, release_provider, overlapping_dispatched = Event(), Event(), Event()
+
+    def execute(plan):
+        if plan["application_id"] == "app_recipes":
+            provider_dispatched.set()
+            assert release_provider.wait(timeout=15), "test did not release the provider effect"
+        if plan["application_id"] == "app_other":
+            overlapping_dispatched.set()
+        return {"ok": True, "status": "succeeded"}
+
+    service.executor = execute
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(_apply_reviewed, service, plans[0])
+        try:
+            assert provider_dispatched.wait(timeout=10)
+            overlapping = pool.submit(_apply_reviewed, service, plans[1])
+            disjoint = pool.submit(_apply_reviewed, service, plans[2])
+            assert disjoint.result(timeout=10).status == "succeeded"
+            assert not overlapping_dispatched.is_set()
+        finally:
+            release_provider.set()
+        assert first.result(timeout=10).status == "succeeded"
+        assert overlapping.result(timeout=10).recovery_reason == "component_conflicts_review_changed"
+    assert not overlapping_dispatched.is_set()
 
 
 def test_apply_accepts_reviewed_operation_identity_from_existing_clients(
