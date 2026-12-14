@@ -470,6 +470,16 @@ class ApplicationCBSService:
                 return None, False, "workspace_admission_unavailable"
         return self._inspect_admission(canonical_ref, expected_release), False, None
 
+    def _lifecycle_requirement_source(
+        self, requested: str, canonical_ref: str, expected_release: str, admission: Mapping[str, Any] | None,
+    ) -> Mapping[str, Any] | None:
+        # Current native admissions retain the validated requirements and both
+        # compilation identities. Detail needs this exact closure even when
+        # the latest imported semantic source belongs to a later release.
+        if expected_release and admission is not None and isinstance(admission.get("requirements"), list):
+            return admission
+        return self._inspect_requirement_source(requested, canonical_ref, expected_release, admission)
+
     def semantic_viability(
         self,
         application_ref: str,
@@ -625,7 +635,7 @@ class ApplicationCBSService:
             self._inspect_lifecycle_admission(canonical_ref, expected_release, active_lock)
             if expected_release else (None, False, None)
         )
-        compilation = self._inspect_requirement_source(application_ref, canonical_ref, expected_release, admission)
+        compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission)
         if (compilation is None and not workspace_admission and not admission_unavailable
                 and compatibility_application_ref and compatibility_application_ref != application_ref):
             application_ref = compatibility_application_ref
@@ -635,7 +645,7 @@ class ApplicationCBSService:
                     fallback_ref, expected_release, active_lock,
                 )
             canonical_ref = fallback_ref
-            compilation = self._inspect_requirement_source(application_ref, canonical_ref, expected_release, admission)
+            compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission)
         if not expected_release:
             admission = self._inspect_admission(canonical_ref, expected_release)
         development = dict(local_development or {})

@@ -646,9 +646,14 @@ def test_current_capability_binding_reads_committed_member_not_latest_admission(
     cbs = ApplicationCBSService(state)
     cbs.register(compilation)
     selected = {"source": "stable_installation", "release_digest": plan.release.release_digest, "revision": 1}
-    lifecycle = cbs.lifecycle_projection(
-        address["application_ref"], runtime_selection=selected, workspace_lock=activation.activation.workspace_lock,
-    )
+    with monkeypatch.context() as guard:
+        guard.setattr(ApplicationCBSService, "_inspect_requirement_source",
+                      lambda *args: pytest.fail("the exact admission already retains verified requirements"))
+        lifecycle = cbs.lifecycle_projection(
+            address["application_ref"], runtime_selection=selected, workspace_lock=activation.activation.workspace_lock,
+        )
+    assert lifecycle["requirement"]["count"] == admitted["requirements_total"]
+    assert lifecycle["semantic_revision_digest"] == admitted["semantic_revision_digest"]
     assert lifecycle["resolution"]["admission_digest"] == admitted["admission_digest"]
     assert lifecycle["resolution"]["basis"] == "workspace_lock"
     assert lifecycle["lock"]["status"] == "committed"
