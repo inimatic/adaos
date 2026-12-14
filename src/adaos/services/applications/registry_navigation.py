@@ -1322,7 +1322,7 @@ class ApplicationNavigationProjection:
         return current is not None and cut.same_identity(current)
 
     def _desktop_launcher_view(self, *, space: str, webspace_id: str, include_inventory: bool,
-                               application_id: str | None = None):
+                               application_id: str | None = None, include_projects: bool = True):
         from .registry_catalog import desktop_inventory, desktop_launcher_basis
 
         try:
@@ -1332,15 +1332,17 @@ class ApplicationNavigationProjection:
                     return None
                 cut = self._launcher_cut(con, state, space=space, application_id=application_id)
                 if include_inventory:
-                    return desktop_inventory(con, space=space, webspace_id=webspace_id, cut=cut)
+                    return desktop_inventory(con, space=space, webspace_id=webspace_id, cut=cut,
+                                             include_projects=include_projects)
                 return desktop_launcher_basis(con, space=space, webspace_id=webspace_id, cut=cut,
                                               application_id=application_id)
         except (sqlite3.DatabaseError, ValueError, KeyError, TypeError) as exc:
             raise NavigationProjectionUnavailable("desktop_inventory_inconsistent") from exc
 
     @observe_read("application_registry.desktop_inventory")
-    def desktop_inventory(self, *, space: str = "workspace", webspace_id: str = ""):
-        return self._desktop_launcher_view(space=space, webspace_id=webspace_id, include_inventory=True)
+    def desktop_inventory(self, *, space: str = "workspace", webspace_id: str = "", include_projects: bool = True):
+        return self._desktop_launcher_view(space=space, webspace_id=webspace_id, include_inventory=True,
+                                           include_projects=include_projects)
 
     @observe_read("application_registry.desktop_launcher_basis")
     def desktop_launcher_basis(self, *, space: str = "workspace", webspace_id: str = "",

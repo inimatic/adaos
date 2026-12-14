@@ -232,6 +232,77 @@ def desktop_application_choices(webspace_id: str, principal) -> list[dict]:
     return list(_current_pin_observation(webspace_id, principal).choices)
 
 
+def _prepared_owner_launchers(webspace_id: str, principal, policy) -> list[dict] | None:
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
+    from adaos.services.applications.presentation import effective_release_entrypoints, primary_scenario_entrypoint
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.applications.store import ApplicationStoreError
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    ctx = get_ctx()
+    state = Path(getattr(ctx, 'authority_state_dir', None) or ctx.paths.state_dir())
+    store = get_application_service(state).store
+    navigation = ApplicationRegistryProjection(state).navigation
+    try:
+        inventory = navigation.desktop_inventory(space='workspace', webspace_id=webspace_id,
+                                                 include_projects=False)
+        if inventory is None:
+            return None
+        installed = {item.application_id: item for item in inventory.installations
+                     if item.status in {'active', 'updating', 'degraded'}}
+        placements = {item.application_id: item for item in inventory.selections}
+        trials = {item.application_id: item for item in inventory.selected_editions if item.source == 'local_trial'}
+        visible = []
+        for application_id in sorted(set(installed) | set(trials)):
+            app = inventory.definitions.get(application_id) or store.get_application(application_id)
+            if app.lifecycle != 'active' or app.kind != 'application':
+                continue
+            selected = placements.get(application_id) or trials.get(application_id)
+            is_trial = selected is not None and selected.source == 'local_trial'
+            if is_trial and trial_launcher_blocker(observe_runtime_admission(
+                    state, selected, store=store, transition_pending=application_id in inventory.pending_application_ids)):
+                continue
+            digest = selected.release_digest if selected is not None else installed[application_id].installed_release_digest
+            release = inventory.releases.get((application_id, digest))
+            display_title = app.display.get('title') or app.slug
+            # Older prepared interfaces substitute the Application id for an
+            # absent release title. Resolve that ambiguity at this exact digest.
+            if release is None or (release['catalog'].get('title') == application_id and display_title != application_id):
+                release = store.get_verified_release_projection(application_id, digest, include_components=True)
+            entries = effective_release_entrypoints(app.entrypoints, status=release['entrypoint_status'],
+                                                    release_entrypoints=release['entrypoints'])
+            primary = primary_scenario_entrypoint(entries)
+            if primary is None:
+                continue
+            reference = primary['presentation_ref']
+            scenario_id = reference.removeprefix('scenario:')
+            if ('scenario', scenario_id) not in release['component_keys']:
+                continue
+            catalog = release['catalog']
+            visible.append(({'id': reference, 'scenario_id': scenario_id, 'application_id': application_id,
+                             'application_release_digest': digest, 'title': str(catalog.get('title') or display_title),
+                             'icon': catalog.get('icon') or app.display.get('icon') or 'apps-outline',
+                             'version': release['version'], 'release_stage': 'beta' if is_trial else 'stable',
+                             'installed': True}, {entry['presentation_ref'] for entry in entries}))
+        current = policy.require_attachment_manifest(principal, webspace_id)
+        if current.is_dev or current.effective_source_mode != 'workspace':
+            raise DesktopPinChoicesUnavailable('desktop_launcher_scope_changed')
+        if policy.access.owner not in policy.require_navigation(principal, webspace_id, administer=False).subjects:
+            raise CallerAccessDenied('desktop_access_denied')
+        if navigation.desktop_catalog_cut(space='workspace') != inventory.cut:
+            raise DesktopPinChoicesUnavailable('desktop_pin_basis_changed')
+        pins = set(current.pinned_applications_overlay)
+        removed = set((current.installed_overlay or {}).get('removedApps', ()))
+        rows = [{**item, 'pinned': bool(pins & aliases) if current.has_pinned_applications_overlay
+                 else item['id'] not in removed} for item, aliases in visible]
+        return sorted(rows, key=lambda row: (row['title'].casefold(), row['application_id']))
+    except NavigationProjectionUnavailable as exc:
+        raise DesktopPinChoicesUnavailable(str(exc)) from exc
+    except (FileNotFoundError, ApplicationStoreError) as exc:
+        raise DesktopPinChoicesUnavailable('desktop_pin_native_fact_unavailable') from exc
+
+
 def desktop_application_launchers(webspace_id: str, principal) -> list[dict]:
     """Project current launcher metadata for a verified Workspace participant."""
     from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
@@ -242,6 +313,10 @@ def desktop_application_launchers(webspace_id: str, principal) -> list[dict]:
     initial = policy.require_attachment_manifest(principal, webspace_id)
     if initial.is_dev or initial.effective_source_mode != 'workspace':
         return []
+    if policy.access.owner in policy._subjects(principal):
+        owner_launchers = _prepared_owner_launchers(webspace_id, principal, policy)
+        if owner_launchers is not None:
+            return owner_launchers
     observation = _current_pin_observation(webspace_id, principal, addressed_access=True)
     store = get_application_service(observation.state_dir).store
     by_id = {candidate.release.application_id: candidate for candidate in observation.candidates}

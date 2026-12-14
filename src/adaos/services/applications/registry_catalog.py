@@ -83,6 +83,8 @@ class DesktopDefinitionFact:
     lifecycle: str
     entrypoints: tuple[dict[str, Any], ...]
     display: dict[str, Any]
+    kind: str
+    slug: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -533,8 +535,11 @@ def _desktop_definitions(con: sqlite3.Connection, application_ids: set[str]) -> 
         for row in con.execute("""SELECT application_id,legacy_project_id,definition_revision,
             json_extract(payload_json,'$.application.application_id') AS bound_id,
             json_extract(payload_json,'$.application.revision') AS bound_revision,
+            json_extract(payload_json,'$.application.slug') AS slug,
             json_extract(payload_json,'$.application.lifecycle') AS lifecycle,
+            json_extract(payload_json,'$.application.kind') AS kind,
             json_extract(payload_json,'$.application.entrypoints') AS entrypoints,
+            json_extract(payload_json,'$.application.display.title') AS title,
             json_extract(payload_json,'$.application.display.icon') AS icon
             FROM application_index WHERE source_kind=? AND validation_status='valid'
             AND application_id IN (""" + ",".join("?" for _ in batch) + ")",
@@ -549,7 +554,8 @@ def _desktop_definitions(con: sqlite3.Connection, application_ids: set[str]) -> 
                 raise ValueError("invalid current desktop entrypoint declaration")
             result[row["application_id"]] = DesktopDefinitionFact(
                 row["application_id"], str(row["legacy_project_id"] or row["application_id"]),
-                str(row["lifecycle"] or ""), tuple(entries), {"icon": row["icon"]},
+                row["lifecycle"], tuple(entries), {"title": row["title"], "icon": row["icon"]},
+                str(row["kind"] or "application"), str(row["slug"] or row["application_id"]),
             )
     return result
 
@@ -567,6 +573,7 @@ def _desktop_releases(con: sqlite3.Connection, refs: set[tuple[str, str]]) -> di
                 json_extract(r.payload_json,'$.release_digest') AS bound_release,
                 json_extract(r.payload_json,'$.descriptor_digest') AS bound_descriptor,
                 json_extract(r.payload_json,'$.source_record_digest') AS bound_source,
+                json_extract(r.payload_json,'$.version') AS version,
                 json_extract(r.payload_json,'$.entrypoint_status') AS entrypoint_status,
                 json_extract(r.payload_json,'$.entrypoints') AS entrypoints,
                 json_extract(r.payload_json,'$.desktop_launcher') AS launcher
@@ -594,6 +601,7 @@ def _desktop_releases(con: sqlite3.Connection, refs: set[tuple[str, str]]) -> di
                 component_keys.append(("scenario", component[9:]))
             result[(row["application_id"], row["release_digest"])] = {
                 "catalog": {"title": launcher.get("title"), "icon": launcher.get("icon")},
+                "version": row["version"],
                 "entrypoint_status": row["entrypoint_status"],
                 "entrypoints": entries,
                 "component_keys": tuple(component_keys),
@@ -632,7 +640,8 @@ def desktop_launcher_basis(
     return DesktopLauncherBasis(installations, selections, visible_editions, channel_ids, pending, cut)
 
 
-def desktop_inventory(con: sqlite3.Connection, *, space: str, webspace_id: str, cut: str) -> DesktopInventory:
+def desktop_inventory(con: sqlite3.Connection, *, space: str, webspace_id: str, cut: str,
+                      include_projects: bool = True) -> DesktopInventory:
     basis = desktop_launcher_basis(con, space=space, webspace_id=webspace_id, cut=cut)
     application_ids = ({item.application_id for item in basis.installations}
                        | {item.application_id for item in (*basis.selected_editions, *basis.selections)})
@@ -641,12 +650,12 @@ def desktop_inventory(con: sqlite3.Connection, *, space: str, webspace_id: str, 
     workspace_projects = tuple(json.loads(row[0]) for row in con.execute(
         """SELECT payload_json FROM application_index WHERE source_kind=? AND validation_status='valid'
            AND visibility!='hidden' ORDER BY application_id COLLATE NOCASE LIMIT 5000""",
-        (WORKSPACE_PROJECT_SOURCE_KIND,)))
+        (WORKSPACE_PROJECT_SOURCE_KIND,))) if include_projects else ()
     development_projects = tuple(json.loads(row[0]) for row in con.execute(
         """SELECT ai.payload_json FROM application_index ai LEFT JOIN projection_source ps ON ps.source_id=ai.source_id
            WHERE ai.source_kind=? AND ai.validation_status='valid'
            ORDER BY COALESCE(ps.mtime_ns,0) DESC,ai.application_id COLLATE NOCASE LIMIT 5000""",
-        (DEVELOPMENT_PROJECT_SOURCE_KIND,))) if space == "dev" else ()
+        (DEVELOPMENT_PROJECT_SOURCE_KIND,))) if include_projects and space == "dev" else ()
     return DesktopInventory(basis.installations, basis.selections, basis.selected_editions,
                             basis.channel_application_ids, basis.pending_application_ids, basis.cut,
                             _desktop_definitions(con, application_ids), _desktop_releases(con, refs),
