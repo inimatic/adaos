@@ -358,9 +358,12 @@ class DesktopAccessService:
             raise CallerAccessDenied("desktop_access_denied")
         return manifest
 
+    def is_owner_session(self, principal: DesktopPrincipal | None) -> bool:
+        return bool(principal and principal.session_id and self.access.owner in self._subjects(principal))
+
     def require_owner_session_attachment(self, principal: DesktopPrincipal | None, desktop_id: str) -> None:
         """The bounded sidecar authority may admit only an actual owner session."""
-        if principal is None or not principal.session_id or self.access.owner not in self._subjects(principal):
+        if not self.is_owner_session(principal):
             raise CallerAccessDenied("owner_desktop_session_required")
         self.require_attachment(principal, desktop_id)
 

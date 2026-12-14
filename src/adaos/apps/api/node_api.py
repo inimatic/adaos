@@ -1832,6 +1832,59 @@ def _runtime_beacon_unavailable_response(*, reason: str, timeout_s: float) -> Re
     )
 
 
+def _desktop_runtime_reliability_response(
+    *,
+    webspace_id: str,
+    mode: str,
+    if_none_match: str | None,
+    started_at: float,
+    endpoint: str,
+) -> Response:
+    """Observe the admitted room without operator inventory or component metadata."""
+    config = _runtime_node_config()
+    runtime = yjs_sync_runtime_snapshot(
+        role=str(getattr(config, "role", "") or ""),
+        webspace_id=webspace_id,
+        prefer_cached_gateway=True,
+        compact_runtime=True,
+    )
+    # Other rooms' active carriers cannot qualify first Sync for this room.
+    transport = _coerce_dict(runtime.get("transport"))
+    scoped_runtime = {**runtime, "transport": {"server_ready": bool(transport.get("server_ready"))}}
+    state = _state_sync_snapshot(scoped_runtime)
+    if state.get("webspace_id") != webspace_id:
+        return _runtime_beacon_unavailable_response(reason="desktop_runtime_scope_unavailable", timeout_s=0)
+    materialization = _coerce_dict(state.get("materialization"))
+    readiness = materialization.get("readiness_state")
+    status = materialization.get("status")
+    payload = {
+        "ok": True,
+        "available": bool(runtime.get("available")),
+        "schema": "adaos.reliability_summary.runtime.v1",
+        "source": "api.node.reliability.summary",
+        "mode": mode,
+        "webspaceId": webspace_id,
+        "stateSync": {
+            "webspaceId": webspace_id,
+            "transportState": state["transport_state"],
+            "firstSyncState": state["first_sync_state"],
+            "semanticState": state["semantic_state"],
+            "freshnessState": state["freshness_state"],
+            "materialization": {
+                "ready": bool(materialization.get("ready")),
+                "pending": bool(materialization.get("pending")),
+                "transitionExpected": bool(materialization.get("transition_expected")),
+                "readinessState": readiness if readiness in {
+                    "pending_structure", "first_paint", "interactive", "hydrating", "ready",
+                } else None,
+                "status": status if status in {"scheduled", "running", "invalidated", "completed", "applied", "failed"} else None,
+            },
+        },
+    }
+    return _json_response_with_etag(payload, if_none_match=if_none_match, mode=mode,
+                                    started_at=started_at, endpoint=endpoint)
+
+
 def _compact_reliability_summary_payload(
     reliability: dict[str, Any],
     *,
@@ -5138,34 +5191,42 @@ async def node_reliability_runtime(
 ) -> Response:
     started_at = time.time()
     principal = getattr(request.state, "adaos_desktop_principal", None) if request is not None else None
+    owner_scope = True
     if principal is not None:
         from adaos.services.personalization_access import PersonalizationAccessError
         from adaos.services.policy.caller import CallerAccessDenied
 
+        explicit_desktop = bool(str(webspace_id or "").strip())
         webspace_id = _coerce_node_webspace_id(webspace_id)
         policy = DesktopAccessService()
 
-        def require_scope():
+        def require_scope() -> bool:
             try:
-                policy.require_owner_session_attachment(principal, webspace_id)
+                owner_session = policy.is_owner_session(principal)
+                if not owner_session and not explicit_desktop:
+                    raise CallerAccessDenied("desktop_runtime_scope_required")
+                policy.require_attachment(principal, webspace_id)
+                return owner_session
             except CallerAccessDenied as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
             except PersonalizationAccessError as exc:
                 raise HTTPException(status_code=503, detail="desktop_access_unavailable") from exc
 
-        await asyncio.to_thread(require_scope)
+        owner_scope = await asyncio.to_thread(require_scope)
+    callback = _thin_runtime_reliability_response if owner_scope else _desktop_runtime_reliability_response
+    options = {"include_status_registry": False} if owner_scope else {}
     response = await run_reliability_runtime_beacon(
-        _thin_runtime_reliability_response,
+        callback,
         timeout_fallback=_runtime_beacon_unavailable_response,
         webspace_id=webspace_id,
         mode="runtime",
         if_none_match=if_none_match,
         started_at=started_at,
         endpoint="/api/node/reliability/runtime",
-        include_status_registry=False,
+        **options,
     )
-    if principal is not None:
-        await asyncio.to_thread(require_scope)
+    if principal is not None and await asyncio.to_thread(require_scope) != owner_scope:
+        raise HTTPException(status_code=403, detail="desktop_runtime_scope_changed")
     return response
 
 
