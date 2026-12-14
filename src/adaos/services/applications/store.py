@@ -24,7 +24,11 @@ from adaos.domain.application import (
     SelectedRuntimeEdition,
     TrialAccessGrant,
 )
-from adaos.domain.application_access import ApplicationAccessGrant
+from adaos.domain.application_access import (
+    ApplicationAccessGrant,
+    ApplicationPermissionProfile,
+    ApplicationRoleDeclaration,
+)
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 
 if TYPE_CHECKING:
@@ -70,6 +74,12 @@ class ReleaseComponentObservation:
     accepted_candidate_id: str
     member: bool
     runtime_entrypoint: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseAccessDeclarations:
+    permission_profile: ApplicationPermissionProfile
+    application_roles: tuple[ApplicationRoleDeclaration, ...]
 
 
 _T = TypeVar("_T")
@@ -880,6 +890,11 @@ class ApplicationStore:
 
     def get_release(self, application_id: str, release_digest: str) -> ApplicationRelease:
         return copy.deepcopy(self._verified_release(application_id, release_digest))
+
+    def get_release_access_declarations(self, application_id: str, release_digest: str) -> ReleaseAccessDeclarations:
+        """Return detached declarations from fresh verified release bytes."""
+        release = self._verified_release(application_id, release_digest)
+        return copy.deepcopy(ReleaseAccessDeclarations(release.permission_profile, release.application_roles))
 
     def release_component_keys(self, application_id: str, release_digest: str) -> tuple[tuple[str, str], ...]:
         """Fresh verified membership, without copying permission/contract trees."""

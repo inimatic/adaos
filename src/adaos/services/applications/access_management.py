@@ -29,7 +29,7 @@ from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation
 
 from .access import ApplicationAccessError, ApplicationAccessService
 from .service import ApplicationService
-from .store import ApplicationStoreError, _read
+from .store import ApplicationStoreError, ReleaseAccessDeclarations, _read
 from .read_observation import observe_read, read_phase
 
 
@@ -1669,8 +1669,24 @@ class ApplicationAccessManagementService:
         old_release_digest: str,
         new_release_digest: str,
     ) -> dict[str, Any]:
-        old = self.store.get_release(application_id, old_release_digest)
-        new = self.store.get_release(application_id, new_release_digest)
+        return self._review_release_update(
+            application_id, old_release_digest=old_release_digest, new_release_digest=new_release_digest,
+        )
+
+    def _review_release_update(
+        self,
+        application_id: str,
+        *,
+        old_release_digest: str,
+        new_release_digest: str,
+        new: ReleaseAccessDeclarations | None = None,
+    ) -> dict[str, Any]:
+        if old_release_digest == new_release_digest:
+            old = new = new or self.store.get_release_access_declarations(application_id, new_release_digest)
+        else:
+            old = self.store.get_release_access_declarations(application_id, old_release_digest)
+            if new is None:
+                new = self.store.get_release_access_declarations(application_id, new_release_digest)
         assignments: dict[str, list[str]] = {}
         for grant in self.store.list_application_access_grants(application_id):
             for role in grant.application_roles:
@@ -1724,12 +1740,12 @@ class ApplicationAccessManagementService:
         previous_release_digest: str | None = None,
         candidate_release: ApplicationRelease | None = None,
     ) -> dict[str, Any]:
-        release = self._verification_release(
-            application_id,
-            release_digest,
-            candidate_release=candidate_release,
-        )
-        declared = set(release.permission_profile.flat_permissions)
+        if candidate_release is None:
+            declarations = self.store.get_release_access_declarations(application_id, release_digest)
+        else:
+            candidate = self._verification_release(application_id, release_digest, candidate_release=candidate_release)
+            declarations = ReleaseAccessDeclarations(candidate.permission_profile, candidate.application_roles)
+        declared = set(declarations.permission_profile.flat_permissions)
         observed = {
             str(item).strip().lower()
             for item in observed_capabilities
@@ -1742,7 +1758,7 @@ class ApplicationAccessManagementService:
         }
         used = observed | inferred
         role_matrix = []
-        for role in release.application_roles:
+        for role in declarations.application_roles:
             compatible = {
                 kind: kind in role.assignable_to
                 and not (
@@ -1766,19 +1782,20 @@ class ApplicationAccessManagementService:
             ]
             for kind in ("owner", "member", "child", "guest")
         }
-        preview_modes["custom"] = [item.role_id for item in release.application_roles]
+        preview_modes["custom"] = [item.role_id for item in declarations.application_roles]
         role_diff = None
         if previous_release_digest:
-            role_diff = self.update_review(
+            role_diff = self._review_release_update(
                 application_id,
                 old_release_digest=previous_release_digest,
                 new_release_digest=release_digest,
+                new=declarations if candidate_release is None else None,
             )
         return {
             "schema": "adaos.builder.application_permission_profile.v1",
             "application_id": application_id,
             "release_digest": release_digest,
-            "permission_profile_digest": release.permission_profile.digest,
+            "permission_profile_digest": declarations.permission_profile.digest,
             "declared": sorted(declared),
             "statically_inferred": sorted(inferred),
             "observed": sorted(observed),
@@ -1793,7 +1810,7 @@ class ApplicationAccessManagementService:
             "verification_inputs": {
                 "observed_capabilities": sorted(observed),
                 "inferred_capabilities": sorted(inferred),
-                "access_matrix_required": bool(release.application_roles),
+                "access_matrix_required": bool(declarations.application_roles),
             },
         }
 

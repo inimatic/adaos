@@ -909,6 +909,37 @@ def test_applications_and_users_access_share_grants_roles_and_redacted_accounts(
     }
 
 
+def test_profiler_reuses_verified_declarations_for_update_diff(tmp_path: Path, monkeypatch) -> None:
+    applications, management, previous = _services(tmp_path)
+    current = _release(applications, version="1.1.0", updated=True)
+    expected = management.update_review(
+        "family_tasks", old_release_digest=previous.release_digest, new_release_digest=current.release_digest,
+    )
+    native = applications.store._verified_release_record
+    verified = []
+    full_releases = []
+    get_release = applications.store.get_release
+
+    def observe_verified(application_id, release_digest):
+        verified.append(release_digest)
+        return native(application_id, release_digest)
+
+    def observe_full(application_id, release_digest):
+        full_releases.append(release_digest)
+        return get_release(application_id, release_digest)
+
+    monkeypatch.setattr(applications.store, "_verified_release_record", observe_verified)
+    monkeypatch.setattr(applications.store, "get_release", observe_full)
+    profile = management.permission_profiler(
+        "family_tasks", release_digest=current.release_digest, previous_release_digest=previous.release_digest,
+    )
+
+    assert profile["role_diff"] == expected
+    assert profile["permission_profile_digest"] == current.permission_profile.digest
+    assert sorted(verified) == sorted((previous.release_digest, current.release_digest))
+    assert full_releases == []
+
+
 def test_profiler_update_review_simulation_reviews_anomalies_and_snapshots(
     tmp_path: Path,
 ) -> None:
