@@ -293,7 +293,7 @@ def _record_materialization_observations(path: Path, request_digest: str, observ
     return current["status"]
 
 
-async def _already_materialized_generation(room: str, request: dict, navigation: dict) -> str | None:
+async def _already_materialized_generation(room: str, requested_at: str, navigation: dict) -> str | None:
     """Settle a lifecycle obligation through an ordinary Open of the same cut."""
     from adaos.services.runtime_executor import run_runtime_interactive
     from adaos.services.scenario.webspace_runtime import (
@@ -312,10 +312,12 @@ async def _already_materialized_generation(room: str, request: dict, navigation:
             or retained["generation"] != navigation["generation"] or applied.get("generation") != retained["generation"]):
         return None
     identity = retained["identity"]
-    if identity.get("application_id") != request["application_id"] or not identity.get("runtime_authority_digest"):
+    # Lifecycle refreshes reconcile the current room, including a different
+    # Application opened after this request. Compare that whole owner's cut.
+    if not identity.get("application_id") or not identity.get("runtime_authority_digest"):
         return None
-    requested_at = datetime.fromisoformat(request["requested_at"].replace("Z", "+00:00"))
-    if requested_at.tzinfo is None or float(applied.get("published_at") or 0) < requested_at.timestamp():
+    requested = datetime.fromisoformat(requested_at.replace("Z", "+00:00"))
+    if requested.tzinfo is None or float(applied.get("published_at") or 0) < requested.timestamp():
         return None
 
     def observe_inputs():
@@ -386,7 +388,9 @@ async def reconcile_materializations(owner: Any, *, limit: int = 8, room_limit: 
                         if runtime_refresh_basis(room) != navigation:
                             observation = {"webspace_id": room, "ok": False, "reason": "refresh_basis_changed"}
                         else:
-                            generation = await _already_materialized_generation(room, request, navigation) if notices == 0 else None
+                            generation = None
+                            if notices == 0:
+                                generation = await _already_materialized_generation(room, request["requested_at"], navigation)
                             if generation is not None:
                                 observation = {"webspace_id": room, "ok": True, "retained_generation": generation}
                             else:

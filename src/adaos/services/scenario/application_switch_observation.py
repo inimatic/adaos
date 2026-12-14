@@ -234,6 +234,9 @@ def observe_delegated_application_switches(
         return unavailable
     result = observe_application_switches(webspace_id, workspace_row=workspace_row, timing_sink=timing_sink,
                                           eligible_placements=eligible)
+    if result["state"] == "changing":
+        require_desktop_navigation_policy(webspace_id, principal, bound=bound)
+        return unavailable_application_switches(webspace_id, "observation_changed", state="changing")
     if result["state"] != "ready":
         return unavailable
     entries = [entry for entry in result["entries"]

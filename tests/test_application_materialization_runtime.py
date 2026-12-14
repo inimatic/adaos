@@ -195,7 +195,7 @@ def test_rejected_navigation_allows_addressed_refresh_of_the_previous_view(tmp_p
     assert calls[0][3]["navigation_fence"] == "nav:missing"
 
 
-@pytest.mark.parametrize("case", ["matching", "changed", "unapplied", "older", "new_notice", "superseded"])
+@pytest.mark.parametrize("case", ["matching", "another_active_app", "changed", "unapplied", "older", "new_notice", "superseded"])
 def test_lifecycle_reconciliation_reuses_only_an_exact_applied_projection(tmp_path, monkeypatch, case):
     from collections import OrderedDict
     from adaos.services import component_updates
@@ -206,12 +206,13 @@ def test_lifecycle_reconciliation_reuses_only_an_exact_applied_projection(tmp_pa
         monkeypatch.setattr(convergence, name, OrderedDict())
     owner, _ = setup_requests(tmp_path, monkeypatch, total=1)
     room, scenario = "isolated-0", "example"
+    active_application = "other-app" if case == "another_active_app" else "app0"
 
     def identity(dependencies):
         return webspace_runtime.canonical_materialization_identity(
             webspace_id=room, scenario_id=scenario, source_fingerprint="example-source",
             policy_fingerprint="policy", dependencies_fingerprint=dependencies,
-            application_id="app0", application_release_digest="sha256:" + "a" * 64,
+            application_id=active_application, application_release_digest="sha256:" + "a" * 64,
             runtime_authority_digest="sha256:" + "b" * 64,
         )
 
@@ -244,8 +245,9 @@ def test_lifecycle_reconciliation_reuses_only_an_exact_applied_projection(tmp_pa
     status = asyncio.run(materialization.reconcile_materializations(owner))[0]["status"]
     assert status == ("pending" if case == "superseded" else "completed")
     record = json.loads(materialization.request_path(tmp_path, "app0").read_text())
-    assert rebuilds == ([] if case == "matching" else [room])
-    assert record["observations"][0].get("retained_generation") == ("exact-open" if case == "matching" else None)
+    reusable = case in {"matching", "another_active_app"}
+    assert rebuilds == ([] if reusable else [room])
+    assert record["observations"][0].get("retained_generation") == ("exact-open" if reusable else None)
     assert convergence.snapshot(room)["generation"] == "exact-open"
 
 

@@ -886,9 +886,9 @@ def test_launcher_sdk_discovery_describes_exact_ready_and_nonready_contract(nati
     assert not validator.is_valid({**changed, "runtime_authority_digest": ready["runtime_authority_digest"]})
 
 
-@pytest.mark.parametrize("revoke_before_return", [False, True])
+@pytest.mark.parametrize("observation", ["ready", "revoked", "changing"])
 def test_paired_member_switch_menu_requires_current_exact_application_access(
-    native_launcher, monkeypatch, revoke_before_return,
+    native_launcher, monkeypatch, observation,
 ):
     from fastapi import Depends, FastAPI
     from fastapi.testclient import TestClient
@@ -919,8 +919,12 @@ def test_paired_member_switch_menu_requires_current_exact_application_access(
     def result(webspace_id, *, timing_sink, workspace_row, eligible_placements):
         assert webspace_id == workspace_row.workspace_id == r.room
         observed.append(eligible_placements)
-        if revoke_before_return:
+        if observation == "revoked":
             r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision, issuer_ref=r.owner.actor.ref())
+        if observation == "changing":
+            return switches.unavailable_application_switches(
+                webspace_id, "observation_changed", state="changing", condition="rebuild_changed",
+            )
         return {"state": "ready", "entries": [{"scenario_id": beta[0], "application_id": beta[1],
                 "release_digest": beta[2], "runtime_authority_digest": "sha256:" + "1" * 64,
                 "title": "Family", "view_state": "warm_view", "execution_state": "unknown",
@@ -937,8 +941,11 @@ def test_paired_member_switch_menu_requires_current_exact_application_access(
     assert response.status_code == 200 and observed == [frozenset({beta})]
     payload = response.json()
     assert private[1] not in response.text and private[2] not in response.text
-    if revoke_before_return:
+    if observation == "revoked":
         assert not payload["entries"] and payload["reason"] == "visibility_profile_unqualified"
+    elif observation == "changing":
+        assert payload["state"] == "changing" and payload["reason"] == "observation_changed"
+        assert payload["entries"] == [] and "condition" not in payload and beta[2] not in response.text
     else:
         assert payload["entries"][0]["view_state"] == "warm_view"
         assert payload["entries"][0]["release_digest"] == beta[2]
