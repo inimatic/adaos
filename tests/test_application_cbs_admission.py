@@ -715,6 +715,7 @@ def test_current_capability_binding_reads_committed_member_not_latest_admission(
     assert lifecycle["resolution"]["admission_digest"] == admitted["admission_digest"]
     assert lifecycle["resolution"]["basis"] == "workspace_lock"
     assert lifecycle["lock"]["status"] == "committed"
+    assert lifecycle["activation"]["dependency_freshness"] == {"binding_instances": "current", "state_spaces": "not_required"}
 
     def unavailable_member(*_):
         raise OSError("fixture resolution set unavailable")
@@ -774,9 +775,57 @@ def test_current_capability_binding_reads_committed_member_not_latest_admission(
     values.update(revision=2, predecessor_digest=initial.instance.digest,
                   authority_epoch=initial.instance.authority_epoch + 1)
     values.setdefault("tenant_ref", None)
-    service.identity_store.append(BindingInstance.create(**values))
+    replacement = BindingInstance.create(**values)
+    native_latest = LocalIdentityStore.latest
+    observed_refs = []
+
+    def replace_during_observation(identity_store, stable_ref, model):
+        value = native_latest(identity_store, stable_ref, model)
+        observed_refs.append(stable_ref)
+        if stable_ref == initial.instance.stable_ref and value == initial.instance:
+            identity_store.append(replacement)
+        return value
+
+    with monkeypatch.context() as guard:
+        guard.setattr(LocalIdentityStore, "latest", replace_during_observation)
+        changing = cbs.lifecycle_projection(
+            address["application_ref"], runtime_selection=selected, workspace_lock=service.activation_manager.load_lock(),
+        )
+    assert changing["activation"]["status"] == "not_available"
+    assert changing["activation"]["reason"] == "LocalDependencyRevisionUnavailable"
+    assert set(observed_refs) == {item["ref"] for resolution in admitted["resolutions"]
+                                 for item in resolution["binding_instances"]}
+    stale = cbs.lifecycle_projection(
+        address["application_ref"], runtime_selection=selected, workspace_lock=service.activation_manager.load_lock(),
+    )
+    from adaos.services.applications.cbs_browser import browser_cbs_summary
+
+    assert stale["resolution"]["admission_digest"] == admitted["admission_digest"]
+    assert stale["lock"]["status"] == "committed"
+    assert stale["activation"]["reason"] == "LocalDependencyRevisionChanged"
+    assert browser_cbs_summary(stale)["stages"]["activation"] == {"status": "stale"}
     with pytest.raises(CurrentCBSBindingUnavailable, match="binding_instance_changed"):
         service.observe_current_binding(**address)
+
+
+def test_dependency_observation_uses_the_current_state_space_revision(tmp_path):
+    from adaos.domain.capability_binding_state import StateSpace
+    from test_capability_binding_state_local import _projection
+
+    _, _, _, source, *_ = _projection(tmp_path)
+    state = tmp_path / "state"
+    store = LocalIdentityStore(state / "capability-binding-state" / "local")
+    space = source.state_space
+    store.append(space)
+    retained = {"resolutions": [{"binding_instances": [], "state_attachments": [{
+        "state_space_ref": space.stable_ref, "revision_digest": space.digest, "authority_epoch": space.authority_epoch,
+    }]}]}
+    observe = NativeApplicationCBSActivationService.observe_workspace_dependency_revisions
+    assert observe(state, retained) == {"binding_instances": "not_required", "state_spaces": "current"}
+    next_value = {key: value for key, value in space.to_dict().items() if key not in {"schema", "revision_digest"}}
+    next_value.update(revision=space.revision + 1, generation=space.generation + 1, predecessor_digest=space.digest)
+    store.append(StateSpace.create(**next_value))
+    assert observe(state, retained) == {"binding_instances": "not_required", "state_spaces": "stale"}
 
 
 def test_lifecycle_distinguishes_unreadable_native_admission_from_unresolved(tmp_path):

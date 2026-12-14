@@ -25,6 +25,7 @@ from adaos.domain.capability_binding_state import (
     BindingDelivery,
     BindingInstance,
     CapabilityContract,
+    StateSpace,
     version_satisfies,
 )
 from adaos.services.artifact_pipeline.activation import (
@@ -50,6 +51,10 @@ CBS_PLAN_SET_SCHEMA = "adaos.application.cbs_plan_set.v1"
 
 def _activation_root(state_dir: Path) -> Path:
     return Path(state_dir) / "applications" / "cbs-activation-sets"
+
+
+def _identity_store(state_dir: Path) -> LocalIdentityStore:
+    return LocalIdentityStore(Path(state_dir) / "capability-binding-state" / "local")
 
 
 class NativeApplicationCBSActivationError(ValueError):
@@ -201,9 +206,7 @@ class NativeApplicationCBSActivationService:
 
     @property
     def identity_store(self) -> LocalIdentityStore:
-        return LocalIdentityStore(
-            self.state_dir / "capability-binding-state" / "local"
-        )
+        return _identity_store(self.state_dir)
 
     def _record_path(self, digest: str) -> Path:
         return self.root / "resolutions" / f"{_digest_token(digest)}.json"
@@ -489,6 +492,50 @@ class NativeApplicationCBSActivationService:
                 or {(item["resolution_ref"], item["resolution_digest"]) for item in retained} != identities):
             raise CurrentCBSBindingUnavailable("resolution_member_mismatch")
         return admission, resolutions, member
+
+    @staticmethod
+    def observe_workspace_dependency_revisions(
+        state_dir: Path, admission: Mapping[str, Any],
+    ) -> dict[str, str]:
+        """Check the local revisions addressed by a verified Workspace admission."""
+        store = _identity_store(state_dir)
+        sources = {
+            "binding_instances": (BindingInstance, "ref"),
+            "state_attachments": (StateSpace, "state_space_ref"),
+        }
+        expected = {
+            family: {(item[ref_key], item["revision_digest"], item["authority_epoch"])
+                     for resolution in admission["resolutions"] for item in resolution[family]}
+            for family, (_, ref_key) in sources.items()
+        }
+
+        def observe() -> dict[str, dict[str, tuple[str, int] | None]]:
+            result: dict[str, dict[str, tuple[str, int] | None]] = {}
+            for family, (model, _) in sources.items():
+                values = result[family] = {}
+                for ref in sorted({item[0] for item in expected[family]}):
+                    try:
+                        current = store.latest(ref, model)
+                        values[ref] = (current.digest, current.authority_epoch) if current is not None else None
+                    except (OSError, ValueError, KeyError, TypeError):
+                        values[ref] = None
+            return result
+
+        # A matching double observation spans a common cut of the append-only
+        # owners. Read each exact identity at most once in each sweep.
+        first, current = observe(), observe()
+        statuses: dict[str, str] = {}
+        for family, references in expected.items():
+            values = current[family]
+            if not references:
+                statuses[family] = "not_required"
+            elif first[family] != values or None in values.values():
+                statuses[family] = "not_available"
+            elif any(values[ref] != (digest, epoch) for ref, digest, epoch in references):
+                statuses[family] = "stale"
+            else:
+                statuses[family] = "current"
+        return {"binding_instances": statuses["binding_instances"], "state_spaces": statuses["state_attachments"]}
 
     def observe_current_binding(
         self, *, application_ref: str, project_release_digest: str,

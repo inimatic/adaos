@@ -908,6 +908,21 @@ class ApplicationCBSService:
                     }[admission_status]
                     activation.update(status=status, summary=summary)
 
+        if workspace_admission and resolution_admitted and admission is not None:
+            from .cbs_activation import NativeApplicationCBSActivationService
+
+            freshness = NativeApplicationCBSActivationService.observe_workspace_dependency_revisions(
+                self.state_dir, admission,
+            )
+            activation["dependency_freshness"] = freshness
+            if activation["status"] == "active":
+                if "not_available" in freshness.values():
+                    activation.update(status="not_available", reason="LocalDependencyRevisionUnavailable",
+                                      summary="Current local dependency revisions could not be verified")
+                elif "stale" in freshness.values():
+                    activation.update(status="stale", reason="LocalDependencyRevisionChanged",
+                                      summary="The committed resolution refers to a superseded local dependency revision")
+
         lock_value = workspace_lock.to_dict() if isinstance(workspace_lock, WorkspaceLock) else dict(workspace_lock or {})
         slots = (
             dict(lock_value.get("slots") or {})
