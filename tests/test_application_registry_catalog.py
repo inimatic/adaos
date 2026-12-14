@@ -203,6 +203,60 @@ def test_channel_and_installation_change_page_membership_without_rebuild(catalog
     assert projection.navigation.diagnostics()["pending_intents"] == 0
 
 
+def test_exact_application_summary_survives_unrelated_writes_during_hydration(catalog, monkeypatch):
+    store, _, service = catalog
+    read_models = service.list_summary_models_for_ids
+    calls = []
+
+    def hydrate(ids, **options):
+        calls.append(ids)
+        models = read_models(ids, **options)
+        other = store.get_application("beta")
+        store.save_application(replace(other, revision=other.revision + 1), expected_revision=other.revision)
+        return models
+
+    monkeypatch.setattr(service, "list_summary_models_for_ids", hydrate)
+    result = sdk.get_application("alpha", view="summary")
+    assert result["application"]["application_id"] == "alpha"
+    assert calls == [("alpha",)]
+
+
+def test_exact_application_summary_retries_a_committed_channel_round_trip(catalog, monkeypatch):
+    store, _, service = catalog
+    read_models = service.list_summary_models_for_ids
+    stable = store.get_channels("alpha")["channels"]["stable"]
+    calls = []
+
+    def hydrate(ids, **options):
+        calls.append(ids)
+        models = read_models(ids, **options)
+        if len(calls) == 1:
+            store.set_channel("alpha", "stable", None, expected_release_digest=stable)
+            store.set_channel("alpha", "stable", stable, expected_release_digest=None)
+        return models
+
+    monkeypatch.setattr(service, "list_summary_models_for_ids", hydrate)
+    assert sdk.get_application("alpha", view="summary")["channels"]["stable"] == stable
+    assert calls == [("alpha",), ("alpha",)]
+
+
+def test_exact_application_summary_rejects_its_pending_owner_effect_during_hydration(catalog, monkeypatch):
+    store, projection, service = catalog
+    read_models = service.list_summary_models_for_ids
+    navigation = projection.navigation
+
+    def hydrate(ids, **options):
+        models = read_models(ids, **options)
+        current = store.get_installation("alpha")
+        navigation.begin_installation(replace(current, revision=current.revision + 1, status="removed"))
+        return models
+
+    monkeypatch.setattr(service, "list_summary_models_for_ids", hydrate)
+    with pytest.raises(NavigationProjectionUnavailable, match="catalog_projection_pending"):
+        sdk.get_application("alpha", view="summary")
+    assert navigation.recover_pending(store, older_than_seconds=0)["recovered"] == 1
+
+
 def test_dirty_catalog_cut_is_not_an_empty_page(catalog):
     store, projection, _ = catalog
     definition = store.get_application("alpha")

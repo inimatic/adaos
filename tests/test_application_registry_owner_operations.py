@@ -216,7 +216,6 @@ def test_strict_worker_defers_unprepared_and_owner_worker_adopts(tmp_path, monke
 
 def test_old_profile_migrates_unprepared_and_epoch_reset_fences_native_reads(prepared):
     coordinator, _, store, nav, operation, _ = prepared
-    from adaos.services.applications.registry_navigation import reset_navigation_epoch
     strict = ApplicationDevelopmentCoordinator(coordinator.state_dir, require_addressed=True)
     with nav._write() as con:
         con.execute("UPDATE application_navigation_state SET profile_version=15 WHERE singleton=1")
@@ -229,7 +228,6 @@ def test_old_profile_migrates_unprepared_and_epoch_reset_fences_native_reads(pre
     nav.rebuild_operations(store)
     nav.rebuild_owner_operations(store, "authoring")
     assert strict.summaries("target")
-    with nav._write() as con:
-        reset_navigation_epoch(con, "test-new-epoch")
+    nav.registry.start_epoch(runtime_instance_id="test-new-epoch")
     with pytest.raises(NavigationProjectionUnavailable, match="profile_unprepared"):
         strict.summaries("target")

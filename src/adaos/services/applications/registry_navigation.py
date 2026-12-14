@@ -61,7 +61,8 @@ from .registry_owner_operations import (
 
 
 _log = logging.getLogger("adaos.applications.registry_navigation")
-NAVIGATION_PROFILE_VERSION = 19
+NAVIGATION_PROFILE_VERSION = 20
+_CATALOG_FACTS = ("definition", "installation", "selection", "channels")
 _NAVIGATION_WITNESS_META_KEY = "application_navigation.startup_witness.v1"
 _WRITE_TIMEOUT_SEC = 1.0
 _READ_TIMEOUT_SEC = 0.25
@@ -590,6 +591,15 @@ class ApplicationNavigationProjection:
                 if launcher_fact:
                     append_catalog_change(con, intent.application_id, catalog_before,
                                           catalog_header_witness(con, intent.application_id))
+                if intent.fact in _CATALOG_FACTS:
+                    # Preserve a monotonic address even when an owner change
+                    # returns the header payload to its former value.
+                    con.execute(
+                        """UPDATE application_index SET catalog_generation=(
+                               SELECT generation+1 FROM application_navigation_state WHERE singleton=1
+                           ) WHERE source_kind=? AND application_id=?""",
+                        (APPLICATION_STORE_SOURCE_KIND, intent.application_id),
+                    )
                 con.execute("DELETE FROM application_navigation_intent WHERE application_id=? AND fact=?",
                             (intent.application_id, intent.fact))
                 self._advance(con, intent.fact)
@@ -1161,6 +1171,29 @@ class ApplicationNavigationProjection:
             raise NavigationProjectionUnavailable("registry_rebuilding")
         return state
 
+    @staticmethod
+    def _catalog_projection_pending(con: sqlite3.Connection, application_id: str | None = None) -> bool:
+        scope = " AND application_id=?" if application_id is not None else ""
+        params = (*_CATALOG_FACTS, application_id) if application_id is not None else _CATALOG_FACTS
+        return con.execute(
+            "SELECT 1 FROM application_navigation_intent WHERE fact IN (?,?,?,?)" + scope + " LIMIT 1",
+            params,
+        ).fetchone() is not None
+
+    @staticmethod
+    def _catalog_read_cut(con: sqlite3.Connection, state: sqlite3.Row,
+                          exact_application_id: str | None) -> tuple[int, str]:
+        if exact_application_id is None:
+            return int(state["generation"]), str(state["epoch_id"] or "")
+        row = con.execute(
+            """SELECT catalog_generation FROM application_index
+               WHERE source_kind=? AND application_id=? AND validation_status='valid'""",
+            (APPLICATION_STORE_SOURCE_KIND, exact_application_id),
+        ).fetchone()
+        # A rebuild replaces the address rows. The aggregate epoch also
+        # changes on rebuilds within the same serving runtime epoch.
+        return (int(row[0]) if row is not None else 0), str(state["change_epoch_id"] or "")
+
     @observe_read("application_registry.catalog_candidates")
     def catalog_candidates(self, **request):
         """Internal bounded catalog page under one committed index cut."""
@@ -1174,14 +1207,11 @@ class ApplicationNavigationProjection:
                     outcome = "unprepared_fallback"
                     return None
                 exact_id = request.get("exact_application_id")
-                scope_clause = " AND application_id=?" if exact_id is not None else ""
-                if con.execute(
-                    """SELECT 1 FROM application_navigation_intent
-                       WHERE fact IN ('definition','installation','selection','channels')""" + scope_clause + " LIMIT 1",
-                    (exact_id,) if exact_id is not None else (),
-                ).fetchone():
+                if self._catalog_projection_pending(con, exact_id):
                     raise NavigationProjectionUnavailable("catalog_projection_pending")
-                result = catalog_candidates(con, generation=int(state["generation"]), **request)
+                address = exact_id if not request.get("include_workspace_compatibility", True) else None
+                generation, epoch_id = self._catalog_read_cut(con, state, address)
+                result = catalog_candidates(con, generation=generation, **request)
                 # Read all exact display summaries used by this page on this
                 # same WAL cut. Opening one SQLite connection per summary
                 # otherwise overwhelms a small page's useful work.
@@ -1201,7 +1231,7 @@ class ApplicationNavigationProjection:
                     _LOOKUP_COUNTS[(str(self.registry.db_path), "release_summary_batch", "indexed_records")] += len(summaries)
                     _LOOKUP_COUNTS[(str(self.registry.db_path), "release_summary_batch", "exact_fallback_records")] += len(result.release_refs) - len(summaries)
                 outcome = "indexed"
-                return replace(result, release_summaries=summaries, epoch_id=str(state["epoch_id"] or ""),
+                return replace(result, release_summaries=summaries, epoch_id=epoch_id,
                                change_epoch_id=str(state["change_epoch_id"] or ""),
                                change_sequence=int(state["change_sequence"]))
         except (sqlite3.DatabaseError, ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -1210,11 +1240,16 @@ class ApplicationNavigationProjection:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "catalog", outcome)] += 1
 
-    def catalog_cut_current(self, generation: int, *, epoch_id: str | None = None) -> bool:
+    def catalog_cut_current(self, generation: int, *, epoch_id: str | None = None,
+                            exact_application_id: str | None = None) -> bool:
         with self._read() as con:
             state = self._current_state(con)
-            return bool(state is not None and int(state["generation"]) == generation
-                        and (epoch_id is None or state["epoch_id"] == epoch_id))
+            if state is None:
+                return False
+            if exact_application_id is not None and self._catalog_projection_pending(con, exact_application_id):
+                return False
+            current_generation, current_epoch = self._catalog_read_cut(con, state, exact_application_id)
+            return current_generation == generation and (epoch_id is None or current_epoch == epoch_id)
 
     def current_generation(self) -> int | None:
         with self._read() as con:
@@ -1256,10 +1291,7 @@ class ApplicationNavigationProjection:
             state = self._current_state(con)
             if state is None:
                 return None
-            if con.execute(
-                """SELECT 1 FROM application_navigation_intent
-                   WHERE fact IN ('definition','installation','selection','channels') LIMIT 1"""
-            ).fetchone():
+            if self._catalog_projection_pending(con):
                 raise NavigationProjectionUnavailable("catalog_projection_pending")
             return read_catalog_changes(
                 con, state, after=after, limit=max(1, min(int(limit), MAX_REGISTRY_CHANGE_BATCH_ITEMS))

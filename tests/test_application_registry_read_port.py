@@ -483,7 +483,7 @@ def test_mcp_native_current_cursor_preserves_scope_cut_and_requires_resync(catal
 
 
 def test_mcp_list_and_show_apply_explicit_read_constraints(catalog, monkeypatch):
-    store, _, _ = catalog
+    store, projection, _ = catalog
     _mcp_fixture(catalog, monkeypatch)
     auth = {"method": "owner_token", "actor": "owner:fixture", "owner_id": "fixture"}
 
@@ -526,6 +526,15 @@ def test_mcp_list_and_show_apply_explicit_read_constraints(catalog, monkeypatch)
     assert first_show.ok, first_show.to_dict()
     show_cut = first_show.result["registry"]["cut"]
     assert first_show.result["registry"]["read_mode"] == "current"
+    alpha = store.get_application("alpha")
+    store.save_application(replace(alpha, revision=3), expected_revision=2)
+    unchanged_show = call("applications.show", {
+        "application_id": "beta",
+        "view": "summary",
+        "read": {"mode": "exact", "cut": show_cut},
+    })
+    assert unchanged_show.ok, unchanged_show.to_dict()
+    assert unchanged_show.result["registry"]["cut"] == show_cut
     beta = store.get_application("beta")
     store.save_application(replace(beta, revision=2), expected_revision=1)
     newer_show = call("applications.show", {
@@ -542,6 +551,13 @@ def test_mcp_list_and_show_apply_explicit_read_constraints(catalog, monkeypatch)
         "read": {"mode": "exact", "cut": show_cut},
     })
     assert not stale_show.ok and stale_show.error.code == "registry_resync_required"
+    projection.navigation.rebuild(store)
+    rebuilt_show = call("applications.show", {
+        "application_id": "beta",
+        "view": "summary",
+        "read": {"mode": "exact", "cut": newer_show.result["registry"]["cut"]},
+    })
+    assert not rebuilt_show.ok and rebuilt_show.error.code == "registry_resync_required"
 
 
 def test_mcp_native_change_tool_consumes_the_same_authorized_aggregate_cut(catalog, monkeypatch):

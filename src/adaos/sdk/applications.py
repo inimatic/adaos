@@ -1663,6 +1663,7 @@ def _indexed_summary_page(
         local_ref = _local_subnet_ref()
     except SdkRuntimeNotInitialized:
         return None
+    address = exact_application_id if not include_workspace_compatibility else None
     for _attempt in range(2):
         page = projection.catalog_candidates(
             installed_only=installed_only, catalog_only=catalog_only,
@@ -1683,7 +1684,7 @@ def _indexed_summary_page(
                 release_summaries=page.release_summaries,
             )
         except FileNotFoundError as exc:
-            if not projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id):
+            if not projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id, exact_application_id=address):
                 continue
             raise NavigationProjectionUnavailable("catalog_candidate_unavailable") from exc
         try:
@@ -1702,7 +1703,7 @@ def _indexed_summary_page(
                 models, projects=page.workspace_projects, local_publisher=local_publisher,
             ))
         models = _enrich_application_models(models, development={}, webspace_id=webspace_id, compact=True) if models else []
-        if projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id):
+        if projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id, exact_application_id=address):
             return CatalogSummaryPage(tuple(models), page.epoch_id, page.generation,
                                       page.change_epoch_id, page.change_sequence)
     raise NavigationProjectionUnavailable("catalog_changed_during_read")

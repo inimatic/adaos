@@ -125,6 +125,7 @@ def ensure_catalog_schema(con: sqlite3.Connection) -> None:
         ("legacy_project_id", "TEXT"),
         ("owner_application_id", "TEXT"),
         ("definition_revision", "INTEGER"),
+        ("catalog_generation", "INTEGER NOT NULL DEFAULT 0"),
         ("title_folded", "TEXT NOT NULL DEFAULT ''"),
         ("description_folded", "TEXT NOT NULL DEFAULT ''"),
     ):
