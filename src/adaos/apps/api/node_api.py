@@ -6861,10 +6861,16 @@ async def node_yjs_webspace_invocation_context(
 ) -> Any:
     # A per-principal short-lived reference must never be attached to the
     # shared encoded materialization HTTP cache or a Yjs document.
+    timings: dict[str, float] = {}
+    started = time.perf_counter()
     result = await issue_browser_invocation_context(
-        request, get_ctx(), _coerce_node_webspace_id(webspace_id), payload,
+        request, get_ctx(), _coerce_node_webspace_id(webspace_id), payload, timings=timings,
     )
-    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    timings["total"] = (time.perf_counter() - started) * 1000
+    return JSONResponse(result, headers={
+        "Cache-Control": "no-store",
+        "Server-Timing": ", ".join(f"{phase};dur={elapsed:.3f}" for phase, elapsed in timings.items()),
+    })
 
 
 @router.post("/yjs/webspaces/{webspace_id}/invocations/observe", dependencies=[Depends(require_desktop_caller)])

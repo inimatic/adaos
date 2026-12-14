@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import sqlite3
+import time
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -117,30 +118,56 @@ def verified_browser_invocation_principal(
 
 async def issue_browser_invocation_context(
     request: Request, ctx: Any, webspace_id: str, body: BrowserInvocationContextRequest,
+    *, timings: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     original_principal: InvocationPrincipal | None = None
 
+    def observe(phase: str, started: float) -> None:
+        if timings is not None:
+            timings[phase] = timings.get(phase, 0.0) + (time.perf_counter() - started) * 1000
+
     def issue(publication: InvocationPublicationCut | None = None):
         nonlocal original_principal
-        principal, desktop = verified_browser_invocation_principal(request, ctx, webspace_id)
+        started = time.perf_counter()
+        try:
+            principal, desktop = verified_browser_invocation_principal(request, ctx, webspace_id)
+        finally:
+            observe("principal", started)
         if original_principal is not None and principal != original_principal:
             raise InvocationAdmissionError("not_authorized", "desktop_authority_unavailable")
         original_principal = principal
-        return invocation_context_service(ctx).issue(
-            principal, webspace_id=webspace_id, generation=body.projection_generation,
-            scenario_id=body.scenario_id, modal_id=body.modal_id, launcher_id=body.launcher_id,
-            claimed_application_id=body.application_id, claimed_release_digest=body.application_release_digest,
-            session_expires_at=desktop.expires_at, expected_publication=publication,
-        ).to_dict()
+        started = time.perf_counter()
+        try:
+            return invocation_context_service(ctx).issue(
+                principal, webspace_id=webspace_id, generation=body.projection_generation,
+                scenario_id=body.scenario_id, modal_id=body.modal_id, launcher_id=body.launcher_id,
+                claimed_application_id=body.application_id, claimed_release_digest=body.application_release_digest,
+                session_expires_at=desktop.expires_at, expected_publication=publication,
+            ).to_dict()
+        finally:
+            observe("authority", started)
+
+    async def dispatch(publication: InvocationPublicationCut | None = None) -> dict[str, Any]:
+        submitted = time.perf_counter()
+
+        def run():
+            observe("control-queue", submitted)
+            return issue(publication)
+
+        return await run_runtime_browser_control(run)
 
     try:
         try:
-            return await run_runtime_browser_control(issue)
+            return await dispatch()
         except InvocationPublicationPending as exc:
-            if not await exc.publication.wait(timeout=_CONTEXT_PUBLICATION_WAIT_SECONDS):
-                raise
+            started = time.perf_counter()
+            try:
+                if not await exc.publication.wait(timeout=_CONTEXT_PUBLICATION_WAIT_SECONDS):
+                    raise
+            finally:
+                observe("publication-wait", started)
             publication = exc.publication
-        return await run_runtime_browser_control(issue, publication)
+        return await dispatch(publication)
     except InvocationAdmissionError as exc:
         raise invocation_failure_http(exc) from exc
     except BrowserControlBusy as exc:
