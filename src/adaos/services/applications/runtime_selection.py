@@ -951,6 +951,47 @@ def recheck_bound_placed_scenario_release(
     return admitted and observed.digest == runtime_authority_digest
 
 
+@observe_read("application.bound_trial_scenario_source")
+def verify_bound_trial_scenario_source(
+    ctx: AgentContext, webspace_id: str, scenario_id: str, observed: RuntimeAuthorityObservation,
+) -> bool:
+    """Verify native Trial source after exact Open, or request fresh discovery."""
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    placement = observed.authority
+    before = observed.channel.snapshot
+    if (not isinstance(placement, RuntimeSelection) or placement.webspace_id != webspace_id
+            or observed.webspace_id != webspace_id or not placement.runtime_root_ref.startswith("trial:")
+            or observed.release.component_ref != f"scenario:{scenario_id}" or not observed.release.member
+            or (observed.release.application_id, observed.release.release_digest)
+            != (placement.application_id, placement.release_digest)
+            or placement.runtime_root_ref != f"trial:{observed.release.accepted_candidate_id}"):
+        raise TrialRuntimeUnavailable("Trial scenario source does not match the Open authority")
+    if observed.component_cut is None or before is None or before.legacy:
+        return False
+
+    state = Path(ctx.paths.state_dir())
+    with read_phase("native_channel"):
+        current = ApplicationRuntimeChannel(state, placement.application_id).observe_snapshot(include_pending=True)
+    after = current.snapshot
+    if (after is None or after.legacy or current.transition_pending
+            or after.placement(webspace_id) != placement or after.selected_edition != before.selected_edition
+            or after.placement_generation(webspace_id) != before.placement_generation(webspace_id)):
+        raise TrialRuntimeUnavailable("Trial placement changed before scenario source verification")
+    generation, epoch_id = observed.component_cut
+    with read_phase("component_cut_recheck"):
+        if not ApplicationRegistryProjection(state).navigation.catalog_cut_current(generation, epoch_id=epoch_id):
+            return False
+
+    # Current activation, lifetime, lock, data transition and package bytes
+    # must still qualify. Publication independently rechecks release and ACL.
+    with read_phase("trial_activation"):
+        runtime = NativeTrialRuntime.resolve(ctx, observed.release.accepted_candidate_id, placement.release_digest)
+    with read_phase("scenario_package"):
+        runtime.verified_source(runtime.component("scenario", scenario_id))
+    return True
+
+
 def addressed_scenario_release_authority(ctx: AgentContext, webspace_id: str, scenario_id: str,
                                          *, workspace_is_dev: bool | None = None):
     observed = addressed_scenario_release_observation(ctx, webspace_id, scenario_id, workspace_is_dev=workspace_is_dev)

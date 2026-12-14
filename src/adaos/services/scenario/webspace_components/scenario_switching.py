@@ -846,7 +846,7 @@ class WebspaceScenarioSwitchingService:
                 scenario_exists = True
             else:
                 bound_selection = open_observation.authority if open_observation is not None else None
-                trial_options = ({"bound_trial": bound_selection}
+                trial_options = ({"bound_trial": open_observation}
                                  if isinstance(bound_selection, RuntimeSelection)
                                  and bound_selection.runtime_root_ref.startswith("trial:") else {})
                 scenario_exists = await run_runtime_interactive(

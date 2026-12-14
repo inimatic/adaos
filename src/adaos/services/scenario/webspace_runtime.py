@@ -3823,22 +3823,25 @@ def _scenario_exists_in_webspace(scenario_id: str, *, space: str, webspace_id: s
         from adaos.services.applications.runtime_selection import (
             selected_application,
             selected_trial,
+            verify_bound_trial_scenario_source,
         )
 
         try:
             ctx = get_ctx()
+            trial_selection = bound_trial.authority if bound_trial is not None else None
             if bound_trial is None:
                 classification = {"workspace_is_dev": workspace_is_dev} if workspace_is_dev is not None else {}
                 application = selected_application(ctx, webspace_id, "scenario", scenario_id, **classification)
                 if str(getattr(application, "runtime_root_ref", "") or "").strip() == "workspace":
                     return True
-            elif bound_trial.webspace_id != webspace_id or workspace_is_dev is True:
-                raise TrialRuntimeUnavailable("Trial selection does not belong to this Workspace")
-            # The bound Open already identified the Application. The current
-            # Trial resolver still verifies selection, admission and ambiguity.
+            else:
+                if webspace_id is None or not isinstance(trial_selection, RuntimeSelection) or workspace_is_dev is True:
+                    raise TrialRuntimeUnavailable("Trial selection does not belong to this Workspace")
+                if verify_bound_trial_scenario_source(ctx, webspace_id, scenario_id, bound_trial):
+                    return True
             selected = selected_trial(ctx, webspace_id, "scenario", scenario_id)
-            if bound_trial is not None and (selected is None or selected.release_digest != bound_trial.release_digest
-                    or f"trial:{selected.candidate_id}" != bound_trial.runtime_root_ref):
+            if trial_selection is not None and (selected is None or selected.release_digest != trial_selection.release_digest
+                    or f"trial:{selected.candidate_id}" != trial_selection.runtime_root_ref):
                 raise TrialRuntimeUnavailable("Trial selection changed before scenario source verification")
             if selected is not None:
                 selected.verified_source(selected.component("scenario", scenario_id))

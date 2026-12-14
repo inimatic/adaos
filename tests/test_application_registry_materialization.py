@@ -830,6 +830,65 @@ def test_bound_placed_recheck_requires_fresh_owner_and_falls_back_on_changed_reg
     assert not verify() and discoveries == [True]
 
 
+def test_trial_source_validation_reuses_open_discovery_and_fences_same_placement(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
+
+    store, nav, ctx, app, value = fixture_state(tmp_path, trial=True)
+    with nav._write() as con:
+        con.execute("UPDATE application_navigation_state SET epoch_id='bound-trial' WHERE singleton=1")
+    observed = runtime_selection.addressed_scenario_release_observation(
+        ctx, "desktop", "editor", workspace_is_dev=False)
+    assert observed.component_cut is not None
+    assert observed.authority.runtime_root_ref == f"trial:{value.accepted_candidate_id}"
+    monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
+    source = Mock()
+    trial = SimpleNamespace(candidate_id=value.accepted_candidate_id, release_digest=value.release_digest,
+                            component=Mock(return_value=object()), verified_source=source)
+    resolve = Mock(return_value=trial)
+    monkeypatch.setattr(runtime_selection.NativeTrialRuntime, "resolve", resolve)
+    rediscovery = Mock(return_value=trial)
+    monkeypatch.setattr(runtime_selection, "selected_trial", rediscovery)
+
+    def validate():
+        return webspace_runtime._scenario_exists_in_webspace(
+            "editor", space="workspace", webspace_id="desktop", require_admission=True,
+            workspace_is_dev=False, bound_trial=observed)
+
+    assert validate()
+    rediscovery.assert_not_called()
+    resolve.assert_called_once_with(ctx, value.accepted_candidate_id, value.release_digest)
+    source.assert_called_once_with(trial.component.return_value)
+    source.side_effect = TrialRuntimeUnavailable("Trial source differs from its package")
+    with pytest.raises(TrialRuntimeUnavailable, match="differs from its package"):
+        validate()
+    rediscovery.assert_not_called()
+    source.side_effect = None
+
+    with nav._write() as con:
+        con.execute("UPDATE application_navigation_state SET epoch_id='new-trial' WHERE singleton=1")
+    assert validate()
+    rediscovery.assert_called_once_with(ctx, "desktop", "scenario", "editor")
+    assert source.call_count == 3
+    observed = runtime_selection.addressed_scenario_release_observation(
+        ctx, "desktop", "editor", workspace_is_dev=False)
+
+    # A detach/rejoin can recreate the same selection fields. The current
+    # placement generation must still invalidate the previous observation.
+    placed = observed.authority
+    channel = ApplicationRuntimeChannel(store.state_dir, app.application_id)
+    snapshot = channel.read_snapshot()
+    assert channel.detach_placement(placed, expected_channel=snapshot.review_payload()) == "detached"
+    channel.select(placed, expected_revision=0, join_existing=True,
+                   expected_edition_revision=snapshot.edition_revision)
+    assert channel.read_snapshot().placement("desktop") == placed
+    with pytest.raises(TrialRuntimeUnavailable, match="placement changed"):
+        validate()
+    assert source.call_count == 3
+    rediscovery.assert_called_once()
+
+
 def test_implicit_installation_open_respects_native_pending_transition(tmp_path, monkeypatch):
     from adaos.domain.application import ApplicationReleaseExpectation
     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
