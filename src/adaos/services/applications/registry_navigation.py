@@ -1551,6 +1551,35 @@ class ApplicationNavigationProjection:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "delivery", outcome)] += 1
 
+    @observe_read("application_registry.installed_component_candidates")
+    def installed_component_candidates(
+        self, component_refs: frozenset[str],
+    ) -> tuple[tuple[str, InstallationCandidate], ...] | None:
+        """Find current installed references for the requested components."""
+        requested = _json(sorted(component_refs))
+        with self._read() as con:
+            if self._current_state(con) is None:
+                return None
+            if con.execute(
+                """SELECT 1 FROM application_navigation_dirty_ref
+                   WHERE view='installed_component'
+                     AND presentation_ref IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                (requested,),
+            ).fetchone():
+                raise NavigationProjectionUnavailable("addressed_projection_pending")
+            rows = con.execute(
+                """SELECT c.component_ref,i.application_id,i.release_digest,i.revision
+                   FROM json_each(?) requested
+                   CROSS JOIN application_component_index c
+                     ON c.source_kind=? AND c.component_ref=requested.value
+                   JOIN application_installation_index i ON i.application_id=c.application_id
+                   WHERE i.status<>'removed' ORDER BY c.component_ref,i.application_id""",
+                (requested, APPLICATION_STORE_SOURCE_KIND),
+            )
+            return tuple((row["component_ref"], InstallationCandidate(
+                row["application_id"], row["release_digest"], row["revision"],
+            )) for row in rows)
+
     @observe_read("application_registry.component_candidates")
     def component_candidates(
         self, component_ref: str, *, webspace_id: str = "", installed_compatibility: bool = True,

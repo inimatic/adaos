@@ -1227,6 +1227,34 @@ class ApplicationStore:
     def list_installations(self) -> tuple[ApplicationInstallation, ...]:
         return tuple(sorted(self._list_current("installations", ApplicationInstallation.from_mapping), key=lambda item: item.application_id))
 
+    def addressed_component_installations(
+        self, component_refs: frozenset[str],
+    ) -> tuple[ApplicationInstallation, ...] | None:
+        """Verify matching owner records between two scoped index reads."""
+        from .registry_navigation import InstallationCandidate, NavigationProjectionUnavailable
+
+        navigation = self._navigation_projection()
+        matches = navigation.installed_component_candidates(component_refs)
+        if matches is None:
+            return None
+        by_installation: dict[InstallationCandidate, set[str]] = {}
+        for ref, candidate in matches:
+            by_installation.setdefault(candidate, set()).add(ref)
+        installations = []
+        for candidate, refs in by_installation.items():
+            try:
+                current = self.get_installation(candidate.application_id)
+            except (FileNotFoundError, ApplicationStoreError, ValueError) as exc:
+                raise NavigationProjectionUnavailable("installed_component_source_unavailable") from exc
+            observed = {item["component_ref"] for item in current.component_refs} & component_refs
+            if (current.status == "removed" or current.revision != candidate.revision
+                    or current.installed_release_digest != candidate.release_digest or observed != refs):
+                raise NavigationProjectionUnavailable("installed_component_source_changed")
+            installations.append(current)
+        if navigation.installed_component_candidates(component_refs) != matches:
+            raise NavigationProjectionUnavailable("installed_component_membership_changed")
+        return tuple(sorted(installations, key=lambda item: item.application_id))
+
     def save_installation(self, value: ApplicationInstallation, *, expected_revision: int) -> ApplicationInstallation:
         self.get_application(value.application_id)
         return self._save_revisioned("installations", value.application_id, value, expected_revision=expected_revision, loader=ApplicationInstallation.from_mapping)

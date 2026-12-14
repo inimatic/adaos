@@ -201,22 +201,17 @@ class ApplicationCBSService:
         requested = str(application_ref or "").strip()
         canonical_ref = self.resolve_application_ref(requested)
         expected_release = str(project_release_digest or "").strip()
-        if expected_release:
-            admission = NativeApplicationCBSAdmissionService(
-                self.state_dir
-            ).find_by_project_release(
-                expected_release,
-                application_ref=canonical_ref,
-            )
-            if (
-                admission is not None
-                and admission.get("application_ref") == canonical_ref
-            ):
-                exact = self.inspect_digest(
-                    canonical_ref, str(admission.get("compilation_digest") or "")
-                )
-                if exact is not None:
-                    return exact
+        admission = self._inspect_admission(canonical_ref, expected_release) if expected_release else None
+        return self._inspect_requirement_source(requested, canonical_ref, expected_release, admission)
+
+    def _inspect_requirement_source(
+        self, requested: str, canonical_ref: str, expected_release: str, admission: Mapping[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        requested = requested.strip()
+        if expected_release and admission is not None:
+            exact = self.inspect_digest(canonical_ref, str(admission.get("compilation_digest") or ""))
+            if exact is not None:
+                return exact
 
         pointer_path = (
             self.semantic_sources_root
@@ -434,9 +429,12 @@ class ApplicationCBSService:
     ) -> dict[str, Any] | None:
         """Return the latest exact release admission, when one exists."""
 
-        canonical_ref = self.resolve_application_ref(application_ref)
+        return self._inspect_admission(
+            self.resolve_application_ref(application_ref), str(project_release_digest or "").strip(),
+        )
+
+    def _inspect_admission(self, canonical_ref: str, expected_release: str) -> dict[str, Any] | None:
         service = NativeApplicationCBSAdmissionService(self.state_dir)
-        expected_release = str(project_release_digest or "").strip()
         if expected_release:
             admission = service.find_by_project_release(
                 expected_release,
@@ -585,6 +583,7 @@ class ApplicationCBSService:
         runtime_selection: Mapping[str, Any] | None = None,
         local_development: Mapping[str, Any] | None = None,
         workspace_lock: Mapping[str, Any] | None = None,
+        compatibility_application_ref: str | None = None,
     ) -> dict[str, Any]:
         """Build the compact read-only CBS lifecycle shown by Applications.
 
@@ -595,14 +594,18 @@ class ApplicationCBSService:
 
         selection = dict(runtime_selection or {})
         expected_release = str(selection.get("release_digest") or "").strip()
-        compilation = self.inspect_requirement_source(
-            application_ref,
-            project_release_digest=expected_release or None,
-        )
-        admission = self.inspect_admission(
-            application_ref,
-            project_release_digest=expected_release or None,
-        )
+        canonical_ref = self.resolve_application_ref(application_ref)
+        admission = self._inspect_admission(canonical_ref, expected_release) if expected_release else None
+        compilation = self._inspect_requirement_source(application_ref, canonical_ref, expected_release, admission)
+        if compilation is None and compatibility_application_ref and compatibility_application_ref != application_ref:
+            application_ref = compatibility_application_ref
+            fallback_ref = self.resolve_application_ref(application_ref)
+            if expected_release and fallback_ref != canonical_ref:
+                admission = self._inspect_admission(fallback_ref, expected_release)
+            canonical_ref = fallback_ref
+            compilation = self._inspect_requirement_source(application_ref, canonical_ref, expected_release, admission)
+        if not expected_release:
+            admission = self._inspect_admission(canonical_ref, expected_release)
         development = dict(local_development or {})
         trial = (
             dict(development.get("trial"))

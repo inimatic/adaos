@@ -2987,26 +2987,14 @@ def get_application(
                 )
 
                 cbs = ApplicationCBSService(state_dir)
-                canonical_application_ref = f"application:{token}"
-                selected_release = str(
-                    (selection_value or {}).get("release_digest") or ""
-                ).strip()
-                application_ref = (
-                    canonical_application_ref
-                    if cbs.inspect_requirement_source(
-                        canonical_application_ref,
-                        project_release_digest=selected_release or None,
-                    )
-                    is not None
-                    else compatibility_application_ref
-                )
                 workspace_lock = load_workspace_lock(
                     Path(require_ctx("sdk.applications").paths.workspace_dir())
                     / ".adaos"
                     / "workspace.lock.json"
                 )
                 model["cbs_lifecycle"] = cbs.lifecycle_projection(
-                    application_ref,
+                    f"application:{token}",
+                    compatibility_application_ref=compatibility_application_ref,
                     runtime_selection=selection_value,
                     local_development=local,
                     workspace_lock=(
@@ -3038,7 +3026,7 @@ def list_application_components(
 def get_component_application_owner_index(
     component_refs: Iterable[str],
 ) -> dict[str, list[dict[str, str]]]:
-    """Project a bounded set of installed components in one reference scan."""
+    """Find the current Application owners of the requested installed components."""
 
     requested = {
         str(component_ref or "").strip()
@@ -3048,7 +3036,7 @@ def get_component_application_owner_index(
     if not requested:
         return {}
     service = _service()
-    references = service.component_references().get("components") or {}
+    references = service.component_references(component_refs=requested).get("components") or {}
     applications: dict[str, dict[str, str] | None] = {}
     result: dict[str, list[dict[str, str]]] = {}
     for reference in requested:

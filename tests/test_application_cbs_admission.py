@@ -1032,7 +1032,7 @@ def test_ui_admission_proves_logical_presentation_from_exact_skill_package(
 
 
 def test_exact_application_release_admits_every_requirement_and_plan(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plan, store = _release(tmp_path)
     compilation = _compilation()
@@ -1074,17 +1074,29 @@ def test_exact_application_release_admits_every_requirement_and_plan(
         for item in catalog["records"].values()
     )
 
-    projection = ApplicationCBSService(tmp_path / "state").lifecycle_projection(
-        "scenario:mail_client",
-        runtime_selection={
-            "source": "local_trial",
-            "release_digest": plan.release.release_digest,
-            "revision": 1,
-        },
-    )
+    exact_reads = []
+    native_read = NativeApplicationCBSAdmissionService.find_by_project_release
+
+    def observe_admission(owner, release_digest, *, application_ref=None):
+        exact_reads.append((application_ref, release_digest))
+        return native_read(owner, release_digest, application_ref=application_ref)
+
+    monkeypatch.setattr(NativeApplicationCBSAdmissionService, "find_by_project_release", observe_admission)
+    cbs = ApplicationCBSService(tmp_path / "state")
+    selection = {"source": "local_trial", "release_digest": plan.release.release_digest, "revision": 1}
+    projection = cbs.lifecycle_projection("scenario:mail_client", runtime_selection=selection)
     assert projection["resolution"]["status"] == "admitted"
     assert projection["resolution"]["requirements_resolved"] == 2
     assert projection["plan"]["status"] == "ready"
+    assert exact_reads == [("scenario:mail_client", plan.release.release_digest)]
+
+    exact_reads.clear()
+    assert cbs.lifecycle_projection(
+        "application:mail_client", compatibility_application_ref="scenario:mail_client", runtime_selection=selection,
+    ) == projection
+    assert exact_reads == [
+        ("application:mail_client", plan.release.release_digest), ("scenario:mail_client", plan.release.release_digest),
+    ]
 
 
 def test_exact_release_publishes_and_imports_shared_semantic_registry(

@@ -976,13 +976,19 @@ class ApplicationService:
             "result": result,
         }
 
-    def component_references(self) -> dict[str, Any]:
+    def component_references(self, *, component_refs: Iterable[str] | None = None) -> dict[str, Any]:
+        requested = frozenset(component_refs) if component_refs is not None else None
+        installations = self.store.addressed_component_installations(requested) if requested is not None else None
+        if installations is None:
+            installations = self.store.list_installations()
         references: dict[str, list[dict[str, Any]]] = {}
-        for installation in self.store.list_installations():
+        for installation in installations:
             if installation.status == "removed":
                 continue
             for component in installation.component_refs:
                 key = str(component["component_ref"])
+                if requested is not None and key not in requested:
+                    continue
                 references.setdefault(key, []).append(
                     {
                         "application_id": installation.application_id,

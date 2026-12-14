@@ -674,7 +674,8 @@ def test_component_application_owners_use_bounded_reference_index(monkeypatch) -
         store = Store()
 
         @staticmethod
-        def component_references():
+        def component_references(*, component_refs):
+            assert component_refs <= {"skill:gmail", "skill:unknown"}
             calls["references"] += 1
             return {
                 "components": {
@@ -704,6 +705,46 @@ def test_component_application_owners_use_bounded_reference_index(monkeypatch) -
         "skill:unknown": [],
     }
     assert calls["references"] == 3
+
+
+def test_prepared_component_owner_query_reads_only_matching_installations(tmp_path, monkeypatch) -> None:
+    from dataclasses import replace
+
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.applications.service import ApplicationService
+    from adaos.services.applications.store import ApplicationStore
+    from test_application_registry_navigation import application, installation, release
+
+    store = ApplicationStore(tmp_path)
+    values = {}
+    for app_id, skill in (("mail_reader", "mail"), ("other_app", "push"), ("removed_app", "mail")):
+        definition = application(app_id, app_id)
+        store.save_application(definition, expected_revision=0)
+        exact = release(definition, app_id, supporting=(f"skill:{skill}",))
+        store.put_release(exact)
+        value = installation(exact, status="removed" if app_id == "removed_app" else "active")
+        values[app_id] = store.save_installation(value, expected_revision=0)
+    navigation = ApplicationRegistryProjection(tmp_path).navigation
+    navigation.rebuild(store)
+    monkeypatch.setattr(applications, "_service", lambda: ApplicationService(store))
+    native_installation = store.get_installation
+    hydrated = []
+
+    def observe_installation(application_id):
+        hydrated.append(application_id)
+        return native_installation(application_id)
+
+    monkeypatch.setattr(store, "get_installation", observe_installation)
+    monkeypatch.setattr(store, "list_installations", lambda: pytest.fail("addressed owner lookup scanned every installation"))
+    navigation.begin_installation(replace(values["other_app"], revision=2, status="removed"))
+
+    assert applications.get_component_application_owner_index(("skill:mail", "skill:unknown")) == {
+        "skill:mail": [{"application_id": "mail_reader", "title": "Mail_Reader"}], "skill:unknown": [],
+    }
+    assert hydrated == ["mail_reader"]
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_projection_pending"):
+        applications.get_component_application_owners("skill:push")
 
 
 def test_sdk_component_placement_plans_forward_exact_cas_context(monkeypatch) -> None:
