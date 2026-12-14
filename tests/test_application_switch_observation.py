@@ -1108,6 +1108,26 @@ def test_candidate_cut_unavailable_is_diagnosed_without_expansion(observation_fi
     assert result["condition"] == "candidate_cut_unavailable"
 
 
+def test_switch_observation_discards_superseded_candidates_before_materialization_reads(observation_fixture, monkeypatch):
+    from adaos.services import application_registry_projection as registry_module
+
+    fixture = observation_fixture
+
+    def candidates(*args, **kwargs):
+        result = fixture.batch(*args, **kwargs)
+        assert convergence.claim_navigation(fixture.webspace, "nav:replacement",
+                                            target=convergence.NavigationTarget("warm"))
+        return result
+
+    monkeypatch.setattr(registry_module, "ApplicationRegistryProjection", lambda _:
+        SimpleNamespace(navigation=SimpleNamespace(scenario_open_candidates=candidates)))
+    monkeypatch.setattr(runtime, "_scenario_switch_materialization_identity",
+                        lambda **_: pytest.fail("a superseded switch observation resolved a candidate"))
+    result = observe_application_switches(fixture.webspace)
+    assert result["state"] == "changing" and result["entries"] == []
+    assert result["condition"] == "navigation_fence_changed"
+
+
 def test_current_cache_envelope_cannot_certify_a_different_release_payload(observation_fixture):
     fixture = observation_fixture
     identity = fixture.identity("warm")

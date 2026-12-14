@@ -451,6 +451,18 @@ def observe_application_switches(
             )
         finally:
             mark("candidate_discovery_batch", stage_started)
+        # A newer navigation can land while the addressed registry read runs.
+        # Detect it before resolving these candidates' native release and view facts.
+        stage_started = time.perf_counter()
+        try:
+            changed = _navigation_change_condition(webspace_id, fence=fence, projected=projected, status=status)
+        except (sqlite3.Error, OSError, RuntimeError, ValueError):
+            changed = "owner_observation_unavailable"
+        mark("candidate_navigation_recheck", stage_started)
+        if changed is not None:
+            return unavailable_application_switches(
+                webspace_id, "observation_changed", state="changing", condition=changed,
+            )
     unqualified = 0
     for scenario in candidates:
         candidate = candidate_reads.get(f"scenario:{scenario}")
