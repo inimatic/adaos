@@ -16,7 +16,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.capability_binding_state import (
@@ -325,17 +325,25 @@ class NativeApplicationCBSAdmissionService:
         return admission
 
     def inspect(self, application_ref: str) -> dict[str, Any] | None:
+        pointer = self._admission_pointer(application_ref)
+        return self._pointed_admission(application_ref, pointer) if pointer is not None else None
+
+    def _admission_pointer(self, application_ref: str) -> dict[str, Any] | None:
         directory = self.root / _key(application_ref)
         pointer_path = directory / "latest.json"
-        if not pointer_path.is_file():
+        try:
+            pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
             return None
-        pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
         if (
-            not isinstance(pointer, Mapping)
+            not isinstance(pointer, dict)
             or pointer.get("schema") != CBS_ADMISSION_POINTER_SCHEMA
             or pointer.get("application_ref") != application_ref
         ):
             raise NativeApplicationCBSAdmissionError("invalid CBS admission pointer")
+        return pointer
+
+    def _pointed_admission(self, application_ref: str, pointer: Mapping[str, Any]) -> dict[str, Any]:
         digest = str(pointer.get("admission_digest") or "")
         record = self.get_exact(application_ref, digest)
         if (pointer.get("compilation_digest") != record["compilation_digest"]
@@ -363,6 +371,35 @@ class NativeApplicationCBSAdmissionService:
             raise NativeApplicationCBSAdmissionError("CBS admission record address mismatch")
         return verified
 
+    @staticmethod
+    def _release_addresses(pointer: Mapping[str, Any]) -> dict[str, str | None] | None:
+        if "release_addresses" not in pointer and "release_addresses_digest" not in pointer:
+            return None
+        addresses = pointer.get("release_addresses")
+        latest_release = pointer.get("project_release_digest")
+        if (
+            not isinstance(addresses, dict) or not isinstance(latest_release, str)
+            or canonical_payload_digest(addresses) != pointer.get("release_addresses_digest")
+            or latest_release not in addresses or addresses[latest_release] not in (None, pointer.get("admission_digest"))
+        ):
+            raise NativeApplicationCBSAdmissionError("CBS admission release address index is invalid")
+        return addresses
+
+    def _historical_records(self, application_ref: str) -> Iterator[Mapping[str, Any]]:
+        owner_directory = _key(application_ref) if application_ref else "*"
+        for path in sorted(self.root.glob(f"{owner_directory}/records/*.json")):
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise NativeApplicationCBSAdmissionError(f"cannot read CBS admission record: {path}") from exc
+            if not isinstance(value, Mapping):
+                raise NativeApplicationCBSAdmissionError(f"CBS admission record must be an object: {path}")
+            yield value
+
+    @staticmethod
+    def _remember_release_address(addresses: dict[str, str | None], release: str, digest: str) -> None:
+        addresses[release] = digest if addresses.get(release, digest) == digest else None
+
     def find_by_project_release(
         self,
         project_release_digest: str,
@@ -375,35 +412,33 @@ class NativeApplicationCBSAdmissionService:
         Application admission and the accepted Prototype/Scenario admission.
         They protect different lifecycle boundaries while sharing the same
         package closure.  Callers that know their Application identity must
-        therefore select it explicitly. A scoped historical lookup opens only
-        that owner's records. Unqualified lookups still check for ambiguity.
+        therefore select it explicitly. The owner's committed pointer either
+        addresses one historical admission or records ambiguity. Older owner
+        records and unqualified callers retain the history scan.
         """
 
         expected = str(project_release_digest or "").strip().lower()
         expected_application = str(application_ref or "").strip()
         if expected_application:
-            current = self.inspect(expected_application)
-            if (
-                current is not None
-                and str(current.get("project_release_digest") or "").lower()
-                == expected
-            ):
-                return current
+            pointer = self._admission_pointer(expected_application)
+            if pointer is not None:
+                if str(pointer.get("project_release_digest") or "").lower() == expected:
+                    return self._pointed_admission(expected_application, pointer)
+                addresses = self._release_addresses(pointer)
+                if addresses is not None:
+                    if expected not in addresses:
+                        return None
+                    admission_digest = addresses[expected]
+                    if admission_digest is None:
+                        raise NativeApplicationCBSAdmissionError(
+                            "ProjectRelease has more than one CBS admission revision without an exact latest pointer"
+                        )
+                    exact = self.get_exact(expected_application, admission_digest)
+                    if exact["project_release_digest"] != expected:
+                        raise NativeApplicationCBSAdmissionError("CBS admission release address differs from its record")
+                    return exact
         matches: list[dict[str, Any]] = []
-        if not self.root.is_dir():
-            return None
-        owner_directory = _key(expected_application) if expected_application else "*"
-        for path in sorted(self.root.glob(f"{owner_directory}/records/*.json")):
-            try:
-                value = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise NativeApplicationCBSAdmissionError(
-                    f"cannot read CBS admission record: {path}"
-                ) from exc
-            if not isinstance(value, Mapping):
-                raise NativeApplicationCBSAdmissionError(
-                    f"CBS admission record must be an object: {path}"
-                )
+        for value in self._historical_records(expected_application):
             if str(value.get("project_release_digest") or "").lower() != expected:
                 continue
             record_application = str(value.get("application_ref") or "")
@@ -858,6 +893,18 @@ class NativeApplicationCBSAdmissionService:
         record_path = directory / "records" / f"{digest.removeprefix('sha256:')}.json"
         pointer_path = directory / "latest.json"
         with mutation_lock(self.writer_lock_path):
+            pointer = {
+                "schema": CBS_ADMISSION_POINTER_SCHEMA,
+                "application_ref": application_ref,
+                "admission_digest": digest,
+                "compilation_digest": record["compilation_digest"],
+                "project_release_digest": record["project_release_digest"],
+            }
+            addresses = self._prepare_release_addresses(application_ref)
+            if addresses is not None:
+                self._remember_release_address(addresses, record["project_release_digest"], digest)
+                pointer["release_addresses"] = addresses
+                pointer["release_addresses_digest"] = canonical_payload_digest(addresses)
             if record_path.is_file():
                 existing = json.loads(record_path.read_text(encoding="utf-8"))
                 if existing != dict(record):
@@ -866,16 +913,30 @@ class NativeApplicationCBSAdmissionService:
                     )
             else:
                 atomic_write_json(record_path, record)
-            atomic_write_json(
-                pointer_path,
-                {
-                    "schema": CBS_ADMISSION_POINTER_SCHEMA,
-                    "application_ref": application_ref,
-                    "admission_digest": digest,
-                    "compilation_digest": record["compilation_digest"],
-                    "project_release_digest": record["project_release_digest"],
-                },
-            )
+            # The immutable record precedes the one owner publication of both
+            # the latest selection and its historical lookup addresses.
+            atomic_write_json(pointer_path, pointer)
+
+    def _prepare_release_addresses(self, application_ref: str) -> dict[str, str | None] | None:
+        try:
+            previous = self._admission_pointer(application_ref)
+            addresses = self._release_addresses(previous) if previous is not None else None
+            if addresses is not None:
+                return addresses
+        except (OSError, ValueError):
+            # An authorized native admission can reconstruct a damaged pointer
+            # from the immutable sources it owns.
+            pass
+        addresses = {}
+        try:
+            for value in self._historical_records(application_ref):
+                verified = self._validate_record(value, application_ref=application_ref)
+                self._remember_release_address(addresses, verified["project_release_digest"], verified["admission_digest"])
+        except (OSError, ValueError, KeyError, TypeError):
+            # Retain exact current publication even if legacy history cannot
+            # be indexed. Historical readers keep their existing validation.
+            return None
+        return addresses
 
     @staticmethod
     def _validate_record(

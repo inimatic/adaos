@@ -1419,6 +1419,101 @@ def test_scoped_historical_admission_survives_an_unrelated_damaged_record(tmp_pa
         service.find_by_project_release(plan.release.release_digest)
 
 
+def test_scoped_historical_admission_reads_only_its_committed_release_address(tmp_path: Path, monkeypatch) -> None:
+    plan, store = _release(tmp_path)
+    successor = replace(plan, release=replace(plan.release, version="1.0.1", release_digest=None).seal())
+    owner = "scenario:mail_client"
+    service = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW)
+    first = service.admit(application_ref=owner, compilation=_compilation(), release_plan=plan,
+                          package_store=store, workspace_ref="trial:previous")
+    service.admit(application_ref=owner, compilation=_compilation(), release_plan=successor,
+                  package_store=store, workspace_ref="trial:current")
+    read_text = Path.read_text
+    reads = []
+
+    def track(path, *args, **kwargs):
+        if path.parent.name == "records" and path.is_relative_to(service.root):
+            reads.append(path.stem)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", track)
+    assert service.find_by_project_release(plan.release.release_digest, application_ref=owner) == first
+    assert reads == [first["admission_digest"].removeprefix("sha256:")]
+
+
+def test_scoped_historical_admission_awaits_the_owner_pointer_after_an_interrupted_append(tmp_path: Path, monkeypatch) -> None:
+    from adaos.services.applications import cbs_admission
+
+    plan, store = _release(tmp_path)
+    successor = replace(plan, release=replace(plan.release, version="1.0.1", release_digest=None).seal())
+    owner = "scenario:mail_client"
+    service = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW)
+    first = service.admit(application_ref=owner, compilation=_compilation(), release_plan=plan,
+                          package_store=store, workspace_ref="trial:previous")
+    write = cbs_admission.atomic_write_json
+
+    def hold_pointer(path, value):
+        if path.name == "latest.json":
+            raise OSError("fixture interrupted admission publication")
+        write(path, value)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(cbs_admission, "atomic_write_json", hold_pointer)
+        with pytest.raises(OSError, match="interrupted admission publication"):
+            service.admit(application_ref=owner, compilation=_compilation(), release_plan=successor,
+                          package_store=store, workspace_ref="trial:current")
+    assert service.find_by_project_release(plan.release.release_digest, application_ref=owner) == first
+    assert service.find_by_project_release(successor.release.release_digest, application_ref=owner) is None
+    current = service.admit(application_ref=owner, compilation=_compilation(), release_plan=successor,
+                            package_store=store, workspace_ref="trial:current")
+    assert service.find_by_project_release(current["project_release_digest"], application_ref=owner) == current
+
+
+def test_scoped_historical_admission_keeps_ambiguity_after_the_current_release_moves(tmp_path: Path) -> None:
+    from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionError
+
+    plan, store = _release(tmp_path)
+    successor = replace(plan, release=replace(plan.release, version="1.0.1", release_digest=None).seal())
+    owner = "scenario:mail_client"
+    service = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW)
+    for room in ("trial:first", "trial:reassessed"):
+        service.admit(application_ref=owner, compilation=_compilation(), release_plan=plan,
+                      package_store=store, workspace_ref=room)
+    service.admit(application_ref=owner, compilation=_compilation(), release_plan=successor,
+                  package_store=store, workspace_ref="trial:current")
+    with pytest.raises(NativeApplicationCBSAdmissionError, match="more than one CBS admission revision"):
+        service.find_by_project_release(plan.release.release_digest, application_ref=owner)
+
+
+def test_native_republication_prepares_and_repairs_legacy_release_addresses(tmp_path: Path) -> None:
+    from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionError, _key
+
+    plan, store = _release(tmp_path)
+    successor = replace(plan, release=replace(plan.release, version="1.0.1", release_digest=None).seal())
+    owner = "scenario:mail_client"
+    service = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW)
+    first = service.admit(application_ref=owner, compilation=_compilation(), release_plan=plan,
+                          package_store=store, workspace_ref="trial:previous")
+    current = service.admit(application_ref=owner, compilation=_compilation(), release_plan=successor,
+                            package_store=store, workspace_ref="trial:current")
+    pointer = service.root / _key(owner) / "latest.json"
+    legacy = json.loads(pointer.read_text(encoding="utf-8"))
+    legacy.pop("release_addresses")
+    legacy.pop("release_addresses_digest")
+    pointer.write_text(json.dumps(legacy), encoding="utf-8")
+    assert service.find_by_project_release(plan.release.release_digest, application_ref=owner) == first
+
+    service._put(current)
+    prepared = json.loads(pointer.read_text(encoding="utf-8"))
+    assert prepared["release_addresses"][plan.release.release_digest] == first["admission_digest"]
+    prepared["release_addresses"][plan.release.release_digest] = "sha256:" + "0" * 64
+    pointer.write_text(json.dumps(prepared), encoding="utf-8")
+    with pytest.raises(NativeApplicationCBSAdmissionError, match="release address index is invalid"):
+        service.find_by_project_release(plan.release.release_digest, application_ref=owner)
+    service._put(current)
+    assert service.find_by_project_release(plan.release.release_digest, application_ref=owner) == first
+
+
 def _imported_requirement_projection(application_ref: str, release_digest: str) -> dict:
     compilation = _compilation()
     projection = {
