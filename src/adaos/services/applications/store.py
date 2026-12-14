@@ -292,7 +292,9 @@ class ApplicationStore:
         return tuple(definitions), digests
 
     def navigation_source_digest(
-        self, release_refs: Iterable[tuple[str, str]], *, definition_digests: Mapping[Path, str] | None = None,
+        self, release_refs: Iterable[tuple[str, str]], *,
+        definition_digests: Mapping[Path, str] | None = None,
+        release_record_digests: Mapping[tuple[str, str], str] | None = None,
     ) -> str | None:
         """Fingerprint the exact sources of a prepared navigation generation."""
         root = self.root
@@ -308,11 +310,15 @@ class ApplicationStore:
         sidecars = tuple(path.with_name(path.name + suffix) for path in channels for suffix in ("-wal", "-journal"))
         if any(path.exists() for path in sidecars):
             return None
-        releases = {self._release_path(app_id, digest) for app_id, digest in release_refs}
+        releases = {self._release_path(app_id, digest): (app_id, digest) for app_id, digest in release_refs}
+        known_digests = dict(definition_digests)
+        if release_record_digests:
+            known_digests.update({path: release_record_digests[ref].removeprefix("sha256:")
+                                  for path, ref in releases.items() if ref in release_record_digests})
         contents = []
         try:
-            for path in sorted(set(paths) | releases | definition_digests.keys()):
-                digest = definition_digests.get(path)
+            for path in sorted(set(paths) | releases.keys() | definition_digests.keys()):
+                digest = known_digests.get(path)
                 if digest is None:
                     try:
                         with path.open("rb") as source:

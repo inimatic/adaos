@@ -619,10 +619,12 @@ def test_clean_restart_reuses_navigation_only_for_exact_native_sources(registry,
     assert r.nav.work_state() == "operations_unprepared"
 
 
-def test_navigation_rebuild_reads_definition_once_and_preserves_source_digest(registry, monkeypatch):
+def test_navigation_rebuild_reuses_verified_definition_and_release_bytes(registry, monkeypatch):
     r = registry
     current = r.store._current_path("definitions", "sample")
     current.write_bytes(current.read_bytes() + b"\r\n")
+    release = r.store._release_path("sample", r.beta.release_digest)
+    release.write_bytes(release.read_bytes() + b"\r\n")
     retained = r.store._current_path("definitions", "retained").with_name("previous.json")
     retained.parent.mkdir()
     retained.write_text("{}", encoding="utf-8")
@@ -634,8 +636,8 @@ def test_navigation_rebuild_reads_definition_once_and_preserves_source_digest(re
     metadata_probes = []
 
     def observe_open(path, mode="r", *args, **kwargs):
-        if path == current and mode in {"r", "rb"}:
-            reads.append(mode)
+        if path in (current, release) and mode in {"r", "rb"}:
+            reads.append(path)
         return native_open(path, mode, *args, **kwargs)
 
     def observe_stat(path, *args, **kwargs):
@@ -647,7 +649,8 @@ def test_navigation_rebuild_reads_definition_once_and_preserves_source_digest(re
     monkeypatch.setattr(Path, "stat", observe_stat)
     rebuilt = r.nav.rebuild(r.store)
     assert rebuilt["definitions"] == 1
-    assert len(reads) == 1
+    assert reads.count(current) == 1
+    assert reads.count(release) == 1
     assert metadata_probes == []
     with r.nav._read() as con:
         assert r.projection._get_meta(con, registry_navigation._NAVIGATION_WITNESS_META_KEY)["source_digest"] == expected

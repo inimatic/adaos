@@ -1887,6 +1887,7 @@ class ApplicationNavigationProjection:
                 for release_digest in (channel_set.get("channels") or {}).values() if release_digest
             )
             release_refs = sorted(set(pending_releases))
+            release_record_digests = {}
             for app_id, release_digest in release_refs:
                 check_cancelled()
                 if (not release_digest.startswith("sha256:") or len(release_digest) != 71
@@ -1895,13 +1896,16 @@ class ApplicationNavigationProjection:
                 # Rebuild verifies the authoritative release, rather than
                 # trusting an immutable row from an unsealed earlier epoch.
                 try:
-                    release = store.get_release(app_id, release_digest)
+                    release, record_digest = store._verified_release_record(app_id, release_digest)
                 except FileNotFoundError:
                     descriptor = None
                 else:
                     descriptor = prepare_release_interface(release)
+                    release_record_digests[(app_id, release_digest)] = record_digest
                 descriptors[(app_id, release_digest)] = descriptor
-            source_digest = store.navigation_source_digest(release_refs, definition_digests=definition_digests)
+            source_digest = store.navigation_source_digest(
+                release_refs, definition_digests=definition_digests, release_record_digests=release_record_digests,
+            )
             with self._write() as con:
                 check_cancelled()
                 if int(self._state(con)["generation"]) != generation:
