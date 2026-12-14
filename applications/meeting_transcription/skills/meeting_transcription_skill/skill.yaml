@@ -1,0 +1,180 @@
+name: meeting_transcription_skill
+version: 0.1.0
+description: Очередь CPU-распознавания, диаризация и редактирование стенограммы.
+entry: handlers/main.py
+default_tool: snapshot
+supported_locales: [ru]
+runtime:
+  python: '3.11'
+  sdk_only: true
+  activation:
+    mode: eager
+    startup_allowed: true
+    background_refresh: true
+dependencies: []
+capabilities: [workspace.read, workspace.write, storage.relational, storage.blob]
+events:
+  subscribe: [sys.ready, subnet.stopping]
+  publish: []
+lifecycle:
+  drain: drain
+  dispose: drain
+  rehydrate: rehydrate
+tools:
+  - name: snapshot
+    entry: handlers.main:snapshot
+    description: Список записей и заданий с прогрессом выбранной обработки.
+    side_effects: none
+    permissions: [workspace.read]
+    input_schema:
+      type: object
+      properties:
+        job_id: {type: string, maxLength: 32}
+      additionalProperties: false
+    output_schema: {type: object, required: [ok, recordings, jobs, task]}
+  - name: enqueue
+    entry: handlers.main:enqueue
+    description: Поставить запись или заданный интервал в очередь CPU.
+    side_effects: local_write
+    permissions: [workspace.write]
+    input_schema:
+      type: object
+      required: [recording_id]
+      additionalProperties: false
+      properties:
+        recording_id: {type: string, pattern: '^[0-9a-f]{64}$'}
+        start_s: {type: number, minimum: 0}
+        end_s: {type: [number, 'null'], minimum: 0}
+        channel: {enum: [mix, left, right]}
+    output_schema: {type: object, required: [ok, job_id]}
+  - name: cancel
+    entry: handlers.main:cancel
+    description: Остановить выбранную обработку по её ревизии.
+    side_effects: local_write
+    permissions: [workspace.write]
+    input_schema:
+      type: object
+      required: [run_id, revision]
+      additionalProperties: false
+      properties:
+        run_id: {type: string, pattern: '^[0-9a-f]{32}$'}
+        revision: &revision {type: integer, minimum: 1}
+    output_schema: &result {type: object, required: [ok]}
+  - name: resume
+    entry: handlers.main:resume
+    description: Повторить остановленное задание с сохранённых контрольных точек.
+    side_effects: local_write
+    permissions: [workspace.write]
+    input_schema:
+      type: object
+      required: [job_id, revision]
+      additionalProperties: false
+      properties:
+        job_id: &job {type: string, pattern: '^[0-9a-f]{32}$'}
+        revision: *revision
+    output_schema: *result
+  - name: transcript
+    entry: handlers.main:transcript
+    description: Постраничное чтение реплик с фильтром проверки и списком говорящих.
+    side_effects: none
+    permissions: [workspace.read]
+    input_schema:
+      type: object
+      additionalProperties: false
+      properties:
+        job_id: {type: string, maxLength: 32}
+        only_review: {type: boolean}
+        cursor: {type: string, pattern: '^([0-9]{1,8})?$'}
+    output_schema: {type: object, required: [ok, items, total, speakers, speaker_options, merge_options]}
+  - name: reply
+    entry: handlers.main:reply
+    description: Получить текст, говорящего и ревизию выбранной реплики.
+    side_effects: none
+    permissions: [workspace.read]
+    input_schema: &reply_query
+      type: object
+      additionalProperties: false
+      properties:
+        job_id: {type: string, maxLength: 32}
+        reply_id: {type: integer, minimum: 0}
+    output_schema: {type: object, required: [ok, records]}
+  - name: listen
+    entry: handlers.main:listen
+    description: Прослушать короткий фрагмент исходной записи по выбранной реплике.
+    side_effects: none
+    permissions: [workspace.read]
+    input_schema: *reply_query
+    output_schema: {type: object, required: [ok, clip]}
+  - name: edit_reply
+    entry: handlers.main:edit_reply
+    description: Сохранить правку текста или говорящего в выбранной реплике.
+    side_effects: local_write
+    permissions: [workspace.write]
+    input_schema:
+      type: object
+      required: [job_id, reply_id, revision, text]
+      additionalProperties: false
+      properties:
+        job_id: *job
+        reply_id: {type: integer, minimum: 1}
+        revision: *revision
+        text: {type: string, maxLength: 16000}
+        speaker_id: {type: integer, minimum: 0}
+    output_schema: *result
+  - name: edit_speaker
+    entry: handlers.main:edit_speaker
+    description: Переименовать метку говорящего или объединить её с другой.
+    side_effects: local_write
+    permissions: [workspace.write]
+    input_schema:
+      type: object
+      required: [job_id, speaker_id, revision]
+      additionalProperties: false
+      properties:
+        job_id: *job
+        speaker_id: {type: integer, minimum: 1}
+        revision: *revision
+        name: {type: string, maxLength: 120}
+        into_id: {type: [integer, 'null'], minimum: 0}
+    output_schema: *result
+  - name: export_job
+    entry: handlers.main:export_job
+    description: Подготовить снимок текущей редакции стенограммы к скачиванию.
+    side_effects: local_write
+    permissions: [workspace.write, storage.blob]
+    input_schema:
+      type: object
+      required: [job_id, format_name]
+      additionalProperties: false
+      properties:
+        job_id: *job
+        format_name: {enum: [md, json, vtt]}
+    output_schema: {type: object, required: [ok, url, filename]}
+  - name: read_export
+    entry: handlers.main:read_export
+    description: Проверить точный объект перед отдачей экспорта через Core.
+    side_effects: none
+    permissions: [workspace.read, storage.blob]
+    input_schema:
+      type: object
+      required: [ref]
+      additionalProperties: false
+      properties:
+        ref: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
+        field_id: {type: string}
+        webspace_id: {type: string}
+    output_schema: {type: object, required: [ok, ref]}
+  - name: drain
+    entry: handlers.main:drain
+    description: Освободить локальный вычислитель перед сменой runtime.
+    side_effects: local_write
+    permissions: [workspace.write]
+    input_schema: &lifecycle_input {type: object, additionalProperties: true}
+    output_schema: {type: object, required: [ok, drained]}
+  - name: rehydrate
+    entry: handlers.main:rehydrate
+    description: Поднять вычислитель с сохранённой очередью.
+    side_effects: local_write
+    permissions: [workspace.write]
+    input_schema: *lifecycle_input
+    output_schema: {type: object, required: [ok, rehydrated]}
