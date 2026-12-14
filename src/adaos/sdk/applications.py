@@ -1864,16 +1864,21 @@ def _enrich_application_models(
         }
     except (OSError, RuntimeError, ValueError, AttributeError):
         project_icons = {}
+    from adaos.services.contract_evolution.service import ContractEvolutionService
+
+    posture_addresses = []
+    for application_id, model in zip(application_ids, models, strict=True):
+        release = _active_release_for_webspace(model, webspace_id=webspace_id) or {}
+        posture_addresses.append(("application:" + application_id, str(release.get("release_digest") or "")))
+    postures = (
+        ContractEvolutionService(_state_dir()).application_projections(posture_addresses, detail=not compact)
+        if posture_addresses else []
+    )
     enriched: list[dict[str, Any]] = []
-    for model in models:
+    for model, posture in zip(models, postures, strict=True):
         application = model.get("application") or {}
         application_id = str(application.get("application_id") or "")
-        from adaos.services.contract_evolution.service import ContractEvolutionService
-        release = _active_release_for_webspace(model, webspace_id=webspace_id) or {}
-        model["contract_evolution"] = ContractEvolutionService(_state_dir()).application_projection(
-            "application:" + application_id,
-            consumer_digest=str(release.get("release_digest") or ""), detail=not compact,
-        )
+        model["contract_evolution"] = posture
         release_catalogs = [
             (
                 ((model.get(field) or {}).get("project_release") or {}).get("catalog")

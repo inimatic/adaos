@@ -10,7 +10,7 @@ from contextlib import contextmanager
 import json
 from pathlib import Path
 import sqlite3
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterator, Mapping, Sequence
 
 from .records import IDENTITIES, digest, utc_now, validate
 
@@ -130,19 +130,23 @@ class EvolutionStore:
              limit: int = 1000, current: bool = False) -> list[dict[str, Any]]:
         if schema not in IDENTITIES or not 1 <= limit <= 10000:
             raise ValueError("invalid Contract Evolution query")
-        clauses, params = ["schema=?"], [schema]
-        for key, value in (("application_ref", application_ref), ("consumer_digest", consumer_digest), ("change_id", change_id)):
-            if value is not None:
-                clauses.append(f"{key}=?")
-                params.append(value)
+        address = {"application_ref": application_ref, "consumer_digest": consumer_digest, "change_id": change_id}
+        selected = [(key, value) for key, value in address.items() if value is not None]
+        filters = [f"{key}=?" for key, _ in selected]
+        values = [value for _, value in selected]
+        clauses, params = ["schema=?", *filters], [schema, *values]
         with self.connection() as db:
             if current and db:
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assessment_heads'").fetchone():
-                    clauses.append("id IN (SELECT assessment_id FROM assessment_heads)")
+                    predicate = " WHERE " + " AND ".join(filters) if filters else ""
+                    clauses.append(f"id IN (SELECT assessment_id FROM assessment_heads{predicate})")
                 else:
                     # Read an earlier MVP store without mutating it. The next
                     # explicit assessment write initializes its head index.
-                    clauses.append("seq IN (SELECT MAX(seq) FROM records WHERE schema='adaos.consumer_contract_assessment.v1' GROUP BY application_ref,consumer_digest,change_id,json_extract(body,'$.environment_ref'))")
+                    predicate = " AND ".join(["schema='adaos.consumer_contract_assessment.v1'", *filters])
+                    clauses.append(f"""seq IN (SELECT MAX(seq) FROM records WHERE {predicate}
+                        GROUP BY application_ref,consumer_digest,change_id,json_extract(body,'$.environment_ref'))""")
+                params.extend(values)
             rows = db.execute("SELECT body FROM records WHERE " + " AND ".join(clauses) + " ORDER BY seq DESC LIMIT ?",
                               [*params, limit + 1]).fetchall() if db else []
         if len(rows) > limit:
@@ -153,9 +157,16 @@ class EvolutionStore:
         with self.connection(write=True) as db:
             self._event(db, kind, subject, refs)
 
-    def ticket_links(self) -> dict[str, str]:
+    def ticket_links(self, assessment_ids: Sequence[str] | None = None) -> dict[str, str]:
+        if assessment_ids is not None and not assessment_ids:
+            return {}
+        query = "SELECT assessment_id,ticket_id FROM links"
+        params = ()
+        if assessment_ids is not None:
+            query += " WHERE assessment_id IN (SELECT value FROM json_each(?))"
+            params = (json.dumps(list(assessment_ids)),)
         with self.connection() as db:
-            return dict(db.execute("SELECT assessment_id,ticket_id FROM links").fetchall()) if db else {}
+            return dict(db.execute(query, params).fetchall()) if db else {}
 
     def link_ticket(self, assessment_id: str, ticket_id: str):
         self.get(assessment_id)

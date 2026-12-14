@@ -42,6 +42,40 @@ def test_reads_do_not_create_state_and_tampering_is_rejected(tmp_path):
     assert len(service.store.events()["items"]) == 1
 
 
+def test_application_catalog_reuses_current_contract_lineage_for_the_selected_page(tmp_path, monkeypatch):
+    from adaos.sdk import applications
+    from adaos.services.contract_evolution.service import CHANGE
+    from adaos.services.contract_evolution.store import EvolutionStore
+
+    service = ContractEvolutionService(tmp_path)
+    entry = usage(service)
+    delta = change(service)
+    assessment = assess(service, entry, delta)
+    ticket = service.materialize_ticket(assessment["assessment_id"])
+    monkeypatch.setattr(applications, "_state_dir", lambda: tmp_path)
+    observed = []
+    original = EvolutionStore.list
+
+    def observe(store, schema, **options):
+        observed.append(schema)
+        return original(store, schema, **options)
+
+    monkeypatch.setattr(EvolutionStore, "list", observe)
+    peer = digest("other release")
+    models = [{"application": {"application_id": application_id}, "active_release": {"release_digest": release}}
+              for application_id, release in (("demo", entry["consumer_digest"]), ("other", peer))]
+    first, other = applications._enrich_application_models(models, development={}, webspace_id=None, compact=True)
+    assert first["contract_evolution"]["posture"] == "action_required"
+    assert first["contract_evolution"]["tickets"][0]["ticket_id"] == ticket["ticket_id"]
+    assert other["contract_evolution"]["posture"] == "unknown"
+    assert observed.count(CHANGE) == 1
+
+    change(service, "additive")
+    refreshed, _ = applications._enrich_application_models(models, development={}, webspace_id=None, compact=True)
+    assert refreshed["contract_evolution"]["assessment_count"] == 0
+    assert observed.count(CHANGE) == 2
+
+
 @pytest.mark.parametrize("classification,contract,complete,status,action", [
     ("breaking", "sdk:unused", True, "unaffected", False),
     ("additive", "sdk:example.run", True, "compatible", False),
