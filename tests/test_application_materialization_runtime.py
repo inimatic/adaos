@@ -7,6 +7,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import pytest
+
 from adaos.domain.application import RuntimeSelection
 from adaos.services.applications import materialization
 from adaos.services.applications.runtime_channel import RuntimeChannelSnapshot
@@ -191,6 +193,60 @@ def test_rejected_navigation_allows_addressed_refresh_of_the_previous_view(tmp_p
     assert calls[0][:2] == (room, 'applications')
     assert calls[0][2].startswith("refresh:")
     assert calls[0][3]["navigation_fence"] == "nav:missing"
+
+
+@pytest.mark.parametrize("case", ["matching", "changed", "unapplied", "older", "new_notice", "superseded"])
+def test_lifecycle_reconciliation_reuses_only_an_exact_applied_projection(tmp_path, monkeypatch, case):
+    from collections import OrderedDict
+    from adaos.services import component_updates
+    from adaos.services.scenario import webspace_runtime
+    from adaos.services.yjs import projection_convergence as convergence
+
+    for name in ("_projections", "_navigations", "_navigation_requests", "_selector_commits"):
+        monkeypatch.setattr(convergence, name, OrderedDict())
+    owner, _ = setup_requests(tmp_path, monkeypatch, total=1)
+    room, scenario = "isolated-0", "example"
+
+    def identity(dependencies):
+        return webspace_runtime.canonical_materialization_identity(
+            webspace_id=room, scenario_id=scenario, source_fingerprint="example-source",
+            policy_fingerprint="policy", dependencies_fingerprint=dependencies,
+            application_id="app0", application_release_digest="sha256:" + "a" * 64,
+            runtime_authority_digest="sha256:" + "b" * 64,
+        )
+
+    contract = {"generation": "exact-open", "scenario_id": scenario, "payload_hash": "payload",
+        "complete": True, "navigation_id": "nav:ordinary-open", "identity": identity("inputs")}
+    convergence.publish(room, contract, launch_surfaces=[], require_launch_surfaces=True)
+    if case != "unapplied":
+        assert convergence.acknowledge(room, "client", contract)["ok"]
+    if case == "older":
+        convergence._projections[room]["published_at"] = 1.0
+    monkeypatch.setattr(component_updates.ComponentUpdateService, "reconcile_local_trials",
+                        lambda *a, **k: int(case == "new_notice"))
+    monkeypatch.setattr(webspace_runtime, "_resolve_projection_refresh_space", lambda _: "workspace")
+
+    def observe(**kwargs):
+        assert kwargs["require_addressed"] is True
+        if case == "superseded":
+            assert convergence.claim_navigation(room, "nav:new-intent")
+        return identity("changed-dependency" if case == "changed" else "inputs")
+
+    monkeypatch.setattr(webspace_runtime, "_scenario_switch_materialization_identity", observe)
+    rebuilds = []
+
+    async def rebuild(target, **kwargs):
+        rebuilds.append(target)
+        current = convergence.runtime_refresh_basis(target) == kwargs["refresh_basis"]
+        return {"ok": current, "accepted": current, "error": None if current else "refresh_basis_changed"}
+
+    monkeypatch.setattr(webspace_runtime, "rebuild_webspace_from_sources", rebuild)
+    status = asyncio.run(materialization.reconcile_materializations(owner))[0]["status"]
+    assert status == ("pending" if case == "superseded" else "completed")
+    record = json.loads(materialization.request_path(tmp_path, "app0").read_text())
+    assert rebuilds == ([] if case == "matching" else [room])
+    assert record["observations"][0].get("retained_generation") == ("exact-open" if case == "matching" else None)
+    assert convergence.snapshot(room)["generation"] == "exact-open"
 
 
 def test_placement_only_changes_preserve_other_rooms_exact_materialization_receipts(tmp_path, monkeypatch):

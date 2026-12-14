@@ -293,6 +293,50 @@ def _record_materialization_observations(path: Path, request_digest: str, observ
     return current["status"]
 
 
+async def _already_materialized_generation(room: str, request: dict, navigation: dict) -> str | None:
+    """Settle a lifecycle obligation through an ordinary Open of the same cut."""
+    from adaos.services.runtime_executor import run_runtime_interactive
+    from adaos.services.scenario.webspace_runtime import (
+        _resolve_projection_refresh_space, _scenario_switch_materialization_identity,
+    )
+    from adaos.services.yjs.projection_convergence import (
+        retained_projection_contract, runtime_refresh_basis, runtime_refresh_status_write_async, snapshot,
+    )
+
+    scenario = navigation["scenario_id"]
+    if not scenario:
+        return None
+    applied = snapshot(room)
+    retained = retained_projection_contract(room, scenario)
+    if (retained is None or applied.get("state") != "applied"
+            or retained["generation"] != navigation["generation"] or applied.get("generation") != retained["generation"]):
+        return None
+    identity = retained["identity"]
+    if identity.get("application_id") != request["application_id"] or not identity.get("runtime_authority_digest"):
+        return None
+    requested_at = datetime.fromisoformat(request["requested_at"].replace("Z", "+00:00"))
+    if requested_at.tzinfo is None or float(applied.get("published_at") or 0) < requested_at.timestamp():
+        return None
+
+    def observe_inputs():
+        return _scenario_switch_materialization_identity(
+            webspace_id=room, scenario_id=scenario, source_mode=_resolve_projection_refresh_space(room),
+            require_addressed=True,
+        )
+
+    try:
+        current_identity = await run_runtime_interactive(observe_inputs)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if current_identity != identity:
+        return None
+    async with runtime_refresh_status_write_async(room, navigation["navigation_fence"]) as current:
+        if (current and runtime_refresh_basis(room) == navigation
+                and retained_projection_contract(room, scenario) == retained):
+            return retained["generation"]
+    return None
+
+
 async def reconcile_materializations(owner: Any, *, limit: int = 8, room_limit: int = 4,
                                     now: datetime | None = None) -> list[dict]:
     """Refresh current selected authority; never replay migrations or publications."""
@@ -337,20 +381,24 @@ async def reconcile_materializations(owner: Any, *, limit: int = 8, room_limit: 
                 try:
                     navigation = runtime_refresh_basis(room)
                     if navigation["ready"]:
-                        await asyncio.to_thread(lambda: ComponentUpdateService(state_dir=state).reconcile_local_trials(
+                        notices = await asyncio.to_thread(lambda: ComponentUpdateService(state_dir=state).reconcile_local_trials(
                             room, application_id=application_id))
                         if runtime_refresh_basis(room) != navigation:
                             observation = {"webspace_id": room, "ok": False, "reason": "refresh_basis_changed"}
                         else:
-                            result = await rebuild_webspace_from_sources(room, action="runtime_selection_refresh",
-                                source_of_truth="application_core_lifecycle", reseed_from_scenario=False,
-                                scenario_id=navigation["scenario_id"],
-                                scenario_resolution="active_projection" if navigation["scenario_id"] else None,
-                                request_id="refresh:" + uuid4().hex, refresh_basis=navigation)
-                            observation = {"webspace_id": room, "ok": bool(result.get("ok"))
-                                           and result.get("accepted") is not False}
-                            if not observation["ok"]:
-                                observation["reason"] = str(result.get("error") or "runtime_refresh_unqualified")[:120]
+                            generation = await _already_materialized_generation(room, request, navigation) if notices == 0 else None
+                            if generation is not None:
+                                observation = {"webspace_id": room, "ok": True, "retained_generation": generation}
+                            else:
+                                result = await rebuild_webspace_from_sources(room, action="runtime_selection_refresh",
+                                    source_of_truth="application_core_lifecycle", reseed_from_scenario=False,
+                                    scenario_id=navigation["scenario_id"],
+                                    scenario_resolution="active_projection" if navigation["scenario_id"] else None,
+                                    request_id="refresh:" + uuid4().hex, refresh_basis=navigation)
+                                observation = {"webspace_id": room, "ok": bool(result.get("ok"))
+                                               and result.get("accepted") is not False}
+                                if not observation["ok"]:
+                                    observation["reason"] = str(result.get("error") or "runtime_refresh_unqualified")[:120]
                     else:
                         observation = {"webspace_id": room, "ok": False, "reason": navigation["reason"]}
                 except WorkspaceDeletedError:
