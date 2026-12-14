@@ -1,6 +1,7 @@
 from collections import OrderedDict
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -38,7 +39,10 @@ def native_launcher(monkeypatch, tmp_path):
     project = replace(base.project_release, permissions=profile.flat_permissions, release_digest=None).seal()
     beta = service.register_release(replace(base, project_release=project,
         accepted_candidate_id="candidate-launcher-family", permission_profile=profile,
-        application_roles=_roles(profile), provenance_refs=(project.release_digest,), lifecycle="trial"))
+        application_roles=_roles(profile), provenance_refs=(project.release_digest,), lifecycle="trial",
+        acceptance_evidence=({"status": "passed", "source_path": "fixture-private-launcher-source-path",
+                              "details": {"validation": "fixture-private-launcher-validation",
+                                          "credential": "fixture-private-launcher-credential"}},)))
     first = store.save_runtime_selection(RuntimeSelection(
         webspace_id="former-room", application_id=beta.application_id, source="local_trial",
         release_digest=beta.release_digest, runtime_root_ref="trial:" + beta.accepted_candidate_id, revision=1,
@@ -731,9 +735,14 @@ def test_local_sdk_and_http_observe_same_current_native_launcher_and_delegated_p
     app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/application-launchers/{scenario_id}",
                       node_api.node_yjs_application_launcher_observation,
                       dependencies=[Depends(require_desktop_caller)])
+    app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/catalog/{kind}", node_api.node_yjs_catalog_state,
+                      dependencies=[Depends(require_desktop_caller)], response_model=None)
     path = f"/api/node/yjs/webspaces/{r.room}/application-launchers/family_tasks"
+    catalog_path = f"/api/node/yjs/webspaces/{r.room}/catalog/apps?view=application_launchers"
     expected = {"application_id": r.beta.application_id, "release_digest": r.beta.release_digest}
     native_before = r.store.read_application_runtime_channel(r.beta.application_id)
+    evidence = native_launcher.store.get_release(r.beta.application_id, r.beta.release_digest).acceptance_evidence[0]
+    assert evidence["details"]["credential"] == "fixture-private-launcher-credential"
 
     def same_observation(a, b):
         assert {k: v for k, v in a.items() if k != "observed_at"} == {k: v for k, v in b.items() if k != "observed_at"}
@@ -741,9 +750,18 @@ def test_local_sdk_and_http_observe_same_current_native_launcher_and_delegated_p
     with TestClient(app) as client:
         http = client.get(path, params=expected, headers=headers)
         assert http.status_code == 200 and http.json()["placement_state"] == "logical"
+        for credential in (headers, owner_token):
+            exported = client.get(catalog_path, headers=credential)
+            assert exported.status_code == 200 and exported.headers["Cache-Control"] == "no-store"
+            entry = next(item for item in exported.json()["items"] if item["application_id"] == r.beta.application_id)
+            assert set(entry) == {"id", "scenario_id", "application_id", "application_release_digest",
+                                  "title", "icon", "version", "release_stage", "installed", "pinned"}
+            assert entry["application_release_digest"] == r.beta.release_digest
+            assert "fixture-private-launcher-" not in exported.text
         with verified_caller(principal.actor, scope):
             sdk = webspace_application_launcher_observe(r.room, "family_tasks", **expected)
             same_observation(sdk, http.json())
+            assert "fixture-private-launcher-" not in json.dumps(sdk)
         wrong = {**expected, "release_digest": "sha256:" + "f" * 64}
         with verified_caller(r.owner.actor, scope):
             unavailable = webspace_application_launcher_observe(r.room, "family_tasks", **wrong)
@@ -751,6 +769,8 @@ def test_local_sdk_and_http_observe_same_current_native_launcher_and_delegated_p
             same_observation(unavailable, client.get(path, params=wrong, headers=owner_token).json())
         r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision, issuer_ref=r.owner.actor.ref())
         assert client.get(path, params=expected, headers=headers).status_code == 403
+        revoked = client.get(catalog_path, headers=headers)
+        assert revoked.status_code == 200 and r.beta.release_digest not in revoked.text
         with verified_caller(principal.actor, scope):
             with pytest.raises(CallerAccessDenied, match="desktop_application_unavailable"):
                 webspace_application_launcher_observe(r.room, "family_tasks", **expected)

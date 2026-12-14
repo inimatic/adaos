@@ -25,7 +25,12 @@ def test_workspace_first_sync_only_exposes_current_catalog_profile_for_retained_
     from adaos.services.yjs import scenario_projection as projection
 
     release = 'sha256:' + 'b' * 64
-    restricted = {'id': 'scenario:beta', 'application_id': 'beta', 'application_release_digest': release}
+    private = {
+        "manifest": {"source_path": "fixture-private-native-manifest", "secret": "fixture-private-provider-secret"},
+        "access": {"grant": "fixture-private-application-grant", "actor_chain": ["fixture-private-actor-chain"]},
+        "release": {"validation": "fixture-private-validation-record", "package": "fixture-private-package-internal"},
+    }
+    restricted = {'id': 'scenario:beta', 'application_id': 'beta', 'application_release_digest': release, **private}
     ambient = {'id': 'scenario:workspace_home'}
     legacy = {'apps': [restricted, ambient], 'widgets': []}
     doc = Y.YDoc()
@@ -42,11 +47,13 @@ def test_workspace_first_sync_only_exposes_current_catalog_profile_for_retained_
         doc.get_map('data').set(txn, 'catalog', legacy)
         doc.get_map('data').set(txn, 'personal_value', 'keep')
 
-    assert release.encode() in Y.encode_state_as_update(doc)
+    before = Y.encode_state_as_update(doc)
+    assert release.encode() in before and b"fixture-private-native-manifest" in before
     with doc.begin_transaction() as txn:
         projection.protect_shared_workspace_launcher_catalogs(doc, txn)
     update = Y.encode_state_as_update(doc)
     assert release.encode() not in update
+    assert b"fixture-private-" not in update
     replica = Y.YDoc()
     Y.apply_update(replica, update)
     catalog = {'apps': [ambient], 'widgets': [], 'applicationLaunchers': 'principal'}
