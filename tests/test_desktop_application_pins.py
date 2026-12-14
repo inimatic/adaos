@@ -57,10 +57,18 @@ def pins(tmp_path, monkeypatch):
     writes = []
     snapshot = SimpleNamespace(pinned_applications=['scenario:private'],
         installed=desktop.WebDesktopInstalled(apps=['scenario:private'], widgets=[]))
-    fake_service = SimpleNamespace(get_snapshot=lambda _: snapshot,
-        set_installed_with_live_room=lambda data, host: writes.append(('installed', data, host)),
-        set_pinned_applications_with_live_room=lambda data, host: writes.append(('pinned', data, host)))
-    monkeypatch.setattr(desktop, 'WebDesktopService', lambda: fake_service)
+    service = WebDesktopService()
+
+    def observe_projection(host):
+        row = index.get_workspace(host)
+        installed = row.installed_overlay
+        value = desktop.WebDesktopInstalled(apps=installed['apps'], widgets=installed['widgets'])
+        writes.append(('installed', value, host))
+        writes.append(('pinned', row.pinned_applications_overlay, host))
+
+    monkeypatch.setattr(service, 'get_snapshot', lambda _: snapshot)
+    monkeypatch.setattr(service, '_project_current_application_pins', observe_projection)
+    monkeypatch.setattr(desktop, 'WebDesktopService', lambda: service)
     return SimpleNamespace(owner=owner, user=user, policy=policy, grant=grant, grants=grants, writes=writes, store=store)
 
 
@@ -324,6 +332,78 @@ def test_single_pin_recognizes_pending_changes_only_on_its_application(prepared_
     with pytest.raises(desktop_applications.DesktopPinChoicesUnavailable):
         desktop_applications.set_desktop_application_pin('desk', target_id, pinned=False, principal=r.pins.user)
     assert r.pins.writes == before
+
+
+def test_native_pin_keeps_a_newer_workspace_edit_in_one_owner_commit(prepared_pins, monkeypatch):
+    r = prepared_pins
+    service = WebDesktopService()
+    monkeypatch.setattr(desktop, 'WebDesktopService', lambda: service)
+    monkeypatch.setattr(desktop, 'mutate_live_room', lambda *_args, **_kwargs: True)
+    emitted = []
+    monkeypatch.setattr(index, '_emit_workspace_event', lambda topic, *_args, **_kwargs: emitted.append(topic))
+
+    def snapshot_with_concurrent_edit(room):
+        index.set_workspace_installed_overlay(room, {'apps': ['scenario:private'], 'widgets': ['late-widget']})
+        index.set_workspace_pinned_applications_overlay(room, ['scenario:private', 'scenario:late'])
+        emitted.clear()
+        return old_snapshot
+
+    old_snapshot = SimpleNamespace(pinned_applications=['scenario:private'],
+                                   installed=desktop.WebDesktopInstalled(apps=['scenario:private'], widgets=[]))
+    monkeypatch.setattr(service, 'get_snapshot', snapshot_with_concurrent_edit)
+    pin = desktop_applications.set_desktop_application_pin('desk', r.beta.application_id, pinned=True, principal=r.pins.user)
+
+    assert pin['pinned']
+    current = index.get_workspace('desk')
+    assert current.pinned_applications_overlay == ['scenario:private', 'scenario:late', 'scenario:family_tasks']
+    assert current.installed_overlay['apps'] == ['scenario:private', 'scenario:family_tasks']
+    assert current.installed_overlay['widgets'] == ['late-widget']
+    assert emitted == ['workspace.manifest.changed']
+    assert r.store.read_application_runtime_channel(r.beta.application_id) == r.native
+    monkeypatch.setattr(service, 'get_snapshot', lambda _room: old_snapshot)
+    emitted.clear()
+    desktop_applications.set_desktop_application_pin('desk', r.beta.application_id, pinned=True, principal=r.pins.user)
+    assert index.get_workspace('desk') == current
+    assert emitted == []
+
+
+@pytest.mark.parametrize('error,expected_attempts', [
+    ('sidecar_authority_update_409', 2),
+    ('sidecar_authority_mutation_outcome_unknown:TimeoutError', 1),
+])
+def test_pin_projection_rebases_only_a_rejected_sidecar_update(prepared_pins, monkeypatch, error, expected_attempts):
+    from contextlib import asynccontextmanager
+    from y_py import YDoc
+    from adaos.services.yjs.sidecar_authority import SidecarYjsAuthorityError
+
+    r = prepared_pins
+    service = WebDesktopService()
+    monkeypatch.setattr(desktop, 'WebDesktopService', lambda: service)
+    monkeypatch.setattr(desktop, 'mutate_live_room', lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(service, 'get_snapshot', lambda _room: SimpleNamespace(
+        pinned_applications=['scenario:private'], installed=desktop.WebDesktopInstalled(apps=['scenario:private'], widgets=[])))
+    attempts = []
+
+    @asynccontextmanager
+    async def open_doc(room, **_kwargs):
+        doc = YDoc()
+        yield doc
+        projected = desktop.effective_branch(doc, 'data', 'desktop')
+        attempts.append(projected['pinnedApplications'])
+        if len(attempts) == 1:
+            index.set_workspace_pinned_applications_overlay(room, [*attempts[0], 'scenario:late'])
+            raise SidecarYjsAuthorityError(error)
+
+    monkeypatch.setattr(desktop, 'async_get_ydoc', open_doc)
+    choice = desktop_applications.set_desktop_application_pin('desk', r.beta.application_id, pinned=True, principal=r.pins.user)
+
+    assert choice['pinned']
+    assert len(attempts) == expected_attempts
+    assert attempts[0] == ['scenario:private', 'scenario:family_tasks']
+    current = index.get_workspace('desk').pinned_applications_overlay
+    assert current == [*attempts[0], 'scenario:late']
+    if expected_attempts == 2:
+        assert attempts[-1] == current
 
 
 def test_prepared_pin_basis_dirty_or_changed_refuses_before_effect(prepared_pins, monkeypatch):

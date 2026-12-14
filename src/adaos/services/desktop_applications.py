@@ -383,8 +383,8 @@ def set_desktop_application_pin(webspace_id: str, application_id: str, *, pinned
 def _set_desktop_application_pins(webspace_id: str, application_ids: list[str], principal, *,
                                   application_id: str | None = None) -> list[dict]:
     from adaos.services.desktop_access import DesktopAccessService
-    from adaos.services.io_web.desktop import WebDesktopService, WebDesktopInstalled
-    from adaos.services.policy.caller import CallerAccessDenied, verified_caller
+    from adaos.services.io_web.desktop import WebDesktopService
+    from adaos.services.policy.caller import CallerAccessDenied
 
     policy = DesktopAccessService()
     policy.require(principal, webspace_id, capability='desktop.applications.pin')
@@ -396,21 +396,12 @@ def _set_desktop_application_pins(webspace_id: str, application_ids: list[str], 
     service = WebDesktopService()
     snapshot = service.get_snapshot(webspace_id)
     editable = {alias for item in choices for alias in item['aliases']}
-    pins = [item for item in snapshot.pinned_applications if item not in editable]
     selected = [item['application_ref'] for item in choices if item['application_id'] in requested]
-    installed = list(dict.fromkeys([*snapshot.installed.apps, *selected]))
     # Do not keep the initial edit decision or a prepared launcher cut across
     # the potentially slow current overlay read. This remains a pre-effect
     # observation, not an execution grant or a receipt for a pin already made.
     _require_current_pin_effect(observation, principal, policy, webspace_id)
-    # All identities and access were checked above. This is a presentation
-    # reconciliation of already installed Applications, not an installation.
-    with verified_caller(None):
-        service.set_installed_with_live_room(WebDesktopInstalled(
-            apps=installed, widgets=snapshot.installed.widgets,
-            removed_apps=[item for item in snapshot.installed.removed_apps if item not in selected],
-            removed_widgets=snapshot.installed.removed_widgets), webspace_id)
-        service.set_pinned_applications_with_live_room([*pins, *selected], webspace_id)
+    service._commit_application_pins(webspace_id, snapshot, editable=editable, selected=selected)
     return [{**item, 'pinned': item['application_id'] in requested} for item in choices]
 
 

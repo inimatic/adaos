@@ -1409,13 +1409,15 @@ def set_workspace_manifest(
     device_binding: Any = _UNSET,
     ui_overlay_json: Any = _UNSET,
     _patch_ui_overlay: Callable[[dict[str, Any]], None] | None = None,
+    _require_existing: bool = False,
 ) -> WebspaceManifest:
     workspace_id = _require_concrete_workspace_id(workspace_id)
     if kind is not _UNSET and _normalize_kind(kind) == KIND_DEV:
         from adaos.services.workspaces.relations import WebspaceRelationshipRegistry
 
         WebspaceRelationshipRegistry().require_preview_target(workspace_id)
-    ensure_workspace(workspace_id)
+    if not _require_existing:
+        ensure_workspace(workspace_id)
     sql = get_ctx().sql
     with sql.connect() as con:
         _ensure_schema(con)
