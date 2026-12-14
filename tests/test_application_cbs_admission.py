@@ -636,6 +636,16 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
     assessment = admitted["resolutions"][0]["evidence"][0]["assessment_digest"]
     assert observe_installed_cbs_impact(state_dir, workspace_root, "evidence_assessment", assessment,
                                         offset=0, limit=2)[1].applications == (row,)
+
+    selected_resolution = admitted["resolutions"][0]
+    contract = selected_resolution["selected_contracts"][0]["digest"]
+    definition = selected_resolution["binding_definition"]["digest"]
+    with monkeypatch.context() as current:
+        current.setattr(NativeApplicationCBSAdmissionService, "get_exact", lambda *_: pytest.fail("prepared member opened admission"))
+        for kind, digest in (("capability_contract", contract), ("binding_definition", definition)):
+            assert observe_installed_cbs_impact(state_dir, workspace_root, kind, digest, offset=0, limit=2)[1].applications == (row,)
+        assert observe_installed_cbs_impact(state_dir, workspace_root, "state_contract", contract, offset=0, limit=2)[1].applications == ()
+
     assert observe_installed_cbs_impact(state_dir, workspace_root, "state_space", assessment,
                                         offset=0, limit=2)[1].applications == ()
     recompiled = {**compilation, "compiler_version": "1.2.0"}
@@ -652,6 +662,29 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
                                         offset=0, limit=2)[1].applications == ()
     assert observe_installed_cbs_impact(state_dir, workspace_root, "evidence_assessment", assessment,
                                         offset=0, limit=2)[1].applications == (row,)
+
+    # A prior Workspace set still names the admitted resolution by its exact
+    # digest, even after the latest admission has moved to another revision.
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+
+    resolution_dir = plan_record.parent.parent / "resolutions"
+    legacy = json.loads((resolution_dir / f"{activated.resolution_set_digest.removeprefix('sha256:')}.json").read_bytes())
+    legacy.pop("resolution_set_digest")
+    legacy.pop("resolution_set_ref")
+    for member in legacy["members"]:
+        member.pop("contract_dependencies")
+    legacy["resolution_set_ref"] = "application-resolution:workspace-set/" + canonical_payload_digest(legacy)[7:31]
+    legacy_digest = canonical_payload_digest(legacy)
+    atomic_write_json(resolution_dir / f"{legacy_digest.removeprefix('sha256:')}.json",
+                      {**legacy, "resolution_set_digest": legacy_digest})
+    legacy_lock = replace(lock, cbs={**lock.cbs, "application_resolution_ref": legacy["resolution_set_ref"],
+                                  "application_resolution_digest": legacy_digest})
+    atomic_write_json(workspace_root / ".adaos/workspace.lock.json", legacy_lock.to_dict())
+    for kind, digest in (("capability_contract", contract), ("binding_definition", definition)):
+        basis, legacy_impact = observe_installed_cbs_impact(state_dir, workspace_root, kind, digest, offset=0, limit=2)
+        assert basis == legacy_lock.to_dict()["lock_digest"] and legacy_impact.applications == (row,)
+
+    atomic_write_json(workspace_root / ".adaos/workspace.lock.json", lock.to_dict())
 
     build = ApplicationCBSService.lifecycle_projection
 

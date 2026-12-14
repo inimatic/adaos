@@ -151,6 +151,26 @@ def _deduplicate(
     return [records[key] for key in sorted(records)]
 
 
+def resolution_contract_dependencies(resolutions: Iterable[Mapping[str, Any]]) -> dict[str, list[str]]:
+    """Immutable contract addresses selected by the native requirement resolutions."""
+    selected: dict[str, set[str]] = {kind: set() for kind in (
+        "capability_contract", "state_contract", "binding_definition",
+    )}
+    kinds = {"capability": "capability_contract", "state": "state_contract"}
+    for resolution in resolutions:
+        for contract in resolution["selected_contracts"]:
+            kind = kinds.get(contract["kind"])
+            if kind is None:
+                raise NativeApplicationCBSActivationError("CBS resolution selected an unsupported contract kind")
+            digest = contract["digest"]
+            _digest_token(digest)
+            selected[kind].add(digest)
+        definition_digest = resolution["binding_definition"]["digest"]
+        _digest_token(definition_digest)
+        selected["binding_definition"].add(definition_digest)
+    return {kind: sorted(digests) for kind, digests in selected.items()}
+
+
 @dataclass(frozen=True, slots=True)
 class NativeApplicationCBSActivationResult:
     activation: ActivationResult
@@ -313,11 +333,12 @@ class NativeApplicationCBSActivationService:
         admission: Mapping[str, Any],
         resolutions: tuple[ApplicationResolution, ...],
     ) -> dict[str, Any]:
+        payloads = [resolution.to_dict() for resolution in resolutions]
         binding_instances = _deduplicate(
             (
                 item
-                for resolution in resolutions
-                for item in resolution.to_dict()["binding_instances"]
+                for payload in payloads
+                for item in payload["binding_instances"]
             ),
             identity=lambda item: str(item.get("ref") or ""),
             label="BindingInstance",
@@ -325,8 +346,8 @@ class NativeApplicationCBSActivationService:
         state_attachments = _deduplicate(
             (
                 item
-                for resolution in resolutions
-                for item in resolution.to_dict()["state_attachments"]
+                for payload in payloads
+                for item in payload["state_attachments"]
             ),
             identity=lambda item: str(item.get("state_space_ref") or ""),
             label="StateSpace attachment",
@@ -334,8 +355,8 @@ class NativeApplicationCBSActivationService:
         evidence = _deduplicate(
             (
                 item
-                for resolution in resolutions
-                for item in resolution.to_dict()["evidence"]
+                for payload in payloads
+                for item in payload["evidence"]
             ),
             identity=lambda item: str(
                 item.get("claim_digest") or item.get("assessment_digest") or ""
@@ -358,6 +379,7 @@ class NativeApplicationCBSActivationService:
             "binding_instances": binding_instances,
             "state_attachments": state_attachments,
             "evidence": evidence,
+            "contract_dependencies": resolution_contract_dependencies(payloads),
         }
 
     def _compose_resolution_set(

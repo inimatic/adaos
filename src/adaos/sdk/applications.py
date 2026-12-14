@@ -289,7 +289,9 @@ class ApplicationPackageImpactEnvelope(TypedDict, total=False):
     meta: dict[str, Any]
 
 
-CBSDependencyKind = Literal["binding_instance", "state_space", "evidence_assessment"]
+CBSDependencyKind = Literal[
+    "binding_instance", "state_space", "evidence_assessment", "capability_contract", "state_contract", "binding_definition",
+]
 
 
 class ApplicationCBSDependencyImpactRow(ApplicationInstalledImpactRow):
