@@ -100,9 +100,14 @@ def application_release_record_path(state_dir: Path, application_id: str, releas
     return Path(state_dir) / "applications" / "releases" / _key(application_id) / f"{digest}.json"
 
 
-def _read(path: Path) -> dict[str, Any]:
+def _read(path: Path, *, source_digests: dict[Path, str] | None = None) -> dict[str, Any]:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        if source_digests is None:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        else:
+            data = path.read_bytes()
+            payload = json.loads(data.decode("utf-8"))
+            source_digests[path] = hashlib.sha256(data).hexdigest()
     except (OSError, json.JSONDecodeError) as exc:
         raise ApplicationStoreError(f"cannot read Application record {path.name}") from exc
     if not isinstance(payload, Mapping):
@@ -248,10 +253,24 @@ class ApplicationStore:
     def list_applications(self) -> tuple[Application, ...]:
         return tuple(sorted(self._list_current("definitions", Application.from_mapping), key=lambda item: item.application_id))
 
-    def navigation_source_digest(self, release_refs: Iterable[tuple[str, str]]) -> str | None:
+    def read_navigation_definitions(self) -> tuple[tuple[Application, ...], dict[Path, str]]:
+        """Read definition records and their exact byte digests under the owner lock."""
+        digests: dict[Path, str] = {}
+        definitions = [Application.from_mapping(_read(path, source_digests=digests))
+                       for path in (self.root / "definitions").glob("*/current.json")]
+        definitions.sort(key=lambda item: item.application_id)
+        return tuple(definitions), digests
+
+    def navigation_source_digest(
+        self, release_refs: Iterable[tuple[str, str]], *, definition_digests: Mapping[Path, str] | None = None,
+    ) -> str | None:
         """Fingerprint the exact sources of a prepared navigation generation."""
         root = self.root
-        paths = [path for collection in ("definitions", "installations", "application_access_grants", "runtime_selections")
+        collections = ("installations", "application_access_grants", "runtime_selections")
+        if definition_digests is None:
+            collections = ("definitions", *collections)
+            definition_digests = {}
+        paths = [path for collection in collections
                  for path in (root / collection).glob("*/current.json")]
         paths.extend((root / "channels").glob("*.json"))
         channels = tuple((root / "runtime_channels").glob("*.sqlite3"))
@@ -262,14 +281,16 @@ class ApplicationStore:
         releases = {self._release_path(app_id, digest) for app_id, digest in release_refs}
         contents = []
         try:
-            for path in sorted(set(paths) | releases):
-                try:
-                    with path.open("rb") as source:
-                        digest = hashlib.file_digest(source, "sha256").hexdigest()
-                except FileNotFoundError:
-                    if path not in releases:
-                        return None
-                    digest = None
+            for path in sorted(set(paths) | releases | definition_digests.keys()):
+                digest = definition_digests.get(path)
+                if digest is None:
+                    try:
+                        with path.open("rb") as source:
+                            digest = hashlib.file_digest(source, "sha256").hexdigest()
+                    except FileNotFoundError:
+                        if path not in releases:
+                            return None
+                        digest = None
                 contents.append((path.relative_to(root).as_posix(), digest))
         except OSError:
             return None

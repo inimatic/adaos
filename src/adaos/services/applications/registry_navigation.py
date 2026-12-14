@@ -1844,7 +1844,7 @@ class ApplicationNavigationProjection:
                     self._publish_navigation_generation(con, source_digest=witness["source_digest"],
                                                         release_refs=witness["release_refs"])
                 return {"status": "ready", "generation": generation + 1, "reused": True}
-            definitions = tuple(store.list_applications())
+            definitions, definition_digests = store.read_navigation_definitions()
             installations = tuple(store.list_installations())
             grants = tuple(store.list_application_access_grants())
             channel_sets = store.list_channel_sets()
@@ -1886,7 +1886,7 @@ class ApplicationNavigationProjection:
                 else:
                     descriptor = prepare_release_interface(release)
                 descriptors[(app_id, release_digest)] = descriptor
-            source_digest = store.navigation_source_digest(release_refs)
+            source_digest = store.navigation_source_digest(release_refs, definition_digests=definition_digests)
             with self._write() as con:
                 check_cancelled()
                 if int(self._state(con)["generation"]) != generation:

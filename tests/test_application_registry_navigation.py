@@ -609,7 +609,7 @@ def test_clean_restart_reuses_navigation_only_for_exact_native_sources(registry,
         updated = replace(application(presentation="new"), revision=2)
         r.store._current_path("definitions", "sample").write_text(json.dumps(updated.to_dict()), encoding="utf-8")
     else:
-        monkeypatch.setattr(r.store, "list_applications", lambda: pytest.fail("recompiled an unchanged navigation cut"))
+        monkeypatch.setattr(r.store, "read_navigation_definitions", lambda: pytest.fail("recompiled an unchanged navigation cut"))
 
     r.projection.start_epoch(runtime_instance_id="new")
     assert r.nav.interactive_navigation_readiness() == "preparing"
@@ -617,6 +617,32 @@ def test_clean_restart_reuses_navigation_only_for_exact_native_sources(registry,
     assert bool(result.get("reused")) is (not changed)
     assert r.nav.lookup("scenario:new" if changed else "scenario:editor", runtime=False) == ("sample",)
     assert r.nav.work_state() == "operations_unprepared"
+
+
+def test_navigation_rebuild_reads_definition_once_and_preserves_source_digest(registry, monkeypatch):
+    r = registry
+    current = r.store._current_path("definitions", "sample")
+    current.write_bytes(current.read_bytes() + b"\r\n")
+    retained = r.store._current_path("definitions", "retained").with_name("previous.json")
+    retained.parent.mkdir()
+    retained.write_text("{}", encoding="utf-8")
+    expected = r.store.navigation_source_digest([("sample", r.beta.release_digest)])
+    assert expected is not None
+    native_open = Path.open
+    reads = []
+
+    def observe_open(path, mode="r", *args, **kwargs):
+        if path == current and mode in {"r", "rb"}:
+            reads.append(mode)
+        return native_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", observe_open)
+    rebuilt = r.nav.rebuild(r.store)
+    assert rebuilt["definitions"] == 1
+    assert len(reads) == 1
+    with r.nav._read() as con:
+        assert r.projection._get_meta(con, registry_navigation._NAVIGATION_WITNESS_META_KEY)["source_digest"] == expected
+    assert r.nav.lookup("scenario:editor", runtime=False) == ("sample",)
 
 
 def test_standalone_unprepared_navigation_retains_explicit_compatibility(tmp_path):
@@ -1259,7 +1285,7 @@ def test_core_reconciliation_prepares_once_and_ready_tick_does_not_scan(tmp_path
     prepared = reconcile_navigation_projection(owner)
     assert prepared["status"] == "ready" and prepared["operations"]["status"] == "ready"
     assert projection.navigation.work_state() == "ready"
-    monkeypatch.setattr(ApplicationStore, "list_applications", lambda *_: pytest.fail("ready reconciliation scanned definitions"))
+    monkeypatch.setattr(ApplicationStore, "read_navigation_definitions", lambda *_: pytest.fail("ready reconciliation scanned definitions"))
     monkeypatch.setattr(ApplicationStore, "authoritative_operation_summaries", lambda *_: pytest.fail("ready reconciliation scanned operations"))
     assert reconcile_navigation_projection(owner) == {"status": "ready"}
     monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: False)
@@ -1282,6 +1308,6 @@ def test_startup_prepares_interactive_navigation_before_operation_history(tmp_pa
     assert prepare_navigation_projection(owner)["status"] == "ready"
     assert projection.navigation.interactive_navigation_readiness() == "ready"
     assert projection.navigation.work_state() == "operations_unprepared"
-    monkeypatch.setattr(ApplicationStore, "list_applications", lambda *_: pytest.fail("repeated authority scan"))
+    monkeypatch.setattr(ApplicationStore, "read_navigation_definitions", lambda *_: pytest.fail("repeated authority scan"))
     assert projection.navigation.rebuild(store, only_if_unprepared=True)["reused"] is True
     assert prepare_navigation_projection(owner) == {"status": "ready", "reused": True}
