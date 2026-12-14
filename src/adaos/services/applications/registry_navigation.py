@@ -25,7 +25,7 @@ import logging
 import sqlite3
 from threading import Lock
 import time
-from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence, TYPE_CHECKING
 import uuid
 
 from adaos.domain.application import Application, ApplicationInstallation, ApplicationOperation, RuntimeSelection, SelectedRuntimeEdition, utc_now
@@ -59,6 +59,9 @@ from .registry_owner_operations import (
     owner_operation_summary,
     reset_owner_operation_epoch,
 )
+
+if TYPE_CHECKING:
+    from .registry_catalog import LifecycleDefinitionView
 
 
 _log = logging.getLogger("adaos.applications.registry_navigation")
@@ -1400,16 +1403,38 @@ class ApplicationNavigationProjection:
         return self._desktop_launcher_view(space=space, webspace_id=webspace_id, include_inventory=False,
                                            application_id=application_id)
 
-    @observe_read("application_registry.lifecycle_definition_facts")
     def lifecycle_definition_facts(self):
-        from .registry_catalog import lifecycle_definition_facts
+        view = self.lifecycle_definition_view()
+        return view.facts if view is not None else None
+
+    @observe_read("application_registry.lifecycle_definition_facts")
+    def lifecycle_definition_view(self, previous: LifecycleDefinitionView | None = None) -> LifecycleDefinitionView | None:
+        """Apply the catalog's committed change cut to the lifecycle observer's definition facts."""
+        from .registry_catalog import LifecycleDefinitionView, lifecycle_definition_facts
+        from .registry_changes import read_catalog_changes
 
         with self._read() as con:
-            if self._current_state(con) is None:
+            state = self._current_state(con)
+            if state is None:
                 return None
             if con.execute("SELECT 1 FROM application_navigation_intent WHERE fact='definition' LIMIT 1").fetchone():
                 raise NavigationProjectionUnavailable("lifecycle_definition_projection_pending")
-            return lifecycle_definition_facts(con)
+            epoch = str(state["change_epoch_id"] or "")
+            sequence = int(state["change_sequence"])
+            if epoch and previous is not None and previous.change_epoch_id == epoch:
+                changes = read_catalog_changes(con, state, after=previous.sequence, limit=MAX_REGISTRY_CHANGE_BATCH_ITEMS)
+                if not changes.resync_required and not changes.has_more:
+                    if not changes.changes:
+                        return previous
+                    affected = {change.application_id: change for change in changes.changes}
+                    upserts = {app_id: change.revision for app_id, change in affected.items() if change.kind == "upsert"}
+                    updated = lifecycle_definition_facts(con, application_ids=tuple(upserts)) if upserts else ()
+                    if {fact.application_id: fact.revision for fact in updated} != upserts:
+                        raise NavigationProjectionUnavailable("lifecycle_definition_projection_inconsistent")
+                    retained = (fact for fact in previous.facts if fact.application_id not in affected)
+                    facts = tuple(sorted((*retained, *updated), key=lambda fact: fact.application_id))
+                    return LifecycleDefinitionView(epoch, sequence, facts)
+            return LifecycleDefinitionView(epoch, sequence, lifecycle_definition_facts(con))
 
     def shared_render_cut(self) -> str | None:
         """Current shared-desktop content/policy fence, not a navigation grant.

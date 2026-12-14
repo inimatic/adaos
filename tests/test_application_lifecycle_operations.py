@@ -61,7 +61,7 @@ async def test_lifecycle_observation_runs_while_a_confirmed_operation_is_executi
         started.set()
         release_operation.wait(timeout=10)
 
-    def observe(_owner):
+    def observe(_owner, *, observation):
         if started.wait(timeout=5) and not release_operation.is_set():
             event_loop.call_soon_threadsafe(observed_during_operation.set)
 
@@ -1068,6 +1068,60 @@ def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_
     assert len(changed["events"]) == 1
     assert changed["events"][0]["application_id"] == definitions[0].application_id
     assert changed["events"][0]["observation"]["application_revision"] == 2
+
+
+def test_periodic_lifecycle_observer_applies_the_committed_catalog_changes(tmp_path, monkeypatch):
+    import asyncio
+    from adaos.services.applications import lifecycle_runtime, registry_catalog
+    from adaos.services.applications.lifecycle_events import LifecycleEvents
+    from adaos.services.applications.store import ApplicationStore
+    from test_application_registry_navigation import application
+
+    store = ApplicationStore(tmp_path)
+    definitions = [application(f"lifecycle-{index}") for index in range(8)]
+    for definition in definitions:
+        store.save_application(definition, expected_revision=0)
+    navigation = store._navigation_projection()
+    navigation.rebuild(store)
+    navigation.rebuild_operations(store)
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path), application_registry_profile_required=True)
+    monkeypatch.setattr("adaos.services.publisher_directory.PublisherDirectory",
+                        lambda _: SimpleNamespace(resolve=lambda ref, value: {"display_name": ref}))
+
+    reads = []
+    read_definitions = registry_catalog.lifecycle_definition_facts
+
+    def track(con, *args, **kwargs):
+        result = read_definitions(con, *args, **kwargs)
+        reads.append(tuple(fact.application_id for fact in result))
+        return result
+
+    monkeypatch.setattr(registry_catalog, "lifecycle_definition_facts", track)
+    tick = 0
+
+    async def next_tick(_seconds):
+        nonlocal tick
+        tick += 1
+        if tick == 2:
+            store.save_application(replace(definitions[1], revision=2), expected_revision=1)
+        elif tick == 3:
+            store.delete_unpublished_application(definitions[2].application_id, expected_revision=1)
+        elif tick == 4:
+            navigation.rebuild(store)
+            navigation.rebuild_operations(store)
+        elif tick == 5:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(lifecycle_runtime, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, sleep=next_tick))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(lifecycle_runtime._observe(owner))
+
+    all_ids = tuple(definition.application_id for definition in definitions)
+    assert reads == [all_ids, (all_ids[1],), tuple(app_id for app_id in all_ids if app_id != all_ids[2])]
+    history = LifecycleEvents(tmp_path).poll()["events"]
+    assert len(history) == len(definitions) + 1
+    assert history[-1]["application_id"] == all_ids[1]
+    assert history[-1]["observation"]["application_revision"] == 2
 
 
 def test_serving_lifecycle_observer_defers_until_both_owner_profiles_are_ready(tmp_path, monkeypatch):

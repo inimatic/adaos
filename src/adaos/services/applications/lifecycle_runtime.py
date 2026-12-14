@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
 import time
 from pathlib import Path
 from threading import Event
+from typing import TYPE_CHECKING
 
 from adaos.sdk.core.decorators import subscribe
 from adaos.services.agent_context import get_ctx
@@ -17,12 +19,20 @@ from .lifecycle_events import LifecycleEvents
 from .materialization import reconcile_materializations, recover_materialization_requests, request_path
 from .store import ApplicationStore
 
+if TYPE_CHECKING:
+    from .registry_catalog import LifecycleDefinitionView
+
 
 _LOG = logging.getLogger(__name__)
 _TASKS: dict[str, asyncio.Task] = {}
 
 
-def observe_lifecycle_leases(owner, *, now: datetime | None = None) -> dict:
+@dataclass(slots=True)
+class LifecycleObservation:
+    definitions: LifecycleDefinitionView | None = None
+
+
+def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation: LifecycleObservation | None = None) -> dict:
     """Bounded metadata observation; no SDK jobs, hooks, repair or deep hashing."""
     owner = getattr(owner, "authority_context", None) or owner
     state = Path(owner.paths.state_dir()).resolve()
@@ -47,7 +57,12 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None) -> dict:
         return {"status": "deferred", "reason": reason}
 
     try:
-        definitions = store._navigation_projection().lifecycle_definition_facts()
+        navigation = store._navigation_projection()
+        if observation is None:
+            definitions = navigation.lifecycle_definition_facts()
+        else:
+            observation.definitions = navigation.lifecycle_definition_view(observation.definitions)
+            definitions = observation.definitions.facts if observation.definitions is not None else None
     except NavigationProjectionUnavailable as exc:
         if require_addressed:
             return deferred(exc.reason_code)
@@ -254,9 +269,10 @@ async def _reconcile(owner):
 
 
 async def _observe(owner):
+    observation = LifecycleObservation()
     while True:
         try:
-            await asyncio.to_thread(observe_lifecycle_leases, owner)
+            await asyncio.to_thread(observe_lifecycle_leases, owner, observation=observation)
         except Exception:
             _LOG.warning("Core lifecycle observation failed", exc_info=True)
         await asyncio.sleep(15)

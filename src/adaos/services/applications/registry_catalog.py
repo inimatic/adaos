@@ -95,16 +95,29 @@ class LifecycleDefinitionFact:
     publisher: dict[str, Any]
 
 
-def lifecycle_definition_facts(con: sqlite3.Connection) -> tuple[LifecycleDefinitionFact, ...]:
+@dataclass(frozen=True, slots=True)
+class LifecycleDefinitionView:
+    change_epoch_id: str
+    sequence: int
+    facts: tuple[LifecycleDefinitionFact, ...]
+
+
+def lifecycle_definition_facts(
+    con: sqlite3.Connection, *, application_ids: tuple[str, ...] | None = None,
+) -> tuple[LifecycleDefinitionFact, ...]:
     """Prepared definition metadata for the periodic non-authorizing observer."""
-    result = []
-    for row in con.execute("""SELECT application_id,definition_revision,
+    query = """SELECT application_id,definition_revision,
         json_extract(payload_json,'$.application.application_id'),
         json_extract(payload_json,'$.application.revision'),
         json_extract(payload_json,'$.application.publisher_ref'),
         json_extract(payload_json,'$.application.publisher')
-        FROM application_index WHERE source_kind=? AND validation_status='valid'
-        ORDER BY application_id""", (APPLICATION_STORE_SOURCE_KIND,)):
+        FROM application_index WHERE source_kind=? AND validation_status='valid'"""
+    params = (APPLICATION_STORE_SOURCE_KIND,)
+    if application_ids is not None:
+        query += " AND application_id IN (SELECT value FROM json_each(?))"
+        params += (json.dumps(application_ids),)
+    result = []
+    for row in con.execute(query + " ORDER BY application_id", params):
         app_id, revision, bound_id, bound_revision, publisher_ref, raw = tuple(row)
         if app_id != bound_id or type(revision) is not int or revision != bound_revision:
             raise ValueError("Lifecycle definition observation identity differs from owner header")
