@@ -1124,6 +1124,53 @@ def test_periodic_lifecycle_observer_applies_the_committed_catalog_changes(tmp_p
     assert history[-1]["observation"]["application_revision"] == 2
 
 
+def test_periodic_lifecycle_journal_checks_the_current_cut_before_reusing_observations(tmp_path, monkeypatch):
+    from adaos.services.applications import lifecycle_events
+    from adaos.services.applications.lifecycle_runtime import LifecycleObservation, observe_lifecycle_leases
+    from adaos.services.applications.store import ApplicationStore
+    from test_application_registry_navigation import application
+
+    store = ApplicationStore(tmp_path)
+    definitions = [application(f"lifecycle-{index}") for index in range(8)]
+    for definition in definitions:
+        store.save_application(definition, expected_revision=0)
+    navigation = store._navigation_projection()
+    navigation.rebuild(store)
+    navigation.rebuild_operations(store)
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path), application_registry_profile_required=True)
+    monkeypatch.setattr("adaos.services.publisher_directory.PublisherDirectory",
+                        lambda _: SimpleNamespace(resolve=lambda ref, value: {"display_name": ref}))
+    hashes = []
+    digest = lifecycle_events.canonical_payload_digest
+
+    def track(value):
+        hashes.append(value["application_revision"])
+        return digest(value)
+
+    monkeypatch.setattr(lifecycle_events, "canonical_payload_digest", track)
+    observation = LifecycleObservation()
+    assert observe_lifecycle_leases(owner, observation=observation)["changed"] == 8
+    assert hashes == [1] * 8
+    hashes.clear()
+
+    assert observe_lifecycle_leases(owner, observation=observation)["changed"] == 0
+    assert hashes == []
+    store.save_application(replace(definitions[1], revision=2), expected_revision=1)
+    assert observe_lifecycle_leases(owner, observation=observation)["changed"] == 1
+    assert hashes == [2]
+
+    journal = lifecycle_events.LifecycleEvents(tmp_path)
+    assert journal.record(definitions[0].application_id, {"application_revision": 99}, observed_at="2026-12-14T18:43:00Z")
+    before = journal.poll()
+    hashes.clear()
+    assert observe_lifecycle_leases(owner, observation=observation)["changed"] == 1
+    assert len(hashes) == 8
+    recovered = journal.poll(cursor=before["observation_cursor"])["events"]
+    assert len(recovered) == 1
+    assert recovered[0]["application_id"] == definitions[0].application_id
+    assert recovered[0]["observation"]["application_revision"] == 1
+
+
 def test_serving_lifecycle_observer_defers_until_both_owner_profiles_are_ready(tmp_path, monkeypatch):
     from adaos.services.applications.lifecycle_runtime import observe_lifecycle_leases
     from adaos.services.applications.lifecycle_events import LifecycleEvents

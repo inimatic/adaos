@@ -15,7 +15,7 @@ from adaos.sdk.core.decorators import subscribe
 from adaos.services.agent_context import get_ctx
 from adaos.domain.artifact_release import canonical_payload_digest
 from .lifecycle import observe_effective_runtime_admission
-from .lifecycle_events import LifecycleEvents
+from .lifecycle_events import LifecycleEventCut, LifecycleEvents
 from .materialization import reconcile_materializations, recover_materialization_requests, request_path
 from .store import ApplicationStore
 
@@ -30,6 +30,7 @@ _TASKS: dict[str, asyncio.Task] = {}
 @dataclass(slots=True)
 class LifecycleObservation:
     definitions: LifecycleDefinitionView | None = None
+    journal: LifecycleEventCut | None = None
 
 
 def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation: LifecycleObservation | None = None) -> dict:
@@ -94,7 +95,7 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation:
     request_names = {path.name for path in (state / "applications/materialization_requests").glob("*.json")}
     phases["current_owner_collections"] = round((time.perf_counter() - phase_started) * 1000, 3)
     phase_started = time.perf_counter()
-    observations = []
+    observations = {}
     slot_observations = {}
     for application_id, snapshot in grouped.items():
         selection = snapshot.selected_edition if snapshot else None
@@ -152,10 +153,16 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation:
             materialization = json.loads(path.read_text(encoding="utf-8"))
             fact["materialization"] = materialization.get("status", "unknown")
             fact["materialization_request_digest"] = materialization.get("request_digest")
-        observations.append((application_id, fact))
+        observations[application_id] = fact
     phases["lifecycle_facts"] = round((time.perf_counter() - phase_started) * 1000, 3)
     phase_started = time.perf_counter()
-    changed = LifecycleEvents(state).record_batch(observations, observed_at=observed.isoformat())
+    journal = LifecycleEvents(state)
+    if observation is None:
+        changed = journal.record_batch(observations.items(), observed_at=observed.isoformat())
+    else:
+        changed, observation.journal = journal.observe_cut(
+            observations, observation.journal, observed_at=observed.isoformat(),
+        )
     phases["event_batch"] = round((time.perf_counter() - phase_started) * 1000, 3)
     total_ms = (time.perf_counter() - started) * 1000
     if total_ms >= 250:
