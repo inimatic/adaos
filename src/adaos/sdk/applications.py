@@ -1294,10 +1294,9 @@ def _workspace_project_read_models(
     """Project manifests remain visible while their Application aggregate is migrated."""
     if projects is None:
         try:
-            projects = ApplicationRegistryProjection(_state_dir()).list_workspace_projects(
-                include_hidden=False,
-                query=str(application_id or "").strip() or None,
-            )
+            projection = ApplicationRegistryProjection(_state_dir())
+            projects = (projection.list_workspace_projects(include_hidden=False) if application_id is None
+                        else projection.workspace_projects_by_ids((application_id,), include_hidden=False))
         except (OSError, RuntimeError, ValueError):
             return []
     claimed = {
@@ -1768,7 +1767,7 @@ def _application_models(
     models = [_application_read_model(item, publishers=publishers) for item in values]
     if application_id is None:
         models.extend(_workspace_project_read_models(models))
-    else:
+    elif not models:
         models.extend(
             _workspace_project_read_models(models, application_id=application_id)
         )
@@ -3128,7 +3127,7 @@ def get_application(
     token = str(application_id or "").strip()
     if view not in {"full", "dashboard", "summary"}:
         raise ValueError("view must be full, dashboard or summary")
-    if view == "summary":
+    if view in {"summary", "dashboard"}:
         from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 
         page = _indexed_summary_page(
@@ -3137,19 +3136,26 @@ def get_application(
             webspace_id=webspace_id, exact_application_id=token,
             include_workspace_compatibility=False,
         )
-        if page is None:
-            raise NavigationProjectionUnavailable("registry_profile_unprepared")
-        if not page.models:
-            raise FileNotFoundError(f"Application not found: {token}")
-        return {**page.models[0], "view": "summary"}
-    if view == "dashboard":
-        models = _application_models(installed_only=False, application_id=token, summary=True)
-        item = next((row for row in models if row["application"]["application_id"] == token), None)
-        if item is None:
-            raise FileNotFoundError(f"Application not found: {token}")
+        if view == "summary":
+            if page is None:
+                raise NavigationProjectionUnavailable("registry_profile_unprepared")
+            if not page.models:
+                raise FileNotFoundError(f"Application not found: {token}")
+            return {**page.models[0], "view": "summary"}
+
         # Versions and the header do not need the complete development journal,
         # managed-project inventory, CBS history, access or setup diagnostics.
-        model = _enrich_application_models([item], development={}, webspace_id=webspace_id, compact=True)[0]
+        if page is not None and page.models:
+            model = page.models[0]
+        else:
+            # Older Workspace Projects keep their explicit compatibility view.
+            # A ready Application address uses the prepared summary above.
+            models = (_application_models(installed_only=False, application_id=token, summary=True) if page is None
+                      else _workspace_project_read_models((), application_id=token))
+            item = next((row for row in models if row["application"]["application_id"] == token), None)
+            if item is None:
+                raise FileNotFoundError(f"Application not found: {token}")
+            model = _enrich_application_models([item], development={}, webspace_id=webspace_id, compact=True)[0]
         for field, release_digest in (
             ("installed_release", (model.get("installation") or {}).get("installed_release_digest")),
             ("prerelease_release", (model.get("channels") or {}).get("prerelease")),
@@ -3168,6 +3174,10 @@ def get_application(
                 "exists": True, "version": alpha.get("version"), "updated_at": alpha.get("updated_at"),
                 "builder": {"selected_object_type": kind, "selected_object_id": identifier},
             }
+        if page is not None and page.models and not ApplicationRegistryProjection(_state_dir()).navigation.catalog_cut_current(
+            page.generation, epoch_id=page.epoch_id, exact_application_id=token,
+        ):
+            raise NavigationProjectionUnavailable("catalog_changed_during_read")
         model["view"] = "dashboard"
         return model
     for item in _application_models(

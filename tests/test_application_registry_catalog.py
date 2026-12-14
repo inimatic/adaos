@@ -197,6 +197,39 @@ def test_page_reuses_only_its_prepared_release_summaries_on_the_membership_cut(c
     assert prepared == [("alpha", stable)]
 
 
+def test_dashboard_reuses_one_exact_registry_summary_and_keeps_project_fallback(catalog, monkeypatch):
+    store, projection, _ = catalog
+    monkeypatch.setattr(sdk, "get_runtime_revisions", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(sdk, "get_lifecycle", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(sdk, "_publisher_channels", lambda *_args, **_kwargs: {
+        name: {"state": "unavailable"} for name in ("stable", "prerelease")
+    })
+    ready(projection, 0)
+    legacy_model = sdk.get_application("alpha", view="dashboard")
+    ready(projection, 1)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("addressed dashboard reopened the legacy collection or the prepared release")
+
+    monkeypatch.setattr(store, "get_release_summary", forbidden)
+    monkeypatch.setattr(ApplicationRegistryProjection, "list_workspace_projects", forbidden)
+    assert sdk.get_application("alpha", view="dashboard") == legacy_model
+    project = sdk.get_application("legacy_a", view="dashboard")
+    assert project["application"]["application_id"] == "legacy_a"
+    assert project["application"]["aggregate_backed"] is False
+
+    native = sdk._with_application_runtime_facts
+
+    def change_during_hydration(model, token, webspace_id):
+        current = store.get_application(token)
+        store.save_application(replace(current, revision=current.revision + 1), expected_revision=current.revision)
+        return native(model, token, webspace_id)
+
+    monkeypatch.setattr(sdk, "_with_application_runtime_facts", change_during_hydration)
+    with pytest.raises(NavigationProjectionUnavailable, match="catalog_changed_during_read"):
+        sdk.get_application("alpha", view="dashboard")
+
+
 def test_page_can_recover_one_missing_prepared_summary_by_exact_id(catalog, monkeypatch):
     store, projection, _ = catalog
     stable = store.get_channels("alpha")["channels"]["stable"]
