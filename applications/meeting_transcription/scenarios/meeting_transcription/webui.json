@@ -171,9 +171,9 @@
               "actions": [
                 {"on": "click:all", "type": "updateState", "params": {"onlyReview": false, "replyCursor": "", "replyId": 0}},
                 {"on": "click:review", "type": "updateState", "params": {"onlyReview": true, "replyCursor": "", "replyId": 0}},
-                {"on": "click:md", "type": "callSkill", "target": "meeting_transcription_skill.export_job", "params": {"job_id": "$state.jobId", "format_name": "md"}, "openResultUrl": true, "resultDownload": true},
-                {"on": "click:json", "type": "callSkill", "target": "meeting_transcription_skill.export_job", "params": {"job_id": "$state.jobId", "format_name": "json"}, "openResultUrl": true, "resultDownload": true},
-                {"on": "click:vtt", "type": "callSkill", "target": "meeting_transcription_skill.export_job", "params": {"job_id": "$state.jobId", "format_name": "vtt"}, "openResultUrl": true, "resultDownload": true}
+                {"on": "click:md", "type": "callSkill", "target": "meeting_transcription_skill.export_job", "params": {"job_id": "$state.jobId", "format_name": "md"}, "openResultUrl": true, "resultUrlTarget": "_self", "resultWithAuth": true, "resultDownload": true},
+                {"on": "click:json", "type": "callSkill", "target": "meeting_transcription_skill.export_job", "params": {"job_id": "$state.jobId", "format_name": "json"}, "openResultUrl": true, "resultUrlTarget": "_self", "resultWithAuth": true, "resultDownload": true},
+                {"on": "click:vtt", "type": "callSkill", "target": "meeting_transcription_skill.export_job", "params": {"job_id": "$state.jobId", "format_name": "vtt"}, "openResultUrl": true, "resultUrlTarget": "_self", "resultWithAuth": true, "resultDownload": true}
               ]
             },
             {
