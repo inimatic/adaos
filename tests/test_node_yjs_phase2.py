@@ -29,9 +29,10 @@ from adaos.services.io_web.desktop import WebDesktopInstalled, WebDesktopSnapsho
 from adaos.services.scenario import webspace_runtime as webspace_runtime_module
 
 
-def test_application_switch_observation_requires_qualified_owner_visibility(monkeypatch):
+def test_application_switch_observation_keeps_unqualified_guest_out_of_owner_view(monkeypatch):
     from adaos.services import desktop_access
     from adaos.services.scenario import application_switch_observation
+    from adaos.services.yjs import projection_convergence
 
     calls = []
     principal = SimpleNamespace(actor="guest")
@@ -46,13 +47,16 @@ def test_application_switch_observation_requires_qualified_owner_visibility(monk
     monkeypatch.setattr(desktop_access, "DesktopAccessService", lambda: policy)
     monkeypatch.setattr(node_api_module, "current_desktop_principal", lambda: principal)
     monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(projection_convergence, "snapshot", lambda _: {})
+    monkeypatch.setattr(webspace_runtime_module._RUNTIME.cache, "resident_payload_identities", lambda *_, **__: ())
     monkeypatch.setattr(application_switch_observation, "observe_application_switches",
                         lambda desktop, **_: calls.append(("observe", desktop)) or {"entries": [{"scenario_id": "warm"}]})
     result = asyncio.run(node_api_module.node_yjs_application_switches("desktop"))
     assert result["state"] == "unavailable"
     assert result["reason"] == "visibility_profile_unqualified" and result["entries"] == []
-    assert calls == []
+    assert calls == [("manifest", "guest", "desktop"), ("attachment", "guest", "desktop")]
 
+    calls.clear()
     principal.actor = "owner"
     result = asyncio.run(node_api_module.node_yjs_application_switches("desktop"))
     assert result["entries"] == [{"scenario_id": "warm"}]

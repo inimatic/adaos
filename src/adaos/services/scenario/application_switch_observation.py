@@ -196,6 +196,54 @@ def _guest_shared(identity: Any, webspace_id: str) -> bool:
     )
 
 
+def observe_delegated_application_switches(
+    webspace_id: str, principal: DesktopPrincipal, *, workspace_row: Any, timing_sink: dict[str, float],
+) -> dict[str, Any]:
+    """Disclose the current exact shared views allowed by both native owners."""
+    from adaos.services.desktop_applications import require_desktop_navigation_policy
+    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.scenario import webspace_runtime as runtime
+    from adaos.services.yjs import projection_convergence as convergence
+
+    unavailable = unavailable_application_switches(webspace_id, "visibility_profile_unqualified")
+    projected = convergence.snapshot(webspace_id)
+    resident = runtime._RUNTIME.cache.resident_payload_identities(webspace_id, limit=MAX_ENTRIES)
+    identities = [item.identity for item in resident]
+    if projected.get("complete") is True:
+        identities.append(projected.get("identity"))
+    scopes = set()
+    for identity in identities:
+        if _guest_shared(identity, webspace_id):
+            scope = (identity.get("scenario_id"), identity["application_id"], identity["application_release_digest"])
+            if all(isinstance(part, str) and part for part in scope):
+                scopes.add(scope)
+    if not scopes:
+        return unavailable
+    bound = require_desktop_navigation_policy(webspace_id, principal)
+
+    def permits(application_id: str, release_digest: str) -> bool:
+        try:
+            require_desktop_navigation_policy(webspace_id, principal, bound=bound,
+                                              application_id=application_id, release_digest=release_digest)
+        except CallerAccessDenied:
+            return False
+        return True
+
+    eligible = frozenset(scope for scope in scopes if permits(scope[1], scope[2]))
+    if not eligible:
+        return unavailable
+    result = observe_application_switches(webspace_id, workspace_row=workspace_row, timing_sink=timing_sink,
+                                          eligible_placements=eligible)
+    if result["state"] != "ready":
+        return unavailable
+    entries = [entry for entry in result["entries"]
+               if entry["view_state"] in {"foreground", "retained", "warm_view"}
+               and (entry["scenario_id"], entry["application_id"], entry["release_digest"]) in eligible
+               and permits(entry["application_id"], entry["release_digest"])]
+    require_desktop_navigation_policy(webspace_id, principal, bound=bound)
+    return _ready_application_switches(webspace_id, entries, truncated=False) if entries else unavailable
+
+
 def _projection_marker(snapshot: Mapping[str, Any]) -> tuple[Any, ...]:
     return tuple(snapshot.get(key) for key in ("generation", "scenario_id", "navigation_id", "complete", "payload_hash"))
 
@@ -224,12 +272,13 @@ def _navigation_change_condition(
 def observe_application_switches(
     webspace_id: str, *, timing_sink: dict[str, float] | None = None,
     workspace_row: Any = None,
+    eligible_placements: frozenset[tuple[str, str, str]] | None = None,
 ) -> dict[str, Any]:
     """Observe only currently admitted primary launchers in a verified desktop.
 
     The ingress is responsible for the caller's Webspace/subject visibility.
-    This first profile covers guest-shared materializations in owner desktops;
-    private/DEV/user-bound materializations are not promoted into candidates.
+    Delegated reads supply the already authorized exact shared placements.
+    Private, DEV and user-bound materializations cannot become candidates.
     """
     from adaos.services.scenario import webspace_runtime as runtime
     from adaos.services.workspaces import index as workspaces
@@ -279,7 +328,7 @@ def observe_application_switches(
     resident = cache.resident_payload_identities(webspace_id, limit=MAX_ENTRIES)
     recent = convergence.recent_confirmed_navigation_targets(webspace_id, limit=8)
     mark("projection_and_residency", stage_started)
-    services = None
+    services = None if eligible_placements is None else ()
     service_truncated = False
     local_evidence = (
         (projected.get("complete") is True and _guest_shared(projected.get("identity"), webspace_id))
@@ -287,6 +336,8 @@ def observe_application_switches(
         or any(_guest_shared(item.identity, webspace_id) for item in resident)
     )
     if not local_evidence:
+        if eligible_placements is not None:
+            return _ready_application_switches(webspace_id, [], truncated=False)
         # A newly opened or restarted desktop may have no possible switch
         # targets at all. Require a current launcher cut before observing
         # service owners, but do not reconstruct an entire shared content
@@ -359,10 +410,13 @@ def observe_application_switches(
 
     candidates: list[str] = []
     candidate_truncated = False
+    eligible_scenarios = None if eligible_placements is None else {scope[0] for scope in eligible_placements}
 
     def add(scenario: Any) -> None:
         nonlocal candidate_truncated
-        if isinstance(scenario, str) and scenario in visible and scenario not in candidates:
+        if not isinstance(scenario, str) or (eligible_scenarios is not None and scenario not in eligible_scenarios):
+            return
+        if scenario in visible and scenario not in candidates:
             if len(candidates) < MAX_ENTRIES:
                 candidates.append(scenario)
             else:
@@ -403,6 +457,13 @@ def observe_application_switches(
         if candidate is None:
             unqualified += 1
             continue
+        if eligible_placements is not None:
+            if len(candidate.selections) != 1:
+                continue
+            indexed = candidate.selections[0]
+            if (indexed.webspace_id != webspace_id or
+                    (scenario, indexed.application_id, indexed.release_digest) not in eligible_placements):
+                continue
         authority: dict[str, Any] = {}
         identity_timings: dict[str, float] = {}
         stage_started = time.perf_counter()
@@ -492,6 +553,11 @@ def observe_application_switches(
         payload_qualifies = (not placement_needed and identity["application_release_digest"] == release
                              and (open_runtime_authority_digest is None
                                   or identity.get("runtime_authority_digest") == open_runtime_authority_digest))
+        if eligible_placements is not None and (
+            authority.get("selected_placement") is not True or not open_runtime_authority_digest or not payload_qualifies
+            or (scenario, item[4], release) not in eligible_placements
+        ):
+            continue
         key = runtime._materialized_webspace_cache_key(identity, cache_mode="payload_only")
         in_memory = bool(payload_qualifies and key and cache.resident_payload_matches(key, identity))
         exact_projected = (

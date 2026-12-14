@@ -6718,7 +6718,7 @@ async def node_yjs_application_switches(webspace_id: str, request: Request = Non
     from adaos.services.desktop_access import DesktopAccessService
     from adaos.services.runtime_executor import run_runtime_interactive
     from adaos.services.scenario.application_switch_observation import (
-        observe_application_switches, unavailable_application_switches,
+        observe_application_switches, observe_delegated_application_switches, unavailable_application_switches,
     )
 
     target = _coerce_node_webspace_id(webspace_id)
@@ -6739,23 +6739,24 @@ async def node_yjs_application_switches(webspace_id: str, request: Request = Non
         timings["interactive_queue"] = round((time.perf_counter() - submitted) * 1000, 3)
         started = time.perf_counter()
         policy = DesktopAccessService()
-        # The owner may be using a paired browser whose actor is its session.
-        # Resolve the current bound subject before observing owner switch state.
         subject, _ = policy.invocation_subject(principal)
-        if subject != policy.access.owner:
-            return unavailable_application_switches(target, "visibility_profile_unqualified")
         # The HTTP ingress already authorized the exact manifest. Internal calls
         # and a differently normalized address still need their own admission.
         workspace_row = admitted_manifest
         if workspace_row is None or workspace_row.workspace_id != target:
             workspace_row = policy.require_attachment_manifest(principal, target)
         timings["access_before"] = round((time.perf_counter() - started) * 1000, 3)
-        result = observe_application_switches(target, timing_sink=timings, workspace_row=workspace_row)
+        if subject == policy.access.owner:
+            result = observe_application_switches(target, timing_sink=timings, workspace_row=workspace_row)
+        else:
+            result = observe_delegated_application_switches(
+                target, principal, timing_sink=timings, workspace_row=workspace_row,
+            )
         started = time.perf_counter()
         policy.require_attachment(principal, target)
         timings["access_after"] = round((time.perf_counter() - started) * 1000, 3)
-        subject, _ = policy.invocation_subject(principal)
-        if subject != policy.access.owner:
+        current_subject, _ = policy.invocation_subject(principal)
+        if current_subject != subject:
             return unavailable_application_switches(target, "visibility_profile_unqualified")
         return result
 

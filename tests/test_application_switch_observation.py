@@ -833,6 +833,66 @@ def test_launcher_sdk_discovery_describes_exact_ready_and_nonready_contract(nati
     assert not validator.is_valid({**changed, "runtime_authority_digest": ready["runtime_authority_digest"]})
 
 
+@pytest.mark.parametrize("revoke_before_return", [False, True])
+def test_paired_member_switch_menu_requires_current_exact_application_access(
+    native_launcher, monkeypatch, revoke_before_return,
+):
+    from fastapi import Depends, FastAPI
+    from fastapi.testclient import TestClient
+    from adaos.apps.api import node_api
+    from adaos.apps.api.desktop_access import require_desktop_caller
+    from adaos.domain.personalization_access import SessionKey, SubjectRef
+    from adaos.services.desktop_access import DesktopPrincipal
+    from adaos.services.scenario import application_switch_observation as switches
+
+    r = native_launcher
+    session = SubjectRef("session", "delegated-warm-room")
+    r.policy.access.put_session(SessionKey(session_id=session.id, key_id="paired", subject=r.visitor.actor))
+    credential = r.policy.issue_credential(DesktopPrincipal(session, session.id))
+    monkeypatch.setattr(node_api, "load_config", lambda: SimpleNamespace(role="hub"))
+    beta = ("family_tasks", r.beta.application_id, r.beta.release_digest)
+    private = ("stable_screen", r.stable.application_id, r.stable.release_digest)
+
+    def identity(item):
+        scenario, application_id, release_digest = item
+        return runtime.canonical_materialization_identity(webspace_id=r.room, scenario_id=scenario,
+            user_id="guest", application_id=application_id, application_release_digest=release_digest)
+
+    monkeypatch.setattr(convergence, "snapshot", lambda _: {"complete": True, "identity": identity(beta)})
+    resident = (SimpleNamespace(identity=identity(beta)), SimpleNamespace(identity=identity(private)))
+    monkeypatch.setattr(runtime._RUNTIME.cache, "resident_payload_identities", lambda *_args, **_kwargs: resident)
+    observed = []
+
+    def result(webspace_id, *, timing_sink, workspace_row, eligible_placements):
+        assert webspace_id == workspace_row.workspace_id == r.room
+        observed.append(eligible_placements)
+        if revoke_before_return:
+            r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision, issuer_ref=r.owner.actor.ref())
+        return {"state": "ready", "entries": [{"scenario_id": beta[0], "application_id": beta[1],
+                "release_digest": beta[2], "runtime_authority_digest": "sha256:" + "1" * 64,
+                "title": "Family", "view_state": "warm_view", "execution_state": "unknown",
+                "observed_service_count": 0, "recent": True, "selectable": True}]}
+
+    monkeypatch.setattr(switches, "observe_application_switches", result)
+    app = FastAPI()
+    app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/application-switches",
+                      node_api.node_yjs_application_switches, dependencies=[Depends(require_desktop_caller)])
+    before = r.store.read_application_runtime_channel(r.beta.application_id)
+    with TestClient(app) as client:
+        response = client.get(f"/api/node/yjs/webspaces/{r.room}/application-switches",
+            headers={"X-AdaOS-Desktop-Credential": credential["access_token"]})
+    assert response.status_code == 200 and observed == [frozenset({beta})]
+    payload = response.json()
+    assert private[1] not in response.text and private[2] not in response.text
+    if revoke_before_return:
+        assert not payload["entries"] and payload["reason"] == "visibility_profile_unqualified"
+    else:
+        assert payload["entries"][0]["view_state"] == "warm_view"
+        assert payload["entries"][0]["release_digest"] == beta[2]
+        assert payload["runtime_authority_precondition"] == "application_runtime_authority.v1"
+    assert r.store.read_application_runtime_channel(r.beta.application_id) == before
+
+
 @pytest.fixture
 def observation_fixture(monkeypatch, tmp_path):
     from adaos.services import application_registry_projection as registry_module
@@ -870,7 +930,9 @@ def observation_fixture(monkeypatch, tmp_path):
     cut = {"current": True}
     def batch(refs, *, webspace_id, expected_cut):
         assert webspace_id == webspace and expected_cut == basis.registry_cut
-        return SimpleNamespace(records=tuple(SimpleNamespace(component_ref=ref) for ref in refs))
+        return SimpleNamespace(records=tuple(SimpleNamespace(component_ref=ref, selections=(SimpleNamespace(
+            webspace_id=webspace, application_id=f"app-{ref[9:]}", release_digest=f"sha256:{ref[9:]}",
+        ),)) for ref in refs))
     monkeypatch.setattr(registry_module, "ApplicationRegistryProjection", lambda _:
                         SimpleNamespace(navigation=SimpleNamespace(
                             materialization_cut_current=lambda observed, **_: observed == basis.registry_cut and cut["current"],
@@ -954,6 +1016,25 @@ def test_switch_observation_distinguishes_residency_history_execution_and_prepar
     assert changed["preparing"]["selectable"] is False
     assert changed["warm"]["view_state"] == "cold"
     assert changed["warm"]["execution_state"] == "running"
+
+
+@pytest.mark.parametrize("release,expanded", [("sha256:warm", ["warm"]), ("sha256:replaced", [])])
+def test_delegated_switch_candidates_require_an_exact_open_witness(observation_fixture, monkeypatch, release, expanded):
+    fixture = observation_fixture
+    tested = []
+    original = runtime._scenario_switch_materialization_identity
+
+    def observe(**kwargs):
+        tested.append(kwargs["scenario_id"])
+        return original(**kwargs)
+
+    monkeypatch.setattr(runtime, "_scenario_switch_materialization_identity", observe)
+    monkeypatch.setattr(service_supervisor, "observe_application_service_execution",
+                        lambda *_: pytest.fail("delegated view read must not enumerate service owners"))
+    result = observe_application_switches(fixture.webspace,
+        eligible_placements=frozenset({("warm", "app-warm", release)}))
+    assert tested == expanded
+    assert result["state"] == "ready" and result["entries"] == []
 
 
 def test_changed_authority_cut_never_returns_obsolete_warm_entries(observation_fixture):
