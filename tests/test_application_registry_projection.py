@@ -313,6 +313,26 @@ def test_development_rebuild_preserves_addressed_mutations_committed_during_scan
     assert projection.list_development_projects() == committed
 
 
+def test_first_development_rebuild_cannot_recreate_a_removed_unindexed_project(tmp_path):
+    from adaos.services.development_source_admission import source_write_admission
+
+    projects = tmp_path / "projects"
+    projection = ApplicationRegistryProjection(tmp_path / "state")
+    _write_project(projects, _project("gone"))
+
+    def remove(_):
+        with source_write_admission(projects):
+            (projects / "gone" / "project.yaml").unlink()
+            projection.remove_development_project("gone")
+
+    result = projection.rebuild_development_projects(
+        projects, parser=compositions._parse_project, schema_bytes=compositions._schema_path().read_bytes(),
+        allow_reuse=False, progress=remove,
+    )
+    assert projection.list_development_projects() == []
+    assert result["status"] == "superseded"
+
+
 def test_workspace_projection_commit_does_not_supersede_a_development_rebuild(tmp_path):
     development, workspace = tmp_path / "development", tmp_path / "workspace"
     projection = ApplicationRegistryProjection(tmp_path / "state")

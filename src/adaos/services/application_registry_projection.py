@@ -1752,15 +1752,16 @@ class ApplicationRegistryProjection:
                     (DEVELOPMENT_PROJECT_SOURCE_KIND, token),
                 ).fetchone()
                 self._delete_development_project(con, token)
-                removed_source = con.execute(
+                con.execute(
                     """
                     DELETE FROM projection_source
                     WHERE source_kind=? AND source_ref=?
                     """,
                     (DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND, f"project:{token}"),
-                ).rowcount
-                if previous is not None or removed_source:
-                    self._advance_project_source_generation(con, DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND)
+                )
+                # The owner may remove a source before the first rebuild has
+                # indexed it. Fence that in-flight observation as well.
+                self._advance_project_source_generation(con, DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND)
                 if previous is not None:
                     from .applications.registry_catalog import advance_desktop_cut
 
