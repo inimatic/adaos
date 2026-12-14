@@ -19,6 +19,7 @@ from adaos.services.application_registry_projection import (
     DEVELOPMENT_PROJECT_SOURCE_KIND,
     WORKSPACE_PROJECT_SOURCE_KIND,
     _application_store_source_identity,
+    execute_projection_schema,
 )
 from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition, utc_now
 from .runtime_channel import RuntimeChannelSnapshot
@@ -144,7 +145,7 @@ def ensure_catalog_schema(con: sqlite3.Connection) -> None:
     ):
         if name not in columns:
             con.execute(f"ALTER TABLE application_index ADD COLUMN {name} {declaration}")
-    con.executescript(
+    execute_projection_schema(con,
         """
         CREATE INDEX IF NOT EXISTS application_index_legacy_identity
             ON application_index(source_kind, legacy_project_id, application_id);

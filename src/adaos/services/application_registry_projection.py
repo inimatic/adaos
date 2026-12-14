@@ -49,6 +49,21 @@ def _now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def execute_projection_schema(con: sqlite3.Connection, script: str) -> None:
+    """Apply static registry DDL without committing the owner's migration."""
+    if not con.in_transaction:
+        con.executescript(script)
+        return
+    statement = ""
+    for line in script.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            con.execute(statement)
+            statement = ""
+    if statement.strip():
+        raise ValueError("incomplete Application registry schema statement")
+
+
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -341,6 +356,10 @@ class ApplicationRegistryProjection:
                             if not busy(exc) or time.monotonic() >= deadline:
                                 raise
                             time.sleep(0.05)
+                    if not navigation_schema_current(con):
+                        # The base and specialized profiles form one schema.
+                        # A cold boot or migration commits them together.
+                        con.execute("BEGIN IMMEDIATE")
                 self._ensure_schema(con)
                 return con
             except BaseException:
@@ -367,7 +386,7 @@ class ApplicationRegistryProjection:
             return finish(connect(), initialize=True)
 
     def _ensure_schema(self, con: sqlite3.Connection) -> None:
-        con.executescript(
+        execute_projection_schema(con,
             """
             CREATE TABLE IF NOT EXISTS projection_epoch(
                 epoch_id TEXT PRIMARY KEY,

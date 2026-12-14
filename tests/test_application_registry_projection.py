@@ -56,6 +56,29 @@ def test_projection_read_does_not_wait_for_an_existing_writer(tmp_path):
             writer.rollback()
 
 
+def test_interrupted_initial_schema_preparation_leaves_no_partial_registry(tmp_path, monkeypatch):
+    from adaos.services.applications import registry_navigation
+
+    projection = ApplicationRegistryProjection(tmp_path)
+    prepare_navigation = registry_navigation.ensure_navigation_schema
+
+    def interrupt(con):
+        prepare_navigation(con)
+        raise OSError("fixture interrupted schema preparation")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(registry_navigation, "ensure_navigation_schema", interrupt)
+        with pytest.raises(OSError, match="interrupted schema preparation"):
+            projection._connect()
+
+    with closing(sqlite3.connect(projection.db_path)) as con:
+        assert con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == []
+
+    with closing(projection._connect()) as con:
+        assert registry_navigation.navigation_schema_current(con)
+        assert con.execute("SELECT COUNT(*) FROM application_index").fetchone()[0] == 0
+
+
 class _StoreRecord:
     def __init__(self, payload: dict) -> None:
         self._payload = payload

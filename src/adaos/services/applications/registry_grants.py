@@ -12,6 +12,7 @@ import sqlite3
 
 from adaos.domain.application_access import ApplicationAccessGrant
 from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.services.application_registry_projection import execute_projection_schema
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,7 +32,7 @@ class AccessGrantReference:
 
 
 def ensure_grant_schema(con: sqlite3.Connection) -> None:
-    con.executescript(
+    execute_projection_schema(con,
         """
         CREATE TABLE IF NOT EXISTS application_access_grant_ref(
             grant_id TEXT PRIMARY KEY,

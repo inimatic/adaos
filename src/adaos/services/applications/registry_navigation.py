@@ -37,6 +37,7 @@ from adaos.services.application_registry_projection import (
     APPLICATION_STORE_SOURCE_KIND,
     ApplicationRegistryProjection,
     ApplicationRegistryProjectionError,
+    execute_projection_schema,
 )
 from .release_interface import (
     RELEASE_INTERFACE_COMPILER_VERSION,
@@ -165,7 +166,7 @@ def _json(value: Any) -> str:
 
 def ensure_navigation_schema(con: sqlite3.Connection) -> None:
     """Add the navigation profile to APREG; no independent persistence root."""
-    con.executescript(
+    execute_projection_schema(con,
         """
         CREATE TABLE IF NOT EXISTS application_navigation_state(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
