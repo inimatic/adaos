@@ -46,6 +46,55 @@ def test_application_registry_projection_diagnostics_api_uses_runtime_state(
     assert payload["startup_status"] == "untrusted_rebuild"
 
 
+def test_federated_catalog_diagnostics_explain_an_unprojected_trust_cut(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from test_application_trusted_metadata import _authority, _target
+
+    projection = ApplicationRegistryProjection(tmp_path / "receiver")
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: projection.state_dir))
+    api = FastAPI()
+    api.include_router(registry_api.router, prefix="/api/application-registry")
+    api.dependency_overrides[registry_api.get_ctx] = lambda: ctx
+    monkeypatch.setenv("ADAOS_TOKEN", "federation-diagnostics-token")
+    client = TestClient(api)
+    issuer = _authority(tmp_path)
+    pin = issuer.signers["root"].key_id
+    arguments = {"metadata_root_key_id": pin}
+    route = "/api/application-registry/diagnostics/federation"
+    auth = {"X-AdaOS-Token": "federation-diagnostics-token"}
+    assert client.get(route, params=arguments).status_code == 401
+
+    def observe():
+        response = client.get(route, params=arguments, headers=auth)
+        assert response.status_code == 200
+        return response.json()
+
+    assert observe()["status"] == "not_observed"
+    now = datetime.now(timezone.utc)
+    public = _target(issuer)
+    active = issuer.publish((public,), now=now)
+    federation = projection.federation
+    assert federation.import_catalog(pin, active, now=now) == 1
+    recorded = observe()
+    assert recorded["status"] == "current"
+    assert recorded["public_release_count"] == 1
+    assert recorded["accepted_bundle_digest"] == recorded["projected_bundle_digest"]
+
+    empty = issuer.publish((), now=now)
+    federation.metadata_client(pin).verify_catalog(empty, now=now)
+    pending = observe()
+    assert pending["status"] == "pending" and pending["reason_code"] == "federated_catalog_projection_pending"
+    assert pending["accepted_bundle_digest"] != pending["projected_bundle_digest"]
+    assert "public_release_count" not in pending
+
+    assert federation.import_catalog(pin, empty, now=now) == 0
+    current = observe()
+    assert current["status"] == "current" and current["public_release_count"] == 0
+    assert current["accepted_bundle_digest"] == pending["accepted_bundle_digest"]
+    expires = datetime.fromisoformat(current["expires_at"])
+    assert federation.catalog_diagnostics(pin, now=expires)["status"] == "stale"
+
+
 def test_application_registry_diagnostics_api_surfaces_invalid_database(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     db_path = state_dir / "applications" / "registry.sqlite3"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Mapping, TYPE_CHECKING
@@ -39,6 +40,25 @@ def _fact_id(authority: str, application_id: str, release_digest: str) -> str:
 
 def _field(pattern: re.Pattern[str], value: Any) -> bool:
     return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def _catalog_key(authority: str) -> str:
+    return "federation.release_catalog:" + authority
+
+
+def _catalog_receipt(value: Any) -> tuple[dict[str, Any], datetime] | None:
+    if (not isinstance(value, dict) or set(value) != {"bundle_digest", "observed_at", "expires_at", "public_release_count"}
+            or not _field(_DIGEST, value["bundle_digest"]) or type(value["public_release_count"]) is not int
+            or value["public_release_count"] < 0):
+        return None
+    try:
+        observed_at = datetime.fromisoformat(value["observed_at"])
+        expires_at = datetime.fromisoformat(value["expires_at"])
+    except (TypeError, ValueError):
+        return None
+    if observed_at.tzinfo is None or expires_at.tzinfo is None or observed_at >= expires_at:
+        return None
+    return value, expires_at
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,7 +140,9 @@ class ApplicationFederationProjection:
         authority = "metadata-root:" + pinned_root_key_id
         snapshot = client.verify_catalog(bundle, now=now)
         releases = _public_releases(snapshot)
-        metadata_key = "federation.release_catalog:" + authority
+        metadata_key = _catalog_key(authority)
+        receipt = {"bundle_digest": snapshot.bundle_digest, "observed_at": snapshot.observed_at.isoformat(),
+                   "expires_at": snapshot.expires_at.isoformat(), "public_release_count": len(releases)}
         rows = [(
             _fact_id(authority, record["application_id"], record["release_digest"]),
             _RELEASE_FAMILY, record["publisher_ref"], authority, record["application_id"], record["release_digest"],
@@ -131,8 +153,11 @@ class ApplicationFederationProjection:
             if client.accepted_bundle_digest() != snapshot.bundle_digest:
                 raise TrustedMetadataError("signed Application catalog changed during projection")
             with self.registry.navigation._read() as con:
-                if con and self.registry._get_meta(con, metadata_key) == snapshot.bundle_digest:
-                    return len(rows)
+                previous = _catalog_receipt(self.registry._get_meta(con, metadata_key)) if con else None
+                if previous is not None:
+                    old, _ = previous
+                    if all(old[key] == receipt[key] for key in ("bundle_digest", "expires_at", "public_release_count")):
+                        return len(rows)
             with self.registry.navigation._write() as con:
                 con.executemany("""
                     INSERT INTO federated_application_fact(
@@ -147,8 +172,40 @@ class ApplicationFederationProjection:
                 con.execute("""
                     DELETE FROM federated_application_fact WHERE authority_ref=? AND fact_family=? AND replay_key<>?
                     """, (authority, _RELEASE_FAMILY, snapshot.bundle_digest))
-                self.registry._set_meta(con, metadata_key, snapshot.bundle_digest)
+                self.registry._set_meta(con, metadata_key, receipt)
         return len(rows)
+
+    def catalog_diagnostics(self, pinned_root_key_id: str, *, now: datetime | None = None) -> dict[str, Any]:
+        """Observe one receiver trust head and its committed catalog generation."""
+        client = self.metadata_client(pinned_root_key_id)
+        authority = "metadata-root:" + pinned_root_key_id
+        payload = {"schema": "adaos.application.federated_catalog_diagnostics.v1",
+                   "authority_ref": authority, "metadata_root_key_id": pinned_root_key_id}
+        try:
+            accepted = client.accepted_bundle_digest()
+            if accepted is None:
+                return payload | {"status": "not_observed", "reason_code": "federated_catalog_trust_unobserved"}
+            with self.registry.navigation._read() as con:
+                stored = self.registry._get_meta(con, _catalog_key(authority)) if con else None
+            if client.accepted_bundle_digest() != accepted:
+                return payload | {"status": "changing", "reason_code": "federated_catalog_changed_during_read"}
+        except (OSError, sqlite3.Error, RuntimeError, ValueError):
+            return payload | {"status": "unavailable", "reason_code": "federated_catalog_diagnostics_unavailable"}
+        receipt = _catalog_receipt(stored)
+        projected = (receipt[0]["bundle_digest"] if receipt is not None
+                     else stored if _field(_DIGEST, stored) else None)
+        payload.update(accepted_bundle_digest=accepted, projected_bundle_digest=projected)
+        if accepted != projected:
+            return payload | {"status": "pending", "reason_code": "federated_catalog_projection_pending"}
+        if receipt is None:
+            return payload | {"status": "receipt_incomplete", "reason_code": "federated_catalog_receipt_unprepared"}
+        recorded, expires_at = receipt
+        expired = (now or datetime.now(timezone.utc)).astimezone(timezone.utc) >= expires_at
+        return payload | {
+            "status": "stale" if expired else "current", "reason_code": "federated_catalog_expired" if expired else None,
+            "observed_at": recorded["observed_at"], "expires_at": recorded["expires_at"],
+            "public_release_count": recorded["public_release_count"],
+        }
 
     def observe_release(
         self, pinned_root_key_id: str, application_id: str, release_digest: str, *, now: datetime | None = None,
