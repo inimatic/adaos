@@ -128,6 +128,52 @@ def test_workspace_invocation_checks_definition_and_release_once_per_observation
         authority.recheck(selected.identity)
 
 
+def test_scoped_and_logical_invocation_share_the_native_channel_and_transition_cut(graph, monkeypatch):
+    from contextlib import contextmanager
+
+    from adaos.services.applications.runtime_channel import RuntimeChannelConflict
+    from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition, TransitionStep
+
+    store, authority, app, value, *_ = graph
+    channel = ApplicationRuntimeChannel(store.state_dir, app.application_id)
+    calls = []
+    connection = ApplicationRuntimeChannel._connection
+
+    @contextmanager
+    def observe_connection(owner):
+        calls.append(owner.application_id)
+        with connection(owner) as con:
+            yield con
+
+    def scoped():
+        return authority.selected("desktop", app.application_id)
+
+    def logical():
+        return authority.selected_edition(app.application_id)
+
+    with monkeypatch.context() as observe:
+        observe.setattr(ApplicationRuntimeChannel, "_connection", observe_connection)
+        for read in (scoped, logical):
+            calls.clear()
+            assert read().identity.release_digest == value.release_digest
+            assert calls == [app.application_id]
+
+    snapshot = channel.read_snapshot()
+    with pytest.raises(RuntimeChannelConflict):
+        ApplicationRuntimeTransition(channel).run(
+            "pending-invocation", contract_digest=digest("pending-invocation"), expected=snapshot.placements,
+            expected_channel=snapshot.review_payload(), target=snapshot.selected_edition,
+            steps=[TransitionStep("pending", lambda _: {"ok": False})],
+        )
+    with monkeypatch.context() as observe:
+        observe.setattr(ApplicationRuntimeChannel, "_connection", observe_connection)
+        for read in (scoped, logical):
+            calls.clear()
+            with pytest.raises(InvocationAdmissionError, match="runtime_admission_unavailable"):
+                read()
+            assert calls == [app.application_id]
+
+
 def test_exact_dependency_does_not_substitute_another_package(graph):
     store, authority, app, value, provider, provider_release = graph
     new = release(provider, "provider", supporting=("skill:worker",), version="2.0.0")
@@ -345,7 +391,7 @@ def test_execution_holds_logical_provider_lease_without_creating_placement(graph
     assert channel.read_edition() == snapshot.selected_edition
 
 
-@pytest.mark.parametrize("journal_mode, expected_connections", [("delete", 1), ("wal", 3)])
+@pytest.mark.parametrize("journal_mode, expected_connections", [("delete", 1), ("wal", 2)])
 def test_owned_tool_reuses_the_current_channel_under_its_execution_lease(
     graph, tmp_path, monkeypatch, journal_mode, expected_connections,
 ):

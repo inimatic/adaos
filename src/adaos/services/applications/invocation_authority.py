@@ -101,20 +101,18 @@ class ApplicationInvocationAuthority:
         try:
             # A selected runtime must have a transaction-owning channel. The
             # migration-only JSON/installed fallback cannot provide this lease.
-            channel = ApplicationRuntimeChannel(self.state_dir, application_id).observe_snapshot(
-                include_pending=materialization is not None,
-            )
+            channel = ApplicationRuntimeChannel(self.state_dir, application_id).observe_snapshot()
             snapshot = channel.snapshot
             selection = snapshot.placement(webspace_id) if snapshot is not None else None
             if snapshot is None or selection is None:
                 raise InvocationAdmissionError("context_stale", "selection_missing")
             if release_digest is not None and selection.release_digest != release_digest:
                 raise InvocationAdmissionError("context_stale", "selection_release_changed")
-            # A bound materialization includes the pending transition ledger in
-            # its native cut. Use that same cut for admission and its digest.
+            # Selection and transition state belong to the same channel cut.
+            # The executing worker acquires its own current native lease.
             return self._observe_placement_authority(
                 selection, snapshot.placement_generation(webspace_id),
-                transition_pending=channel.transition_pending if materialization is not None else None,
+                transition_pending=channel.transition_pending,
                 materialization=(channel, *materialization) if materialization is not None else None,
             )
         except InvocationAdmissionError:
@@ -124,7 +122,7 @@ class ApplicationInvocationAuthority:
 
     def _observe_placement_authority(
         self, selection: RuntimeSelection, placement_generation: int | None, *,
-        transition_pending: bool | None = None,
+        transition_pending: bool,
         materialization: tuple[RuntimeChannelObservation, str, str] | None = None,
     ) -> SelectedAuthority:
         if placement_generation is None:
@@ -139,14 +137,14 @@ class ApplicationInvocationAuthority:
         return SelectedAuthority(identity, selection, release, interface)
 
     def _observe_edition_authority(
-        self, edition: SelectedRuntimeEdition, *, transition_pending: bool | None = None,
+        self, edition: SelectedRuntimeEdition, *, transition_pending: bool,
     ) -> SelectedEditionAuthority:
         release, interface, facts = self._verified_release_facts(edition, transition_pending=transition_pending)
         identity = ApplicationEditionExecutionIdentity(**facts, edition_revision=edition.revision)
         return SelectedEditionAuthority(identity, edition, release, interface)
 
     def _verified_release_facts(
-        self, selection: RuntimeSelection | SelectedRuntimeEdition, *, transition_pending: bool | None = None,
+        self, selection: RuntimeSelection | SelectedRuntimeEdition, *, transition_pending: bool,
         materialization: tuple[RuntimeChannelObservation, str, str] | None = None,
     ):
         """The same exact release/admission law for scoped and logical owner identities."""
@@ -220,13 +218,14 @@ class ApplicationInvocationAuthority:
     def selected_edition(self, application_id: str, *, release_digest: str | None = None) -> SelectedEditionAuthority:
         """Read one current native logical provider, not a presentation launch."""
         try:
-            snapshot = ApplicationRuntimeChannel(self.state_dir, application_id).read_snapshot()
+            channel = ApplicationRuntimeChannel(self.state_dir, application_id).observe_snapshot()
+            snapshot = channel.snapshot
             edition = snapshot.selected_edition if snapshot is not None else None
             if edition is None:
                 raise InvocationAdmissionError("binding_unavailable", "selected_edition_missing")
             if release_digest is not None and edition.release_digest != release_digest:
                 raise InvocationAdmissionError("context_stale", "edition_release_changed")
-            return self._observe_edition_authority(edition)
+            return self._observe_edition_authority(edition, transition_pending=channel.transition_pending)
         except InvocationAdmissionError:
             raise
         except _OWNER_ERRORS as exc:

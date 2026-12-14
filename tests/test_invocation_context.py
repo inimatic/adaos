@@ -555,8 +555,8 @@ def test_page_runtime_qualification_reuses_the_launch_authority_reads(world, mon
     baseline = exercise_launch("g1")
     publish_native_host(world, "g2")
     assert baseline == (
-        {"native_channel": 4, "immutable_release": 2},
-        {"native_channel": 2, "immutable_release": 1},
+        {"native_channel": 2, "immutable_release": 2},
+        {"native_channel": 1, "immutable_release": 1},
     )
     assert exercise_launch("g2") == (
         {"native_channel": 1, "immutable_release": 1},
