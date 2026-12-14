@@ -1,5 +1,6 @@
 """Owner-committed current grant references in the existing APREG profile."""
 from dataclasses import replace
+from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -52,6 +53,40 @@ def test_current_addressed_grant_reads_only_matching_authority(grants, monkeypat
     assert addressed(grants, "user:alice") == baseline
     assert addressed(grants, "user:unknown") == ()
     assert calls == [grants.alice.grant_id]
+
+
+def test_prepared_grant_observation_opens_facts_without_metadata_preflight(grants, monkeypatch):
+    root = grants.store.root
+    grant_path = grants.store._current_path("application_access_grants", grants.alice.grant_id)
+    watched = {root, grant_path, grants.nav.registry.db_path}
+    checks = []
+    actual_stat = Path.stat
+    actual_mkdir = Path.mkdir
+
+    def stat(path, *args, **kwargs):
+        if path in watched:
+            checks.append(("stat", path.name))
+        return actual_stat(path, *args, **kwargs)
+
+    def mkdir(path, *args, **kwargs):
+        if path in watched:
+            checks.append(("mkdir", path.name))
+        return actual_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    assert addressed(grants, "user:alice") == (grants.alice,)
+    assert checks == []
+
+
+def test_missing_current_grant_differs_from_an_empty_subject_cut(grants):
+    path = grants.store._current_path("application_access_grants", grants.alice.grant_id)
+    path.unlink()
+    with pytest.raises(FileNotFoundError, match="ApplicationAccessGrant not found"):
+        grants.store.get_application_access_grant(grants.alice.grant_id)
+    with pytest.raises(NavigationProjectionUnavailable, match="access_grant_source_unavailable"):
+        addressed(grants, "user:alice")
+    assert addressed(grants, "user:unknown") == ()
 
 
 def test_current_application_grant_set_stays_with_its_owner(grants, monkeypatch):

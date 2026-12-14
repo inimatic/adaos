@@ -420,13 +420,22 @@ class ApplicationNavigationProjection:
     @contextmanager
     def _read(self) -> Iterator[sqlite3.Connection | None]:
         path = self.registry.db_path
-        if not path.is_file():
-            yield None
-            return
         try:
             with read_phase("apreg.sqlite_open"):
-                connection = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True,
-                                             timeout=_READ_TIMEOUT_SEC)
+                try:
+                    connection = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True,
+                                                 timeout=_READ_TIMEOUT_SEC)
+                except sqlite3.OperationalError as exc:
+                    # Preserve the unprepared case without a metadata probe on
+                    # every successful addressed read. A present but unusable
+                    # registry still fails the projection read.
+                    code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
+                    if code != sqlite3.SQLITE_CANTOPEN or path.is_file():
+                        raise
+                    connection = None
+            if connection is None:
+                yield None
+                return
             with closing(connection) as con, read_phase("apreg.sqlite_read"):
                 con.row_factory = sqlite3.Row
                 con.execute("BEGIN")

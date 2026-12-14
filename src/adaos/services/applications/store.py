@@ -110,7 +110,9 @@ def application_release_record_path(state_dir: Path, application_id: str, releas
     return Path(state_dir) / "applications" / "releases" / _key(application_id) / f"{digest}.json"
 
 
-def _read(path: Path, *, source_digests: dict[Path, str] | None = None) -> dict[str, Any]:
+def _read(
+    path: Path, *, source_digests: dict[Path, str] | None = None, missing_message: str | None = None,
+) -> dict[str, Any]:
     try:
         if source_digests is None:
             payload = json.loads(path.read_text(encoding="utf-8"))
@@ -119,6 +121,9 @@ def _read(path: Path, *, source_digests: dict[Path, str] | None = None) -> dict[
             payload = json.loads(data.decode("utf-8"))
             source_digests[path] = hashlib.sha256(data).hexdigest()
     except (OSError, json.JSONDecodeError) as exc:
+        if missing_message is not None and isinstance(exc, OSError):
+            if isinstance(exc, FileNotFoundError) or not path.is_file():
+                raise FileNotFoundError(missing_message) from exc
         raise ApplicationStoreError(f"cannot read Application record {path.name}") from exc
     if not isinstance(payload, Mapping):
         raise ApplicationStoreError(f"Application record {path.name} is not an object")
@@ -1869,10 +1874,10 @@ class ApplicationStore:
         return self._save_revisioned("trial_access_grants", value.grant_id, value, expected_revision=expected_revision, loader=TrialAccessGrant.from_mapping)
 
     def get_application_access_grant(self, grant_id: str) -> ApplicationAccessGrant:
-        path = self._current_path("application_access_grants", grant_id)
-        if not path.is_file():
-            raise FileNotFoundError(f"ApplicationAccessGrant not found: {grant_id}")
-        value = ApplicationAccessGrant.from_mapping(_read(path))
+        path = self.state_dir / "applications" / "application_access_grants" / _key(grant_id) / "current.json"
+        value = ApplicationAccessGrant.from_mapping(
+            _read(path, missing_message=f"ApplicationAccessGrant not found: {grant_id}"),
+        )
         if value.grant_id != grant_id:
             raise ApplicationStoreError("ApplicationAccessGrant path identity mismatch")
         return value
