@@ -6859,13 +6859,26 @@ async def node_yjs_webspace_materialization_state(
 async def node_yjs_webspace_invocation_context(
     webspace_id: str, payload: BrowserInvocationContextRequest, request: Request,
 ) -> Any:
+    from adaos.apps.api.desktop_access import current_switch_ingress_timing
+
     # A per-principal short-lived reference must never be attached to the
     # shared encoded materialization HTTP cache or a Yjs document.
     timings: dict[str, float] = {}
+    ingress = current_switch_ingress_timing()
+    if ingress is not None:
+        timings["ingress"] = (ingress.finished - ingress.started) * 1000
+        for phase, duration in ingress.phases_ms.items():
+            timings[phase.replace(".run", "").replace(".", "-")] = duration
     started = time.perf_counter()
-    result = await issue_browser_invocation_context(
-        request, get_ctx(), _coerce_node_webspace_id(webspace_id), payload, timings=timings,
-    )
+    try:
+        result = await issue_browser_invocation_context(
+            request, get_ctx(), _coerce_node_webspace_id(webspace_id), payload, timings=timings,
+        )
+    except HTTPException as exc:
+        timings["total"] = (time.perf_counter() - started) * 1000
+        exc.headers = {**(exc.headers or {}), "Cache-Control": "no-store",
+                       "Server-Timing": ", ".join(f"{phase};dur={elapsed:.3f}" for phase, elapsed in timings.items())}
+        raise
     timings["total"] = (time.perf_counter() - started) * 1000
     return JSONResponse(result, headers={
         "Cache-Control": "no-store",

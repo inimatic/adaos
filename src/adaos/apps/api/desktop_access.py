@@ -69,9 +69,12 @@ def connection_principal(connection) -> DesktopPrincipal | None:
 
 
 async def require_desktop_caller(request: Request):
-    observe_switch = request.method == "GET" and (
-        request.url.path.endswith("/application-switches")
-        or "/application-launchers/" in request.url.path
+    observe_switch = (
+        request.method == "GET" and (
+            request.url.path.endswith("/application-switches")
+            or "/application-launchers/" in request.url.path
+        )
+        or request.method == "POST" and request.url.path.endswith("/invocation-context")
     )
     ingress_started = time.perf_counter() if observe_switch else 0.0
     timings: dict[str, float] | None = {} if observe_switch else None

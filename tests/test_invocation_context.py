@@ -905,6 +905,7 @@ def test_authenticated_context_http_is_not_shared_snapshot_cache(world, desktop_
     assert result.status_code == 200, result.text
     assert result.headers["cache-control"] == "no-store"
     assert {item.split(";")[0] for item in result.headers["server-timing"].split(", ")} == {
+        "ingress", "authentication-queue", "authentication", "attachment-queue", "attachment",
         "control-queue", "principal", "authority", "total",
     }
     assert result.json()["application_id"] == "modal-app"
@@ -966,14 +967,14 @@ def test_http_context_waits_for_the_exact_staged_navigation(
             convergence.publish(space, staged, launch_surfaces=[])
         result = pending.result(timeout=10)
 
+    assert result.headers["cache-control"] == "no-store"
+    timings = dict(item.split(";dur=", 1) for item in result.headers["server-timing"].split(", "))
+    assert float(timings["publication-wait"]) >= 0
+    assert float(timings["total"]) >= float(timings["publication-wait"])
     if outcome == "published":
         assert result.status_code == 200, result.json()
         assert result.json()["projection_generation"] == "g2"
         assert result.json()["application_id"] == world.host.application_id
-        assert result.headers["cache-control"] == "no-store"
-        timings = dict(item.split(";dur=", 1) for item in result.headers["server-timing"].split(", "))
-        assert float(timings["publication-wait"]) >= 0
-        assert float(timings["total"]) >= float(timings["publication-wait"])
     else:
         assert result.status_code == (403 if outcome == "revoked" else 409)
         assert "invocation_context_ref" not in result.json()

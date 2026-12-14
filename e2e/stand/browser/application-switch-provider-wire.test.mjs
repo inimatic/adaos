@@ -30,7 +30,7 @@ test('wire observations distinguish exact pending issues and unbound calls witho
   page.emit('request', issueRequest)
   page.emit('response', response(issueRequest, 409, {detail:{
     code:'context_stale', reason:'materialization_rebuilding', technical_detail:'private-detail',
-  }}, errorHeaders))
+  }}, {...errorHeaders, 'server-timing':'ingress;dur=47, attachment;dur=10, publication-wait;dur=450, total;dur=500'}))
   page.emit('request', readyIssue)
   page.emit('response', response(readyIssue, 200, {}, {
     'server-timing':'control-queue;dur=2, principal;dur=8.5, authority;dur=26, publication-wait;dur=67, total;dur=104',
@@ -50,6 +50,7 @@ test('wire observations distinguish exact pending issues and unbound calls witho
   assert.equal(waiting.sampleIndex,7)
   assert.equal(waiting.reason,'materialization_rebuilding')
   assert.equal(waiting.code,'context_stale')
+  assert.deepEqual(waiting.serverTimingMs,{ingress:47,attachment:10,'publication-wait':450,total:500})
   assert.deepEqual(ready.serverTimingMs,{'control-queue':2,principal:8.5,authority:26,'publication-wait':67,total:104})
   assert.equal(denied.sampleIndex,null)
   assert.equal(denied.appClaim,'different')
