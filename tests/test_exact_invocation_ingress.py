@@ -141,7 +141,9 @@ def no_discovery(*args, **kwargs):
 def test_actual_json_handler_observes_same_application_and_envelope(executor, monkeypatch):
     from adaos.services.applications import runtime_selection
     from adaos.services.applications.access_management import ApplicationAccessManagementService
+    from adaos.services.policy import invocation as invocation_policy
 
+    monkeypatch.setattr(invocation_policy, "_COMPATIBILITY_COUNTS", {})
     ref = issue_modal(executor.world).ref
     monkeypatch.setattr(runtime_selection, "selected_trial", no_discovery)
     monkeypatch.setattr(ApplicationAccessManagementService, "resolve_runtime_context", no_discovery)
@@ -157,6 +159,7 @@ def test_actual_json_handler_observes_same_application_and_envelope(executor, mo
     assert result.headers["X-AdaOS-Release-Digest"] == executor.world.release.release_digest
     assert call(executor, "invalid-reference").status_code == 409
     assert call(executor, ref, context={"application_id": "desktop-host"}).status_code == 403
+    assert invocation_policy.tool_compatibility_snapshot()["counts"] == []
 
 
 def test_exact_production_read_reuses_workspace_classification_at_ingress(executor, monkeypatch):

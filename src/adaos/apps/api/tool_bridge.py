@@ -42,6 +42,7 @@ from adaos.services.applications.invocation_execution import (
 from adaos.services.eventbus import emit
 from adaos.services.pending_actions import list_pending_actions_async, publish_pending_action_async
 from adaos.services.policy.caller import CallerAccessDenied, current_caller, current_caller_scope
+from adaos.services.policy.invocation import ToolCompatibilityEffect, ToolCompatibilityRoute, record_tool_compatibility
 from adaos.services.runtime_lifecycle import is_accepting_new_work
 from adaos.services.runtime_action_grants import (
     find_runtime_action_grant,
@@ -3999,6 +4000,12 @@ async def _call_tool_with_identity(body: ToolCall, request: Request, response: R
             routing,
         )
         body = _admit_dev_role_simulation(body, dev_webspace=dev_webspace)
+    compatibility_route: ToolCompatibilityRoute = "ambient"
+    if body.dev or implicit_dev_webspace:
+        compatibility_route = "development"
+    elif has_exact_application_authority:
+        compatibility_route = "application_claims"
+    record_tool_compatibility(compatibility_route, "entered")
     stage_started = time.perf_counter()
     try:
         # A DEV webspace is authoritative for its preview rail. Selecting a
@@ -4103,14 +4110,17 @@ async def _call_tool_with_identity(body: ToolCall, request: Request, response: R
     mode, key, entry = (("continuation", "", None) if is_replay() else
                         await run_response_work(_tool_call_idempotency_begin, body, request))
     if mode == "cached" and entry is not None:
+        record_tool_compatibility(compatibility_route, "transport_replay")
         return await run_response_work(_tool_call_idempotency_replay, entry, response)
     if mode == "wait" and entry is not None:
+        record_tool_compatibility(compatibility_route, "transport_wait")
         return await _tool_call_idempotency_wait(entry, response)
     if mode != "owner" or entry is None:
         impl_options = {
             "trial_runtime": trial_runtime,
             "outer_timings": outer_timings,
             "implicit_dev_webspace": implicit_dev_webspace,
+            "compatibility_route": compatibility_route,
         }
         if resolved_manager is not None:
             impl_options["resolved_manager"] = resolved_manager
@@ -4126,6 +4136,7 @@ async def _call_tool_with_identity(body: ToolCall, request: Request, response: R
             "trial_runtime": trial_runtime,
             "outer_timings": outer_timings,
             "implicit_dev_webspace": implicit_dev_webspace,
+            "compatibility_route": compatibility_route,
         }
         if resolved_manager is not None:
             impl_options["resolved_manager"] = resolved_manager
@@ -4722,6 +4733,7 @@ async def _call_tool_impl(
     outer_timings: Mapping[str, float] | None = None,
     implicit_dev_webspace: bool | None = None,
     prepared_invocation: PreparedInvocation | None = None,
+    compatibility_route: ToolCompatibilityRoute | None = None,
 ):
     from adaos.services.applications.runtime_channel import RuntimeChannelConflict
     call_started_at = float(
@@ -5012,6 +5024,7 @@ async def _call_tool_impl(
             body.model_copy(update={"context": provider_context}), request, response, ctx,
             trial_runtime=provider_trial, resolved_manager=provider_manager,
             outer_timings={**phase_timings, "request_started_at": call_started_at},
+            compatibility_route=compatibility_route,
         )
     _apply_application_runtime_headers(response, application_access)
     gate_started_at = time.perf_counter()
@@ -5059,6 +5072,13 @@ async def _call_tool_impl(
             payload=payload, action_risk=action_risk, application_access=application_access,
             trace=trace, call_started_at=call_started_at, phase_timings=phase_timings,
         )
+    compatibility_effect: ToolCompatibilityEffect = "unknown"
+    if mutating_call:
+        compatibility_effect = "may_mutate"
+    elif trusted_read_only:
+        compatibility_effect = "read"
+    if compatibility_route is not None:
+        record_tool_compatibility(compatibility_route, "dispatch_ready", compatibility_effect)
     if conf and _should_proxy_tool_call_to_target(
         conf=conf,
         tool_name=body.tool,
@@ -5165,6 +5185,8 @@ async def _call_tool_impl(
 
         result = await anyio.to_thread.run_sync(_run_local_tool)
         _reject_obsolete_projection_read(body, mutating=mutating_call)
+        if compatibility_route is not None:
+            record_tool_compatibility(compatibility_route, "local_result", compatibility_effect)
         took_ms = (time.perf_counter() - started_at) * 1000.0
         total_ms = (time.perf_counter() - call_started_at) * 1000.0
         admission_ms = sum(

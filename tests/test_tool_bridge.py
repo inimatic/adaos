@@ -1103,6 +1103,12 @@ def test_call_tool_allows_trusted_reads_but_rejects_mutations_while_draining(mon
 
 
 def test_call_tool_replays_idempotent_result_without_reexecuting(monkeypatch) -> None:
+    from adaos.services.policy import invocation as invocation_policy
+
+    messages = []
+    monkeypatch.setattr(invocation_policy, "_COMPATIBILITY_COUNTS", {})
+    monkeypatch.setattr(invocation_policy._compatibility_log, "log",
+                        lambda _level, message, *args: messages.append(message % args))
     calls: list[str] = []
     invocation_contexts: list[dict[str, object] | None] = []
 
@@ -1156,6 +1162,16 @@ def test_call_tool_replays_idempotent_result_without_reexecuting(monkeypatch) ->
             "webspace_id": "desktop",
         }
     ]
+    legacy = invocation_policy.tool_compatibility_snapshot()
+    assert legacy["scope"] == "runtime_process"
+    assert legacy["counts"] == [
+        {"route": "ambient", "stage": "dispatch_ready", "effect": "may_mutate", "count": 1},
+        {"route": "ambient", "stage": "entered", "effect": "unknown", "count": 2},
+        {"route": "ambient", "stage": "local_result", "effect": "may_mutate", "count": 1},
+        {"route": "ambient", "stage": "transport_replay", "effect": "unknown", "count": 1},
+    ]
+    assert len(messages) == 5
+    assert all(value not in repr((legacy, messages)) for value in ("idem-1", "req-1", "note-1", "save_note"))
 
 
 def test_call_tool_rejects_reused_idempotency_key_with_different_payload(monkeypatch) -> None:

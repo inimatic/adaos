@@ -4483,7 +4483,11 @@ async def node_status(
     # Keep the authoritative status shape, but perform its blocking
     # filesystem/SQLite/psutil collection outside the ASGI event loop.
     payload = await asyncio.to_thread(_node_status_payload)
-    if not diagnostics:
+    if diagnostics:
+        from adaos.services.policy.invocation import tool_compatibility_snapshot
+
+        payload["runtime"] = {**payload.get("runtime", {}), "invocation_compatibility": tool_compatibility_snapshot()}
+    else:
         payload = compact_node_status_transport_payload(payload)
     return NodeStatus(**payload)
 

@@ -12,7 +12,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 import hashlib
 import json
-from typing import TYPE_CHECKING, Any, Iterator, Mapping
+import logging
+from threading import Lock
+from typing import TYPE_CHECKING, Any, Iterator, Literal, Mapping
 
 from adaos.domain.invocation import InvocationAdmissionError, InvocationEnvelope
 from adaos.domain.resource_declaration import LocalResourceDeclarationBinding
@@ -44,6 +46,41 @@ _INVOCATION: ContextVar[_InvocationState | None] = ContextVar(
     "adaos_verified_invocation",
     default=None,
 )
+
+
+ToolCompatibilityRoute = Literal["development", "application_claims", "ambient"]
+ToolCompatibilityStage = Literal["entered", "transport_replay", "transport_wait", "dispatch_ready", "local_result"]
+ToolCompatibilityEffect = Literal["unknown", "read", "may_mutate"]
+_COMPATIBILITY_LOCK = Lock()
+_COMPATIBILITY_COUNTS: dict[tuple[ToolCompatibilityRoute, ToolCompatibilityStage, ToolCompatibilityEffect], int] = {}
+_compatibility_log = logging.getLogger("adaos.invocation.compatibility")
+
+
+def record_tool_compatibility(
+    route: ToolCompatibilityRoute,
+    stage: ToolCompatibilityStage,
+    effect: ToolCompatibilityEffect = "unknown",
+) -> None:
+    """Record only bounded ingress and policy facts, without caller or request identifiers."""
+    key = route, stage, effect
+    with _COMPATIBILITY_LOCK:
+        count = _COMPATIBILITY_COUNTS.get(key, 0) + 1
+        _COMPATIBILITY_COUNTS[key] = count
+    # Keep warning volume logarithmic for each known compatibility path.
+    if count & (count - 1) == 0:
+        level = logging.WARNING if effect == "may_mutate" else logging.INFO
+        _compatibility_log.log(level, "ToolCall compatibility route=%s stage=%s effect=%s count=%d", *key, count)
+
+
+def tool_compatibility_snapshot() -> dict[str, Any]:
+    with _COMPATIBILITY_LOCK:
+        counters = sorted(_COMPATIBILITY_COUNTS.items())
+    return {
+        "schema": "adaos.invocation.tool_compatibility.v1",
+        "scope": "runtime_process",
+        "counts": [{"route": route, "stage": stage, "effect": effect, "count": count}
+                   for (route, stage, effect), count in counters],
+    }
 
 
 def current_invocation() -> dict[str, Any] | None:
