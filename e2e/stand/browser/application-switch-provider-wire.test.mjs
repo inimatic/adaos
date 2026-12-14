@@ -23,6 +23,7 @@ test('wire observations distinguish exact pending issues and unbound calls witho
     application_release_digest:expected.release_digest, projection_generation:'current'}
   const previous = {...current, application_id:'another-app', projection_generation:'unconfirmed-private'}
   const issueRequest = request(issue, current)
+  const readyIssue = request(issue, current)
   const unbound = request(tool, {tool:'private-tool', context:previous, arguments:{value:'private-data'}})
   const exact = request(tool, {context:current, invocation_context_ref:'private-launch'})
   const errorHeaders = {'content-length':'133','content-type':'application/json'}
@@ -30,6 +31,10 @@ test('wire observations distinguish exact pending issues and unbound calls witho
   page.emit('response', response(issueRequest, 409, {detail:{
     code:'context_stale', reason:'materialization_rebuilding', technical_detail:'private-detail',
   }}, errorHeaders))
+  page.emit('request', readyIssue)
+  page.emit('response', response(readyIssue, 200, {}, {
+    'server-timing':'control-queue;dur=2, principal;dur=8.5, authority;dur=26, publication-wait;dur=67, total;dur=104',
+  }))
   page.emit('request', unbound)
   page.emit('response', response(unbound, 403, {detail:{
     error:'application_context_invalid', reason:'private-reason',
@@ -41,10 +46,11 @@ test('wire observations distinguish exact pending issues and unbound calls witho
   }))
   const report = await finish([{index:7, target:expected.scenario_id, generation:'current', ready:true}])
   assert.equal(report.pendingErrorDetails,0)
-  const [waiting, denied, applied] = report.requests
+  const [waiting, ready, denied, applied] = report.requests
   assert.equal(waiting.sampleIndex,7)
   assert.equal(waiting.reason,'materialization_rebuilding')
   assert.equal(waiting.code,'context_stale')
+  assert.deepEqual(ready.serverTimingMs,{'control-queue':2,principal:8.5,authority:26,'publication-wait':67,total:104})
   assert.equal(denied.sampleIndex,null)
   assert.equal(denied.appClaim,'different')
   assert.equal(denied.hasBodyLaunchReference,false)

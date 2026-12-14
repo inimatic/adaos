@@ -16,7 +16,7 @@ const knownReasons = new Set([
 ])
 const timingFields = new Set([
   'runtime-selection', 'application-admission', 'application-decision', 'action-admission',
-  'executor-binding', 'skill-dispatch', 'total',
+  'executor-binding', 'skill-dispatch', 'control-queue', 'principal', 'authority', 'publication-wait', 'total',
 ])
 const ms = value => Math.round(value * 1000) / 1000
 
