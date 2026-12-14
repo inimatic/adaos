@@ -735,8 +735,12 @@ class ApplicationLifecycleOperations:
         from adaos.services.artifact_pipeline.activation import WorkspaceActivationManager
         from adaos.services.artifact_pipeline.channels import ReleaseRepository
         from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
-        plan = ReleaseRepository(self.state / "artifact_pipeline/release-cache").get_release(
-            candidate.project_id, candidate.release_digest)
+
+        releases = ReleaseRepository(self.state / "artifact_pipeline/release-cache")
+        try:
+            plan = releases.get_release(candidate.project_id, candidate.release_digest)
+        except FileNotFoundError as exc:
+            raise PublicationPreconditionFailed("CandidateReleasePlanUnavailable") from exc
         manager = WorkspaceActivationManager(workspace_root=self.workspace,
             package_store=ContentAddressedPackageStore(self.state / "artifact_pipeline/packages"),
             state_root=self.state / "artifact_pipeline/activation")
