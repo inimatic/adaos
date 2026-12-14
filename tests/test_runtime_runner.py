@@ -22,8 +22,19 @@ def test_per_invocation_load_timings_are_correlated_not_global(tmp_path):
     timings = {}
     with runtime_runner_module.capture_skill_call_timings(timings):
         assert runtime_runner_module.execute_tool(root, module="handlers.main", attr="ping", payload={}) == {"ok": True}
-    assert set(timings) == {"module_lock_ms", "module_load_ms", "runner_admission_ms"}
+    assert set(timings) == {
+        "module_lock_ms",
+        "module_load_ms",
+        "runner_admission_ms",
+        "handler_setup_ms",
+        "handler_invoke_ms",
+        "handler_invoke_cpu_ms",
+        "handler_invoke_off_cpu_ms",
+    }
     assert all(value >= 0 for value in timings.values())
+    assert timings["handler_invoke_off_cpu_ms"] == pytest.approx(
+        max(0, timings["handler_invoke_ms"] - timings["handler_invoke_cpu_ms"]),
+    )
     previous = dict(timings)
     runtime_runner_module.execute_tool(root, module="handlers.main", attr="ping", payload={})
     assert timings == previous

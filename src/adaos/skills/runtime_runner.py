@@ -25,7 +25,7 @@ _CALL_TIMINGS: ContextVar[dict[str, float] | None] = ContextVar("skill_call_timi
 
 @contextmanager
 def capture_skill_call_timings(timings: dict[str, float]):
-    """Collect this invocation's load timings without changing tool payloads."""
+    """Collect timing phases for the current tool invocation."""
     token = _CALL_TIMINGS.set(timings)
     try:
         yield
@@ -191,7 +191,8 @@ def execute_tool(
             mod = _load_skill_module(skill_path, module_name)
             if revision:
                 _remember_prepared_module(module_key, mod)
-        load_seconds = time.perf_counter() - load_started
+        load_finished = time.perf_counter()
+        load_seconds = load_finished - load_started
     timings = _CALL_TIMINGS.get()
     if timings is not None:
         timings["module_lock_ms"] = lock_wait_seconds * 1000.0
@@ -231,10 +232,17 @@ def execute_tool(
             return func(mapping)
 
     invoke_started = time.perf_counter()
+    invoke_cpu_started = time.thread_time() if timings is not None else 0.0
     try:
         return _invoke()
     finally:
         invoke_seconds = time.perf_counter() - invoke_started
+        if timings is not None:
+            cpu_seconds = time.thread_time() - invoke_cpu_started
+            timings["handler_setup_ms"] = (invoke_started - load_finished) * 1000.0
+            timings["handler_invoke_ms"] = invoke_seconds * 1000.0
+            timings["handler_invoke_cpu_ms"] = cpu_seconds * 1000.0
+            timings["handler_invoke_off_cpu_ms"] = max(0.0, (invoke_seconds - cpu_seconds) * 1000.0)
         if invoke_seconds >= _MODULE_LOAD_SLOW_SECONDS:
             import logging
 

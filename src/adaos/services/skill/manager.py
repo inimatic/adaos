@@ -4037,7 +4037,9 @@ class SkillManager:
                     "application_entry_cpu_ms=%.1f application_entry_off_cpu_ms=%.1f "
                     "application_selections_ms=%.1f application_pending_selections_ms=%.1f "
                     "application_component_membership_ms=%.1f application_channel_fence_ms=%.1f "
-                    "runner_admission_ms=%.1f module_lock_ms=%.1f module_load_ms=%.1f trace_id=%s source_message_id=%s",
+                    "runner_admission_ms=%.1f module_lock_ms=%.1f module_load_ms=%.1f "
+                    "handler_setup_ms=%.1f handler_invoke_ms=%.1f handler_invoke_cpu_ms=%.1f "
+                    "handler_invoke_off_cpu_ms=%.1f invocation_id=%s trace_id=%s source_message_id=%s",
                     name,
                     target_tool,
                     total_ms,
@@ -4062,6 +4064,11 @@ class SkillManager:
                     float(call_timings.get("runner_admission_ms") or 0.0),
                     float(call_timings.get("module_lock_ms") or 0.0),
                     float(call_timings.get("module_load_ms") or 0.0),
+                    float(call_timings.get("handler_setup_ms") or 0.0),
+                    float(call_timings.get("handler_invoke_ms") or 0.0),
+                    float(call_timings.get("handler_invoke_cpu_ms") or 0.0),
+                    float(call_timings.get("handler_invoke_off_cpu_ms") or 0.0),
+                    envelope.invocation_id if envelope is not None else "",
                     str(call_meta.get("turn_trace_id") or "")[:240],
                     str(call_meta.get("source_message_id") or "")[:240],
                 )
