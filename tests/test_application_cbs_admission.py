@@ -1419,6 +1419,82 @@ def test_scoped_historical_admission_survives_an_unrelated_damaged_record(tmp_pa
         service.find_by_project_release(plan.release.release_digest)
 
 
+def _imported_requirement_projection(application_ref: str, release_digest: str) -> dict:
+    compilation = _compilation()
+    projection = {
+        "schema": "adaos.semantic_registry.application_release.v1",
+        "application_ref": application_ref,
+        "project_id": "mail_client",
+        "project_release_digest": release_digest,
+        "compilation_digest": compilation["compilation_digest"],
+        "semantic_revision_digest": canonical_payload_digest({"application_ref": application_ref}),
+        "requirements": compilation["requirements"],
+    }
+    return {**projection, "projection_digest": canonical_payload_digest(projection)}
+
+
+def test_imported_requirement_source_stays_with_its_release_after_the_alias_moves(tmp_path: Path) -> None:
+    service = ApplicationCBSService(tmp_path)
+    first_release = "sha256:" + "a" * 64
+    next_release = "sha256:" + "b" * 64
+    first = service.import_semantic_requirement_set(
+        application_id="mail_client", semantic_release=_imported_requirement_projection("scenario:mail_client", first_release),
+    )
+    other_owner = service.import_semantic_requirement_set(
+        application_id="different_app", semantic_release=_imported_requirement_projection("scenario:mail_client", first_release),
+    )
+    latest = service.import_semantic_requirement_set(
+        application_id="mail_client", semantic_release=_imported_requirement_projection("application:mail_client", next_release),
+    )
+    (service.semantic_sources_root / "records" / "unrelated.json").write_text("{", encoding="utf-8")
+
+    assert service.inspect_requirement_source("application:mail_client") == latest
+    assert service.inspect_requirement_source("application:mail_client", project_release_digest=first_release) == first
+    assert service.inspect_requirement_source("application:different_app", project_release_digest=first_release) == other_owner
+    assert service.resolve_release_application_ref("mail_client", project_release_digest=first_release) == "scenario:mail_client"
+    view = service.lifecycle_projection("application:mail_client", runtime_selection={"release_digest": first_release})
+    assert view["semantic_revision_digest"] == first["semantic_revision_digest"]
+    assert view["requirement"]["status"] == "compiled"
+    assert view["resolution"]["status"] == "unresolved"
+
+
+def test_imported_release_requirement_pointer_is_verified_before_using_its_record(tmp_path: Path) -> None:
+    service = ApplicationCBSService(tmp_path)
+    release = "sha256:" + "a" * 64
+    semantic = _imported_requirement_projection("scenario:mail_client", release)
+    service.import_semantic_requirement_set(application_id="mail_client", semantic_release=semantic)
+    service.import_semantic_requirement_set(application_id="other", semantic_release=semantic)
+    service.import_semantic_requirement_set(
+        application_id="mail_client",
+        semantic_release=_imported_requirement_projection("application:mail_client", "sha256:" + "b" * 64),
+    )
+    path = service._imported_release_pointer_path("application:mail_client", release)
+    other_path = service._imported_release_pointer_path("application:other", release)
+    path.write_bytes(other_path.read_bytes())
+
+    with pytest.raises(ValueError, match="pointer does not match the addressed release"):
+        service.inspect_requirement_source("application:mail_client", project_release_digest=release)
+
+    path.write_text("{", encoding="utf-8")
+    repaired = service.import_semantic_requirement_set(application_id="mail_client", semantic_release=semantic)
+    assert service.inspect_requirement_source("application:mail_client", project_release_digest=release) == repaired
+
+
+def test_previously_imported_requirement_set_can_still_be_read_without_release_pointer(tmp_path: Path) -> None:
+    service = ApplicationCBSService(tmp_path)
+    release = "sha256:" + "a" * 64
+    first = service.import_semantic_requirement_set(
+        application_id="mail_client", semantic_release=_imported_requirement_projection("scenario:mail_client", release),
+    )
+    service._imported_release_pointer_path("application:mail_client", release).unlink()
+    service.import_semantic_requirement_set(
+        application_id="mail_client",
+        semantic_release=_imported_requirement_projection("scenario:mail_client", "sha256:" + "b" * 64),
+    )
+
+    assert service.inspect_requirement_source("application:mail_client", project_release_digest=release) == first
+
+
 def test_public_application_catalog_imports_installable_aggregate_without_installing(
     tmp_path: Path,
 ) -> None:

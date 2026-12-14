@@ -103,6 +103,9 @@ class ApplicationCBSService:
     def semantic_source_lock_path(self) -> Path:
         return self.semantic_sources_root / ".writer.lock"
 
+    def _imported_release_pointer_path(self, application_ref: str, release_digest: str) -> Path:
+        return self.semantic_sources_root / "releases" / _key(application_ref) / f"{_key(release_digest)}.json"
+
     def import_semantic_requirement_set(
         self,
         *,
@@ -199,6 +202,7 @@ class ApplicationCBSService:
         alias_pointer = (
             self.semantic_sources_root / "aliases" / f"{_key(alias_ref)}.json"
         )
+        release_pointer = self._imported_release_pointer_path(alias_ref, release_digest)
         pointer = {
             "schema": "adaos.application.semantic_requirement_pointer.v1",
             "application_ref": application_ref,
@@ -216,6 +220,14 @@ class ApplicationCBSService:
                     )
             else:
                 atomic_write_json(record_path, record)
+            try:
+                previous_release_pointer = self._read_semantic_pointer(release_pointer)
+            except ValueError:
+                # The verified import can repair this derived reference.
+                previous_release_pointer = None
+            if previous_release_pointer != pointer:
+                # Publish the addressed reference only after its immutable record.
+                atomic_write_json(release_pointer, pointer)
             atomic_write_json(canonical_pointer, pointer)
             atomic_write_json(alias_pointer, pointer)
         return record
@@ -224,11 +236,13 @@ class ApplicationCBSService:
         """Resolve a local Application aggregate alias to its semantic identity."""
 
         requested = str(application_ref or "").strip()
-        alias_path = self.semantic_sources_root / "aliases" / f"{_key(requested)}.json"
-        pointer = self._read_semantic_pointer(alias_path)
+        pointer = self._read_semantic_alias(requested)
         return (
             str(pointer.get("application_ref") or requested) if pointer else requested
         )
+
+    def _read_semantic_alias(self, application_ref: str) -> dict[str, Any] | None:
+        return self._read_semantic_pointer(self.semantic_sources_root / "aliases" / f"{_key(application_ref)}.json")
 
     def inspect_requirement_source(
         self,
@@ -239,40 +253,56 @@ class ApplicationCBSService:
         """Return the exact full compilation or compact imported requirement set."""
 
         requested = str(application_ref or "").strip()
-        canonical_ref = self.resolve_application_ref(requested)
         expected_release = str(project_release_digest or "").strip()
+        canonical_ref, imported = self._requirement_source_address(requested, expected_release)
         admission = self._inspect_admission(canonical_ref, expected_release) if expected_release else None
-        return self._inspect_requirement_source(requested, canonical_ref, expected_release, admission)
+        return self._inspect_requirement_source(requested, canonical_ref, expected_release, admission, imported)
+
+    def _requirement_source_address(self, application_ref: str, release_digest: str) -> tuple[str, dict[str, Any] | None]:
+        requested = str(application_ref or "").strip()
+        current = self._read_semantic_alias(requested)
+        canonical = str(current.get("application_ref") or requested) if current else requested
+        if current is not None and current.get("project_release_digest") == release_digest:
+            # An admitted current release can supply its retained requirements.
+            # Defer opening the imported source unless that admission is absent.
+            return canonical, None
+        source = self._imported_release_requirement_source(requested, release_digest)
+        return (source["application_ref"], source) if source is not None else (canonical, None)
+
+    def _imported_release_requirement_source(self, application_ref: str, release_digest: str) -> dict[str, Any] | None:
+        requested = str(application_ref or "").strip()
+        if not release_digest or not requested.startswith("application:"):
+            return None
+        pointer = self._read_semantic_pointer(self._imported_release_pointer_path(requested, release_digest))
+        if pointer is None:
+            return None
+        if pointer.get("application_alias") != requested or pointer.get("project_release_digest") != release_digest:
+            raise ApplicationCBSConflict("semantic requirement pointer does not match the addressed release")
+        return self._read_pointed_requirements(
+            pointer, application_ref=str(pointer.get("application_ref") or ""), project_release_digest=release_digest,
+        )
 
     def _inspect_requirement_source(
         self, requested: str, canonical_ref: str, expected_release: str, admission: Mapping[str, Any] | None,
+        imported: dict[str, Any] | None,
     ) -> dict[str, Any] | None:
         requested = requested.strip()
         if expected_release and admission is not None:
             exact = self.inspect_digest(canonical_ref, str(admission.get("compilation_digest") or ""))
             if exact is not None:
                 return exact
+        if imported is not None:
+            return imported
 
-        pointer_path = (
-            self.semantic_sources_root
-            / ("aliases" if requested != canonical_ref else "canonical")
-            / f"{_key(requested if requested != canonical_ref else canonical_ref)}.json"
-        )
-        pointer = self._read_semantic_pointer(pointer_path)
+        pointer = self._read_semantic_alias(requested)
+        if pointer is None and requested == canonical_ref:
+            pointer = self._read_semantic_pointer(self.semantic_sources_root / "canonical" / f"{_key(canonical_ref)}.json")
         if pointer is not None and (
             not expected_release
             or pointer.get("project_release_digest") == expected_release
         ):
-            digest = str(pointer.get("requirement_set_digest") or "")
-            path = (
-                self.semantic_sources_root
-                / "records"
-                / f"{digest.removeprefix('sha256:')}.json"
-            )
-            return self._read_semantic_source(
-                path,
-                application_ref=canonical_ref,
-                project_release_digest=expected_release or None,
+            return self._read_pointed_requirements(
+                pointer, application_ref=canonical_ref, project_release_digest=expected_release or None,
             )
         if expected_release:
             matches: list[dict[str, Any]] = []
@@ -315,9 +345,11 @@ class ApplicationCBSService:
         """
 
         application_ref = f"application:{application_id}"
-        source = self.inspect_requirement_source(
-            application_ref, project_release_digest=project_release_digest
-        )
+        source = self._imported_release_requirement_source(application_ref, project_release_digest)
+        if source is None:
+            source = self.inspect_requirement_source(
+                application_ref, project_release_digest=project_release_digest,
+            )
         if (
             source is not None
             and source.get("schema") == "adaos.application.semantic_requirement_set.v1"
@@ -515,13 +547,14 @@ class ApplicationCBSService:
 
     def _lifecycle_requirement_source(
         self, requested: str, canonical_ref: str, expected_release: str, admission: Mapping[str, Any] | None,
+        imported: dict[str, Any] | None,
     ) -> Mapping[str, Any] | None:
         # Current native admissions retain the validated requirements and both
         # compilation identities. Detail needs this exact closure even when
         # the latest imported semantic source belongs to a later release.
         if expected_release and admission is not None and isinstance(admission.get("requirements"), list):
             return admission
-        return self._inspect_requirement_source(requested, canonical_ref, expected_release, admission)
+        return self._inspect_requirement_source(requested, canonical_ref, expected_release, admission, imported)
 
     def semantic_viability(
         self,
@@ -675,22 +708,22 @@ class ApplicationCBSService:
         active_lock = workspace_lock if (
             isinstance(workspace_lock, WorkspaceLock) and source == "stable_installation" and expected_release
         ) else None
-        canonical_ref = self.resolve_application_ref(application_ref)
+        canonical_ref, imported = self._requirement_source_address(application_ref, expected_release)
         admission, workspace_admission, admission_unavailable = (
             self._inspect_lifecycle_admission(canonical_ref, expected_release, active_lock)
             if expected_release else (None, False, None)
         )
-        compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission)
+        compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission, imported)
         if (compilation is None and not workspace_admission and not admission_unavailable
                 and compatibility_application_ref and compatibility_application_ref != application_ref):
             application_ref = compatibility_application_ref
-            fallback_ref = self.resolve_application_ref(application_ref)
+            fallback_ref, imported = self._requirement_source_address(application_ref, expected_release)
             if expected_release and fallback_ref != canonical_ref:
                 admission, workspace_admission, admission_unavailable = self._inspect_lifecycle_admission(
                     fallback_ref, expected_release, active_lock,
                 )
             canonical_ref = fallback_ref
-            compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission)
+            compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission, imported)
         if not expected_release:
             admission, _, admission_unavailable = self._inspect_lifecycle_admission(canonical_ref, "", None)
         development = dict(local_development or {})
@@ -955,6 +988,23 @@ class ApplicationCBSService:
         ):
             raise ApplicationCBSConflict("invalid semantic requirement pointer")
         return dict(value)
+
+    def _read_pointed_requirements(
+        self, pointer: Mapping[str, Any], *, application_ref: str, project_release_digest: str | None,
+    ) -> dict[str, Any]:
+        digest = str(pointer.get("requirement_set_digest") or "")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise ApplicationCBSConflict("semantic requirement pointer contains an invalid digest")
+        record = self._read_semantic_source(
+            self.semantic_sources_root / "records" / f"{digest.removeprefix('sha256:')}.json",
+            application_ref=application_ref,
+            project_release_digest=project_release_digest or str(pointer.get("project_release_digest") or ""),
+        )
+        if (record["requirement_set_digest"] != digest
+                or "application:" + str(record.get("application_id") or "") != pointer.get("application_alias")
+                or record.get("compilation_digest") != pointer.get("compilation_digest")):
+            raise ApplicationCBSConflict("semantic requirement source does not match its pointer")
+        return record
 
     @staticmethod
     def _read_semantic_source(
