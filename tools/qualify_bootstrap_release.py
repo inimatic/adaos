@@ -18,7 +18,7 @@ import socket
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bootstrap_runtime import PROFILES
+from bootstrap_runtime import PROFILES, installed_adaos_version
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCKERFILE = """FROM ubuntu:20.04
@@ -33,7 +33,8 @@ def command(*args: str, **options):
     return subprocess.run(args, check=True, **options)
 
 
-def qualify_windows_runtime(python: Path, destination: Path, case: Path, env: dict[str, str]) -> None:
+def qualify_windows_runtime(python: Path, destination: Path, case: Path, env: dict[str, str],
+                            expected_version: str) -> None:
     """Boot the installed package through its own Supervisor."""
     import urllib.request
 
@@ -70,6 +71,8 @@ def qualify_windows_runtime(python: Path, destination: Path, case: Path, env: di
                     continue
                 if identity['source']['mode'] not in {'package', 'managed_slot'} or identity['runtime_port'] != api_port:
                     raise RuntimeError('installed Windows Core reported an unexpected runtime source')
+                if identity['source']['version'] != expected_version:
+                    raise RuntimeError('installed Windows Core version differs from the release')
                 (case / 'health-live.json').write_bytes(live)
                 (case / 'health-ready.json').write_bytes(ready)
                 (case / 'runtime-source.json').write_text(json.dumps(identity['source']), encoding='utf-8')
@@ -155,6 +158,9 @@ def qualify_windows(args, output: Path, record: dict) -> None:
                     '-Dest', str(destination), '-DistributionRoot', base, '-ZoneId', 'ru', '-Channel', 'beta', '-RuntimeOnly', *flags,
                     env=case_env, stdout=log, stderr=subprocess.STDOUT)
                 python = destination / '.venv/Scripts/python.exe'
+                version = installed_adaos_version(python, cwd=destination)
+                if version != record['adaos_version']:
+                    raise RuntimeError(f'{name} installed AdaOS {version}; release declares {record["adaos_version"]}')
                 command(str(python), '-I', '-c', 'import sys; assert sys.version_info[:3]==(3,11,18); print(sys.version)',
                     cwd=destination, env=case_env, stdout=log, stderr=subprocess.STDOUT)
                 command(str(python), '-I', str(destination / 'tools/install_patched_y_py.py'), '--check',
@@ -164,7 +170,7 @@ def qualify_windows(args, output: Path, record: dict) -> None:
                 with (case / 'managed-bootstrap.log').open('w', encoding='utf-8') as log:
                     command('powershell.exe', '-NoProfile', '-File', str(destination / 'tools/bootstrap.ps1'), '-RuntimeOnly',
                         cwd=destination, env=dict(case_env, ADAOS_BOOTSTRAP_RUNTIME_READY='1'), stdout=log, stderr=subprocess.STDOUT)
-                qualify_windows_runtime(python, destination, case, case_env)
+                qualify_windows_runtime(python, destination, case, case_env, version)
             attempts = sorted((case / 'outbox').glob('attempt-*'))
             assert len(attempts) == 1
             events = [json.loads(path.read_text()) for path in attempts[0].glob('event-*.json')]
@@ -232,8 +238,8 @@ test "$(python3 -c 'import sys;print(sys.version_info[:2])')" = '(3, 8)'
 ! command -v uv
 ! command -v curl
 if wget --timeout=2 --tries=1 -qO /dev/null https://pypi.org/simple/; then exit 71; fi
-bash /installer.sh --zone ru --distribution-root http://bootstrap-root:8799 --dest /home/tester/adaos --runtime-only "${@:2}"
-/home/tester/adaos/.venv/bin/python -c 'import sys,y_py,fastapi,adaos; assert sys.version_info[:2]==(3,11); print(sys.version)'
+bash /installer.sh --zone ru --distribution-root http://bootstrap-root:8799 --dest /home/tester/adaos --runtime-only "${@:3}"
+/home/tester/adaos/.venv/bin/python -I -c 'import sys,y_py,fastapi,adaos; from importlib.metadata import version; assert sys.version_info[:2]==(3,11); assert version("adaos")==sys.argv[1]; print(sys.version)' "$2"
 /home/tester/adaos/.venv/bin/python -I /home/tester/adaos/tools/install_patched_y_py.py --check
 GIT_PYTHON_REFRESH=quiet /home/tester/adaos/.venv/bin/adaos --help
 if [ "$1" = api ]; then
@@ -256,7 +262,8 @@ test "$(python3 -c 'import sys;print(sys.version_info[:2])')" = '(3, 8)'
 '''
             with (output / (name + ".log")).open("w", encoding="utf-8") as log:
                 command("docker", "run", "--rm", '--platform', docker_platform, "--network", network, "--mount", f"type=bind,source={installer},target=/installer.sh,readonly",
-                    "-e", "ADAOS_BOOTSTRAP_ALLOW_HTTP_TEST=1", image, "bash", "-c", script, "qualification", 'api' if name == 'uv' else 'cli', *flags,
+                    "-e", "ADAOS_BOOTSTRAP_ALLOW_HTTP_TEST=1", image, "bash", "-c", script, "qualification",
+                    'api' if name == 'uv' else 'cli', record['adaos_version'], *flags,
                     stdout=log, stderr=subprocess.STDOUT)
             results.append({"scenario": name, "ok": True, "seconds": round(time.monotonic() - started, 2)})
             print(json.dumps(results[-1]), flush=True)

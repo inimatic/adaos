@@ -1,7 +1,9 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
+import venv
 
 
 def test_source_identity_accounts_for_candidate_overlay_and_ignores_unrelated_dirty_work(tmp_path, monkeypatch):
@@ -36,3 +38,33 @@ def test_source_identity_accounts_for_candidate_overlay_and_ignores_unrelated_di
     changed = snapshot('admitted-change')
     assert changed['revision'] == first['revision']
     assert changed['sha256'] != first['sha256']
+
+
+def test_release_version_ignores_package_metadata_on_producer_pythonpath(tmp_path, monkeypatch):
+    tools = Path(__file__).resolve().parents[1] / 'tools'
+    monkeypatch.syspath_prepend(str(tools))
+    from bootstrap_runtime import installed_adaos_version
+
+    installation = tmp_path / 'check-venv'
+    venv.create(installation)
+    python = installation / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+    site_packages = Path(subprocess.check_output(
+        [str(python), '-I', '-c', "import sysconfig; print(sysconfig.get_path('purelib'))"],
+        cwd=tmp_path, text=True,
+    ).strip())
+    expected = '1000.1'
+    installed = site_packages / f'adaos-{expected}.dist-info'
+    installed.mkdir()
+    (installed / 'METADATA').write_text(f'Name: adaos\nVersion: {expected}\n', encoding='utf-8')
+    shadow = tmp_path / 'producer-path'
+    metadata = shadow / 'adaos-9999.1.dist-info'
+    metadata.mkdir(parents=True)
+    (metadata / 'METADATA').write_text('Name: adaos\nVersion: 9999.1\n', encoding='utf-8')
+    monkeypatch.setenv('PYTHONPATH', str(shadow))
+
+    inherited = subprocess.check_output(
+        [str(python), '-c', "from importlib.metadata import version; print(version('adaos'))"],
+        cwd=tmp_path, text=True,
+    ).strip()
+    assert inherited == '9999.1'
+    assert installed_adaos_version(python, cwd=tmp_path) == expected

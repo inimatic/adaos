@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import platform
+import subprocess
 import sys
 
 PROFILES = {
@@ -32,3 +33,11 @@ def runtime_lock(source: Path, profile: str) -> dict:
 def python_path(home: Path, *, venv: bool = False, profile: str | None = None) -> Path:
     windows = (profile or host_profile()).startswith('windows-')
     return home / ('Scripts/python.exe' if venv else 'python.exe') if windows else home / ('bin/python' if venv else 'bin/python3')
+
+
+def installed_adaos_version(python: Path, *, cwd: Path) -> str:
+    """Use the selected installation's metadata without a producer checkout on sys.path."""
+    return subprocess.check_output(
+        [str(python), '-I', '-c', "from importlib.metadata import version; print(version('adaos'))"],
+        cwd=cwd, text=True,
+    ).strip()
