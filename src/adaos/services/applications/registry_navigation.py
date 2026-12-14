@@ -164,7 +164,7 @@ class DeliveryCandidates:
 
 
 @dataclass(frozen=True, slots=True)
-class InstalledPackageImpactPage:
+class InstalledApplicationImpactPage:
     epoch_id: str
     generation: int
     applications: tuple[dict[str, Any], ...]
@@ -1714,7 +1714,7 @@ class ApplicationNavigationProjection:
     @observe_read("application_registry.installed_package_impact")
     def installed_package_impact(
         self, component_ref: str, package_digest: str, *, offset: int, limit: int,
-    ) -> InstalledPackageImpactPage | None:
+    ) -> InstalledApplicationImpactPage | None:
         """Page current installed references from the existing component delivery relation."""
         try:
             with self._read() as con:
@@ -1748,10 +1748,41 @@ class ApplicationNavigationProjection:
                 ).fetchall()
                 if any(row["interface_digest"] is None for row in rows):
                     raise NavigationProjectionUnavailable("active_release_unresolved")
-                return InstalledPackageImpactPage(
+                return InstalledApplicationImpactPage(
                     state["epoch_id"], int(state["generation"]), tuple({
                         "application_id": row["application_id"], "release_digest": row["release_digest"],
                         "installation_revision": row["revision"], "relation": row["relation"],
+                    } for row in rows),
+                )
+        except sqlite3.DatabaseError as exc:
+            raise NavigationProjectionUnavailable("registry_read_failed") from exc
+
+    @observe_read("application_registry.installed_cbs_dependency_impact")
+    def installed_cbs_dependency_impact(
+        self, members: Mapping[str, tuple[str, str]], *, offset: int, limit: int,
+    ) -> InstalledApplicationImpactPage | None:
+        """Join matching committed CBS members with exact active installations."""
+        releases = json.dumps({application_id: value[0] for application_id, value in members.items()})
+        try:
+            with self._read() as con:
+                state = self._current_state(con)
+                if state is None:
+                    return None
+                if members and con.execute(
+                    """SELECT 1 FROM json_each(?) m CROSS JOIN application_navigation_intent n
+                       ON n.application_id=m.key AND n.fact='installation' LIMIT 1""", (releases,),
+                ).fetchone():
+                    raise NavigationProjectionUnavailable("addressed_projection_pending")
+                rows = con.execute(
+                    """SELECT i.application_id,i.release_digest,i.revision
+                       FROM json_each(?) m CROSS JOIN application_installation_index i
+                       ON i.application_id=m.key AND i.release_digest=m.value AND i.status='active'
+                       ORDER BY i.application_id LIMIT ? OFFSET ?""", (releases, limit, offset),
+                ).fetchall() if members else ()
+                return InstalledApplicationImpactPage(
+                    state["epoch_id"], int(state["generation"]), tuple({
+                        "application_id": row["application_id"], "release_digest": row["release_digest"],
+                        "installation_revision": row["revision"], "admission_digest": members[row["application_id"]][1],
                     } for row in rows),
                 )
         except sqlite3.DatabaseError as exc:

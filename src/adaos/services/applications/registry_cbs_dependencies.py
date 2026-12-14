@@ -1,0 +1,59 @@
+"""Installed reverse impact from the committed native Workspace resolution set."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+
+from adaos.services.artifact_pipeline.trial_activation import load_workspace_lock
+from .registry_navigation import InstalledApplicationImpactPage, NavigationProjectionUnavailable
+
+
+_MEMBER_RELATIONS = {
+    "binding_instance": ("binding_instances", "revision_digest"),
+    "state_space": ("state_attachments", "revision_digest"),
+    "evidence_assessment": ("evidence", "assessment_digest"),
+}
+CBS_IMPACT_KINDS = tuple(_MEMBER_RELATIONS)
+_ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
+_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def observe_installed_cbs_impact(
+    state_dir: Path, workspace_dir: Path, kind: str, digest: str, *, offset: int, limit: int,
+) -> tuple[str | None, InstalledApplicationImpactPage | None]:
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from .cbs_activation import NativeApplicationCBSActivationService
+
+    path = workspace_dir / ".adaos" / "workspace.lock.json"
+    lock = load_workspace_lock(path)
+    if lock is None:
+        if path.exists():
+            raise NavigationProjectionUnavailable("cbs_workspace_lock_unavailable")
+        slots = {}
+    else:
+        slots = {slot.slot_id: slot for slot in lock.slots}
+    relation, address = _MEMBER_RELATIONS[kind]
+    matches: dict[str, tuple[str, str]] = {}
+    for member in NativeApplicationCBSActivationService._load_current_members(state_dir, lock):
+        application_ref = member.get("application_ref")
+        if not isinstance(application_ref, str) or not application_ref.startswith("application:"):
+            continue
+        application_id = application_ref.removeprefix("application:")
+        slot = slots.get(application_id)
+        release_digest, admission_digest = member["project_release_digest"], member["admission_digest"]
+        if slot is None or slot.project_id != application_id or slot.release_digest != release_digest:
+            continue
+        if not any(item[address] == digest for item in member[relation]):
+            continue
+        if (not _ID.fullmatch(application_id) or not _DIGEST.fullmatch(release_digest)
+                or not _DIGEST.fullmatch(admission_digest) or application_id in matches):
+            raise NavigationProjectionUnavailable("cbs_resolution_member_invalid")
+        matches[application_id] = release_digest, admission_digest
+
+    page = ApplicationRegistryProjection(state_dir).navigation.installed_cbs_dependency_impact(
+        matches, offset=offset, limit=limit,
+    )
+    if load_workspace_lock(path) != lock or (lock is None and path.exists()):
+        raise NavigationProjectionUnavailable("cbs_workspace_lock_changed_during_read")
+    return lock.to_dict()["lock_digest"] if lock is not None else None, page

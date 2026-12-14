@@ -56,7 +56,8 @@ from adaos.services.applications.read_observation import observe_read, read_phas
 from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
 from adaos.services.applications.registry_read import (
     PACKAGE_IMPACT_COMPONENT_PATTERN,
-    application_registry_read_profile, cbs_requirements_read_profile, cbs_summary_read_profile, federated_release_read_profile,
+    application_registry_read_profile, cbs_dependency_impact_read_profile, cbs_requirements_read_profile,
+    cbs_summary_read_profile, federated_release_read_profile,
     package_impact_read_profile,
 )
 from adaos.services.applications.presentation import catalog_icon as _catalog_icon
@@ -257,10 +258,13 @@ class ApplicationCBSRequirementPageEnvelope(TypedDict, total=False):
     meta: dict[str, Any]
 
 
-class ApplicationPackageImpactRow(TypedDict):
+class ApplicationInstalledImpactRow(TypedDict):
     application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}]
     release_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
     installation_revision: Annotated[int, {"minimum": 1}]
+
+
+class ApplicationPackageImpactRow(ApplicationInstalledImpactRow):
     relation: Literal["component", "dependency"]
 
 
@@ -280,6 +284,34 @@ class ApplicationPackageImpactEnvelope(TypedDict, total=False):
     status: str
     dry_run: bool
     result: ApplicationPackageImpactResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
+
+
+CBSDependencyKind = Literal["binding_instance", "state_space", "evidence_assessment"]
+
+
+class ApplicationCBSDependencyImpactRow(ApplicationInstalledImpactRow):
+    admission_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+
+
+class ApplicationCBSDependencyImpactResult(TypedDict):
+    dependency_kind: CBSDependencyKind
+    dependency_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    applications: Annotated[list[ApplicationCBSDependencyImpactRow], {"maxItems": MAX_REGISTRY_PAGE_ITEMS}]
+    page: ApplicationCatalogPageMetadata
+
+
+class ApplicationCBSDependencyImpactEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: ApplicationCBSDependencyImpactResult
     error: ApplicationRegistryReadError
     audit_event_id: str
     meta: dict[str, Any]
@@ -3101,6 +3133,39 @@ def list_application_package_impact(
     if cursor is not None:
         arguments["cursor"] = cursor
     return _call_application_registry_tool("applications.list_package_impact", arguments=arguments)
+
+
+@public_contract(
+    capabilities=("applications.read",), effects=("root_control_plane_read",),
+    errors=("registry_resync_required", "registry_read_unsupported", "application_registry_unavailable",
+            "invalid_request", "forbidden"),
+    boundedness={"kind": "bounded_page", "maximum_items": MAX_REGISTRY_PAGE_ITEMS},
+    pagination={"supported": True, "arguments": ["limit", "cursor"], "cursor": "opaque"},
+    stability="experimental", since="1.5.0",
+    runtime_support={"registry_read_profile": cbs_dependency_impact_read_profile(), "registry_operation": "query"},
+)
+def list_application_cbs_dependency_impact(
+    dependency_kind: CBSDependencyKind,
+    dependency_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}],
+    *, limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
+    cursor: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_CURSOR_LENGTH}] | None = None,
+    read: RegistryReadInput = _DEFAULT_REGISTRY_READ,
+) -> ApplicationCBSDependencyImpactEnvelope:
+    """List installed releases referencing one exact committed CBS dependency revision."""
+    arguments = {"dependency_kind": dependency_kind, "dependency_digest": dependency_digest, "limit": limit,
+                 "read": _registry_read_payload(read)}
+    if cursor is not None:
+        arguments["cursor"] = cursor
+    return _call_application_registry_tool("applications.list_cbs_dependency_impact", arguments=arguments)
+
+
+def _get_application_cbs_dependency_impact_page(kind: str, digest: str, *, offset: int, limit: int):
+    from adaos.services.applications.registry_cbs_dependencies import observe_installed_cbs_impact
+
+    ctx = require_ctx("sdk.applications.cbs")
+    owner = getattr(ctx, "authority_context", None) or ctx
+    return observe_installed_cbs_impact(_state_dir(), Path(owner.paths.workspace_dir()), kind, digest,
+                                        offset=offset, limit=limit)
 
 
 def _get_application_cbs_summary(application_id: str) -> dict[str, Any]:
@@ -6562,6 +6627,7 @@ __all__ = [
     "read_federated_application_release",
     "read_application_cbs_summary",
     "list_application_cbs_requirements",
+    "list_application_cbs_dependency_impact",
     "list_application_package_impact",
     "list_system_application_summaries",
     "list_catalog",

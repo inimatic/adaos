@@ -181,6 +181,7 @@ _NATIVE_REGISTRY_READ_CONTRACTS = frozenset({
     "applications.list", "applications.show", "applications.changes",
     "applications.observe_federated_release", "applications.observe_cbs", "applications.list_cbs_requirements",
     "applications.list_package_impact",
+    "applications.list_cbs_dependency_impact",
     "subnet.nodes.list", "subnet.nodes.show", "subnet.nodes.changes",
 })
 

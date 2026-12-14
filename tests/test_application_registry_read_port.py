@@ -182,7 +182,8 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     tools = {item["name"]: item for item in listed.json()["result"]["tools"]}
     assert set(tools) == {"applications.list", "applications.show", "applications.changes",
                           "applications.observe_federated_release", "applications.observe_cbs",
-                          "applications.list_cbs_requirements", "applications.list_package_impact"}
+                          "applications.list_cbs_requirements", "applications.list_package_impact",
+                          "applications.list_cbs_dependency_impact"}
     for name, definition in tools.items():
         assert definition["inputSchema"] == mcp_service.get_tool_contract(name).input_schema
     calls = bridge_through_fixture_http(client, monkeypatch)
@@ -245,6 +246,11 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     impact = read("applications.list_package_impact", {"component_ref": primary.key, "package_digest": primary.digest})
     assert impact["applications"] == [{"application_id": "alpha", "release_digest": installed.installed_release_digest,
                                        "installation_revision": installed.revision, "relation": "component"}]
+    dependency = read("applications.list_cbs_dependency_impact", {
+        "dependency_kind": "binding_instance", "dependency_digest": primary.digest,
+    })
+    assert dependency["applications"] == [] and dependency["page"]["has_more"] is False
+    assert dependency["page"]["cut"]["collection_ref"] == "applications:installed_cbs_dependency_impact"
 
     arguments = {"application_id": "absent", "view": "summary", "read": {"mode": "current"}}
     absent_rpc = client.post("/v1/root/mcp", headers=auth, json={
@@ -264,7 +270,7 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     assert error["details"] == {
         "reason_code": "application_not_found", "read_status": "not_found", "retryable": False,
     }
-    assert len(calls) == 9 and all(call[1] == "/v1/root/mcp/call" for call in calls)
+    assert len(calls) == 10 and all(call[1] == "/v1/root/mcp/call" for call in calls)
 
 
 def test_package_impact_pages_only_current_installed_exact_package_relationships(reader, monkeypatch):

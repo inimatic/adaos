@@ -414,6 +414,31 @@ def test_cbs_requirement_sdk_exports_the_same_bounded_page_as_mcp():
             mcp.output_schema["properties"]["result"]["properties"]["requirements"])
 
 
+def test_cbs_dependency_impact_exports_the_same_addresses_and_row_bounds(registry_sdk):
+    from adaos.services.root_mcp.applications_plane import contracts
+
+    name = "adaos.sdk.applications.list_application_cbs_dependency_impact"
+    tool = next(item for item in export(level="std", query="list_application_cbs_dependency_impact", limit=20)["tools"]
+                if item["name"] == name)
+    mcp = next(item for item in contracts() if item.id == "applications.list_cbs_dependency_impact")
+    assert tool["contract"]["runtime_support"]["registry_read_profile"] == mcp.metadata["registry_read_profile"]
+    for field in ("dependency_kind", "dependency_digest"):
+        sdk_field = tool["input_schema"]["properties"][field]
+        root_field = mcp.input_schema["properties"][field]
+        assert all(sdk_field[key] == root_field[key] for key in root_field)
+    sdk_rows = tool["output_schema"]["properties"]["result"]["properties"]["applications"]
+    root_rows = mcp.output_schema["properties"]["result"]["properties"]["applications"]
+    assert sdk_rows["maxItems"] == root_rows["maxItems"] == MAX_REGISTRY_PAGE_ITEMS
+    assert sdk_rows["items"]["properties"] == root_rows["items"]["properties"]
+    calls, capabilities = registry_sdk
+    digest = "sha256:" + "a" * 64
+    applications.list_application_cbs_dependency_impact("binding_instance", digest, limit=3)
+    assert capabilities == ["applications.read"]
+    assert calls == [("applications.list_cbs_dependency_impact", {"dependency_kind": "binding_instance",
+                     "dependency_digest": digest, "limit": 3, "read": {"mode": "current"}},
+                     "ApplicationsCatalogReader", "skill:mail_reader")]
+
+
 def test_sdk_application_read_bounds_match_root_mcp_contracts():
     from adaos.services.root_mcp.applications_plane import contracts as root_contracts
 

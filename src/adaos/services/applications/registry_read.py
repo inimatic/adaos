@@ -28,6 +28,7 @@ from adaos.ports.resource_registry import (
 )
 
 from .registry_catalog import CatalogSummaryPage
+from .registry_cbs_dependencies import CBS_IMPACT_KINDS
 from .registry_changes import CatalogChangeSlice
 from .registry_federation import (
     FEDERATED_RELEASE_COLLECTION, FEDERATED_RELEASE_RESOURCE_KIND, FederatedReleaseAddress,
@@ -42,6 +43,8 @@ _CBS_REQUIREMENTS_COLLECTION = "applications:cbs_requirements"
 _CBS_REQUIREMENTS_NAMESPACE = "application.registry.cbs-requirements.v1"
 _PACKAGE_IMPACT_COLLECTION = "applications:installed_package_impact"
 _PACKAGE_IMPACT_NAMESPACE = "application.registry.installed-package-impact.v1"
+_CBS_IMPACT_COLLECTION = "applications:installed_cbs_dependency_impact"
+_CBS_IMPACT_NAMESPACE = "application.registry.installed-cbs-dependency-impact.v1"
 _CURRENT_CUT_NAMESPACE = "application.registry.membership-cut.v1"
 _CHANGE_NAMESPACE = "application.registry.change-cut.v1"
 _CURRENT_CUT_FIELD_MASK = "application-membership.v1"
@@ -110,6 +113,17 @@ def package_impact_read_profile() -> dict[str, Any]:
         explicit_subnet_scope=False, cut_binding="same_component_package_actor_visibility_and_installation_cut",
         covers=("installed_release", "declared_component", "resolved_package_dependency"),
         excludes=("selected_trial", "live_provider_readiness", "execution_authority"),
+        supports_at_least=False,
+    )
+
+
+def cbs_dependency_impact_read_profile() -> dict[str, Any]:
+    return describe_current_registry_profile(
+        provider="applications", resource_kind="application", capability="applications.read",
+        collection=_CBS_IMPACT_COLLECTION, change_collection=None, snapshot_query=None,
+        explicit_subnet_scope=False, cut_binding="same_workspace_lock_actor_visibility_and_installation_cut",
+        covers=("committed_native_cbs_members", "binding_instance_revisions", "state_space_revisions", "evidence_assessments"),
+        excludes=("candidate_admissions", "legacy_cbs_members", "live_dependency_readiness"),
         supports_at_least=False,
     )
 
@@ -448,6 +462,8 @@ class ApplicationRegistryReadProvider:
             return self._query_cbs_requirements(request, actor=actor, scope=scope, read=read, policy=policy)
         if isinstance(request, Mapping) and request.get("view") == "installed_package_impact":
             return self._query_package_impact(request, actor=actor, scope=scope, read=read, policy=policy)
+        if isinstance(request, Mapping) and request.get("view") == "installed_cbs_dependency_impact":
+            return self._query_cbs_dependency_impact(request, actor=actor, scope=scope, read=read, policy=policy)
         try:
             options = (self._normalize_marketplace(request)
                        if isinstance(request, Mapping) and request.get("view") == "marketplace"
@@ -489,6 +505,36 @@ class ApplicationRegistryReadProvider:
             observe, identity={"component_ref": component_ref, "package_digest": package_digest, "limit": limit},
             actor=actor, scope=scope, read=read, policy=policy, cursor=cursor, collection=_PACKAGE_IMPACT_COLLECTION,
             namespace=_PACKAGE_IMPACT_NAMESPACE, field_mask="applications", profile="package_impact",
+        )
+
+    def _query_cbs_dependency_impact(
+        self, request: Mapping[str, Any], *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        from adaos.sdk.applications import _get_application_cbs_dependency_impact_page
+
+        kind, digest = request.get("dependency_kind"), request.get("dependency_digest")
+        limit, cursor = request.get("limit", DEFAULT_REGISTRY_PAGE_ITEMS), request.get("cursor")
+        if (set(request) - {"view", "dependency_kind", "dependency_digest", "limit", "cursor"}
+                or kind not in CBS_IMPACT_KINDS or not isinstance(digest, str) or not _DIGEST.fullmatch(digest)
+                or type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS
+                or (cursor is not None and (not isinstance(cursor, str) or not 1 <= len(cursor) <= MAX_REGISTRY_CURSOR_LENGTH))):
+            return self._failure("invalid", "invalid_cbs_dependency_impact_query")
+
+        def observe(offset: int) -> _AddressedPage | RegistryPage:
+            lock_digest, page = _get_application_cbs_dependency_impact_page(kind, digest, offset=offset, limit=limit + 1)
+            if page is None or not page.epoch_id:
+                return self._failure("unavailable", "registry_profile_unprepared")
+            revision = canonical_payload_digest({"workspace_lock": lock_digest, "epoch_id": page.epoch_id,
+                                                 "generation": page.generation})
+            records = tuple(RegistryRecord(f"application:{row['application_id']}", row["installation_revision"], row)
+                            for row in page.applications[:limit])
+            return _AddressedPage(revision, records, len(page.applications) > limit)
+
+        return self._read_addressed_page(
+            observe, identity={"dependency_kind": kind, "dependency_digest": digest, "limit": limit},
+            actor=actor, scope=scope, read=read, policy=policy, cursor=cursor, collection=_CBS_IMPACT_COLLECTION,
+            namespace=_CBS_IMPACT_NAMESPACE, field_mask="applications", profile="cbs_dependency_impact",
         )
 
     def _query_cbs_requirements(

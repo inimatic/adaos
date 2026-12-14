@@ -624,6 +624,35 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
     assert summary["stages"]["activation"] == {"status": "active"}
     assert summary["stages"]["lock"] == {"status": "committed"}
 
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.registry_cbs_dependencies import observe_installed_cbs_impact
+
+    ApplicationRegistryProjection(state_dir).navigation.rebuild(store)
+    binding_digest = lock.cbs["binding_instances"][0]["revision_digest"]
+    row = {"application_id": app.application_id, "release_digest": release.release_digest,
+           "installation_revision": installed.revision, "admission_digest": admitted["admission_digest"]}
+    basis, impact = observe_installed_cbs_impact(state_dir, workspace_root, "binding_instance", binding_digest, offset=0, limit=2)
+    assert basis == lock.to_dict()["lock_digest"] and impact.applications == (row,)
+    assessment = admitted["resolutions"][0]["evidence"][0]["assessment_digest"]
+    assert observe_installed_cbs_impact(state_dir, workspace_root, "evidence_assessment", assessment,
+                                        offset=0, limit=2)[1].applications == (row,)
+    assert observe_installed_cbs_impact(state_dir, workspace_root, "state_space", assessment,
+                                        offset=0, limit=2)[1].applications == ()
+    recompiled = {**compilation, "compiler_version": "1.2.0"}
+    recompiled["compilation_digest"] = canonical_payload_digest(
+        {key: value for key, value in recompiled.items() if key != "compilation_digest"}
+    )
+    requalified = NativeApplicationCBSAdmissionService(state_dir, now=lambda: FIXED_NOW + timedelta(minutes=5)).admit(
+        application_ref=admitted["application_ref"], compilation=recompiled, release_plan=plan,
+        package_store=package_store, workspace_ref="workspace:home", evidence_context={"application_id": "mail_client"},
+    )
+    next_assessment = requalified["resolutions"][0]["evidence"][0]["assessment_digest"]
+    assert next_assessment != assessment
+    assert observe_installed_cbs_impact(state_dir, workspace_root, "evidence_assessment", next_assessment,
+                                        offset=0, limit=2)[1].applications == ()
+    assert observe_installed_cbs_impact(state_dir, workspace_root, "evidence_assessment", assessment,
+                                        offset=0, limit=2)[1].applications == (row,)
+
     build = ApplicationCBSService.lifecycle_projection
 
     def remove_after_observation(*args, **kwargs):
@@ -635,6 +664,8 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
     changed = observe()
     assert changed["state"] == "changing" and changed["selected_release_digest"] is None
     assert all(stage["status"] == "not_available" for stage in changed["stages"].values())
+    assert observe_installed_cbs_impact(state_dir, workspace_root, "binding_instance", binding_digest,
+                                        offset=0, limit=2)[1].applications == ()
 
 
 def test_browser_cbs_summary_excludes_private_source_fields() -> None:
