@@ -1,9 +1,11 @@
 """Exact selected-release invocation authority, using actual owner stores."""
 from dataclasses import FrozenInstanceError, replace
+import json
 import time
 
 import pytest
 
+from adaos.domain.application import ApplicationRelease
 from adaos.domain.artifact_release import DependencyBinding, ResolvedDependency, WorkspaceLock, WorkspaceSlot
 from adaos.domain import Event, normalize_event_envelope
 from adaos.domain.event_envelope import InvocationRef
@@ -104,7 +106,7 @@ def test_workspace_invocation_checks_definition_and_release_once_per_observation
     store, authority, app, value, *_ = graph
     counts = {"definition": 0, "release": 0}
     get_application = store.get_application
-    get_release = store.get_release
+    get_release = store._release_record_bytes
 
     def observe_application(application_id):
         counts["definition"] += 1
@@ -115,7 +117,7 @@ def test_workspace_invocation_checks_definition_and_release_once_per_observation
         return get_release(application_id, release_digest)
 
     monkeypatch.setattr(store, "get_application", observe_application)
-    monkeypatch.setattr(store, "get_release", observe_release)
+    monkeypatch.setattr(store, "_release_record_bytes", observe_release)
 
     selected = authority.selected("desktop", app.application_id)
     assert selected.identity.release_digest == value.release_digest
@@ -126,6 +128,31 @@ def test_workspace_invocation_checks_definition_and_release_once_per_observation
     store._current_path("definitions", app.application_id).unlink()
     with pytest.raises(InvocationAdmissionError, match="owner_read_unavailable"):
         authority.recheck(selected.identity)
+
+
+def test_invocation_reuses_normalized_identity_only_for_the_verified_release_bytes(graph, monkeypatch):
+    store, authority, app, value, *_ = graph
+    first = authority.selected("desktop", app.application_id)
+    normalized = ApplicationRelease.to_dict
+    transformations = []
+
+    def observe_normalization(release):
+        transformations.append(release.release_digest)
+        return normalized(release)
+
+    monkeypatch.setattr(ApplicationRelease, "to_dict", observe_normalization)
+    assert authority.recheck(first.identity) == first
+    assert transformations == []
+
+    stamp = authority.navigation._source_stamp(app.application_id, value.release_digest)
+    monkeypatch.setattr(authority.navigation, "_source_stamp", lambda *_: stamp)
+    path = store._release_path(app.application_id, value.release_digest)
+    payload = json.loads(path.read_bytes())
+    payload["accepted_candidate_id"] = "candidate-obsolete"
+    atomic_write_json(path, payload)
+    with pytest.raises(InvocationAdmissionError, match="release_interface_mismatch"):
+        authority.recheck(first.identity)
+    assert value.release_digest in transformations
 
 
 def test_scoped_and_logical_invocation_share_the_native_channel_and_transition_cut(graph, monkeypatch):

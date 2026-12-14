@@ -28,6 +28,7 @@ from adaos.domain.application_access import (
     ApplicationAccessGrant,
     ApplicationPermissionProfile,
     ApplicationRoleDeclaration,
+    canonical_payload_digest,
 )
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 
@@ -77,6 +78,13 @@ class ReleaseComponentObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class ReleaseInterfaceSource:
+    release: ApplicationRelease
+    record_digest: str
+    component: ReleaseComponentObservation | None
+
+
+@dataclass(frozen=True, slots=True)
 class ReleaseAccessDeclarations:
     permission_profile: ApplicationPermissionProfile
     application_roles: tuple[ApplicationRoleDeclaration, ...]
@@ -96,6 +104,7 @@ class _ParsedReleaseEntry:
     byte_count: int
     release: ApplicationRelease | None = None
     declarations: ReleaseAccessDeclarations | None = None
+    record_digest: str | None = None
 
 
 _T = TypeVar("_T")
@@ -1005,27 +1014,36 @@ class ApplicationStore:
     def observe_release_component(self, application_id: str, release_digest: str, *, kind: str, artifact_id: str,
                                   runtime_entrypoint: bool = False) -> ReleaseComponentObservation:
         """Read/verify immutable source once; expose no release or grant body."""
-        _, observed = self._observe_release_component(application_id, release_digest, kind=kind,
-                                                      artifact_id=artifact_id, runtime_entrypoint=runtime_entrypoint)
-        return observed
-
-    def get_release_with_component_observation(
-        self, application_id: str, release_digest: str, *, kind: str, artifact_id: str,
-    ) -> tuple[ApplicationRelease, ReleaseComponentObservation]:
-        """Return the detached release and component witness from the same verified source bytes."""
-        release, observed = self._observe_release_component(application_id, release_digest,
-                                                            kind=kind, artifact_id=artifact_id)
-        return copy.deepcopy(release), observed
-
-    def _observe_release_component(
-        self, application_id: str, release_digest: str, *, kind: str, artifact_id: str, runtime_entrypoint: bool = False,
-    ) -> tuple[ApplicationRelease, ReleaseComponentObservation]:
         release, source_digest = self._verified_release_record(application_id, release_digest)
+        return self._release_component_observation(release, source_digest, kind=kind, artifact_id=artifact_id,
+                                                    runtime_entrypoint=runtime_entrypoint)
+
+    def observe_release_interface_source(
+        self, application_id: str, release_digest: str, *, scenario_id: str | None = None,
+    ) -> ReleaseInterfaceSource:
+        """Verify native bytes and supply the matching normalized release identity."""
+        path, content, key = self._release_record_bytes(application_id, release_digest)
+        cached = self._cached_release_entry(application_id, release_digest, key)
+        release = cached.release if cached is not None else None
+        if release is None:
+            release = self._parse_release_record(application_id, release_digest, path, content, key)
+        record_digest = cached.record_digest if cached is not None else None
+        if record_digest is None:
+            record_digest = canonical_payload_digest(release.to_dict())
+            self._remember_release_entry(key, _ParsedReleaseEntry(application_id, release_digest, len(content),
+                                                                 release=release, record_digest=record_digest))
+        component = (self._release_component_observation(release, "sha256:" + key[1].hex(), kind="scenario", artifact_id=scenario_id)
+                     if scenario_id is not None else None)
+        return ReleaseInterfaceSource(copy.deepcopy(release), record_digest, component)
+
+    def _release_component_observation(
+        self, release: ApplicationRelease, source_digest: str, *, kind: str, artifact_id: str, runtime_entrypoint: bool = False,
+    ) -> ReleaseComponentObservation:
         component_ref = f"{kind}:{artifact_id}"
         member = any(item.key == component_ref for item in release.project_release.components)
         entrypoint = self._release_has_runtime_entrypoint(release, component_ref) if runtime_entrypoint else None
-        return release, ReleaseComponentObservation(application_id, release_digest, component_ref, source_digest,
-                                                    release.lifecycle, release.accepted_candidate_id, member, entrypoint)
+        return ReleaseComponentObservation(release.application_id, release.release_digest, component_ref, source_digest,
+                                           release.lifecycle, release.accepted_candidate_id, member, entrypoint)
 
     def release_owns_source(self, application_id: str, release_digest: str, source_ref: str) -> bool:
         """Verified declared ownership, without copying a full release contract."""
@@ -1063,7 +1081,8 @@ class ApplicationStore:
     def _remember_release_entry(key: tuple[str, bytes], entry: _ParsedReleaseEntry) -> None:
         with _VERIFIED_RELEASE_CACHE_LOCK:
             previous = _VERIFIED_RELEASE_CACHE.get(key)
-            if previous is not None and previous.release is not None and entry.release is None:
+            if (previous is not None and previous.release is not None
+                    and (entry.release is None or (previous.record_digest is not None and entry.record_digest is None))):
                 return
             _VERIFIED_RELEASE_CACHE[key] = entry
             _VERIFIED_RELEASE_CACHE.move_to_end(key)

@@ -526,7 +526,7 @@ def test_page_runtime_qualification_reuses_the_launch_authority_reads(world, mon
         world.store.save_runtime_selection(selection(release, trial=True, revision=2), expected_revision=1)
 
     original_connection = ApplicationRuntimeChannel._connection
-    original_release = ApplicationStore._verified_release_record
+    original_release = ApplicationStore._release_record_bytes
     counts = Counter()
 
     @contextmanager
@@ -540,7 +540,7 @@ def test_page_runtime_qualification_reuses_the_launch_authority_reads(world, mon
         return original_release(store, application_id, release_digest)
 
     monkeypatch.setattr(ApplicationRuntimeChannel, "_connection", channel_connection)
-    monkeypatch.setattr(ApplicationStore, "_verified_release_record", release_read)
+    monkeypatch.setattr(ApplicationStore, "_release_record_bytes", release_read)
 
     def exercise_launch(generation):
         counts.clear()

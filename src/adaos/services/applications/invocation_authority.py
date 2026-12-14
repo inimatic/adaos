@@ -13,7 +13,7 @@ import sqlite3
 from typing import Any, Mapping
 
 from adaos.domain.application import ApplicationRelease, RuntimeSelection, SelectedRuntimeEdition
-from adaos.domain.artifact_release import ArtifactPackageRef, canonical_payload_digest
+from adaos.domain.artifact_release import ArtifactPackageRef
 from adaos.domain.invocation import (
     ApplicationEditionExecutionIdentity, ApplicationExecutionIdentity, InvocationAdmissionError, RuntimeClosureProviderIdentity,
 )
@@ -153,13 +153,11 @@ class ApplicationInvocationAuthority:
         # The Workspace channel-set read below validates the current definition.
         if not workspace and self.store.get_application(application_id).application_id != application_id:
             raise InvocationAdmissionError("authority_invalid", "application_identity_mismatch")
-        if materialization is None:
-            release = self.store.get_release(application_id, selection.release_digest)
-        else:
-            channel, scenario_id, materialized_digest = materialization
-            release, component = self.store.get_release_with_component_observation(
-                application_id, selection.release_digest, kind="scenario", artifact_id=scenario_id,
-            )
+        scenario_id = materialization[1] if materialization is not None else None
+        source = self.store.observe_release_interface_source(
+            application_id, selection.release_digest, scenario_id=scenario_id,
+        )
+        release = source.release
         interface = self.navigation.release_interface(
             application_id, selection.release_digest, current_source=True, require_ready=True,
         )
@@ -169,7 +167,7 @@ class ApplicationInvocationAuthority:
         if (
             interface["application_id"] != application_id
             or interface["release_digest"] != selection.release_digest
-            or interface["source_record_digest"] != canonical_payload_digest(release.to_dict())
+            or interface["source_record_digest"] != source.record_digest
             or interface["permission_profile_digest"] != release.permission_profile_digest
         ):
             raise InvocationAdmissionError("authority_invalid", "release_interface_mismatch")
@@ -199,7 +197,9 @@ class ApplicationInvocationAuthority:
         ).get("admission") not in {"admitted", "expiring"}:
             raise InvocationAdmissionError("authority_invalid", "runtime_admission_unavailable")
         if materialization is not None:
-            if not isinstance(selection, RuntimeSelection):
+            channel, _, materialized_digest = materialization
+            component = source.component
+            if not isinstance(selection, RuntimeSelection) or component is None:
                 raise InvocationAdmissionError("authority_invalid", "materialization_scope_mismatch")
             observed = RuntimeAuthorityObservation(
                 selection, channel, component, installation if workspace else None, selection.webspace_id,
