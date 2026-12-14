@@ -630,6 +630,111 @@ def test_exact_dev_source_diagnostics_compare_live_manifest_with_retained_valida
     assert quarantined["projection"]["last_known_good_digest"] == last_good and parse_calls == []
 
 
+def test_rebuild_keeps_validation_failure_bound_to_the_manifest_that_was_parsed(tmp_path):
+    projects = tmp_path / "projects"
+    valid = _project("target", "scenario:target")
+    _write_project(projects, valid)
+    manifest = projects / "target" / "project.yaml"
+    manifest.write_text("id: [unterminated\n", encoding="utf-8")
+    service = ApplicationRegistryProjection(tmp_path / "state")
+
+    def parse_and_replace(raw, schema):
+        _write_project(projects, valid)
+        return compositions._parse_project(raw, schema)
+
+    initial = service.rebuild_development_projects(
+        projects, parser=parse_and_replace, schema_bytes=compositions._schema_path().read_bytes(),
+    )
+    assert initial["invalid"] == 1
+    current = _rebuild(service, projects)
+    assert current["invalid"] == 0 and current["changed"] == 1
+    assert service.get_development_project("target") is not None
+
+
+def test_rebuild_rechecks_legacy_invalid_report_bound_to_matching_source_bytes(tmp_path):
+    from adaos.services.application_registry_projection import _project_projection_source_digest
+
+    projects = tmp_path / "projects"
+    valid = _project("target", "scenario:target")
+    _write_project(projects, valid)
+    manifest = projects / "target" / "project.yaml"
+    manifest.write_text("id: [unterminated\n", encoding="utf-8")
+    service = ApplicationRegistryProjection(tmp_path / "state")
+    assert _rebuild(service, projects)["invalid"] == 1
+
+    _write_project(projects, valid)
+    digest = _project_projection_source_digest(manifest.read_bytes(), None)
+    with closing(service._connect()) as con, con:
+        source_id = con.execute(
+            "SELECT source_id FROM projection_source WHERE source_ref=?", ("project:target",),
+        ).fetchone()[0]
+        con.execute("UPDATE projection_source SET content_digest=? WHERE source_id=?", (digest, source_id))
+        con.execute("""
+            UPDATE validation_report SET checked_digest=?,
+              payload_json=json_remove(payload_json,'$.exact_source_observation') WHERE source_id=?
+        """, (digest, source_id))
+
+    current = _rebuild(service, projects)
+    assert current["invalid"] == 0 and current["changed"] == 1
+    assert service.get_development_project("target") is not None
+
+
+def test_rebuild_quarantines_oversized_readme_without_aborting_other_projects(tmp_path):
+    projects = tmp_path / "projects"
+    _write_project(projects, _project("target", "scenario:target"))
+    _write_project(projects, _project("unrelated", "scenario:unrelated"))
+    (projects / "target" / "README.md").write_bytes(b"x" * (128 * 1024 + 1))
+    service = ApplicationRegistryProjection(tmp_path / "state")
+
+    rebuilt = _rebuild(service, projects)
+    assert rebuilt["invalid"] == 1 and rebuilt["indexed"] == 1
+    assert service.get_development_project("target") is None
+    assert service.get_development_project("unrelated") is not None
+
+
+def test_single_manifest_refresh_rejects_source_replaced_during_validation(tmp_path):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjectionError
+
+    projects = tmp_path / "projects"
+    project = _project("target", "scenario:target")
+    _write_project(projects, project)
+    manifest = projects / "target" / "project.yaml"
+    service = ApplicationRegistryProjection(tmp_path / "state")
+    _rebuild(service, projects)
+    before = service.get_development_project("target")
+
+    def parse_and_replace(raw, schema):
+        _write_project(projects, {**project, "catalog": {**project["catalog"], "title": "Externally changed"}})
+        return compositions._parse_project(raw, schema)
+
+    with pytest.raises(ApplicationRegistryProjectionError, match="Project source changed"):
+        service.refresh_development_manifest(
+            manifest, parser=parse_and_replace, schema_bytes=compositions._schema_path().read_bytes(),
+        )
+    assert service.get_development_project("target") == before
+
+
+def test_addressed_project_update_supersedes_a_verification_deferred_seal(tmp_path):
+    projects = tmp_path / "projects"
+    value = _project("target", "scenario:target")
+    _write_project(projects, value)
+    service = ApplicationRegistryProjection(tmp_path / "state")
+    epoch = service.start_epoch(runtime_instance_id="runtime.previous")
+    _rebuild(service, projects)
+    service.seal_epoch(epoch["epoch_id"], verify_snapshot=False)
+    observed = service.snapshot_trust_state(for_startup=True)
+    assert observed["reason"] == "seal_incomplete"
+
+    _write_project(projects, {**value, "catalog": {**value["catalog"], "title": "Changed"}})
+    service.refresh_development_manifest(projects / "target" / "project.yaml", parser=compositions._parse_project,
+                                         schema_bytes=compositions._schema_path().read_bytes())
+    assert service.latest_epoch()["seal_status"] == "superseded_by_mutation"
+    assert service.get_development_project("target")["title"] == "Changed"
+    service.start_epoch(runtime_instance_id="runtime.next", previous_snapshot_trust=observed)
+    assert service.runtime_start_snapshot_trust_state()["reason"] == "epoch_dirty"
+    assert service.navigation.interactive_navigation_readiness(require_prepared=True) == "preparing"
+
+
 def test_registry_snapshot_trust_requires_closed_graceful_epoch(tmp_path: Path) -> None:
     service = ApplicationRegistryProjection(tmp_path / "state")
     absent = service.snapshot_trust_state()

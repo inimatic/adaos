@@ -48,6 +48,46 @@ def test_candidate_runtime_cannot_repair_shared_application_registry(monkeypatch
     assert "Shared Application repair denied" in result.output
     result = CliRunner().invoke(dev_project.app, ["registry-discard-snapshot", "--epoch-id", "apreg.epoch.test", "--json"])
     assert result.exit_code != 0 and "Shared Application repair denied" in result.output
+    result = CliRunner().invoke(dev_project.app, ["registry-recover", "--project-id", "target", "--json"])
+    assert result.exit_code != 0 and "Shared Application repair denied" in result.output
+
+
+def test_registry_recover_clears_quarantine_for_only_the_corrected_dev_source(tmp_path, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from test_application_registry_projection import _project, _rebuild, _write_project
+
+    state, projects = tmp_path / "state", tmp_path / "projects"
+    registry = ApplicationRegistryProjection(state)
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: state))
+    target = _project("target", "scenario:target")
+    _write_project(projects, target)
+    _write_project(projects, _project("unrelated", "scenario:unrelated"))
+    manifest = projects / "target" / "project.yaml"
+    manifest.write_text("id: [unterminated\n", encoding="utf-8")
+    assert _rebuild(registry, projects)["invalid"] == 1
+    unrelated = registry.get_development_project("unrelated")
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(dev_project.compositions, "require_ctx", lambda _: ctx)
+    monkeypatch.setattr(dev_project.compositions, "_root_parent", lambda: projects)
+    monkeypatch.setattr(ApplicationRegistryProjection, "rebuild_development_projects",
+                        lambda *_, **__: pytest.fail("addressed recovery entered the global rebuild"))
+
+    arguments = ["registry-recover", "--project-id", "target", "--json"]
+    runner = CliRunner()
+    rejected = runner.invoke(dev_project.app, arguments)
+    assert rejected.exit_code == 1 and json.loads(rejected.output)["status"] == "rejected"
+    assert registry.get_development_project("target") is None
+
+    _write_project(projects, target)
+    recovered = runner.invoke(dev_project.app, arguments)
+    assert recovered.exit_code == 0, recovered.output
+    outcome = json.loads(recovered.output)
+    assert outcome["status"] == "recovered" and outcome["project_ref"] == "project:target"
+    assert outcome["observation"]["source"]["status"] == "valid"
+    assert outcome["observation"]["projection"]["status"] == "current"
+    assert registry.get_development_project("target")["primary_ref"] == "scenario:target"
+    assert registry.get_development_project("unrelated") == unrelated
 
 
 @pytest.mark.parametrize("verify_snapshot", (True, False))

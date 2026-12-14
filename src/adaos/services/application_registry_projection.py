@@ -193,8 +193,7 @@ def _project_readme(manifest_path: Path) -> str | None:
         ) from exc
 
 
-def _project_projection_source_digest(manifest_path: Path, manifest: bytes) -> str:
-    readme = _project_readme(manifest_path)
+def _project_projection_source_digest(manifest: bytes, readme: str | None) -> str:
     return _digest(
         {
             "manifest_digest": _digest_bytes(manifest),
@@ -207,6 +206,7 @@ def _project_row(
     project: Mapping[str, Any],
     *,
     source_path: Path,
+    readme: str | None,
     source_kind: str = DEVELOPMENT_PROJECT_SOURCE_KIND,
 ) -> dict[str, Any]:
     payload = deepcopy(dict(project))
@@ -253,7 +253,6 @@ def _project_row(
         "source_kind": source_kind,
         "validation_status": "valid",
     }
-    readme = _project_readme(source_path)
     if readme:
         row["readme"] = readme
     for field in ("title_i18n", "description_i18n"):
@@ -881,7 +880,8 @@ class ApplicationRegistryProjection:
     def invalidate_closed_epoch(self, con: sqlite3.Connection) -> None:
         """Invalidate a previous seal in the same transaction as new facts."""
         row = self._latest_epoch_row(con)
-        if row is not None and row["state"] == "closed" and row["trusted"]:
+        if (row is not None and row["state"] == "closed"
+                and (row["trusted"] or row["seal_status"] == "verification_deferred")):
             self._invalidate_epoch_seal(con, row, seal_status="superseded_by_mutation")
 
     @staticmethod
@@ -1200,6 +1200,7 @@ class ApplicationRegistryProjection:
                        vr.validator_version AS validation_validator_version,
                        vr.checked_digest AS validation_checked_digest,
                        vr.status AS validation_report_status,
+                       json_extract(vr.payload_json, '$.exact_source_observation') AS exact_source_observation,
                        vr.last_known_good_digest AS validation_last_known_good_digest
                 FROM projection_source ps
                 LEFT JOIN application_index ai
@@ -1232,6 +1233,7 @@ class ApplicationRegistryProjection:
                 "validator_version": row["validation_validator_version"],
                 "validation_checked_digest": row["validation_checked_digest"],
                 "validation_report_status": row["validation_report_status"],
+                "exact_source_observation": bool(row["exact_source_observation"]),
                 "validation_last_known_good_digest": row["validation_last_known_good_digest"],
             }
         return cache
@@ -1378,10 +1380,13 @@ class ApplicationRegistryProjection:
             scanned += 1
             source_id = _source_identity(manifest_source_kind, manifest_path)
             observed_at = _now()
+            stat = None
+            source_digest = None
             try:
                 stat = manifest_path.stat()
                 raw = manifest_path.read_bytes()
-                source_digest = _project_projection_source_digest(manifest_path, raw)
+                readme = _project_readme(manifest_path)
+                source_digest = _project_projection_source_digest(raw, readme)
                 cached = cached_sources.get(source_id)
                 if (
                     allow_reuse
@@ -1411,6 +1416,7 @@ class ApplicationRegistryProjection:
                         if (
                             isinstance(cached_application, Mapping)
                             and cached_payload_digest
+                            and cached_application.get("readme") == (readme or None)
                         ):
                             rows.append(
                                 {
@@ -1436,7 +1442,7 @@ class ApplicationRegistryProjection:
                                     }
                                 )
                             continue
-                    elif source_payload:
+                    elif source_payload and cached.get("exact_source_observation"):
                         source_rows.append(source_payload)
                         reused += 1
                         if progress is not None:
@@ -1460,6 +1466,7 @@ class ApplicationRegistryProjection:
                 row_payload = _project_row(
                     project,
                     source_path=manifest_path,
+                    readme=readme,
                     source_kind=application_source_kind,
                 )
                 payload_digest = _digest(row_payload)
@@ -1503,27 +1510,15 @@ class ApplicationRegistryProjection:
             except Exception as exc:
                 error = _bounded_error(exc)
                 source_ref = f"project:{manifest_path.parent.name}"
-                source_digest = None
-                try:
-                    stat = manifest_path.stat()
-                    raw = manifest_path.read_bytes()
-                    source_digest = _project_projection_source_digest(manifest_path, raw)
-                    size_bytes = int(stat.st_size)
-                    mtime_ns = int(stat.st_mtime_ns)
-                    ctime_ns = int(stat.st_ctime_ns)
-                except OSError:
-                    size_bytes = None
-                    mtime_ns = None
-                    ctime_ns = None
                 source_payload = {
                     "schema": "adaos.application.registry_projection_source.v1",
                     "source_id": source_id,
                     "source_kind": manifest_source_kind,
                     "source_ref": source_ref,
                     "source_path": str(manifest_path),
-                    "mtime_ns": mtime_ns,
-                    "ctime_ns": ctime_ns,
-                    "size_bytes": size_bytes,
+                    "mtime_ns": int(stat.st_mtime_ns) if stat is not None else None,
+                    "ctime_ns": int(stat.st_ctime_ns) if stat is not None else None,
+                    "size_bytes": int(stat.st_size) if stat is not None else None,
                     "content_digest": source_digest,
                     "schema_digest": schema_digest,
                     "parse_status": "invalid",
@@ -1553,6 +1548,7 @@ class ApplicationRegistryProjection:
                         checked_at=observed_at,
                         errors=[error],
                         last_known_good_digest=last_known_good_digest,
+                        exact_source_observation=source_digest is not None,
                     )
                 )
             source_rows.append(source_payload)
@@ -1591,10 +1587,13 @@ class ApplicationRegistryProjection:
         self, path: Path, *, parser: Callable[[bytes, bytes], Mapping[str, Any]], schema_bytes: bytes
     ) -> None:
         """Refresh one source under the caller's development-source write lock."""
-        project = parser(path.read_bytes(), schema_bytes)
+        raw = path.read_bytes()
+        source_digest = _project_projection_source_digest(raw, _project_readme(path))
+        project = parser(raw, schema_bytes)
         if project.get("id") != path.parent.name:
             raise ValueError("The Project manifest identity differs from its source directory")
-        self.upsert_development_project(project, manifest_path=path, schema_bytes=schema_bytes)
+        self.upsert_development_project(project, manifest_path=path, schema_bytes=schema_bytes,
+                                        expected_source_digest=source_digest)
 
     def upsert_development_project(
         self,
@@ -1603,13 +1602,17 @@ class ApplicationRegistryProjection:
         manifest_path: Path,
         schema_bytes: bytes,
         validator_version: str = APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
+        expected_source_digest: str | None = None,
     ) -> dict[str, Any]:
         path = Path(manifest_path).expanduser().resolve()
         stat = path.stat()
         raw = path.read_bytes()
-        source_digest = _project_projection_source_digest(path, raw)
+        readme = _project_readme(path)
+        source_digest = _project_projection_source_digest(raw, readme)
+        if expected_source_digest is not None and source_digest != expected_source_digest:
+            raise ApplicationRegistryProjectionError("Project source changed during validation")
         schema_digest = _digest_bytes(bytes(schema_bytes))
-        payload = _project_row(project, source_path=path)
+        payload = _project_row(project, source_path=path, readme=readme)
         payload_digest = _digest(payload)
         project_id = str(payload["id"])
         source_id = _source_identity(DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND, path)
@@ -2219,6 +2222,7 @@ class ApplicationRegistryProjection:
                         """
                         SELECT ps.source_ref, ps.content_digest, ps.schema_digest, ps.validation_status,
                                vr.validator_version, vr.checked_digest, vr.status AS report_status,
+                               json_extract(vr.payload_json, '$.exact_source_observation') AS exact_source_observation,
                                vr.errors_json, vr.last_known_good_digest
                         FROM projection_source ps
                         LEFT JOIN validation_report vr ON vr.report_id=(
@@ -2246,7 +2250,7 @@ class ApplicationRegistryProjection:
         source: dict[str, Any] = {"basis": "source"}
         try:
             raw = manifest_path.read_bytes()
-            digest = _project_projection_source_digest(manifest_path, raw)
+            digest = _project_projection_source_digest(raw, _project_readme(manifest_path))
         except FileNotFoundError:
             return {**result, "source": {**source, "status": "missing"}}
         except OSError as exc:
@@ -2258,7 +2262,8 @@ class ApplicationRegistryProjection:
                 and retained["schema_digest"] == _digest_bytes(schema_bytes)
                 and retained["validator_version"] == validator_version
                 and retained["report_status"] == retained["validation_status"]
-                and retained["report_status"] in {"valid", "invalid"}):
+                and (retained["report_status"] == "valid"
+                     or (retained["report_status"] == "invalid" and retained["exact_source_observation"]))):
             projection["status"] = "current"
             source.update(status=retained["report_status"], basis="retained_report",
                           source_ref=retained["source_ref"], errors=_load_json(retained["errors_json"], []))
@@ -3013,6 +3018,7 @@ class ApplicationRegistryProjection:
         errors: Sequence[str] = (),
         warnings: Sequence[str] = (),
         last_known_good_digest: str | None = None,
+        exact_source_observation: bool = False,
     ) -> dict[str, Any]:
         payload = {
             "schema": "adaos.application.registry_validation_report.v1",
@@ -3025,6 +3031,7 @@ class ApplicationRegistryProjection:
             "checked_at": checked_at,
             "next_retry_at": None,
             "last_known_good_digest": last_known_good_digest,
+            **({"exact_source_observation": True} if exact_source_observation else {}),
         }
         return {
             "report_id": "apreg.validation."

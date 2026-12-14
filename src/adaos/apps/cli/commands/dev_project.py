@@ -239,8 +239,24 @@ def registry_rebuild(
 def registry_recover(
     limit: int = typer.Option(16, "--limit", min=1, max=100),
     json_output: bool = typer.Option(False, "--json"),
+    project_id: str | None = typer.Option(None, "--project-id", help="Recover the projection of one corrected DEV manifest."),
 ) -> None:
     """Reconcile exact pending Application registry obligations, not effects."""
+    if project_id is not None:
+        try:
+            recovered = compositions.recover_registry_project_source(project_id)
+        except compositions.ProjectCompositionError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        if json_output:
+            _echo(recovered, json_output=True)
+        elif recovered["status"] == "recovered":
+            typer.echo(f"{recovered['project_ref']} projection=recovered")
+        else:
+            typer.echo(f"{recovered['project_ref']} recovery={recovered['status']} {recovered['detail']}")
+        if recovered["status"] != "recovered":
+            raise typer.Exit(1)
+        return
+
     navigation, store = _application_registry_owner()
     if navigation.work_state() == "unprepared":
         raise typer.BadParameter("Prepare the profile with registry-rebuild --application-profile first.")

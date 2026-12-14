@@ -178,6 +178,36 @@ def inspect_registry_project_source(project_id: str) -> dict[str, Any]:
     return {**observation, "project_ref": f"project:{token}"}
 
 
+def recover_registry_project_source(project_id: str) -> dict[str, Any]:
+    """Refresh one corrected DEV manifest through the shared projection owner."""
+    import sqlite3
+
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection, ApplicationRegistryProjectionError
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    if not runtime_shared_state_write_authorized():
+        raise ProjectCompositionError("Shared Application repair denied in this runtime.")
+    token = _project_id(project_id)
+    ctx = require_ctx("sdk.developer.compositions")
+    owner = getattr(ctx, "authority_context", None) or ctx
+    registry = ApplicationRegistryProjection(Path(owner.paths.state_dir()))
+    root = resolve_root(token, required=False)
+    manifest_path = root / "project.yaml"
+    schema_bytes = _schema_path().read_bytes()
+    result = {"schema": "adaos.application.registry_project_source_recovery.v1", "project_ref": f"project:{token}"}
+    try:
+        with source_write_admission(root.parent):
+            registry.refresh_development_manifest(manifest_path, parser=_parse_project, schema_bytes=schema_bytes)
+    except (ApplicationRegistryProjectionError, ProjectCompositionError, SourceAdmissionError, ValueError, yaml.YAMLError) as exc:
+        return {**result, "status": "rejected", "detail": str(exc)[:2000]}
+    except (OSError, sqlite3.DatabaseError) as exc:
+        return {**result, "status": "unavailable", "detail": str(exc)[:2000]}
+    observation = registry.inspect_development_project_source(
+        manifest_path, parser=_parse_project, schema_bytes=schema_bytes,
+    )
+    return {**result, "status": "recovered", "observation": observation}
+
+
 def _ensure_registry_projection():
     registry = _registry_projection()
     parent = _root_parent()
@@ -1440,6 +1470,7 @@ __all__ = [
     "project_for_component",
     "rebuild_registry_projection",
     "inspect_registry_project_source",
+    "recover_registry_project_source",
     "release_versions",
     "review_composition",
     "resolve_presentation",
