@@ -359,13 +359,15 @@ class ApplicationNavigationProjection:
         previous = self._state(con)
         witness = self.registry._get_meta(con, _NAVIGATION_WITNESS_META_KEY)
         if (closed_epoch_id and previous["epoch_id"] == closed_epoch_id
-                and previous["ready"] == 1 and previous["profile_version"] == NAVIGATION_PROFILE_VERSION
-                and isinstance(witness, dict) and witness.get("epoch_id") == closed_epoch_id
-                and witness.get("generation") == previous["generation"]
-                and witness.get("compiler_version") == RELEASE_INTERFACE_COMPILER_VERSION):
-            # The next worker still has to recheck the native sources before
-            # publishing this generation under the new runtime's identity.
-            witness = {**witness, "epoch_id": epoch_id, "generation": previous["generation"] + 1}
+                and previous["ready"] == 1 and previous["profile_version"] == NAVIGATION_PROFILE_VERSION):
+            if not (isinstance(witness, dict) and witness.get("epoch_id") == closed_epoch_id
+                    and witness.get("generation") == previous["generation"]
+                    and witness.get("compiler_version") == RELEASE_INTERFACE_COMPILER_VERSION):
+                # The full source digest may predate a normal owner commit.
+                # Keep the settled catalog as a baseline for fresh per-row checks.
+                witness = {}
+            witness = {**witness, "epoch_id": epoch_id, "generation": previous["generation"] + 1,
+                       "compiler_version": RELEASE_INTERFACE_COMPILER_VERSION}
         else:
             witness = None
         self.registry._set_meta(con, _NAVIGATION_WITNESS_META_KEY, witness)
@@ -1934,13 +1936,16 @@ class ApplicationNavigationProjection:
                         "SELECT application_id,fact FROM application_navigation_intent WHERE fact LIKE 'release:%'"
                     )
                 ]
-                reusable = (
+                reconcile_catalog = (
                     isinstance(witness, dict) and witness.get("epoch_id") == state["epoch_id"]
-                    and witness.get("generation") == generation and bool(witness.get("source_digest"))
+                    and witness.get("generation") == generation
+                    and not con.execute("SELECT 1 FROM application_navigation_intent LIMIT 1").fetchone()
+                )
+                reusable = (
+                    reconcile_catalog and bool(witness.get("source_digest"))
                     and isinstance(witness.get("release_refs"), list)
                     and all(isinstance(ref, list) and len(ref) == 2 and all(isinstance(value, str) for value in ref)
                             for ref in witness["release_refs"])
-                    and not con.execute("SELECT 1 FROM application_navigation_intent LIMIT 1").fetchone()
                 )
             if reusable and store.navigation_source_digest(witness["release_refs"]) == witness["source_digest"]:
                 check_cancelled()
@@ -2016,9 +2021,12 @@ class ApplicationNavigationProjection:
                     "DELETE FROM application_component_index WHERE source_kind=?",
                     (APPLICATION_STORE_SOURCE_KIND,),
                 )
-                from .registry_catalog import clear_catalog_headers, write_catalog_header
+                from .registry_catalog import clear_catalog_headers, prune_catalog_headers, write_catalog_header
 
-                clear_catalog_headers(self.registry, con)
+                if reconcile_catalog:
+                    prune_catalog_headers(self.registry, con, by_id.keys())
+                else:
+                    clear_catalog_headers(self.registry, con)
                 for (app_id, release_digest), descriptor in descriptors.items():
                     if descriptor is None:
                         # A before-effect crash or a missing exact release
@@ -2044,12 +2052,13 @@ class ApplicationNavigationProjection:
                     self._apply_selection(con, snapshot, None, update_catalog=False,
                                           transition_pending=snapshot.application_id in pending_runtime_fences)
                 installation_by_id = {item.application_id: item for item in installations}
+                catalog_writes = 0
                 for application in definitions:
                     check_cancelled()
                     app_id = application.application_id
                     installation_value = installation_by_id.get(app_id)
                     snapshot = grouped.get(app_id)
-                    write_catalog_header(
+                    if write_catalog_header(
                         self.registry, con, application.to_dict(),
                         installation=installation_value.to_dict() if installation_value else None,
                         selections=[item.to_dict() for item in snapshot.placements] if snapshot else (),
@@ -2058,7 +2067,8 @@ class ApplicationNavigationProjection:
                         edition_revision=snapshot.edition_revision if snapshot else 0,
                         placements_revision=snapshot.placements_revision if snapshot else 0,
                         channels=(channel_sets.get(app_id) or {}).get("channels"),
-                    )
+                    ):
+                        catalog_writes += 1
                 check_cancelled()
                 # Every definition and selection witness has now been read
                 # under its authority barrier, including every pending
@@ -2073,6 +2083,7 @@ class ApplicationNavigationProjection:
                 "pending_runtime_fences": len(pending_runtime_fences),
                 "installations": len(installations),
                 "access_grants": len(grants),
+                "catalog_headers_written": catalog_writes,
                 "prepared_selected_releases": sum(
                     descriptors[(app_id, edition.release_digest)] is not None
                     for app_id, edition in selected.items()

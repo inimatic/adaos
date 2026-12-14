@@ -643,6 +643,47 @@ def test_clean_restart_reuses_navigation_only_for_exact_native_sources(registry,
     assert r.nav.work_state() == "operations_unprepared"
 
 
+@pytest.mark.parametrize("restart", ["graceful", "unsealed", "discarded"])
+def test_restart_reconciles_catalog_headers_only_from_a_closed_profile(registry, monkeypatch, restart):
+    r = registry
+    previous = r.projection.start_epoch(runtime_instance_id="previous")
+    unchanged = r.store.save_application(application("unchanged", "other"), expected_revision=0)
+    removed = r.store.save_application(application("removed", "obsolete"), expected_revision=0)
+    r.nav.rebuild(r.store)
+
+    edited = replace(unchanged, revision=2, display={"title": "Saved before shutdown"})
+    r.store.save_application(edited, expected_revision=unchanged.revision)
+    if restart != "unsealed":
+        sealed = r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+        assert sealed["seal_status"] == "verification_deferred"
+    if restart == "discarded":
+        assert r.projection.discard_snapshot(previous["epoch_id"])["status"] == "discarded"
+    # The native cut must also discover a restore and deletion made while Core was stopped.
+    sample = replace(r.app, revision=2, display={"title": "Restored offline"})
+    r.store._current_path("definitions", sample.application_id).write_text(json.dumps(sample.to_dict()), encoding="utf-8")
+    r.store._current_path("definitions", removed.application_id).unlink()
+
+    rebuilt = []
+    insert = r.projection._insert_application_store_summary
+
+    def observe_insert(con, payload, **kwargs):
+        rebuilt.append(payload["application_id"])
+        return insert(con, payload, **kwargs)
+
+    monkeypatch.setattr(r.projection, "_insert_application_store_summary", observe_insert)
+    r.projection.start_epoch(runtime_instance_id="restarted")
+    result = r.nav.rebuild(r.store, only_if_unprepared=True)
+    assert result["status"] == "ready"
+    assert result["catalog_headers_written"] == len(rebuilt)
+    assert rebuilt == ([sample.application_id] if restart == "graceful" else [sample.application_id, unchanged.application_id])
+    with r.nav._read() as con:
+        rows = con.execute("""SELECT application_id,title FROM application_index
+            WHERE source_kind='application_store' ORDER BY application_id""").fetchall()
+        assert dict(map(tuple, rows)) == {sample.application_id: "Restored offline",
+                                         unchanged.application_id: "Saved before shutdown"}
+    assert r.nav.lookup("scenario:obsolete", runtime=False) == ()
+
+
 def test_navigation_rebuild_reuses_verified_definition_and_release_bytes(registry, monkeypatch):
     r = registry
     current = r.store._current_path("definitions", "sample")

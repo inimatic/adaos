@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import sqlite3
-from typing import Any, Mapping, Sequence
+from typing import AbstractSet, Any, Mapping, Sequence
 
 from adaos.domain.application_access import canonical_payload_digest
 from adaos.services.application_registry_projection import (
@@ -194,7 +194,8 @@ def write_catalog_header(
     edition_revision: int = 0,
     placements_revision: int = 0,
     channels: Mapping[str, Any] | None = None,
-) -> None:
+) -> bool:
+    """Apply current owner facts and report whether the header changed."""
     from .store import application_definition_record_path
 
     application_id = str(definition["application_id"])
@@ -238,7 +239,7 @@ def write_catalog_header(
         (APPLICATION_STORE_SOURCE_KIND, application_id),
     ).fetchone()
     if previous is not None and tuple(previous) == (digest, source_id, source_path):
-        return
+        return False
     con.execute(
         "DELETE FROM projection_source WHERE source_kind=? AND source_ref=? AND source_id!=?",
         (APPLICATION_STORE_RECORD_SOURCE_KIND, payload["source_ref"], source_id),
@@ -252,6 +253,7 @@ def write_catalog_header(
         "observed_at": now, "validated_at": now, "payload_digest": digest,
     })
     registry._insert_application_store_summary(con, payload, source_id=source_id, payload_digest=digest)
+    return True
 
 
 def update_catalog_definition(registry, con: sqlite3.Connection, application_id: str,
@@ -325,6 +327,16 @@ def clear_catalog_headers(registry, con: sqlite3.Connection) -> None:
         )
     con.execute("DELETE FROM application_index WHERE source_kind=?", (APPLICATION_STORE_SOURCE_KIND,))
     con.execute("DELETE FROM projection_source WHERE source_kind=?", (APPLICATION_STORE_RECORD_SOURCE_KIND,))
+
+
+def prune_catalog_headers(registry, con: sqlite3.Connection, application_ids: AbstractSet[str]) -> None:
+    prior = con.execute(
+        "SELECT application_id FROM application_index WHERE source_kind=? ORDER BY application_id",
+        (APPLICATION_STORE_SOURCE_KIND,),
+    ).fetchall()
+    for (application_id,) in prior:
+        if application_id not in application_ids:
+            update_catalog_definition(registry, con, application_id, None)
 
 
 def _substring_clause(alias: str) -> str:
