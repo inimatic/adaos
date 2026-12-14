@@ -19,6 +19,8 @@ class LocalInvocationAttempt:
     """
 
     def __init__(self, envelope: InvocationEnvelope, *, journal: InvocationJournal | None = None):
+        if envelope.executor_node_ref != envelope.admitted_by:
+            raise InvocationAdmissionError("binding_unavailable", "member_execution_required")
         self.envelope = envelope
         self.journal = journal
         self._lock = Lock()

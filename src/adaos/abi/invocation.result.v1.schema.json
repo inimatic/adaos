@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://adaos.dev/abi/invocation.result.v1.schema.json",
-  "title": "AdaOS redacted durable local invocation status (no result payload)",
+  "title": "AdaOS redacted durable invocation status",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -77,6 +77,7 @@
           "type": "number",
           "exclusiveMinimum": 0
         },
+        "dispatched_at": {"type": "number", "exclusiveMinimum": 0},
         "accepted_at": {
           "anyOf": [
             {

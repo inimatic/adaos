@@ -60,6 +60,15 @@ def _attempt(raw: str) -> InvocationAttempt:
     return InvocationAttempt.from_mapping(json.loads(raw))
 
 
+def _attempt_matches(envelope: InvocationEnvelope, attempt: InvocationAttempt) -> bool:
+    return (
+        attempt.invocation_id == envelope.invocation_id
+        and attempt.runtime_root_ref == envelope.binding.provider.runtime_root_ref
+        and attempt.node_ref == envelope.executor_node_ref
+        and (attempt.dispatched_at is None or envelope.executor_node_ref != envelope.admitted_by)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class InvocationObservation:
     invocation: Mapping[str, Any]
@@ -71,10 +80,11 @@ class InvocationObservation:
     def projection(self, *, now: float | None = None, response_retained: bool = False) -> dict[str, Any]:
         observed = time.time() if now is None else now
         outcome = self.attempt.outcome
+        may_have_executed = self.attempt.dispatched_at is not None or self.attempt.accepted_at is not None
         # A crashed accepted worker may leave no terminal event. This is
         # observational uncertainty, not fabricated cancellation/completion.
         status = (
-            "outcome_unknown" if outcome == "accepted" and observed >= self.deadline_at
+            "outcome_unknown" if outcome in {"started", "accepted"} and may_have_executed and observed >= self.deadline_at
             else "in_progress" if outcome in {"started", "accepted"} else outcome
         )
         return {
@@ -85,11 +95,12 @@ class InvocationObservation:
             "result_digest": self.attempt.result_digest,
             "timing": {
                 "started_at": self.attempt.started_at,
+                **({"dispatched_at": self.attempt.dispatched_at} if self.attempt.dispatched_at is not None else {}),
                 "accepted_at": self.attempt.accepted_at,
                 "finished_at": self.attempt.finished_at,
             },
             "result_payload_retained": bool(response_retained and status == "completed"),
-            "re_admission_possible": self.attempt.accepted_at is None and (
+            "re_admission_possible": not may_have_executed and (
                 outcome in _TERMINAL or observed >= self.deadline_at
             ),
             "supersedes_invocation_id": self.supersedes_invocation_id,
@@ -211,9 +222,7 @@ class InvocationJournal:
         projection = envelope.projection()
         if (
             envelope.digest != row["envelope_digest"] or envelope.invocation_id != row["invocation_id"]
-            or attempt.invocation_id != envelope.invocation_id
-            or attempt.runtime_root_ref != envelope.binding.provider.runtime_root_ref
-            or attempt.node_ref != envelope.admitted_by
+            or not _attempt_matches(envelope, attempt)
             or json.loads(row["projection_json"]) != projection
             or envelope.control.deadline_at != row["deadline_at"]
             or not envelope.control.idempotency_key
@@ -248,7 +257,8 @@ class InvocationJournal:
 
     def reserve(self, envelope: InvocationEnvelope, attempt: InvocationAttempt, fingerprint: str) -> InvocationReservation:
         key, deadline = envelope.control.idempotency_key, envelope.control.deadline_at
-        if not key or deadline is None or attempt.invocation_id != envelope.invocation_id or attempt.outcome != "started":
+        if (not key or deadline is None or not _attempt_matches(envelope, attempt)
+                or attempt.outcome != "started" or attempt.dispatched_at is not None):
             raise InvocationAdmissionError("authority_invalid", "durable_reservation_invalid")
         address = intent_address(envelope.principal, envelope.effective_scope, key)
         encoded = _json(envelope.to_dict())
@@ -265,13 +275,15 @@ class InvocationJournal:
                     raise InvocationAdmissionError("authority_invalid", "invocation_journal_inconsistent")
                 observation = self._observation(row)
                 previous = observation.attempt
-                # Expiry cancels *only* a reservation that never accepted.
-                # The old worker's acceptance CAS now necessarily fails.
-                if previous.outcome == "started" and self.now() >= observation.deadline_at:
+                # The dispatch record preserves ambiguous delivery across
+                # waiters, deadlines and Core restarts.
+                if (previous.outcome == "started" and previous.dispatched_at is None
+                        and self.now() >= observation.deadline_at):
                     previous = replace(previous, outcome="cancelled",
                                        finished_at=max(self.now(), previous.started_at), failure_code="deadline_exceeded")
                     self._update(db, previous, "terminal", "reservation_expired_before_acceptance")
-                if previous.accepted_at is not None or previous.outcome not in _TERMINAL:
+                if (previous.accepted_at is not None or previous.dispatched_at is not None
+                        or previous.outcome not in _TERMINAL):
                     return InvocationReservation(False, observation)
                 supersedes = previous.invocation_id
             if self.now() >= deadline:
@@ -290,22 +302,43 @@ class InvocationJournal:
             self._event(db, attempt, "reserved")
             return InvocationReservation(True, InvocationObservation(envelope.projection(), attempt, deadline, supersedes, None))
 
+    def _unaccepted_reservation(self, db: sqlite3.Connection, envelope: InvocationEnvelope,
+                                attempt_id: str) -> InvocationAttempt:
+        row = self._row(db, envelope.invocation_id)
+        if row is None or row["envelope_digest"] != envelope.digest:
+            raise InvocationAdmissionError("authority_invalid", "invocation_reservation_missing")
+        prior = self._observation(row).attempt
+        current = db.execute("SELECT invocation_id FROM invocation_intents WHERE address=?",
+                             (row["intent_address"],)).fetchone()
+        if (prior.attempt_id != attempt_id or prior.outcome != "started"
+                or current is None or current["invocation_id"] != envelope.invocation_id):
+            raise InvocationAdmissionError("cancelled", "invocation_reservation_retired")
+        return prior
+
+    def record_member_dispatch(self, envelope: InvocationEnvelope, attempt_id: str) -> InvocationAttempt:
+        """Persist the member send boundary before delivery can become uncertain."""
+        if envelope.executor_node_ref == envelope.admitted_by:
+            raise InvocationAdmissionError("authority_invalid", "member_dispatch_requires_member_target")
+        with self._write() as db:
+            prior = self._unaccepted_reservation(db, envelope, attempt_id)
+            if prior.dispatched_at is not None:
+                raise InvocationAdmissionError("authority_invalid", "member_attempt_already_dispatched")
+            now = self.now()
+            deadline = envelope.control.deadline_at
+            if deadline is None or now >= deadline:
+                raise InvocationAdmissionError("deadline_exceeded", "deadline_before_dispatch")
+            updated = replace(prior, dispatched_at=now)
+            self._update(db, updated, "dispatched")
+            return updated
+
     def accept(self, envelope: InvocationEnvelope, attempt: InvocationAttempt) -> None:
         with self._write() as db:
-            row = self._row(db, envelope.invocation_id)
-            if row is None or row["envelope_digest"] != envelope.digest:
-                raise InvocationAdmissionError("authority_invalid", "invocation_reservation_missing")
-            prior = self._observation(row).attempt
-            current = db.execute("SELECT invocation_id FROM invocation_intents WHERE address=?",
-                                 (row["intent_address"],)).fetchone()
-            if (
-                prior.attempt_id != attempt.attempt_id or prior.outcome != "started"
-                or current is None or current["invocation_id"] != envelope.invocation_id
-            ):
-                raise InvocationAdmissionError("cancelled", "invocation_reservation_retired")
-            if self.now() >= float(row["deadline_at"]):
+            prior = self._unaccepted_reservation(db, envelope, attempt.attempt_id)
+            deadline = envelope.control.deadline_at
+            if deadline is None or self.now() >= deadline:
                 raise InvocationAdmissionError("deadline_exceeded", "deadline_before_acceptance")
-            if attempt.accepted_at is None or attempt.outcome != "accepted":
+            if (attempt.outcome != "accepted"
+                    or replace(attempt, accepted_at=None, outcome="started") != prior):
                 raise InvocationAdmissionError("authority_invalid", "invocation_acceptance_invalid")
             self._update(db, attempt, "accepted")
 
@@ -319,7 +352,11 @@ class InvocationJournal:
                 raise InvocationAdmissionError("authority_invalid", "invocation_attempt_mismatch")
             if prior.outcome in _TERMINAL:
                 return prior
-            if prior.accepted_at != attempt.accepted_at or attempt.outcome not in _TERMINAL:
+            if (prior.accepted_at != attempt.accepted_at or attempt.outcome not in _TERMINAL
+                    or (prior.dispatched_at is not None and prior.accepted_at is None
+                        and attempt.outcome != "outcome_unknown")
+                    or replace(attempt, finished_at=None, outcome=prior.outcome,
+                               failure_code=None, result_digest=None) != prior):
                 raise InvocationAdmissionError("authority_invalid", "invocation_terminal_invalid")
             self._update(db, attempt, "terminal", reason)
             return attempt
@@ -365,7 +402,7 @@ class InvocationJournal:
             ):
                 return None
             attempt = self._observation(row).attempt
-            if attempt.outcome == "started":
+            if attempt.outcome == "started" and attempt.dispatched_at is None:
                 cancelled = replace(attempt, outcome="cancelled", failure_code="cancelled",
                                     finished_at=max(self.now(), attempt.started_at))
                 self._update(db, cancelled, "terminal", "cancelled_before_acceptance")

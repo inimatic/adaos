@@ -9,18 +9,35 @@ from uuid import uuid4
 
 import pytest
 
-from adaos.domain.invocation import InvocationAdmissionError, InvocationPrincipal
+from adaos.domain.invocation import (
+    InvocationAdmissionError, InvocationAttempt, InvocationContractError, InvocationEnvelope, InvocationPrincipal,
+    LogicalInvocationTarget, LogicalOperationAddress,
+)
 from adaos.domain.personalization_access import ScopeRef, SubjectRef
 from adaos.services.applications.invocation_attempt import LocalInvocationAttempt
+from adaos.services.applications.invocation_execution import verify_current_invocation_access
 from adaos.services.invocation_journal import InvocationJournal, InvocationResponseBuffer, intent_address
 from test_application_invocation_authority import graph, envelope_for
 from test_application_registry_navigation import digest
+from test_invocation_abi import validate
 
 
 def fresh(envelope):
     identifier = "inv:" + uuid4().hex
     return replace(envelope, invocation_id=identifier, root_invocation_id=identifier,
                    created_at=time.time(), control=replace(envelope.control, deadline_at=time.time() + 60))
+
+
+def member_envelope(graph):
+    return replace(fresh(envelope_for(graph)), logical_target=LogicalInvocationTarget(
+        LogicalOperationAddress("group:worker", "capability:worker", "read", "requirement:worker"),
+        digest("binding"), digest("route"), "node:member", "instance:worker", "activation:worker", 1, 2, 3,
+    ))
+
+
+def member_attempt(envelope):
+    return InvocationAttempt("attempt:" + uuid4().hex, envelope.invocation_id, 1, envelope.executor_node_ref,
+                             envelope.binding.provider.runtime_root_ref, time.time())
 
 
 def reserve(journal, envelope, fingerprint=None):
@@ -36,6 +53,15 @@ def _crash_at_boundary(state, envelope, accept):
         os._exit(90)
     if accept:
         attempt.accept()
+    os._exit(23)
+
+
+def _crash_after_member_dispatch(state, envelope):
+    journal = InvocationJournal(state)
+    attempt = member_attempt(envelope)
+    if not journal.reserve(envelope, attempt, digest("member-intent")).owner:
+        os._exit(90)
+    journal.record_member_dispatch(envelope, attempt.attempt_id)
     os._exit(23)
 
 
@@ -192,3 +218,103 @@ def test_inconsistent_private_envelope_or_projection_is_not_a_receipt(graph, tmp
     with pytest.raises(InvocationAdmissionError, match="journal_inconsistent"):
         attempt.accept()
     assert not attempt.accepted()
+
+
+def test_hub_admission_and_member_attempt_keep_different_nodes_in_one_envelope(graph, tmp_path):
+    envelope = member_envelope(graph)
+    private = envelope.to_dict()
+    assert private["admission"] == {"admitted_by": "node:one", "executor_node_ref": "node:member"}
+    validate("envelope", private)
+    assert InvocationEnvelope.from_mapping(private) == envelope
+    assert InvocationEnvelope.from_mapping(private).digest == envelope.digest
+    private["admission"].pop("executor_node_ref")
+    with pytest.raises(InvocationContractError, match="executor.*mismatch"):
+        InvocationEnvelope.from_mapping(private)
+
+    journal = InvocationJournal(tmp_path)
+    with pytest.raises(InvocationAdmissionError, match="member_execution_required"):
+        LocalInvocationAttempt(envelope, journal=journal)
+    with pytest.raises(InvocationAdmissionError, match="member_execution_required"):
+        verify_current_invocation_access(None, envelope)
+    reservation = journal.reserve(envelope, member_attempt(envelope), digest("member-intent"))
+    assert reservation.owner
+    assert journal.current(envelope.invocation_id).attempt.node_ref == "node:member"
+    assert "admitted_by" not in reservation.observation.invocation
+
+
+def test_journal_rejects_mismatched_attempt_writes_before_mutating_its_current_row(graph, tmp_path):
+    envelope = fresh(envelope_for(graph))
+    journal = InvocationJournal(tmp_path)
+    attempt = LocalInvocationAttempt(envelope, journal=journal)
+    planned = attempt.snapshot()
+    with pytest.raises(InvocationAdmissionError, match="durable_reservation_invalid"):
+        journal.reserve(envelope, replace(planned, node_ref="node:different"), digest("request"))
+    assert journal.current(envelope.invocation_id) is None
+    assert journal.reserve(envelope, planned, digest("request")).owner
+
+    accepted = replace(planned, accepted_at=time.time(), outcome="accepted")
+    for changed in (replace(accepted, runtime_root_ref="trial:elsewhere"), replace(accepted, ordinal=2),
+                    replace(accepted, started_at=planned.started_at - 1)):
+        with pytest.raises(InvocationAdmissionError, match="invocation_acceptance_invalid"):
+            journal.accept(envelope, changed)
+        assert journal.current(envelope.invocation_id).attempt == planned
+    journal.accept(envelope, accepted)
+    terminal = replace(accepted, finished_at=time.time(), outcome="completed", result_digest=digest("actual result"))
+    with pytest.raises(InvocationAdmissionError, match="invocation_terminal_invalid"):
+        journal.finish(envelope, replace(terminal, node_ref="node:different"))
+    assert journal.current(envelope.invocation_id).attempt == accepted
+    assert journal.finish(envelope, terminal) == terminal
+
+
+def test_member_dispatch_survives_origin_process_loss_without_claiming_acceptance(graph, tmp_path):
+    envelope = member_envelope(graph)
+    process = multiprocessing.get_context("spawn").Process(target=_crash_after_member_dispatch,
+                                                           args=(tmp_path, envelope))
+    process.start()
+    process.join(20)
+    if process.is_alive():
+        process.terminate()
+        process.join(5)
+        pytest.fail("member dispatch qualification process did not terminate")
+    assert process.exitcode == 23
+
+    expired = envelope.control.deadline_at + 1
+    journal = InvocationJournal(tmp_path, now=lambda: expired)
+    current = journal.current(envelope.invocation_id)
+    assert current.attempt.dispatched_at is not None
+    assert current.attempt.accepted_at is None
+    public = current.projection(now=expired)
+    validate("result", public)
+    assert public["status"] == "outcome_unknown" and public["attempt"]["accepted"] is False
+    assert public["re_admission_possible"] is False
+    assert journal.cancel_unaccepted(envelope.principal, envelope.effective_scope, envelope.invocation_id) == current
+
+    retry = replace(fresh(envelope), control=replace(envelope.control, deadline_at=expired + 60))
+    repeated = journal.reserve(retry, member_attempt(retry), digest("member-intent"))
+    assert not repeated.owner
+    assert repeated.observation == current
+    terminal = replace(current.attempt, outcome="outcome_unknown", finished_at=expired, failure_code="outcome_unknown")
+    validate("attempt", terminal.to_dict())
+    assert journal.finish(envelope, terminal, reason="member_acknowledgement_unavailable") == terminal
+    assert not journal.reserve(retry, member_attempt(retry), digest("member-intent")).owner
+
+
+def test_member_dispatch_can_be_recorded_once_and_unconfirmed_delivery_cannot_fail_as_unsent(graph, tmp_path):
+    journal = InvocationJournal(tmp_path)
+    local = fresh(envelope_for(graph))
+    local_attempt, local_receipt = reserve(journal, local)
+    assert local_receipt.owner
+    with pytest.raises(InvocationAdmissionError, match="member_dispatch_requires_member_target"):
+        journal.record_member_dispatch(local, local_attempt.snapshot().attempt_id)
+
+    envelope = member_envelope(graph)
+    envelope = replace(envelope, control=replace(envelope.control, idempotency_key="member-only"))
+    attempt = member_attempt(envelope)
+    assert journal.reserve(envelope, attempt, digest("member-intent")).owner
+    dispatched = journal.record_member_dispatch(envelope, attempt.attempt_id)
+    with pytest.raises(InvocationAdmissionError, match="member_attempt_already_dispatched"):
+        journal.record_member_dispatch(envelope, attempt.attempt_id)
+    with pytest.raises(InvocationAdmissionError, match="invocation_terminal_invalid"):
+        journal.finish(envelope, replace(dispatched, outcome="failed", finished_at=time.time(),
+                                        failure_code="execution_failed"))
+    assert journal.current(envelope.invocation_id).attempt == dispatched

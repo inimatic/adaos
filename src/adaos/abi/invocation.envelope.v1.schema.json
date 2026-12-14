@@ -509,7 +509,8 @@
           "minLength": 1,
           "maxLength": 256,
           "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
-        }
+        },
+        "executor_node_ref": {"type": "string", "maxLength": 500, "pattern": "^node:.+$"}
       }
     },
     "logical_target": {
@@ -546,6 +547,12 @@
     }
   },
   "allOf": [{
+    "if": {"properties": {"admission": {"required": ["executor_node_ref"]}}},
+    "then": {
+      "required": ["logical_target"],
+      "properties": {"admission": {"properties": {"admitted_by": {"pattern": "^node:.+$"}}}}
+    }
+  }, {
     "if": {"required": ["logical_target"]},
     "then": {
       "properties": {

@@ -365,6 +365,8 @@ def verify_component_binding(
 
 def verify_current_invocation_access(ctx: Any, envelope: InvocationEnvelope) -> ApplicationAccessGrant:
     """The existing actor fence also brackets any current logical route read."""
+    if envelope.executor_node_ref != envelope.admitted_by:
+        raise InvocationAdmissionError("binding_unavailable", "member_execution_required")
     grant = _verify_current_application_access(ctx, envelope)
     if envelope.logical_target is not None:
         from .logical_invocation import verify_current_logical_invocation

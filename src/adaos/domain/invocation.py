@@ -1,6 +1,6 @@
 """Immutable identity of an admitted invocation.
 
-This is the Application/local execution profile of the common invocation
+This is the Application execution profile of the common invocation
 spine. It does not represent a credential, a policy evaluator, or placement.
 In particular, a launch context is *not* an allow decision. The actual
 operation, binding and current policy must be admitted on every invocation.
@@ -460,7 +460,7 @@ class LogicalOperationAddress:
 
 @dataclass(frozen=True, slots=True)
 class LogicalInvocationTarget:
-    """Exact private logical/physical selection retained in a local envelope.
+    """Exact private logical/physical selection retained in the envelope.
 
     It is an observation at admission, never a transferable route grant. The
     actual executor re-observes it under the normal Application access fence.
@@ -527,9 +527,9 @@ class LogicalInvocationTarget:
 class InvocationEnvelope:
     """Canonical admitted identity, with no arguments or mutable dicts.
 
-    The current profile is intentionally limited to Application-originated
-    local calls. Other authority kinds, remote attempts and child admission
-    require their own owner adapters, not fabricated Application records.
+    Application admission belongs to the originating authority. An exact
+    member target identifies the executor and still requires its own
+    authenticated acceptance.
     """
     invocation_id: str
     root_invocation_id: str
@@ -602,9 +602,22 @@ class InvocationEnvelope:
             or self.application.runtime_source != "stable_installation"
             or self.application.runtime_root_ref != "workspace"
             or provider.runtime_root_ref != "workspace"
-            or self.logical_target.node_ref != self.admitted_by
         ):
-            raise InvocationContractError("logical local target/authority mismatch")
+            raise InvocationContractError("logical target/authority mismatch")
+        if self.executor_node_ref != self.admitted_by and (
+            not self.admitted_by.startswith("node:") or not self.admitted_by.removeprefix("node:").strip()
+        ):
+            raise InvocationContractError("member invocation requires a node admission authority")
+
+    @property
+    def executor_node_ref(self) -> str:
+        return self.logical_target.node_ref if self.logical_target is not None else self.admitted_by
+
+    def _admission_record(self) -> dict[str, str]:
+        admission = {"admitted_by": self.admitted_by}
+        if self.executor_node_ref != self.admitted_by:
+            admission["executor_node_ref"] = self.executor_node_ref
+        return admission
 
     def to_dict(self) -> dict[str, Any]:
         """Private evidence profile. Public consumers use projection()."""
@@ -635,7 +648,7 @@ class InvocationEnvelope:
                        "effect": self.effect},
             "binding": binding,
             "control": asdict(self.control),
-            "admission": {"admitted_by": self.admitted_by},
+            "admission": self._admission_record(),
             **({"logical_target": self.logical_target.to_dict()} if self.logical_target is not None else {}),
         }
 
@@ -662,7 +675,7 @@ class InvocationEnvelope:
                 "grant_ref", "grant_revision", "grant_set_digest", "approval_ref",
             }, "authority")
             if authority["kind"] != "application":
-                raise InvocationContractError("unsupported local authority kind")
+                raise InvocationContractError("unsupported invocation authority kind")
             app = ApplicationExecutionIdentity(**{
                 name: authority[name] for name in application_keys
             })
@@ -685,8 +698,11 @@ class InvocationEnvelope:
             target = _wire_fields(document["target"], {"operation_ref", "input_digest", "effect"}, "target")
             if target["operation_ref"] != bound.entry_point:
                 raise InvocationContractError("target/binding mismatch")
-            admission = _wire_fields(document["admission"], {"admitted_by"}, "admission")
-            return cls(
+            admission_fields = {"admitted_by"}
+            if isinstance(document["admission"], Mapping) and "executor_node_ref" in document["admission"]:
+                admission_fields.add("executor_node_ref")
+            admission = _wire_fields(document["admission"], admission_fields, "admission")
+            envelope = cls(
                 invocation_id=document["invocation_id"], root_invocation_id=document["root_invocation_id"],
                 parent_invocation_id=document["parent_invocation_id"], created_at=document["created_at"],
                 principal=InvocationPrincipal(**principal), application=app, origin=origin,
@@ -701,6 +717,9 @@ class InvocationEnvelope:
                 logical_target=(LogicalInvocationTarget.from_mapping(document["logical_target"])
                                 if "logical_target" in document else None),
             )
+            if admission != envelope._admission_record():
+                raise InvocationContractError("admission executor/route mismatch")
+            return envelope
         except InvocationContractError:
             raise
         except (TypeError, ValueError, KeyError) as exc:
@@ -731,7 +750,7 @@ class InvocationEnvelope:
 
 @dataclass(frozen=True, slots=True)
 class InvocationAttempt:
-    """One local attempt; acceptance is separate from its transport result."""
+    """One executor attempt with distinct dispatch and acceptance evidence."""
     attempt_id: str
     invocation_id: str
     ordinal: int
@@ -743,6 +762,7 @@ class InvocationAttempt:
     outcome: str = "started"
     failure_code: str | None = None
     result_digest: str | None = None
+    dispatched_at: float | None = None
 
     def __post_init__(self) -> None:
         for name in ("attempt_id", "invocation_id", "node_ref", "runtime_root_ref"):
@@ -751,18 +771,24 @@ class InvocationAttempt:
         if self.ordinal is None:
             raise InvocationContractError("attempt ordinal required")
         _timestamp(self.started_at, "attempt start")
-        for name in ("accepted_at", "finished_at"):
+        for name in ("dispatched_at", "accepted_at", "finished_at"):
             value = getattr(self, name)
             if value is not None:
                 _timestamp(value, name)
                 if value < self.started_at:
                     raise InvocationContractError("attempt time ordering invalid")
+        if self.dispatched_at is not None and any(
+            value is not None and value < self.dispatched_at for value in (self.accepted_at, self.finished_at)
+        ):
+            raise InvocationContractError("attempt dispatch ordering invalid")
         if self.accepted_at is not None and self.finished_at is not None and self.accepted_at > self.finished_at:
             raise InvocationContractError("attempt acceptance ordering invalid")
         if self.outcome not in {"started", "accepted", "completed", "failed", "cancelled", "outcome_unknown"}:
             raise InvocationContractError("invalid attempt outcome")
-        if self.outcome in {"accepted", "completed", "outcome_unknown"} and self.accepted_at is None:
+        if self.outcome in {"accepted", "completed"} and self.accepted_at is None:
             raise InvocationContractError("attempt acceptance required")
+        if self.outcome == "outcome_unknown" and self.accepted_at is None and self.dispatched_at is None:
+            raise InvocationContractError("unknown outcome requires dispatch or acceptance")
         if self.outcome == "started" and self.accepted_at is not None:
             raise InvocationContractError("started attempt cannot be accepted")
         if (self.finished_at is None) != (self.outcome in {"started", "accepted"}):
@@ -783,11 +809,19 @@ class InvocationAttempt:
             raise InvocationContractError("nonterminal attempt cannot report failure")
 
     def to_dict(self) -> dict[str, Any]:
-        return {"schema": ATTEMPT_SCHEMA, **asdict(self)}
+        result = {"schema": ATTEMPT_SCHEMA, **asdict(self)}
+        if self.dispatched_at is None:
+            result.pop("dispatched_at")
+        return result
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "InvocationAttempt":
-        document = _wire_fields(value, {"schema", *[item.name for item in fields(cls)]}, "attempt")
+        expected = {"schema", *[item.name for item in fields(cls) if item.name != "dispatched_at"]}
+        if isinstance(value, Mapping) and "dispatched_at" in value:
+            if value["dispatched_at"] is None:
+                raise InvocationContractError("invalid attempt dispatch time")
+            expected.add("dispatched_at")
+        document = _wire_fields(value, expected, "attempt")
         if document.pop("schema") != ATTEMPT_SCHEMA:
             raise InvocationContractError("invalid attempt schema")
         return cls(**document)
