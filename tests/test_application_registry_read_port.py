@@ -84,7 +84,7 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     assert listed.status_code == 200
     tools = {item["name"]: item for item in listed.json()["result"]["tools"]}
     assert set(tools) == {"applications.list", "applications.show", "applications.changes",
-                          "applications.observe_federated_release"}
+                          "applications.observe_federated_release", "applications.observe_cbs"}
     for name, definition in tools.items():
         assert definition["inputSchema"] == mcp_service.get_tool_contract(name).input_schema
     calls = bridge_through_fixture_http(client, monkeypatch)
@@ -130,6 +130,16 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     assert remote["observation"]["release"]["publisher_ref"] == application.publisher_ref
     assert remote["registry"]["cut"]["collection_ref"] == "applications:federated_releases"
 
+    monkeypatch.setattr(sdk, "require_ctx", lambda *_: SimpleNamespace(paths=SimpleNamespace(workspace_dir=lambda: tmp_path)))
+    semantic = read("applications.observe_cbs", {"application_id": "alpha"})
+    assert semantic["summary"]["stages"]["requirement"] == {"status": "not_compiled", "count": 0}
+    assert semantic["summary"]["stages"]["activation"] == {"status": "active"}
+    semantic_cut = semantic["registry"]["cut"]
+    exact_semantic = read("applications.observe_cbs", {"application_id": "alpha",
+                          "read": {"mode": "exact", "cut": semantic_cut}})
+    assert exact_semantic["summary"] == semantic["summary"]
+    assert exact_semantic["registry"]["cut"] == semantic_cut
+
     arguments = {"application_id": "absent", "view": "summary", "read": {"mode": "current"}}
     absent_rpc = client.post("/v1/root/mcp", headers=auth, json={
         "jsonrpc": "2.0", "id": "missing", "method": "tools/call",
@@ -148,7 +158,7 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     assert error["details"] == {
         "reason_code": "application_not_found", "read_status": "not_found", "retryable": False,
     }
-    assert len(calls) == 5 and all(call[1] == "/v1/root/mcp/call" for call in calls)
+    assert len(calls) == 7 and all(call[1] == "/v1/root/mcp/call" for call in calls)
 
 
 def test_published_application_change_snapshot_query_is_the_actual_supported_profile(reader):
@@ -849,7 +859,8 @@ def test_federated_release_read_uses_authenticated_mcp_and_sdk(catalog, tmp_path
         return function(*args, **kwargs)
 
     monkeypatch.setattr(runtime_executor, "run_runtime_interactive", dispatch)
-    context = SimpleNamespace(skill_ctx=SimpleNamespace(get=lambda: SimpleNamespace(name="mail_reader")))
+    context = SimpleNamespace(skill_ctx=SimpleNamespace(get=lambda: SimpleNamespace(name="mail_reader")),
+                              paths=SimpleNamespace(workspace_dir=lambda: tmp_path))
     monkeypatch.setattr(sdk, "require_ctx", lambda *_args: context)
     capabilities = []
     monkeypatch.setattr(sdk, "require_skill_capability", lambda _ctx, capability: capabilities.append(capability))
@@ -886,6 +897,13 @@ def test_federated_release_read_uses_authenticated_mcp_and_sdk(catalog, tmp_path
     assert store.list_installations() == original_installations
     assert store.list_applications() == original_applications
 
+    cbs = call_http("applications.observe_cbs", arguments={"application_id": "alpha"},
+                    capability_profile="ApplicationsCatalogReader", actor="skill:mail_reader")["response"]
+    assert cbs["ok"] and cbs["result"]["summary"]["stages"]["activation"]["status"] == "active"
+    cbs_exact = sdk.read_application_cbs_summary("alpha", read={"mode": "exact", "cut": cbs["result"]["registry"]["cut"]})
+    assert cbs_exact["ok"] and cbs_exact["result"]["summary"] == cbs["result"]["summary"]
+    assert capabilities == ["applications.read", "applications.read"]
+
     missing = call_http(tool_id, arguments=arguments | {"application_id": "private_foreign"},
                         capability_profile="ApplicationsCatalogReader", actor="skill:mail_reader")
     assert missing["response"]["error"]["code"] == "not_found"
@@ -915,7 +933,12 @@ def test_federated_release_read_uses_authenticated_mcp_and_sdk(catalog, tmp_path
     assert denied.status_code == 401
 
 
-def test_issued_root_grant_revocation_during_hydration_does_not_return_records(catalog, monkeypatch):
+@pytest.mark.parametrize("tool_id,read_owner,arguments", [
+    ("applications.list", "_indexed_summary_page", {"limit": 1}),
+    ("applications.observe_cbs", "_get_application_cbs_summary", {"application_id": "alpha"}),
+])
+def test_issued_root_grant_revocation_during_hydration_does_not_return_records(catalog, tmp_path, monkeypatch,
+                                                                             tool_id, read_owner, arguments):
     from adaos.services.root_mcp import tokens
 
     _mcp_fixture(catalog, monkeypatch)
@@ -926,13 +949,14 @@ def test_issued_root_grant_revocation_during_hydration_does_not_return_records(c
     auth = {"method": "mcp_access_token", "actor": "mcp_access_token:fixture-token", "verified": True,
             "access_token_id": "fixture-token", "capabilities": ["applications.read"],
             "subnet_id": "publisher", "zone": "lo", "grant_source": "issued_access_token"}
-    original = sdk._indexed_summary_page
-    def revoke(**kwargs):
-        result = original(**kwargs)
+    monkeypatch.setattr(sdk, "require_ctx", lambda *_: SimpleNamespace(paths=SimpleNamespace(workspace_dir=lambda: tmp_path)))
+    original = getattr(sdk, read_owner)
+    def revoke(*args, **kwargs):
+        result = original(*args, **kwargs)
         record["status"] = "revoked"
         return result
-    monkeypatch.setattr(sdk, "_indexed_summary_page", revoke)
-    response = mcp_service.invoke_tool("applications.list", actor=auth["actor"], auth_method=auth["method"],
-        auth_context=auth, scope={"subnet_id": "publisher", "zone": "lo"}, arguments={"limit": 1})
+    monkeypatch.setattr(sdk, read_owner, revoke)
+    response = mcp_service.invoke_tool(tool_id, actor=auth["actor"], auth_method=auth["method"],
+        auth_context=auth, scope={"subnet_id": "publisher", "zone": "lo"}, arguments=arguments)
     assert not response.ok and response.error.code == "forbidden"
     assert not response.result

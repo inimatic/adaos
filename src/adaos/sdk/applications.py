@@ -54,7 +54,9 @@ from adaos.services.applications.configuration import ApplicationConfigurationSt
 from adaos.services.applications.conditions import enrich_application_conditions
 from adaos.services.applications.read_observation import observe_read, read_phase
 from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
-from adaos.services.applications.registry_read import application_registry_read_profile, federated_release_read_profile
+from adaos.services.applications.registry_read import (
+    application_registry_read_profile, cbs_summary_read_profile, federated_release_read_profile,
+)
 from adaos.services.applications.presentation import catalog_icon as _catalog_icon
 from adaos.services.applications.runtime_credentials import (
     ApplicationRuntimeCredentials,
@@ -174,7 +176,7 @@ class FederatedApplicationReleaseObservation(TypedDict):
     release: FederatedApplicationRelease
 
 
-class FederatedApplicationReleaseMetadata(TypedDict):
+class ApplicationRegistryDigestMetadata(TypedDict):
     resource_ref: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH}]
     resource_revision: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
     consistency: Literal["current"]
@@ -184,7 +186,7 @@ class FederatedApplicationReleaseMetadata(TypedDict):
 
 class FederatedApplicationReleaseResult(TypedDict):
     observation: FederatedApplicationReleaseObservation
-    registry: FederatedApplicationReleaseMetadata
+    registry: ApplicationRegistryDigestMetadata
 
 
 class FederatedApplicationReleaseEnvelope(TypedDict, total=False):
@@ -196,6 +198,32 @@ class FederatedApplicationReleaseEnvelope(TypedDict, total=False):
     status: str
     dry_run: bool
     result: FederatedApplicationReleaseResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
+
+
+def _cbs_summary_schema() -> dict[str, Any]:
+    from adaos.services.applications.cbs_browser import cbs_browser_summary_schema
+
+    return cbs_browser_summary_schema()
+
+
+class ApplicationCBSReadResult(TypedDict):
+    application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}]
+    summary: Annotated[dict[str, Any], _cbs_summary_schema()]
+    registry: ApplicationRegistryDigestMetadata
+
+
+class ApplicationCBSReadEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: ApplicationCBSReadResult
     error: ApplicationRegistryReadError
     audit_event_id: str
     meta: dict[str, Any]
@@ -2950,6 +2978,33 @@ def _publisher_edition_positions(application_id: str, lifecycle: Mapping, *, req
             "candidate_id": identity, "availability": beta.get("availability"),
             **release_source_position(store, app, digest, identity, changes)})
     return positions
+
+
+@public_contract(
+    capabilities=("applications.read",), effects=("root_control_plane_read",),
+    errors=("registry_resync_required", "registry_read_unsupported", "application_registry_unavailable",
+            "invalid_request", "not_found", "forbidden"),
+    boundedness={"kind": "single_result"}, pagination={"supported": False, "arguments": []},
+    stability="experimental", since="1.5.0",
+    runtime_support={"registry_read_profile": cbs_summary_read_profile(), "registry_operation": "get"},
+)
+def read_application_cbs_summary(
+    application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}],
+    *, read: RegistryReadInput = _DEFAULT_REGISTRY_READ,
+) -> ApplicationCBSReadEnvelope:
+    """Read one current Application's five CBS stages and bounded evidence state."""
+    return _call_application_registry_tool("applications.observe_cbs", arguments={
+        "application_id": application_id, "read": _registry_read_payload(read),
+    })
+
+
+def _get_application_cbs_summary(application_id: str) -> dict[str, Any]:
+    """Addressed owner read after admission by the Application Registry provider."""
+    from adaos.services.applications.cbs_browser import observe_cbs_browser_summary
+
+    ctx = require_ctx("sdk.applications.cbs")
+    owner = getattr(ctx, "authority_context", None) or ctx
+    return observe_cbs_browser_summary(owner, _service().store, application_id)
 
 
 def get_application(
@@ -6380,6 +6435,7 @@ __all__ = [
     "read_application_catalog_entry",
     "read_application_catalog_page",
     "read_federated_application_release",
+    "read_application_cbs_summary",
     "list_system_application_summaries",
     "list_catalog",
     "list_development_projects",

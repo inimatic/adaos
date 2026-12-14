@@ -530,7 +530,7 @@ def test_ui_admission_uses_physical_presentation_for_application_aggregate(
 
 
 def test_native_application_commits_all_requirement_resolutions_in_one_workspace_lock(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch,
 ) -> None:
     plan, package_store = _release(tmp_path)
     compilation = _compilation()
@@ -600,6 +600,64 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
             str(item["ref"]), str(item["revision_digest"]), BindingInstance
         )
         assert observed.authority_epoch == item["authority_epoch"]
+
+    from jsonschema import Draft202012Validator
+    from adaos.services.applications.cbs_browser import cbs_browser_summary_schema, observe_cbs_browser_summary
+    from test_application_registry_navigation import application, installation
+
+    store = ApplicationStore(state_dir)
+    app = store.save_application(application("mail_client", "mail_client"), expected_revision=0)
+    release = ApplicationRelease(application_id=app.application_id, publisher_ref=app.publisher_ref,
+        project_release=plan.release, accepted_candidate_id="candidate-mail", lifecycle="stable",
+        acceptance_evidence=({"status": "passed", "validator": "test"},), provenance_refs=(plan.release.release_digest,))
+    store.put_release(release)
+    installed = store.save_installation(installation(release), expected_revision=0)
+    owner = SimpleNamespace(paths=SimpleNamespace(workspace_dir=lambda: workspace_root))
+    observe = lambda: observe_cbs_browser_summary(owner, store, app.application_id)
+    summary = observe()
+    Draft202012Validator(cbs_browser_summary_schema()).validate(summary)
+    assert summary["state"] == "observed" and summary["selected_release_digest"] == release.release_digest
+    assert summary["stages"]["requirement"] == {"status": "compiled", "count": 2}
+    assert summary["stages"]["resolution"]["status"] == "admitted"
+    assert summary["stages"]["resolution"]["evidence"]["count"] == 2
+    assert summary["stages"]["plan"] == {"status": "ready", "count": 2}
+    assert summary["stages"]["activation"] == {"status": "active"}
+    assert summary["stages"]["lock"] == {"status": "committed"}
+
+    build = ApplicationCBSService.lifecycle_projection
+
+    def remove_after_observation(*args, **kwargs):
+        value = build(*args, **kwargs)
+        store.save_installation(replace(installed, revision=2, status="removed"), expected_revision=1)
+        return value
+
+    monkeypatch.setattr(ApplicationCBSService, "lifecycle_projection", remove_after_observation)
+    changed = observe()
+    assert changed["state"] == "changing" and changed["selected_release_digest"] is None
+    assert all(stage["status"] == "not_available" for stage in changed["stages"].values())
+
+
+def test_browser_cbs_summary_excludes_private_source_fields() -> None:
+    from jsonschema import Draft202012Validator
+    from adaos.services.applications.cbs_browser import browser_cbs_summary, cbs_browser_summary_schema
+
+    private = "secret-credential:https://private.provider.invalid:C:/private/evidence:account"
+    value = browser_cbs_summary({
+        "application_ref": private, "compilation_digest": private,
+        "requirement": {"status": "compiled", "count": 12, "requirements": [{"endpoint": private}]},
+        "resolution": {"status": "rejected", "summary": private, "reason": private, "admission_digest": private,
+                       "evidence": {"status": "stale", "count": 1, "stale_count": 1, "private_evidence": private}},
+        "plan": {"status": "not_created", "plan_digests": [private]},
+        "activation": {"status": "blocked", "release_digest": private, "account": private},
+        "lock": {"status": private, "path": private},
+    })
+    Draft202012Validator(cbs_browser_summary_schema()).validate(value)
+    assert "private" not in json.dumps(value, sort_keys=True)
+    assert value["selected_release_digest"] is None
+    assert value["stages"]["resolution"]["status"] == "rejected"
+    assert value["stages"]["resolution"]["evidence"] == {"status": "stale", "count": 1, "stale_count": 1}
+    assert value["stages"]["activation"]["status"] == "blocked"
+    assert value["stages"]["lock"]["status"] == "not_available"
 
 
 def test_current_capability_binding_reads_committed_member_not_latest_admission(tmp_path, monkeypatch):

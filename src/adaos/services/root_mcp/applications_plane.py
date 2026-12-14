@@ -12,7 +12,9 @@ from adaos.ports.resource_registry import (
     DEFAULT_REGISTRY_PAGE_ITEMS,
 )
 from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
-from adaos.services.applications.registry_read import application_registry_read_profile, federated_release_read_profile
+from adaos.services.applications.registry_read import (
+    application_registry_read_profile, cbs_summary_read_profile, federated_release_read_profile,
+)
 
 from .model import (
     ROOT_MCP_RESPONSE_SCHEMA,
@@ -84,6 +86,35 @@ def _federated_release_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
         metadata={**metadata, "handler": "applications_observe_federated_release",
                   "registry_provider": "applications", "read_profile": "federated_application_release",
                   "registry_read_profile": federated_release_read_profile()},
+    )
+
+
+def _cbs_summary_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
+    from adaos.services.applications.cbs_browser import cbs_browser_summary_schema
+
+    identity = {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}
+    return RootMcpToolContract(
+        id="applications.observe_cbs", title="Observe Application CBS stages",
+        surface=RootMcpSurface.OPERATIONS, stability="experimental", required_capability="applications.read",
+        summary=("Read the requirement, resolution, plan, activation and Workspace lock states for one "
+                 "Application's current edition. Reports bounded counts and retained evidence freshness."),
+        input_schema=schema_object(properties={"application_id": identity, "read": _registry_read_schema()},
+                                   required=["application_id"]),
+        output_schema=result_response(schema_object(properties={
+            "application_id": identity, "summary": cbs_browser_summary_schema(), "registry": schema_object(
+                properties=_registry_read_witness_properties(addressed=True, resource_revision_schema={
+                    "type": "string", "pattern": "^sha256:[0-9a-f]{64}$",
+                }), required=["resource_ref", "resource_revision", *_registry_read_witness_fields],
+            ),
+        }, required=["application_id", "summary", "registry"]), error_schema=_registry_read_error_schema()),
+        metadata={**metadata, "handler": "applications_observe_cbs",
+                  "registry_provider": "applications", "read_profile": "cbs_lifecycle_summary",
+                  "registry_read_profile": cbs_summary_read_profile(),
+                  "webui_data_binding": {
+                      "schema": "adaos.root_mcp.webui_data_binding.v1",
+                      "transport_envelope": "node_root_mcp_bridge.v1",
+                      "result_paths": {"summary": "response.result.summary"},
+                  }},
     )
 
 
@@ -1894,6 +1925,7 @@ def contracts() -> list[RootMcpToolContract]:
             },
         ),
         _federated_release_tool(published),
+        _cbs_summary_tool(published),
         RootMcpToolContract(
             id="applications.assess_updates",
             title="Assess Application updates",
@@ -3640,6 +3672,7 @@ def _registry_read_error(status: str, reason: str | None) -> RootMcpToolError:
                                          "catalog_projection_pending", "catalog_changed_during_read",
                                          "registry_rebuilding", "registry_read_failed", "registry_profile_unprepared",
                                          "federated_catalog_changed_during_read", "federated_release_read_failed",
+                                         "cbs_summary_changed_during_read", "cbs_summary_read_failed",
                                      }})
 
 
@@ -3797,6 +3830,23 @@ def _handle_show(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
             _application_id(arguments), webspace_id=_webspace_id(arguments), **options
         ))
     }
+
+
+def _handle_observe_cbs(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    from .registry_read import current_application_registry_reader
+
+    binding = current_application_registry_reader()
+    if binding is None:
+        raise _registry_read_error("unsupported", "verified_registry_ingress_required")
+    identity = _application_id(arguments)
+    read = _registry_read_constraint(arguments.get("read", {"mode": "current"}))
+    page = binding.provider.get(f"application:{identity}", actor=binding.actor, scope=binding.scope, read=read, view="cbs")
+    if page.status != "ready":
+        raise _registry_read_error(page.status, page.reason_code)
+    record = page.records[0]
+    return {"application_id": identity, "summary": record.value,
+            "registry": {"resource_ref": record.resource_ref, "resource_revision": record.revision,
+                         "consistency": "current", "read_mode": read.mode, "cut": _registry_cut_payload(page.cut)}}
 
 
 def _handle_observe_federated_release(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
@@ -5321,6 +5371,7 @@ def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
         "applications.changes": _handle_registry_changes,
         "applications.show": _handle_show,
         "applications.observe_federated_release": _handle_observe_federated_release,
+        "applications.observe_cbs": _handle_observe_cbs,
         "applications.lifecycle.show": _handle_lifecycle_show,
         "applications.lifecycle.source": _handle_lifecycle_source,
         "applications.lifecycle.operations": _handle_lifecycle_operations,

@@ -35,6 +35,7 @@ from .registry_navigation import NavigationProjectionUnavailable
 
 _COLLECTION = "applications:catalog"
 _AGGREGATE_COLLECTION = "applications:aggregate_catalog"
+_CBS_COLLECTION = "applications:cbs_lifecycle"
 _CURRENT_CUT_NAMESPACE = "application.registry.membership-cut.v1"
 _CHANGE_NAMESPACE = "application.registry.change-cut.v1"
 _CURRENT_CUT_FIELD_MASK = "application-membership.v1"
@@ -66,6 +67,17 @@ def federated_release_read_profile() -> dict[str, Any]:
         explicit_subnet_scope=False, cut_binding="same_receiving_authority_release_actor_visibility_and_bundle",
         covers=("signed_public_release", "signed_availability", "declared_channels"),
         excludes=("selected_channels", "installation", "placement", "entitlement"),
+        supports_at_least=False, supports_query=False,
+    )
+
+
+def cbs_summary_read_profile() -> dict[str, Any]:
+    return describe_current_registry_profile(
+        provider="applications", resource_kind="application", capability="applications.read",
+        collection=_CBS_COLLECTION, change_collection=None, snapshot_query=None,
+        explicit_subnet_scope=False, cut_binding="same_application_authority_actor_visibility_and_summary",
+        covers=("selected_release", "cbs_stage_summary", "retained_evidence_summary"),
+        excludes=("requirement_payloads", "binding_provenance", "live_provider_readiness", "execution_authority"),
         supports_at_least=False, supports_query=False,
     )
 
@@ -390,9 +402,11 @@ class ApplicationRegistryReadProvider:
         policy = self._policy(actor, scope)
         if not policy.allowed:
             return self._failure("denied", "registry_access_denied")
+        prefix, separator, identity = str(resource_ref).partition(":")
+        if view == "cbs" and prefix == "application" and separator and _ID.fullmatch(identity):
+            return self._get_cbs_summary(identity, actor=actor, scope=scope, read=read, policy=policy)
         if view != "summary":
             return self._failure("unsupported", "unsupported_registry_view")
-        prefix, separator, identity = str(resource_ref).partition(":")
         if prefix == FEDERATED_RELEASE_RESOURCE_KIND:
             return self._get_federated_release(resource_ref, actor=actor, scope=scope, read=read, policy=policy)
         if prefix not in {"application", "project"} or not separator or not _ID.fullmatch(identity):
@@ -404,6 +418,51 @@ class ApplicationRegistryReadProvider:
             exact_project_id=identity if prefix == "project" else None,
             exact_resource_ref=f"{prefix}:{identity}",
         )
+
+    def _get_cbs_summary(
+        self, application_id: str, *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        from adaos.sdk.applications import _get_application_cbs_summary
+
+        if read.mode not in {"current", "exact"}:
+            return self._failure("unsupported", "cbs_summary_read_mode_unsupported")
+        if read.cut is not None and (read.cut.authority_ref, read.cut.collection_ref) != (self.authority_ref, _CBS_COLLECTION):
+            return self._failure("resync_required", "registry_cut_mismatch")
+        try:
+            summary = _get_application_cbs_summary(application_id)
+        except FileNotFoundError:
+            summary = None
+        except NavigationProjectionUnavailable as exc:
+            return self._failure("unavailable", exc.reason_code)
+        except (OSError, sqlite3.Error, RuntimeError, ValueError, KeyError, TypeError):
+            return self._failure("unavailable", "cbs_summary_read_failed")
+        current_policy = self._policy(actor, scope)
+        if not current_policy.allowed:
+            return self._failure("denied", "registry_access_denied")
+        if current_policy.visibility_ref != policy.visibility_ref:
+            return self._failure("resync_required", "registry_visibility_changed")
+        if summary is None:
+            return self._failure("not_found", "application_not_found")
+        if summary["state"] != "observed":
+            reason = "cbs_summary_changed_during_read" if summary["state"] == "changing" else "cbs_summary_read_failed"
+            return self._failure("unavailable", reason)
+        resource_ref = f"application:{application_id}"
+        revision = canonical_payload_digest(summary)
+        binding = {"resource_ref": resource_ref, "actor": actor.to_dict(), "scope": scope.to_dict(),
+                   "authority_ref": self.authority_ref, "visibility": policy.visibility_ref}
+        try:
+            token = (self.cursor_codec.encode(namespace="application.registry.cbs-summary.v1", offset=0,
+                                              query=binding, field_mask="stage-summary", content_digest=revision)
+                     if self.cursor_codec is not None else canonical_payload_digest({
+                         "collection": _CBS_COLLECTION, "binding": binding, "summary": revision,
+                     }))
+            cut = RegistryCut(self.authority_ref, _CBS_COLLECTION, token)
+        except (OSError, RuntimeError, ValueError):
+            return self._failure("unavailable", "registry_cursor_unavailable")
+        if read.cut is not None and read.cut != cut:
+            return self._failure("resync_required", "registry_cut_changed")
+        return RegistryPage("ready", cut=cut, records=(RegistryRecord(resource_ref, revision, summary),))
 
     def _get_federated_release(
         self, resource_ref: str, *, actor: ActorContext, scope: ScopeRef,

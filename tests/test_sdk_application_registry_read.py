@@ -390,6 +390,18 @@ def test_federated_release_sdk_describes_the_same_exact_read_as_mcp():
         assert tool["input_schema"]["properties"][field]["pattern"] == mcp.input_schema["properties"][field]["pattern"]
 
 
+def test_cbs_summary_sdk_exports_the_same_bounded_stages_as_mcp():
+    from adaos.services.root_mcp.applications_plane import contracts
+
+    name = "adaos.sdk.applications.read_application_cbs_summary"
+    tool = next(item for item in export(level="std", query="read_application_cbs_summary", limit=20)["tools"]
+                if item["name"] == name)
+    mcp = next(item for item in contracts() if item.id == "applications.observe_cbs")
+    assert tool["contract"]["runtime_support"]["registry_read_profile"] == mcp.metadata["registry_read_profile"]
+    assert (tool["output_schema"]["properties"]["result"]["properties"]["summary"] ==
+            mcp.output_schema["properties"]["result"]["properties"]["summary"])
+
+
 def test_sdk_application_read_bounds_match_root_mcp_contracts():
     from adaos.services.root_mcp.applications_plane import contracts as root_contracts
 

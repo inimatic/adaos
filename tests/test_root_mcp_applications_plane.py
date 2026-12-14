@@ -321,6 +321,7 @@ def test_applications_plane_is_registered_with_bounded_contracts() -> None:
         "applications.changes",
         "applications.show",
         "applications.observe_federated_release",
+        "applications.observe_cbs",
         "applications.assess_updates",
         "applications.plan_updates",
         "applications.get_update_batch",
