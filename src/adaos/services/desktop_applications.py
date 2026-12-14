@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime, timezone
+import time
 from typing import TYPE_CHECKING
 
 from adaos.services.agent_context import get_ctx
@@ -18,10 +19,13 @@ if TYPE_CHECKING:
 _CORE_DESKTOP_HOME = {'application_id': 'core:desktop', 'title': 'Desktop', 'scenario_id': 'web_desktop'}
 
 
+def _application_state_dir(ctx) -> Path:
+    authority = getattr(ctx, 'authority_context', None) or ctx
+    return Path(getattr(ctx, 'authority_state_dir', None) or authority.paths.state_dir())
+
+
 def _home_application_store() -> ApplicationStore:
-    ctx = get_ctx()
-    state = Path(getattr(ctx, 'authority_state_dir', None) or ctx.paths.state_dir())
-    return get_application_service(state).store
+    return get_application_service(_application_state_dir(get_ctx())).store
 
 
 def _home_application_entry(store: ApplicationStore, installation: ApplicationInstallation) -> dict | None:
@@ -129,6 +133,7 @@ def require_desktop_navigation_policy(
     application_id: str | None = None,
     release_digest: str | None = None,
     bound: DesktopNavigationAccess | None = None,
+    timing_sink: dict[str, float] | None = None,
 ) -> DesktopNavigationAccess:
     """Observe existing Desktop/Application policy, not Workspace existence.
 
@@ -142,22 +147,35 @@ def require_desktop_navigation_policy(
     from adaos.services.desktop_access import DesktopAccessService
     from adaos.services.policy.caller import CallerAccessDenied
 
+    def finish_phase(name: str, started: float) -> float:
+        now = time.perf_counter()
+        if timing_sink is not None:
+            timing_sink[f"desktop_access.{name}"] = round((now - started) * 1000, 3)
+        return now
+
     if bound is not None and (bound.principal != principal or (administer is not None and administer != bound.administer)):
         raise CallerAccessDenied("desktop_access_denied")
     administer = bound.administer if bound is not None else bool(administer)
+    phase = time.perf_counter()
     policy = DesktopAccessService()
+    phase = finish_phase("authority_context", phase)
     with policy.access.read_batch():
-        current = policy.require_navigation(principal, webspace_id, administer=administer,
-                                            expected_subjects=bound.subjects if bound is not None else None)
+        phase = finish_phase("committed_facts", phase)
+        try:
+            current = policy.require_navigation(principal, webspace_id, administer=administer,
+                                                expected_subjects=bound.subjects if bound is not None else None)
+        finally:
+            phase = finish_phase("desktop_grant", phase)
         if bool(application_id) != bool(release_digest):
             raise CallerAccessDenied("desktop_application_unavailable")
         if application_id and policy.access.owner not in current.subjects:
             try:
-                ctx = get_ctx()
-                store = ApplicationStore(Path(ctx.paths.state_dir()))
+                store = ApplicationStore(_application_state_dir(get_ctx()))
                 release, _ = store._verified_release_record(application_id, release_digest)
+                phase = finish_phase("release_record", phase)
                 allowed = application_launcher_access_allowed(store, release, principal, policy, webspace_id,
                                                               require_addressed=True)
+                finish_phase("application_grant", phase)
             except (NavigationProjectionUnavailable, ApplicationStoreError, OSError, ValueError) as exc:
                 raise CallerAccessDenied("desktop_application_unavailable") from exc
             if not allowed:
@@ -277,7 +295,7 @@ def _prepared_owner_launchers(webspace_id: str, principal, policy) -> list[dict]
     from adaos.services.policy.caller import CallerAccessDenied
 
     ctx = get_ctx()
-    state = Path(getattr(ctx, 'authority_state_dir', None) or ctx.paths.state_dir())
+    state = _application_state_dir(ctx)
     store = get_application_service(state).store
     navigation = ApplicationRegistryProjection(state).navigation
     try:
@@ -425,7 +443,7 @@ def _observe_desktop_application_choices(webspace_id: str, principal, *,
     policy = DesktopAccessService()
     policy.require(principal, webspace_id)
     ctx = get_ctx()
-    state = Path(getattr(ctx, 'authority_state_dir', None) or ctx.paths.state_dir())
+    state = _application_state_dir(ctx)
     store = get_application_service(state).store
     row = observe_workspace_manifest(webspace_id)
     if row is None:

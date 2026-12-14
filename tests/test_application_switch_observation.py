@@ -347,6 +347,7 @@ async def test_navigation_rechecks_actual_origin_before_effect_and_publication_n
         with pytest.raises(CallerAccessDenied):
             await runtime.require_current_navigation_release(r.room, request_id, "family_tasks", identity)
         assert Y.encode_state_vector(doc) == before
+        del doc  # Release the native document on the owner loop before the worker traceback is retired.
         assert not convergence.current_navigation_projection(r.room)["ready"]
         assert index.observe_workspace_manifest(r.room) == manifest
         return
@@ -364,6 +365,7 @@ async def test_navigation_rechecks_actual_origin_before_effect_and_publication_n
         assert not convergence.current_navigation_projection(r.room)["ready"]
         assert index.observe_workspace_manifest(r.room) == manifest
         assert Y.encode_state_vector(doc) == committed_vector
+        del doc
         return
 
     await runtime.commit_materialization_publication(r.room, publication, request_id=request_id, scenario_id="family_tasks")
@@ -375,6 +377,7 @@ async def test_navigation_rechecks_actual_origin_before_effect_and_publication_n
     # effect by the historical navigator. It still verifies current release.
     await runtime.require_current_navigation_release(r.room, request_id, "family_tasks", identity, transport_only=True)
     assert Y.encode_state_vector(doc) == committed_vector
+    del doc
 
 
 async def _native_navigation_publication(r, request_id):
@@ -435,11 +438,20 @@ async def test_confirmed_owner_append_uses_one_interactive_settlement_handoff(na
     before = index.observe_workspace_manifest(r.room)
     actual = runtime.run_runtime_interactive
     dispatched = []
+    writer_phases = {}
+    write = index._write_navigation_selector
 
     async def counted(func, *args, **kwargs):
         dispatched.append(func.__name__)
         return await actual(func, *args, **kwargs)
+
+    def observe_writer(receipt, *, timing_sink, **kwargs):
+        result = write(receipt, timing_sink=timing_sink, **kwargs)
+        writer_phases.update(timing_sink)
+        return result
+
     monkeypatch.setattr(runtime, "run_runtime_interactive", counted)
+    monkeypatch.setattr(index, "_write_navigation_selector", observe_writer)
     timings = {}
     overlay = await runtime.commit_materialization_publication(r.room, publication,
         request_id=request_id, scenario_id="family_tasks", phase_timings_ms=timings)
@@ -451,6 +463,8 @@ async def test_confirmed_owner_append_uses_one_interactive_settlement_handoff(na
     assert Y.encode_state_vector(doc) == vector
     assert set(timings) >= {"post_append_release_check", "navigation_selector_receipt",
         "selector_worker_queue_wait", "selector_worker_execution", "selector_worker_dispatch_wall"}
+    assert set(writer_phases) >= {"desktop_access.authority_context", "desktop_access.committed_facts",
+        "desktop_access.desktop_grant", "desktop_access.release_record", "desktop_access.application_grant"}
 
 
 @pytest.mark.asyncio
@@ -566,6 +580,25 @@ def test_locked_selector_retry_rechecks_current_application_access(native_launch
     assert worker_done
     assert index.observe_workspace_manifest(r.room) == before
     assert read_deferred_selection(r.room) is None
+
+
+def test_navigation_policy_reuses_application_authority_from_an_execution_context(native_launcher, tmp_path):
+    from adaos.services.agent_context import use_ctx
+    from adaos.services.desktop_applications import require_desktop_navigation_policy
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    r = native_launcher
+    execution = SimpleNamespace(authority_context=r.ctx, authority_state_dir=r.store.state_dir,
+                                paths=SimpleNamespace(state_dir=lambda: tmp_path / "isolated-runtime-state"))
+    expected = require_desktop_navigation_policy(r.room, r.visitor,
+        application_id=r.beta.application_id, release_digest=r.beta.release_digest)
+    with use_ctx(execution):
+        assert require_desktop_navigation_policy(r.room, r.visitor, bound=expected,
+            application_id=r.beta.application_id, release_digest=r.beta.release_digest) == expected
+        r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision, issuer_ref=r.owner.actor.ref())
+        with pytest.raises(CallerAccessDenied, match="desktop_application_unavailable"):
+            require_desktop_navigation_policy(r.room, r.visitor, bound=expected,
+                application_id=r.beta.application_id, release_digest=r.beta.release_digest)
 
 
 def test_selector_rechecks_after_actual_writer_admission(native_launcher, monkeypatch):

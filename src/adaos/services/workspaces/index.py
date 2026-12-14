@@ -1948,7 +1948,7 @@ def _write_navigation_selector(
             require_desktop_navigation_policy(
                 receipt.webspace_id, access.principal, bound=access,
                 application_id=receipt.application_id, release_digest=receipt.application_release_digest,
-                administer=target.set_home,
+                administer=target.set_home, timing_sink=timing_sink,
             )
         if deferred is not None:
             _require_deferred_selection_authority(receipt, row, restoring=restoring)

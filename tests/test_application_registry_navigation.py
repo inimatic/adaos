@@ -736,7 +736,7 @@ def test_navigation_rebuild_reuses_verified_definition_and_release_bytes(registr
         return native_open(path, mode, *args, **kwargs)
 
     def observe_stat(path, *args, **kwargs):
-        if path == current:
+        if path in (current, release):
             metadata_probes.append(path)
         return native_stat(path, *args, **kwargs)
 
@@ -746,10 +746,13 @@ def test_navigation_rebuild_reuses_verified_definition_and_release_bytes(registr
     assert rebuilt["definitions"] == 1
     assert reads.count(current) == 1
     assert reads.count(release) == 1
-    assert metadata_probes == []
+    assert current not in metadata_probes
     with r.nav._read() as con:
         assert r.projection._get_meta(con, registry_navigation._NAVIGATION_WITNESS_META_KEY)["source_digest"] == expected
     assert r.nav.lookup("scenario:editor", runtime=False) == ("sample",)
+    metadata_probes.clear()
+    assert r.store._verified_release_record("sample", r.beta.release_digest)[0] == r.beta
+    assert metadata_probes == []
 
 
 def test_navigation_rebuild_refuses_a_misplaced_current_definition(registry):

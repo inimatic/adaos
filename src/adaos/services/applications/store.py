@@ -1003,14 +1003,14 @@ class ApplicationStore:
 
     def _verified_release_record(self, application_id: str, release_digest: str) -> tuple[ApplicationRelease, str]:
         path = self._release_path(application_id, release_digest)
-        if not path.is_file():
-            raise FileNotFoundError(f"ApplicationRelease not found: {application_id}@{release_digest}")
         # Re-read exact bytes on every admission. Cache only validated parsing,
         # never a runtime selection or authority decision; byte changes force
         # full validation even with a forged unchanged filesystem timestamp.
         try:
             content = path.read_bytes()
         except OSError as exc:
+            if isinstance(exc, FileNotFoundError) or not path.is_file():
+                raise FileNotFoundError(f"ApplicationRelease not found: {application_id}@{release_digest}") from exc
             raise ApplicationStoreError(f"cannot read Application record {path.name}") from exc
         key = (str(path), hashlib.sha256(content).digest())
         with _VERIFIED_RELEASE_CACHE_LOCK:
