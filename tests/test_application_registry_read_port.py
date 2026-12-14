@@ -84,7 +84,8 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     assert listed.status_code == 200
     tools = {item["name"]: item for item in listed.json()["result"]["tools"]}
     assert set(tools) == {"applications.list", "applications.show", "applications.changes",
-                          "applications.observe_federated_release", "applications.observe_cbs"}
+                          "applications.observe_federated_release", "applications.observe_cbs",
+                          "applications.list_cbs_requirements"}
     for name, definition in tools.items():
         assert definition["inputSchema"] == mcp_service.get_tool_contract(name).input_schema
     calls = bridge_through_fixture_http(client, monkeypatch)
@@ -139,6 +140,9 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
                           "read": {"mode": "exact", "cut": semantic_cut}})
     assert exact_semantic["summary"] == semantic["summary"]
     assert exact_semantic["registry"]["cut"] == semantic_cut
+    old_component_release = semantic["summary"]["selected_release_digest"]
+    no_semantics = read("applications.list_cbs_requirements", {"application_id": "alpha", "release_digest": old_component_release})
+    assert no_semantics["requirements"] == [] and no_semantics["page"]["has_more"] is False
 
     arguments = {"application_id": "absent", "view": "summary", "read": {"mode": "current"}}
     absent_rpc = client.post("/v1/root/mcp", headers=auth, json={
@@ -158,7 +162,99 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     assert error["details"] == {
         "reason_code": "application_not_found", "read_status": "not_found", "retryable": False,
     }
-    assert len(calls) == 7 and all(call[1] == "/v1/root/mcp/call" for call in calls)
+    assert len(calls) == 8 and all(call[1] == "/v1/root/mcp/call" for call in calls)
+
+
+def test_native_cbs_requirement_pages_are_exact_and_do_not_disclose_binding_payloads(catalog, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from jsonschema import Draft202012Validator
+
+    from adaos.apps.api import server as api_server
+    from adaos.domain.application import ApplicationRelease
+    from adaos.domain.artifact_release import canonical_payload_digest
+    from adaos.services import runtime_executor
+    from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionService
+    from test_application_cbs_admission import FIXED_NOW, _compilation, _release
+    from test_application_registry_navigation import installation
+
+    store, _projection, _service = catalog
+    _mcp_fixture(catalog, monkeypatch)
+    app = store.save_application(application("mail_client", "mail_client"), expected_revision=0)
+    plan, packages = _release(tmp_path, include_provider=False)
+    release = ApplicationRelease(application_id=app.application_id, publisher_ref=app.publisher_ref,
+        project_release=plan.release, accepted_candidate_id="candidate-mail", lifecycle="stable",
+        acceptance_evidence=({"status": "passed", "validator": "test"},), provenance_refs=(plan.release.release_digest,))
+    store.put_release(release)
+    installed = store.save_installation(installation(release), expected_revision=0)
+    compilation = _compilation()
+    compilation["application_ref"] = "application:mail_client"
+    compilation.pop("compilation_digest")
+    compilation["compilation_digest"] = canonical_payload_digest(compilation)
+    now = [FIXED_NOW]
+    native = NativeApplicationCBSAdmissionService(store.state_dir, now=lambda: now[0])
+    facts = {"application_ref": compilation["application_ref"], "compilation": compilation, "release_plan": plan,
+             "package_store": packages, "workspace_ref": "trial:mail-client"}
+    admission = native.admit(**facts)
+    assert admission["status"] == "unresolved"
+    monkeypatch.setenv("ADAOS_TOKEN", "fixture-local-token")
+    monkeypatch.setattr(api_server, "get_ctx", lambda: SimpleNamespace(config=SimpleNamespace(subnet_id="publisher")))
+    monkeypatch.setattr(api_server, "invoke_root_mcp_tool", mcp_service.invoke_tool)
+
+    async def dispatch(function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_executor, "run_runtime_interactive", dispatch)
+    context = SimpleNamespace(skill_ctx=SimpleNamespace(get=lambda: SimpleNamespace(name="mail_reader")),
+                              paths=SimpleNamespace(workspace_dir=lambda: tmp_path))
+    monkeypatch.setattr(sdk, "require_ctx", lambda *_: context)
+    capabilities = []
+    monkeypatch.setattr(sdk, "require_skill_capability", lambda _ctx, capability: capabilities.append(capability))
+    client = TestClient(api_server.app)
+    tool_id = "applications.list_cbs_requirements"
+    request = {"application_id": app.application_id, "release_digest": release.release_digest, "limit": 1}
+    schema = Draft202012Validator(mcp_service.get_tool_contract(tool_id).output_schema)
+
+    def call_http(tool_id, *, arguments, capability_profile="ApplicationsCatalogReader", actor="skill:mail_reader", **_):
+        response = client.post("/api/admin/root_mcp/call", headers={"X-AdaOS-Token": "fixture-local-token"},
+                               json={"tool_id": tool_id, "arguments": dict(arguments), "dry_run": True,
+                                     "capability_profile": capability_profile, "actor": actor})
+        assert response.status_code == 200
+        schema.validate(response.json()["response"])
+        return response.json()
+
+    monkeypatch.setattr(sdk_root_mcp, "call_local_root_mcp_tool", call_http)
+    first = call_http(tool_id, arguments=request)["response"]["result"]
+    candidate, = first["requirements"]
+    assert candidate["status"] == "candidate" and candidate["basis"] == "release_admission"
+    source_resolution, = admission["resolutions"]
+    assert candidate["provenance"] == {
+        "resolution_digest": source_resolution["resolution_digest"], "plan_digest": admission["plans"][0]["plan_digest"],
+        "binding_definition_digest": source_resolution["binding_definition"]["digest"],
+        "binding_instance_digest": source_resolution["binding_instances"][0]["revision_digest"],
+        "delivery_digest": source_resolution["delivery"]["delivery_digest"],
+        "package_digest": source_resolution["delivery"]["package_digest"],
+    }
+    assert first["page"]["offset"] == 0 and first["page"]["has_more"]
+    exact = {"mode": "exact", "cut": first["page"]["cut"]}
+    next_page = {**request, "cursor": first["page"]["next_cursor"], "read": exact}
+    unrelated = store.get_application("beta")
+    store.save_application(replace(unrelated, revision=unrelated.revision + 1), expected_revision=unrelated.revision)
+    second = sdk.list_application_cbs_requirements(**next_page)
+    assert second["ok"] and capabilities == ["applications.read"]
+    rejected, = second["result"]["requirements"]
+    assert rejected["status"] == "rejected" and "unmet_requirement" in rejected["reasons"]
+    assert all(value is None for value in rejected["provenance"].values())
+    assert second["result"]["page"]["offset"] == 1 and not second["result"]["page"]["has_more"]
+    assert second["result"]["page"]["cut"] == exact["cut"]
+
+    now[0] += timedelta(seconds=30)
+    requalified = native.admit(**(facts | {"workspace_ref": "trial:mail-client-requalified"}))
+    assert requalified["admission_digest"] != admission["admission_digest"]
+    stale = call_http(tool_id, arguments=next_page)["response"]
+    assert stale["error"]["code"] == "registry_resync_required" and not stale.get("result")
+    store.save_installation(replace(installed, revision=2, status="removed"), expected_revision=1)
+    changed = call_http(tool_id, arguments=request)["response"]
+    assert changed["error"]["details"]["reason_code"] == "cbs_selected_release_changed" and not changed.get("result")
 
 
 def test_published_application_change_snapshot_query_is_the_actual_supported_profile(reader):

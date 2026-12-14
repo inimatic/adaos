@@ -13,7 +13,7 @@ from adaos.ports.resource_registry import (
 )
 from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
 from adaos.services.applications.registry_read import (
-    application_registry_read_profile, cbs_summary_read_profile, federated_release_read_profile,
+    application_registry_read_profile, cbs_requirements_read_profile, cbs_summary_read_profile, federated_release_read_profile,
 )
 
 from .model import (
@@ -115,6 +115,35 @@ def _cbs_summary_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
                       "transport_envelope": "node_root_mcp_bridge.v1",
                       "result_paths": {"summary": "response.result.summary"},
                   }},
+    )
+
+
+def _cbs_requirements_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
+    from adaos.services.applications.cbs_browser import cbs_requirement_schema
+
+    identity = {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}
+    digest = {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+    limit = {"type": "integer", "minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}
+    page = {**_registry_read_witness_properties(), "offset": {"type": "integer", "minimum": 0}, "limit": limit,
+            "returned": {"type": "integer", "minimum": 0, "maximum": MAX_REGISTRY_PAGE_ITEMS},
+            "has_more": {"type": "boolean"}, "next_cursor": {"type": ["string", "null"], "maxLength": MAX_REGISTRY_CURSOR_LENGTH}}
+    return RootMcpToolContract(
+        id="applications.list_cbs_requirements", title="Explain requirements of the selected Application release",
+        surface=RootMcpSurface.OPERATIONS, stability="experimental", required_capability="applications.read",
+        summary=("Page the exact selected release's requirements. Explains admitted, candidate, rejected and unresolved "
+                 "requirements with bounded reason codes and immutable binding, plan and package digests."),
+        input_schema=schema_object(properties={"application_id": identity, "release_digest": digest,
+            "limit": {**limit, "default": DEFAULT_REGISTRY_PAGE_ITEMS},
+            "cursor": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CURSOR_LENGTH},
+            "read": _registry_read_schema(),
+        }, required=["application_id", "release_digest"]),
+        output_schema=result_response(schema_object(properties={
+            "release_digest": digest,
+            "requirements": {"type": "array", "maxItems": MAX_REGISTRY_PAGE_ITEMS, "items": cbs_requirement_schema()},
+            "page": schema_object(properties=page, required=list(page)),
+        }, required=["release_digest", "requirements", "page"]), error_schema=_registry_read_error_schema()),
+        metadata={**metadata, "handler": "applications_list_cbs_requirements", "registry_provider": "applications",
+                  "read_profile": "cbs_requirements", "registry_read_profile": cbs_requirements_read_profile()},
     )
 
 
@@ -1926,6 +1955,7 @@ def contracts() -> list[RootMcpToolContract]:
         ),
         _federated_release_tool(published),
         _cbs_summary_tool(published),
+        _cbs_requirements_tool(published),
         RootMcpToolContract(
             id="applications.assess_updates",
             title="Assess Application updates",
@@ -3673,6 +3703,7 @@ def _registry_read_error(status: str, reason: str | None) -> RootMcpToolError:
                                          "registry_rebuilding", "registry_read_failed", "registry_profile_unprepared",
                                          "federated_catalog_changed_during_read", "federated_release_read_failed",
                                          "cbs_summary_changed_during_read", "cbs_summary_read_failed",
+                                         "cbs_requirements_changed_during_read", "cbs_requirements_read_failed",
                                      }})
 
 
@@ -3847,6 +3878,25 @@ def _handle_observe_cbs(arguments: dict[str, Any], *, dry_run: bool) -> dict[str
     return {"application_id": identity, "summary": record.value,
             "registry": {"resource_ref": record.resource_ref, "resource_revision": record.revision,
                          "consistency": "current", "read_mode": read.mode, "cut": _registry_cut_payload(page.cut)}}
+
+
+def _handle_list_cbs_requirements(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    from .registry_read import current_application_registry_reader, registry_page_limit
+
+    binding = current_application_registry_reader()
+    if binding is None:
+        raise _registry_read_error("unsupported", "verified_registry_ingress_required")
+    limit = registry_page_limit(arguments)
+    read = _registry_read_constraint(arguments.get("read", {"mode": "current"}))
+    request = {"application_id": _application_id(arguments), "release_digest": arguments["release_digest"],
+               "limit": limit, "cursor": arguments.get("cursor"), "view": "cbs_requirements"}
+    page = binding.provider.query(request, actor=binding.actor, scope=binding.scope, read=read)
+    if page.status != "ready":
+        raise _registry_read_error(page.status, page.reason_code)
+    return {"release_digest": request["release_digest"], "requirements": [item.value for item in page.records],
+            "page": {"offset": page.position, "limit": limit, "returned": len(page.records), "has_more": bool(page.next_cursor),
+                     "next_cursor": page.next_cursor, "consistency": "current", "read_mode": read.mode,
+                     "cut": _registry_cut_payload(page.cut)}}
 
 
 def _handle_observe_federated_release(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
@@ -5372,6 +5422,7 @@ def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
         "applications.show": _handle_show,
         "applications.observe_federated_release": _handle_observe_federated_release,
         "applications.observe_cbs": _handle_observe_cbs,
+        "applications.list_cbs_requirements": _handle_list_cbs_requirements,
         "applications.lifecycle.show": _handle_lifecycle_show,
         "applications.lifecycle.source": _handle_lifecycle_source,
         "applications.lifecycle.operations": _handle_lifecycle_operations,

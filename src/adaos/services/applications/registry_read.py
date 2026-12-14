@@ -36,10 +36,13 @@ from .registry_navigation import NavigationProjectionUnavailable
 _COLLECTION = "applications:catalog"
 _AGGREGATE_COLLECTION = "applications:aggregate_catalog"
 _CBS_COLLECTION = "applications:cbs_lifecycle"
+_CBS_REQUIREMENTS_COLLECTION = "applications:cbs_requirements"
+_CBS_REQUIREMENTS_NAMESPACE = "application.registry.cbs-requirements.v1"
 _CURRENT_CUT_NAMESPACE = "application.registry.membership-cut.v1"
 _CHANGE_NAMESPACE = "application.registry.change-cut.v1"
 _CURRENT_CUT_FIELD_MASK = "application-membership.v1"
 _ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
+_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 _FILTERS = ("installed_only", "catalog_only", "available_only", "include_projects")
 _REQUEST_FIELDS = frozenset((*_FILTERS, "owner_application_id", "query", "webspace_id", "offset", "limit", "cursor", "view", "aggregate_only"))
 
@@ -79,6 +82,17 @@ def cbs_summary_read_profile() -> dict[str, Any]:
         covers=("selected_release", "cbs_stage_summary", "retained_evidence_summary"),
         excludes=("requirement_payloads", "binding_provenance", "live_provider_readiness", "execution_authority"),
         supports_at_least=False, supports_query=False,
+    )
+
+
+def cbs_requirements_read_profile() -> dict[str, Any]:
+    return describe_current_registry_profile(
+        provider="applications", resource_kind="application_requirement", capability="applications.read",
+        collection=_CBS_REQUIREMENTS_COLLECTION, change_collection=None, snapshot_query=None,
+        explicit_subnet_scope=False, cut_binding="same_application_release_actor_visibility_and_requirement_source",
+        covers=("selected_release_requirement_membership", "retained_resolution_and_binding_digests"),
+        excludes=("protected_binding_fields", "private_evidence_payloads", "live_readiness", "execution_authority"),
+        supports_at_least=False,
     )
 
 
@@ -390,12 +404,89 @@ class ApplicationRegistryReadProvider:
         policy = self._policy(actor, scope)
         if not policy.allowed:
             return self._failure("denied", "registry_access_denied")
+        if isinstance(request, Mapping) and request.get("view") == "cbs_requirements":
+            return self._query_cbs_requirements(request, actor=actor, scope=scope, read=read, policy=policy)
         try:
             options = self._normalize(request)
         except ValueError as exc:
             code = str(exc)
             return self._failure("unsupported" if code.startswith("unsupported_") else "invalid", code)
         return self._read(options, actor=actor, scope=scope, read=read, policy=policy)
+
+    def _query_cbs_requirements(
+        self, request: Mapping[str, Any], *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        from adaos.sdk.applications import _get_application_cbs_requirement_page
+
+        if set(request) - {"view", "application_id", "release_digest", "limit", "cursor"}:
+            return self._failure("invalid", "invalid_cbs_requirements_query")
+        application_id, expected = request.get("application_id"), request.get("release_digest")
+        limit, cursor = request.get("limit", DEFAULT_REGISTRY_PAGE_ITEMS), request.get("cursor")
+        if (not isinstance(application_id, str) or not _ID.fullmatch(application_id)
+                or not isinstance(expected, str) or not _DIGEST.fullmatch(expected)
+                or type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS
+                or (cursor is not None and (not isinstance(cursor, str) or not 1 <= len(cursor) <= MAX_REGISTRY_CURSOR_LENGTH))):
+            return self._failure("invalid", "invalid_cbs_requirements_query")
+        if read.mode not in {"current", "exact"}:
+            return self._failure("unsupported", "cbs_requirements_read_mode_unsupported")
+        collection = _CBS_REQUIREMENTS_COLLECTION
+        if read.cut is not None and (read.cut.authority_ref, read.cut.collection_ref) != (self.authority_ref, collection):
+            return self._failure("resync_required", "registry_cut_mismatch")
+        codec = self.cursor_codec
+        if codec is None:
+            return self._failure("unsupported", "registry_cursor_unavailable")
+        binding = {"resource_ref": f"application:{application_id}", "release_digest": expected,
+                   "authority_ref": self.authority_ref, "scope": scope.to_dict(), "actor": actor.to_dict(),
+                   "visibility": policy.visibility_ref}
+        namespace = _CBS_REQUIREMENTS_NAMESPACE
+        try:
+            offset = codec.decode(cursor, namespace=namespace, query=binding,
+                                  field_mask="requirements", content_digest=None) if cursor else 0
+        except (TypeError, ValueError):
+            return self._failure("resync_required", "registry_cursor_mismatch")
+        except (OSError, RuntimeError):
+            return self._failure("unavailable", "registry_cursor_unavailable")
+        try:
+            page = _get_application_cbs_requirement_page(application_id, release_digest=expected, offset=offset, limit=limit)
+        except FileNotFoundError:
+            page = {"state": "not_found"}
+        except NavigationProjectionUnavailable as exc:
+            return self._failure("unavailable", exc.reason_code)
+        except (OSError, sqlite3.Error, RuntimeError, ValueError, KeyError, TypeError):
+            return self._failure("unavailable", "cbs_requirements_read_failed")
+        current_policy = self._policy(actor, scope)
+        if not current_policy.allowed:
+            return self._failure("denied", "registry_access_denied")
+        if current_policy.visibility_ref != policy.visibility_ref:
+            return self._failure("resync_required", "registry_visibility_changed")
+        state = page["state"]
+        if state == "not_found":
+            return self._failure("not_found", "application_not_found")
+        if state == "selection_changed":
+            return self._failure("resync_required", "cbs_selected_release_changed")
+        if state != "observed":
+            reason = "cbs_requirements_changed_during_read" if state == "changing" else "cbs_requirements_read_failed"
+            return self._failure("unavailable", reason)
+        try:
+            token = codec.encode(namespace=namespace, offset=0, query=binding, field_mask="source", content_digest=page["revision"])
+            cut = RegistryCut(self.authority_ref, collection, token)
+            if read.cut is not None and read.cut != cut:
+                return self._failure("resync_required", "registry_cut_changed")
+            if cursor:
+                codec.decode(cursor, namespace=namespace, query=binding, field_mask="requirements", content_digest=cut.token)
+            records = tuple(RegistryRecord(f"application:{application_id}/requirement:{row['requirement_digest']}",
+                                           page["revision"], row) for row in page["requirements"])
+            next_cursor = (codec.encode(namespace=namespace, offset=offset + len(records), query=binding,
+                                        field_mask="requirements", content_digest=cut.token) if page["has_more"] else None)
+            if next_cursor and len(next_cursor) > MAX_REGISTRY_CURSOR_LENGTH:
+                return self._failure("unavailable", "registry_cursor_unavailable")
+        except (TypeError, ValueError, KeyError):
+            return self._failure("resync_required" if cursor else "unavailable",
+                                 "registry_cut_changed" if cursor else "cbs_requirements_read_failed")
+        except (OSError, RuntimeError):
+            return self._failure("unavailable", "registry_cursor_unavailable")
+        return RegistryPage("ready", cut=cut, records=records, next_cursor=next_cursor, position=offset)
 
     def get(self, resource_ref: str, *, actor: ActorContext, scope: ScopeRef,
             read: RegistryReadConstraint, view: str = "summary") -> RegistryPage[dict[str, Any]]:

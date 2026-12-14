@@ -402,6 +402,18 @@ def test_cbs_summary_sdk_exports_the_same_bounded_stages_as_mcp():
             mcp.output_schema["properties"]["result"]["properties"]["summary"])
 
 
+def test_cbs_requirement_sdk_exports_the_same_bounded_page_as_mcp():
+    from adaos.services.root_mcp.applications_plane import contracts
+
+    name = "adaos.sdk.applications.list_application_cbs_requirements"
+    tool = next(item for item in export(level="std", query="list_application_cbs_requirements", limit=20)["tools"]
+                if item["name"] == name)
+    mcp = next(item for item in contracts() if item.id == "applications.list_cbs_requirements")
+    assert tool["contract"]["runtime_support"]["registry_read_profile"] == mcp.metadata["registry_read_profile"]
+    assert (tool["output_schema"]["properties"]["result"]["properties"]["requirements"] ==
+            mcp.output_schema["properties"]["result"]["properties"]["requirements"])
+
+
 def test_sdk_application_read_bounds_match_root_mcp_contracts():
     from adaos.services.root_mcp.applications_plane import contracts as root_contracts
 

@@ -55,7 +55,7 @@ from adaos.services.applications.conditions import enrich_application_conditions
 from adaos.services.applications.read_observation import observe_read, read_phase
 from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
 from adaos.services.applications.registry_read import (
-    application_registry_read_profile, cbs_summary_read_profile, federated_release_read_profile,
+    application_registry_read_profile, cbs_requirements_read_profile, cbs_summary_read_profile, federated_release_read_profile,
 )
 from adaos.services.applications.presentation import catalog_icon as _catalog_icon
 from adaos.services.applications.runtime_credentials import (
@@ -209,6 +209,12 @@ def _cbs_summary_schema() -> dict[str, Any]:
     return cbs_browser_summary_schema()
 
 
+def _cbs_requirement_schema() -> dict[str, Any]:
+    from adaos.services.applications.cbs_browser import cbs_requirement_schema
+
+    return cbs_requirement_schema()
+
+
 class ApplicationCBSReadResult(TypedDict):
     application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}]
     summary: Annotated[dict[str, Any], _cbs_summary_schema()]
@@ -224,6 +230,26 @@ class ApplicationCBSReadEnvelope(TypedDict, total=False):
     status: str
     dry_run: bool
     result: ApplicationCBSReadResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
+
+
+class ApplicationCBSRequirementPageResult(TypedDict):
+    release_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    requirements: Annotated[list[Annotated[dict[str, Any], _cbs_requirement_schema()]], {"maxItems": MAX_REGISTRY_PAGE_ITEMS}]
+    page: ApplicationCatalogPageMetadata
+
+
+class ApplicationCBSRequirementPageEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: ApplicationCBSRequirementPageResult
     error: ApplicationRegistryReadError
     audit_event_id: str
     meta: dict[str, Any]
@@ -2998,6 +3024,30 @@ def read_application_cbs_summary(
     })
 
 
+@public_contract(
+    capabilities=("applications.read",), effects=("root_control_plane_read",),
+    errors=("registry_resync_required", "registry_read_unsupported", "application_registry_unavailable",
+            "invalid_request", "not_found", "forbidden"),
+    boundedness={"kind": "bounded_page", "maximum_items": MAX_REGISTRY_PAGE_ITEMS},
+    pagination={"supported": True, "arguments": ["limit", "cursor"], "cursor": "opaque"},
+    stability="experimental", since="1.5.0",
+    runtime_support={"registry_read_profile": cbs_requirements_read_profile(), "registry_operation": "query"},
+)
+def list_application_cbs_requirements(
+    application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}],
+    release_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}],
+    *, limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
+    cursor: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_CURSOR_LENGTH}] | None = None,
+    read: RegistryReadInput = _DEFAULT_REGISTRY_READ,
+) -> ApplicationCBSRequirementPageEnvelope:
+    """Explain a bounded page of requirements for the exact selected release."""
+    arguments = {"application_id": application_id, "release_digest": release_digest, "limit": limit,
+                 "read": _registry_read_payload(read)}
+    if cursor is not None:
+        arguments["cursor"] = cursor
+    return _call_application_registry_tool("applications.list_cbs_requirements", arguments=arguments)
+
+
 def _get_application_cbs_summary(application_id: str) -> dict[str, Any]:
     """Addressed owner read after admission by the Application Registry provider."""
     from adaos.services.applications.cbs_browser import observe_cbs_browser_summary
@@ -3005,6 +3055,15 @@ def _get_application_cbs_summary(application_id: str) -> dict[str, Any]:
     ctx = require_ctx("sdk.applications.cbs")
     owner = getattr(ctx, "authority_context", None) or ctx
     return observe_cbs_browser_summary(owner, _service().store, application_id)
+
+
+def _get_application_cbs_requirement_page(application_id: str, *, release_digest: str, offset: int, limit: int) -> dict[str, Any]:
+    from adaos.services.applications.cbs_browser import observe_cbs_browser_requirements
+
+    ctx = require_ctx("sdk.applications.cbs")
+    owner = getattr(ctx, "authority_context", None) or ctx
+    return observe_cbs_browser_requirements(owner, _service().store, application_id,
+                                            release_digest=release_digest, offset=offset, limit=limit)
 
 
 def get_application(
@@ -6436,6 +6495,7 @@ __all__ = [
     "read_application_catalog_page",
     "read_federated_application_release",
     "read_application_cbs_summary",
+    "list_application_cbs_requirements",
     "list_system_application_summaries",
     "list_catalog",
     "list_development_projects",

@@ -130,7 +130,8 @@ def _registry_provider(contract: RootMcpToolContract, arguments: Mapping[str, An
     """Bind an existing read contract to exactly its capability and owner."""
     provider = str((contract.metadata or {}).get("registry_provider") or "")
     if provider == "applications" and contract.required_capability == "applications.read" and (
-        contract.id in {"applications.changes", "applications.observe_federated_release", "applications.observe_cbs"}
+        contract.id in {"applications.changes", "applications.observe_federated_release", "applications.observe_cbs",
+                        "applications.list_cbs_requirements"}
         or (contract.id == "applications.list" and arguments.get("view", "summary") == "summary")
         or (contract.id == "applications.show" and arguments.get("view") == "summary")
     ):

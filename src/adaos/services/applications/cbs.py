@@ -75,6 +75,15 @@ def _retained_evidence_summary(admission: Mapping[str, Any], observed_at: dateti
     }
 
 
+@dataclass(frozen=True, slots=True)
+class CBSLifecycleSources:
+    application_ref: str
+    compilation: Mapping[str, Any] | None
+    admission: Mapping[str, Any] | None
+    workspace_admission: bool
+    unavailable_reason: str | None
+
+
 @dataclass(slots=True)
 class ApplicationCBSService:
     """Store semantic requirement sources and expose viability projections.
@@ -556,6 +565,36 @@ class ApplicationCBSService:
             return admission
         return self._inspect_requirement_source(requested, canonical_ref, expected_release, admission, imported)
 
+    def observe_lifecycle_sources(
+        self, application_ref: str, *, runtime_selection: Mapping[str, Any],
+        workspace_lock: WorkspaceLock | Mapping[str, Any] | None = None,
+        compatibility_application_ref: str | None = None,
+    ) -> CBSLifecycleSources:
+        """Resolve one lifecycle observation from its exact native and imported owners."""
+        expected_release = str(runtime_selection.get("release_digest") or "").strip()
+        active_lock = workspace_lock if (isinstance(workspace_lock, WorkspaceLock)
+                                        and runtime_selection.get("source") == "stable_installation"
+                                        and expected_release) else None
+        canonical_ref, imported = self._requirement_source_address(application_ref, expected_release)
+        admission, workspace_admission, unavailable = (
+            self._inspect_lifecycle_admission(canonical_ref, expected_release, active_lock)
+            if expected_release else (None, False, None)
+        )
+        compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission, imported)
+        if (compilation is None and not workspace_admission and not unavailable
+                and compatibility_application_ref and compatibility_application_ref != application_ref):
+            application_ref = compatibility_application_ref
+            fallback_ref, imported = self._requirement_source_address(application_ref, expected_release)
+            if expected_release and fallback_ref != canonical_ref:
+                admission, workspace_admission, unavailable = self._inspect_lifecycle_admission(
+                    fallback_ref, expected_release, active_lock,
+                )
+            canonical_ref = fallback_ref
+            compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission, imported)
+        if not expected_release:
+            admission, _, unavailable = self._inspect_lifecycle_admission(canonical_ref, "", None)
+        return CBSLifecycleSources(application_ref, compilation, admission, workspace_admission, unavailable)
+
     def semantic_viability(
         self,
         application_ref: str,
@@ -705,27 +744,14 @@ class ApplicationCBSService:
         selection = dict(runtime_selection or {})
         expected_release = str(selection.get("release_digest") or "").strip()
         source = str(selection.get("source") or "")
-        active_lock = workspace_lock if (
-            isinstance(workspace_lock, WorkspaceLock) and source == "stable_installation" and expected_release
-        ) else None
-        canonical_ref, imported = self._requirement_source_address(application_ref, expected_release)
-        admission, workspace_admission, admission_unavailable = (
-            self._inspect_lifecycle_admission(canonical_ref, expected_release, active_lock)
-            if expected_release else (None, False, None)
-        )
-        compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission, imported)
-        if (compilation is None and not workspace_admission and not admission_unavailable
-                and compatibility_application_ref and compatibility_application_ref != application_ref):
-            application_ref = compatibility_application_ref
-            fallback_ref, imported = self._requirement_source_address(application_ref, expected_release)
-            if expected_release and fallback_ref != canonical_ref:
-                admission, workspace_admission, admission_unavailable = self._inspect_lifecycle_admission(
-                    fallback_ref, expected_release, active_lock,
-                )
-            canonical_ref = fallback_ref
-            compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission, imported)
-        if not expected_release:
-            admission, _, admission_unavailable = self._inspect_lifecycle_admission(canonical_ref, "", None)
+        sources = self.observe_lifecycle_sources(application_ref, runtime_selection=selection,
+                                                 workspace_lock=workspace_lock,
+                                                 compatibility_application_ref=compatibility_application_ref)
+        application_ref = sources.application_ref
+        compilation = sources.compilation
+        admission = sources.admission
+        workspace_admission = sources.workspace_admission
+        admission_unavailable = sources.unavailable_reason
         development = dict(local_development or {})
         trial = (
             dict(development.get("trial"))

@@ -179,7 +179,7 @@ _DIRECT_ROUTE_CAPABILITIES = {
 # of inventing more compatibility aliases.
 _NATIVE_REGISTRY_READ_CONTRACTS = frozenset({
     "applications.list", "applications.show", "applications.changes",
-    "applications.observe_federated_release", "applications.observe_cbs",
+    "applications.observe_federated_release", "applications.observe_cbs", "applications.list_cbs_requirements",
     "subnet.nodes.list", "subnet.nodes.show", "subnet.nodes.changes",
 })
 
