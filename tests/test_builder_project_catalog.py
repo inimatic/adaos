@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 import json
 
@@ -50,15 +51,15 @@ def test_catalog_summaries_use_core_for_project_and_owned_component(
     monkeypatch.setattr(
         BuilderProjectCatalogService,
         "_project_registry",
-        lambda *_: [(root, root / "project.yaml", manifest)],
+        lambda *_, **__: nullcontext([(root, root / "project.yaml", manifest)]),
     )
     monkeypatch.setattr(
         BuilderProjectCatalogService,
         "_projected_file_metadata",
-        lambda *_: (
-            {file_key(root / "prompt_state.json"): legacy} if projected else {},
+        lambda *_: nullcontext((
+            {file_key(root / "prompt_state.json"): legacy}.get if projected else None,
             {},
-        ),
+        )),
     )
     service = BuilderProjectCatalogService(
         skills_root=skills,
@@ -113,7 +114,7 @@ def test_project_activity_is_a_single_authorized_batch_over_owned_components(
         for name in ("one", "two")
     ]
     monkeypatch.setattr(
-        BuilderProjectCatalogService, "_project_registry", lambda *_: records
+        BuilderProjectCatalogService, "_project_registry", lambda *_, **__: nullcontext(records)
     )
     reads = []
 
@@ -288,16 +289,24 @@ def test_catalog_prompt_summary_checks_one_file_instance_and_retries_unreadable_
 
 
 def test_project_catalog_api_forwards_bounded_query() -> None:
+    from threading import get_ident
+
     calls: list[dict] = []
+    catalog_threads: list[int] = []
+    request_threads: list[int] = []
+
+    async def authorize():
+        request_threads.append(get_ident())
 
     class _Catalog:
         def list_projects(self, **kwargs):
             calls.append(kwargs)
+            catalog_threads.append(get_ident())
             return [{"id": "scenario:shopping", "title": "Shopping List"}]
 
     app = FastAPI()
     app.include_router(builder_api.router, prefix="/api/builder")
-    app.dependency_overrides[require_token] = lambda: None
+    app.dependency_overrides[require_token] = authorize
     app.dependency_overrides[builder_api._get_project_catalog_service] = _Catalog
     client = TestClient(app)
 
@@ -315,6 +324,8 @@ def test_project_catalog_api_forwards_bounded_query() -> None:
 
     assert response.status_code == 200
     assert response.json() == [{"id": "scenario:shopping", "title": "Shopping List"}]
+    assert len(request_threads) == len(catalog_threads) == 1
+    assert catalog_threads != request_threads
     assert calls == [
         {
             "kind": "scenario",
@@ -508,6 +519,58 @@ def test_project_catalog_reuses_registry_projection_for_project_queries(
         service.list_projects(kind="project", query="Indexed")[0]["object_id"]
         == "fast_search"
     )
+
+
+def test_project_picker_reads_only_matching_rows_until_the_visible_limit(tmp_path, monkeypatch):
+    import os
+
+    from adaos.sdk.developer import compositions
+    from adaos.services import application_registry_projection as apreg
+
+    projects = tmp_path / "projects"
+    service = BuilderProjectCatalogService(tmp_path / "skills", tmp_path / "scenarios", tmp_path / "state", projects)
+    fixture = [
+        ("later", "Picker", "Straße обзор"),
+        ("first", " Picker ", " Straße обзор "),
+        ("other_match", "Other title", "Straße обзор"),
+        ("archived", "Picker", "Straße обзор"),
+        *((f"unrelated_{index}", "Unrelated project", "Other description") for index in range(32)),
+    ]
+    for rank, (project_id, title, description) in enumerate(fixture):
+        root = projects / project_id
+        root.mkdir(parents=True)
+        project = compositions._new_project_definition(
+            project_id, primary_ref=f"scenario:{project_id}", title=title, description=description,
+        )
+        project["catalog"].update(title=title, description=description)
+        manifest = root / "project.yaml"
+        manifest.write_text(json.dumps(project, ensure_ascii=False), encoding="utf-8")
+        stamp = 1_800_000_000_000_000_000 + rank * 1_000_000_000
+        os.utime(manifest, ns=(stamp, stamp))
+    (projects / "archived" / "prompt_state.json").write_text('{"archived":true}', encoding="utf-8")
+
+    registry = apreg.ApplicationRegistryProjection(service.state_dir)
+    registry.rebuild_development_projects(
+        projects, parser=compositions._parse_project, schema_bytes=compositions._schema_path().read_bytes(),
+    )
+    decoded = []
+    load = apreg._load_json
+
+    def observe_decode(value, default):
+        result = load(value, default)
+        if isinstance(result, dict) and result.get("source_kind") == apreg.DEVELOPMENT_PROJECT_SOURCE_KIND:
+            decoded.append(result["id"])
+        return result
+
+    monkeypatch.setattr(apreg, "_load_json", observe_decode)
+    result = service.list_projects(
+        kind="project", query="PICKER STRASSE ОБЗОР", limit=1, selected_object_type="project", selected_object_id="first",
+    )
+    assert [row["object_id"] for row in result] == ["first"]
+    assert result[0]["current"] is True
+    assert result[0]["title"] == "Picker"
+    assert result[0]["description"] == "Straße обзор"
+    assert decoded == ["archived", "other_match", "first"]
 
 
 def test_project_catalog_hides_archived_projects_unless_requested(

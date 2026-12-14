@@ -846,7 +846,7 @@ def get_workbench_context_inspector(
 
 
 @router.get("/workbench/projects")
-async def list_workbench_projects(
+def list_workbench_projects(
     kind: str | None = None,
     query: str | None = None,
     limit: int = 200,

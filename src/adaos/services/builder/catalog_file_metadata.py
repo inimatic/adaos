@@ -47,17 +47,36 @@ class CatalogFileMetadata:
                 scope TEXT NOT NULL, path TEXT NOT NULL, summary_json TEXT NOT NULL,
                 signature_json TEXT, observed_at REAL NOT NULL,
                 PRIMARY KEY(scope,path));
+            CREATE INDEX IF NOT EXISTS files_path_scope ON files(path,scope);
             """)
             with connection:
                 yield connection
         finally:
             connection.close()
 
-    def read(self, scope: str) -> tuple[dict[str, dict], float | None]:
+    @contextmanager
+    def _snapshot(self, scope: str):
         with self._connect() as connection:
+            connection.execute("BEGIN")
             stamp = connection.execute("SELECT validated_at FROM scopes WHERE scope=? AND schema_version=1", (scope,)).fetchone()
+            yield connection, stamp[0] if stamp else None
+
+    def read(self, scope: str) -> tuple[dict[str, dict], float | None]:
+        with self._snapshot(scope) as (connection, stamp):
             records = connection.execute("SELECT path,summary_json FROM files WHERE scope=?", (scope,)).fetchall()
-        return {path: json.loads(value) for path, value in records}, stamp[0] if stamp else None
+        return {path: json.loads(value) for path, value in records}, stamp
+
+    @contextmanager
+    def read_entries(self, scope: str):
+        """Keep the scope stamp and addressed file observations on one SQLite cut."""
+        with self._snapshot(scope) as (connection, stamp):
+            def lookup(path: str) -> dict[str, Any] | None:
+                row = connection.execute(
+                    "SELECT summary_json FROM files WHERE scope=? AND path=?", (scope, path),
+                ).fetchone()
+                return json.loads(row[0]) if row else None
+
+            yield lookup, stamp
 
     def register_scope(self, scope: str, roots: list[Path]) -> None:
         # Register roots before preparing a cold snapshot so a concurrent SDK

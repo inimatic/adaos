@@ -1,6 +1,6 @@
 import json
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,7 +18,7 @@ def catalog(tmp_path, monkeypatch):
     project.mkdir(); component.mkdir()
     (component / "prompt_state.json").write_text('{"updated_at":"2026-10-27T10:00:00Z"}', encoding="utf-8")
     row = {"id": "example", "version": "1.0.0", "components": {"owned": [{"ref": "scenario:main"}]}}
-    monkeypatch.setattr(BuilderProjectCatalogService, "_project_registry", lambda *_: [(project, project / "project.yaml", row)])
+    monkeypatch.setattr(BuilderProjectCatalogService, "_project_registry", lambda *_, **__: nullcontext([(project, project / "project.yaml", row)]))
     service = BuilderProjectCatalogService(roots[2], roots[1], tmp_path / "state", roots[0], True)
     return service, project, component
 
@@ -38,6 +38,39 @@ def test_warmed_sql_catalog_does_not_stat_or_read_each_project_file(tmp_path, mo
     assert row["metadata_source"] == "core_sqlite"
     assert row["metadata_status"] == "ready"
     assert CatalogFileMetadata(service.state_dir).diagnostics()["scopes"][0]["file_total"] == 2
+
+
+def test_warmed_catalog_reads_only_metadata_for_the_project_and_owned_components(tmp_path, monkeypatch):
+    from adaos.services.builder import catalog_file_metadata as metadata
+
+    service, project, component = catalog(tmp_path, monkeypatch)
+    service.refresh_file_metadata()
+    prepared = [(project, "selected"), (component, "owned")]
+    prepared.extend((service.projects_root / f"unrelated-{index}", f"unused-{index}") for index in range(32))
+    CatalogFileMetadata(service.state_dir).replace_snapshot(
+        service._metadata_scope(), service._metadata_roots(),
+        [
+            (file_key(root / "prompt_state.json"), {
+                "archived": False, "updated_at": None, "builder_llm_model": model,
+            }, None)
+            for root, model in prepared
+        ],
+        started_at=time.time(),
+    )
+    read_models = []
+    original = metadata.json.loads
+
+    def observe(payload, *args, **kwargs):
+        value = original(payload, *args, **kwargs)
+        if isinstance(value, dict) and value.get("builder_llm_model"):
+            read_models.append(value["builder_llm_model"])
+        return value
+
+    monkeypatch.setattr(metadata.json, "loads", observe)
+    row = service.list_projects(kind="project", limit=1)[0]
+    assert row["builder_llm_model"] == "selected"
+    assert row["metadata_source"] == "core_sqlite"
+    assert read_models == ["selected", "owned"]
 
 
 def test_catalog_preparation_uses_one_source_stat_per_summary(tmp_path, monkeypatch):
@@ -113,7 +146,7 @@ def test_cold_query_reads_only_requested_sources_and_does_not_wait_for_preparati
         (project, project / "project.yaml", {"id": "example", "components": {"owned": [{"ref": "scenario:main"}]}}),
         (other, other / "project.yaml", {"id": "other", "components": {"owned": []}}),
     ]
-    monkeypatch.setattr(BuilderProjectCatalogService, "_project_registry", lambda *_: rows)
+    monkeypatch.setattr(BuilderProjectCatalogService, "_project_registry", lambda *_, **__: nullcontext(rows))
     tasks, observed, preparations = [], [], []
     real_summary = module._prompt_summary
     real_prepare = BuilderProjectCatalogService._refresh_file_metadata

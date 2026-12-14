@@ -258,6 +258,23 @@ def _rebuild(service: ApplicationRegistryProjection, projects_root: Path) -> dic
     )
 
 
+def test_development_catalog_candidate_batches_keep_one_projection_snapshot(tmp_path):
+    projects = tmp_path / "projects"
+    projection = ApplicationRegistryProjection(tmp_path / "state")
+    for project_id in ("one", "two"):
+        _write_project(projects, _project(project_id, f"scenario:{project_id}"))
+    _rebuild(projection, projects)
+    first, second = projection.list_development_projects()
+
+    with closing(projection.iter_development_catalog_candidates(query="", batch_size=1)) as pages:
+        assert next(pages) == first
+        projection.remove_development_project(second["id"])
+        assert list(pages) == [second]
+
+    with closing(projection.iter_development_catalog_candidates(query="", batch_size=1)) as pages:
+        assert list(pages) == [first]
+
+
 def test_registry_startup_creates_source_index_on_new_and_existing_databases(tmp_path: Path) -> None:
     projects = tmp_path / "projects"
     _write_project(projects, _project("cached", "scenario:cached"))

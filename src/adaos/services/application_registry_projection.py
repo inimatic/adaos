@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -2071,29 +2072,55 @@ class ApplicationRegistryProjection:
         query: str | None = None,
         limit: int = 500,
     ) -> list[dict[str, Any]]:
+        return list(self._iter_development_projects(profile=profile, query=query, limit=limit))
+
+    def iter_development_catalog_candidates(
+        self, *, query: str, batch_size: int,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream ordered DEV candidates for the Builder catalog's literal search."""
+        # A literal match in the normalized Builder display must contain this
+        # token. The display check still owns exact whitespace and archive rules.
+        token = max(query.casefold().split(), key=len, default="")
+        return self._iter_development_projects(
+            query=token, limit=5000, batch_size=batch_size, literal_candidate=True,
+        )
+
+    def _iter_development_projects(
+        self,
+        *,
+        limit: int,
+        profile: str | None = None,
+        query: str | None = None,
+        batch_size: int = 100,
+        literal_candidate: bool = False,
+    ) -> Iterator[dict[str, Any]]:
         maximum = max(1, min(int(limit), 5000))
+        batch_size = max(1, min(batch_size, 100))
         profile_token = str(profile or "").strip()
         query_token = str(query or "").strip()
         params: list[Any] = [DEVELOPMENT_PROJECT_SOURCE_KIND, "valid"]
         where = ["ai.source_kind=?", "ai.validation_status=?"]
         order = "COALESCE(ps.mtime_ns, 0) DESC, ai.application_id COLLATE NOCASE"
-        with self._connect() as con:
-            fts_available = bool(self._get_meta(con, "fts5_available", False))
-            if query_token and fts_available:
-                fts = _fts_query(query_token)
-                if fts:
+        with closing(self._connect()) as con:
+            con.execute("BEGIN")
+            if query_token:
+                if literal_candidate:
+                    where.append("instr(ai.search_text, ?) > 0")
+                    params.append(query_token)
+                elif (fts := _fts_query(query_token)) and self._get_meta(con, "fts5_available", False):
                     where.append(
                         "(ai.rowid IN (SELECT rowid FROM application_index_fts WHERE application_index_fts MATCH ?) OR ai.search_text LIKE ? ESCAPE '\\')"
                     )
-                    params.append(fts)
+                    params.extend((fts, _like_token(query_token)))
+                else:
+                    where.append("ai.search_text LIKE ? ESCAPE '\\'")
                     params.append(_like_token(query_token))
-            if query_token and (not fts_available or not _fts_query(query_token)):
-                where.append("ai.search_text LIKE ? ESCAPE '\\'")
-                params.append(_like_token(query_token))
             params.append(5000 if profile_token else maximum)
-            rows = con.execute(
+            # Sort the compact candidate columns once. Fetch bodies by their
+            # exact row keys under the same SQLite observation as the ordering.
+            candidates = con.execute(
                 f"""
-                SELECT ai.payload_json, ai.updated_at, ps.mtime_ns
+                SELECT ai.rowid AS row_key, ai.updated_at, ps.mtime_ns
                 FROM application_index ai
                 LEFT JOIN projection_source ps ON ps.source_id=ai.source_id
                 WHERE {" AND ".join(where)}
@@ -2101,28 +2128,31 @@ class ApplicationRegistryProjection:
                 LIMIT ?
                 """,
                 tuple(params),
-            ).fetchall()
-        result = []
-        for row in rows:
-            payload = _load_json(row["payload_json"], {})
-            if not str(payload.get("updated_at") or "").strip():
-                mtime_ns = int(row["mtime_ns"] or 0)
-                payload["updated_at"] = (
-                    datetime.fromtimestamp(mtime_ns / 1_000_000_000, timezone.utc)
-                    .isoformat()
-                    .replace("+00:00", "Z")
-                    if mtime_ns
-                    else str(row["updated_at"] or "")
-                )
-            if profile_token and profile_token not in set(
-                payload.get("profiles") or []
-            ):
-                continue
-            # Each selected row was decoded into a fresh object for this caller.
-            result.append(payload)
-            if len(result) >= maximum:
-                break
-        return result
+            )
+            returned = 0
+            while rows := candidates.fetchmany(batch_size):
+                row_keys = tuple(row["row_key"] for row in rows)
+                placeholders = ",".join("?" for _ in row_keys)
+                payloads = {row[0]: row[1] for row in con.execute(
+                    f"SELECT rowid,payload_json FROM application_index WHERE rowid IN ({placeholders})", row_keys,
+                )}
+                for row in rows:
+                    payload = _load_json(payloads[row["row_key"]], {})
+                    if profile_token and profile_token not in set(payload.get("profiles") or []):
+                        continue
+                    if not str(payload.get("updated_at") or "").strip():
+                        mtime_ns = int(row["mtime_ns"] or 0)
+                        payload["updated_at"] = (
+                            datetime.fromtimestamp(mtime_ns / 1_000_000_000, timezone.utc)
+                            .isoformat()
+                            .replace("+00:00", "Z")
+                            if mtime_ns
+                            else str(row["updated_at"] or "")
+                        )
+                    yield payload
+                    returned += 1
+                    if returned >= maximum:
+                        return
 
     def list_workspace_projects(
         self,

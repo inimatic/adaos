@@ -9,6 +9,7 @@ import logging
 from stat import S_ISREG
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections import OrderedDict
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -296,13 +297,14 @@ class BuilderProjectCatalogService:
         store.register_scope(scope, roots)
         sources: set[Path] = set()
         if self.projects_root and self.projects_root.is_dir():
-            for root, _, manifest in self._project_registry(self.projects_root):
-                sources.add(root)
-                components = manifest.get("components") or {}
-                for component in components.get("owned") or []:
-                    kind, _, token = str(component.get("ref") or "").partition(":")
-                    if kind in {"scenario", "skill"} and token and token not in {".", ".."} and not any(c in token for c in ("/", "\\", ":")):
-                        sources.add((self.scenarios_root if kind == "scenario" else self.skills_root) / token)
+            with self._project_registry(self.projects_root) as projects:
+                for root, _, manifest in projects:
+                    sources.add(root)
+                    components = manifest.get("components") or {}
+                    for component in components.get("owned") or []:
+                        kind, _, token = str(component.get("ref") or "").partition(":")
+                        if kind in {"scenario", "skill"} and token and token not in {".", ".."} and not any(c in token for c in ("/", "\\", ":")):
+                            sources.add((self.scenarios_root if kind == "scenario" else self.skills_root) / token)
         records = []
         for root in sources:
             path = root / "prompt_state.json"
@@ -319,28 +321,31 @@ class BuilderProjectCatalogService:
         return {"status": "ready", "file_total": len(records), "validated_at": started,
                 "duration_ms": round((time.time()-started)*1000, 3)}
 
-    def _projected_file_metadata(self) -> tuple[dict[str, dict], dict]:
+    @contextmanager
+    def _projected_file_metadata(self):
         if not self.use_metadata_projection:
-            return {}, {}
+            yield None, {}
+            return
         key = self._metadata_key()
         with _MANIFEST_HEADER_CACHE_LOCK:
             ready = key in _METADATA_READY
         if ready:
-            records, stamp = CatalogFileMetadata(self.state_dir).read(self._metadata_scope())
-            if stamp and stamp > 0:
-                return records, {
-                    "metadata_source": "core_sqlite", "metadata_validated_at": stamp,
-                    "metadata_refresh_pending": False,
-                    "metadata_status": "stale" if time.time()-stamp > 30 else "ready",
-                }
+            with CatalogFileMetadata(self.state_dir).read_entries(self._metadata_scope()) as (lookup, stamp):
+                if stamp and stamp > 0:
+                    yield lookup, {
+                        "metadata_source": "core_sqlite", "metadata_validated_at": stamp,
+                        "metadata_refresh_pending": False,
+                        "metadata_status": "stale" if time.time()-stamp > 30 else "ready",
+                    }
+                    return
             with _MANIFEST_HEADER_CACHE_LOCK:
                 _METADATA_READY.pop(key, None)
         # A prior process's snapshot is not current evidence. Read the actual
         # source only for the rows requested by this catalog query. Do not
         # synchronously qualify every project's legacy file metadata before
         # reading the actual adopted workflow owners and requested rows.
-        return {}, {"metadata_source": "native_source", "metadata_validated_at": None,
-                    "metadata_refresh_pending": False, "metadata_status": "source_current"}
+        yield None, {"metadata_source": "native_source", "metadata_validated_at": None,
+                     "metadata_refresh_pending": False, "metadata_status": "source_current"}
 
     def _schedule_metadata_refresh_after_query(self, observation: dict) -> dict:
         if not observation:
@@ -403,7 +408,8 @@ class BuilderProjectCatalogService:
         source = safe_source_webspace_id(source_webspace_id)
         return self.state_dir / "builder" / "workbench" / "bindings" / f"{source}.json"
 
-    def _project_registry(self, parent: Path) -> list[tuple[Path, Path | None, dict[str, Any]]]:
+    @contextmanager
+    def _project_registry(self, parent: Path, *, query: str = "", batch_size: int = 100):
         registry = ApplicationRegistryProjection(self.state_dir)
         if not registry.development_projects_ready(parent, require_trusted_runtime_start=True):
             startup_trust = registry.runtime_start_snapshot_trust_state()
@@ -413,15 +419,9 @@ class BuilderProjectCatalogService:
                 schema_bytes=project_compositions._schema_path().read_bytes(),
                 allow_reuse=bool(startup_trust.get("trusted_snapshot")),
             )
-        rows = registry.list_development_projects(limit=5000)
-        return [
-            (
-                Path(str(item.get("source_path") or parent / str(item.get("id") or ""))),
-                Path(str(item.get("source_path") or parent / str(item.get("id") or ""))) / "project.yaml",
-                dict(item),
-            )
-            for item in rows
-        ]
+        with closing(registry.iter_development_catalog_candidates(query=query, batch_size=batch_size)) as rows:
+            roots = ((Path(str(item.get("source_path") or parent / str(item.get("id") or ""))), item) for item in rows)
+            yield ((root, root / "project.yaml", item) for root, item in roots)
 
     def list_projects(
         self,
@@ -436,7 +436,7 @@ class BuilderProjectCatalogService:
     ) -> list[dict[str, Any]]:
         started = time.perf_counter()
         work = {"candidates": 0, "native_summaries": 0, "projected_summaries": 0, "adopted_summaries": 0}
-        registry_ms = 0.0
+        registry_prepare_ms = 0.0
         requested_kind = _kind(kind)
         kinds = [requested_kind] if requested_kind else ["project", "scenario", "skill"]
         bounded_limit = max(1, min(int(limit), 5000))
@@ -445,188 +445,192 @@ class BuilderProjectCatalogService:
         selected_id = str(selected_object_id or "").strip()
 
         preview_id = self._preview_webspace_id(webspace_id)
-        metadata_started = time.perf_counter()
-        file_metadata, metadata_observation = (
-            self._projected_file_metadata()
-            if requested_kind in {"", "project"}
-            else ({}, {})
-        )
-        metadata_ms = (time.perf_counter() - metadata_started) * 1000
-        from .workflow_authority import WorkflowAuthority
+        with ExitStack() as observations:
+            metadata_started = time.perf_counter()
+            file_metadata, metadata_observation = (
+                observations.enter_context(self._projected_file_metadata())
+                if requested_kind in {"", "project"}
+                else (None, {})
+            )
+            metadata_ms = (time.perf_counter() - metadata_started) * 1000
+            from .workflow_authority import WorkflowAuthority
 
-        read_authority = WorkflowAuthority(self.state_dir).catalog_reader()
+            read_authority = WorkflowAuthority(self.state_dir).catalog_reader()
 
-        def summary(root: Path, object_type: str, object_id: str) -> dict:
-            # DEV-file metadata/cache is a projection of the old location, not
-            # authority for adopted projects or their owned components. Do not
-            # hydrate the full workflow/portfolio just to read these fields.
-            selected = read_authority(f"{object_type}:{object_id}")
-            if selected is not None:
-                work["adopted_summaries"] += 1
-                return {
-                    "archived": bool(selected.get("archived")),
-                    "updated_at": str(selected.get("updated_at") or "").strip() or None,
-                    "builder_llm_model": selected.get("builder_llm_model"),
-                }
-            cached = file_metadata.get(file_key(root / "prompt_state.json"))
-            if cached is not None:
-                work["projected_summaries"] += 1
-                return cached
-            work["native_summaries"] += 1
-            return _prompt_summary(root)
+            def summary(root: Path, object_type: str, object_id: str) -> dict:
+                # DEV-file metadata/cache is a projection of the old location, not
+                # authority for adopted projects or their owned components. Do not
+                # hydrate the full workflow/portfolio just to read these fields.
+                selected = read_authority(f"{object_type}:{object_id}")
+                if selected is not None:
+                    work["adopted_summaries"] += 1
+                    return {
+                        "archived": bool(selected.get("archived")),
+                        "updated_at": str(selected.get("updated_at") or "").strip() or None,
+                        "builder_llm_model": selected.get("builder_llm_model"),
+                    }
+                if file_metadata is not None:
+                    cached = file_metadata(file_key(root / "prompt_state.json"))
+                    if cached is not None:
+                        work["projected_summaries"] += 1
+                        return cached
+                work["native_summaries"] += 1
+                return _prompt_summary(root)
 
-        items: list[dict[str, Any]] = []
-        component_activity: dict[str, Any] = {}
-        for current_kind in kinds:
-            if current_kind == "project":
-                parent = self.projects_root
-            elif current_kind == "scenario":
-                parent = self.scenarios_root
-            else:
-                parent = self.skills_root
-            if parent is None:
-                continue
-            if not parent.is_dir():
-                continue
-            if current_kind == "project":
-                registry_started = time.perf_counter()
-                roots = self._project_registry(parent)
-                registry_ms += (time.perf_counter() - registry_started) * 1000
-            else:
-                # Sorting needs the directory entries. Only read the
-                # manifests consumed by the filtered, bounded result.
-                roots = (
-                    (entry, *_manifest(entry, current_kind))
-                    for entry in sorted(
-                        (entry for entry in parent.iterdir() if entry.is_dir() and not entry.name.startswith((".", "_"))),
-                        key=lambda entry: entry.name.casefold(),
-                    )
-                )
-            for root, manifest_path, manifest in roots:
-                work["candidates"] += 1
-                project_id = str(manifest.get("id") or manifest.get("name") or root.name).strip()
-                if not project_id or project_id.startswith((".", "_")):
-                    continue
-                catalog = manifest.get("catalog") if isinstance(manifest.get("catalog"), Mapping) else {}
-                title = str(
-                    catalog.get("title")
-                    or manifest.get("title")
-                    or manifest.get("name")
-                    or project_id
-                ).strip() or project_id
-                title_i18n = catalog.get("title_i18n") or manifest.get("title_i18n")
-                description = str(
-                    catalog.get("description") or manifest.get("description") or ""
-                ).strip()
-                description_i18n = catalog.get("description_i18n") or manifest.get("description_i18n")
-                if needle and needle not in f"{project_id} {title} {description}".casefold():
-                    continue
-                state = summary(root, current_kind, project_id)
-                current = current_kind == selected_kind and project_id == selected_id
-                archived = bool(state["archived"])
-                if archived and not include_archived:
-                    continue
-                version = str(manifest.get("version") or "DEV")
-                components = manifest.get("components") if isinstance(manifest.get("components"), Mapping) else {}
-                owned = [
-                    dict(item)
-                    for item in components.get("owned") or []
-                    if isinstance(item, Mapping)
-                ]
-                dependencies = [
-                    dict(item)
-                    for item in components.get("dependencies") or []
-                    if isinstance(item, Mapping)
-                ]
-                activity = [state["updated_at"], manifest.get("created_at")]
+            items: list[dict[str, Any]] = []
+            component_activity: dict[str, Any] = {}
+            for current_kind in kinds:
                 if current_kind == "project":
-                    # One governed catalog read owns this bounded batch. Avoid
-                    # re-entering the authoring SDK/access check for every
-                    # component in the application's row-formatting loop.
-                    for component in owned:
-                        ref = str(component.get("ref") or "")
-                        component_kind, _, component_id = ref.partition(":")
-                        if component_kind not in {"scenario", "skill"} or not component_id or any(separator in component_id for separator in ("/", "\\", ":")) or component_id in {".", ".."}:
-                            continue
-                        if ref not in component_activity:
-                            parent_root = self.scenarios_root if component_kind == "scenario" else self.skills_root
-                            component_activity[ref] = summary(parent_root / component_id, component_kind, component_id)["updated_at"]
-                        activity.append(component_activity[ref])
-                primary = next(
-                    (item for item in owned if str(item.get("role") or "") == "primary"),
-                    owned[0] if owned else None,
-                )
-                dependency_refs = [
-                    str(item.get("ref") or "").strip()
-                    for item in dependencies
-                    if str(item.get("ref") or "").strip()
-                ]
-                if current_kind != "project":
-                    dependency_refs = list(manifest.get("depends") or [])
-                item = {
-                    **metadata_observation,
-                    "kind": current_kind,
-                    "id": f"{current_kind}:{project_id}",
-                    "object_type": current_kind,
-                    "object_id": project_id,
-                    "name": str(manifest.get("name") or project_id),
-                    "title": title,
-                    "description": description,
-                    "subtitle": description or f"{current_kind} - {version}",
-                    "type": (
-                        "Project"
-                        if current_kind == "project"
-                        else "Scenario"
-                        if current_kind == "scenario"
-                        else "Skill"
-                    ),
-                    "type_i18n": {"key": f"builder.project_type.{current_kind}"},
-                    "stage": "Archive" if archived else "Prototype",
-                    "stage_i18n": {
-                        "key": "builder.project_stage.archive" if archived else "builder.project_stage.prototype"
-                    },
-                    "version": version,
-                    "stable": version or "-",
-                    "space": preview_id,
-                    "sync": "Current" if current else "Available in DEV",
-                    "sync_i18n": {
-                        "key": "builder.project_sync.current" if current else "builder.project_sync.available_dev"
-                    },
-                    "updated": (_latest_activity(activity) if current_kind == "project" else state["updated_at"]) or "DEV",
-                    "current": current,
-                    "archived": archived,
-                    "builder_llm_model": state["builder_llm_model"],
-                    "depends": dependency_refs,
-                    "manifest": manifest_path.name if manifest_path else None,
-                    "profiles": list(manifest.get("profiles") or []) if current_kind == "project" else [],
-                    "primary_ref": (
-                        str(primary.get("ref") or "").strip()
-                        if isinstance(primary, Mapping)
-                        else None
-                    ),
-                    "component_refs": [
-                        str(item.get("ref") or "").strip()
-                        for item in owned
-                        if str(item.get("ref") or "").strip()
-                    ],
-                    "entrypoints": [
+                    parent = self.projects_root
+                elif current_kind == "scenario":
+                    parent = self.scenarios_root
+                else:
+                    parent = self.skills_root
+                if parent is None:
+                    continue
+                if not parent.is_dir():
+                    continue
+                if current_kind == "project":
+                    registry_started = time.perf_counter()
+                    roots = observations.enter_context(self._project_registry(
+                        parent, query=needle, batch_size=bounded_limit - len(items),
+                    ))
+                    registry_prepare_ms += (time.perf_counter() - registry_started) * 1000
+                else:
+                    # Sorting needs the directory entries. Only read the
+                    # manifests consumed by the filtered, bounded result.
+                    roots = (
+                        (entry, *_manifest(entry, current_kind))
+                        for entry in sorted(
+                            (entry for entry in parent.iterdir() if entry.is_dir() and not entry.name.startswith((".", "_"))),
+                            key=lambda entry: entry.name.casefold(),
+                        )
+                    )
+                for root, manifest_path, manifest in roots:
+                    work["candidates"] += 1
+                    project_id = str(manifest.get("id") or manifest.get("name") or root.name).strip()
+                    if not project_id or project_id.startswith((".", "_")):
+                        continue
+                    catalog = manifest.get("catalog") if isinstance(manifest.get("catalog"), Mapping) else {}
+                    title = str(
+                        catalog.get("title")
+                        or manifest.get("title")
+                        or manifest.get("name")
+                        or project_id
+                    ).strip() or project_id
+                    title_i18n = catalog.get("title_i18n") or manifest.get("title_i18n")
+                    description = str(
+                        catalog.get("description") or manifest.get("description") or ""
+                    ).strip()
+                    description_i18n = catalog.get("description_i18n") or manifest.get("description_i18n")
+                    if needle and needle not in f"{project_id} {title} {description}".casefold():
+                        continue
+                    state = summary(root, current_kind, project_id)
+                    current = current_kind == selected_kind and project_id == selected_id
+                    archived = bool(state["archived"])
+                    if archived and not include_archived:
+                        continue
+                    version = str(manifest.get("version") or "DEV")
+                    components = manifest.get("components") if isinstance(manifest.get("components"), Mapping) else {}
+                    owned = [
                         dict(item)
-                        for item in manifest.get("entrypoints") or []
+                        for item in components.get("owned") or []
                         if isinstance(item, Mapping)
                     ]
-                    if current_kind == "project"
-                    else [],
-                }
-                if isinstance(title_i18n, Mapping):
-                    item["title_i18n"] = dict(title_i18n)
-                if isinstance(description_i18n, Mapping):
-                    item["description_i18n"] = dict(description_i18n)
-                    item["subtitle_i18n"] = dict(description_i18n)
-                items.append(item)
+                    dependencies = [
+                        dict(item)
+                        for item in components.get("dependencies") or []
+                        if isinstance(item, Mapping)
+                    ]
+                    activity = [state["updated_at"], manifest.get("created_at")]
+                    if current_kind == "project":
+                        # One governed catalog read owns this bounded batch. Avoid
+                        # re-entering the authoring SDK/access check for every
+                        # component in the application's row-formatting loop.
+                        for component in owned:
+                            ref = str(component.get("ref") or "")
+                            component_kind, _, component_id = ref.partition(":")
+                            if component_kind not in {"scenario", "skill"} or not component_id or any(separator in component_id for separator in ("/", "\\", ":")) or component_id in {".", ".."}:
+                                continue
+                            if ref not in component_activity:
+                                parent_root = self.scenarios_root if component_kind == "scenario" else self.skills_root
+                                component_activity[ref] = summary(parent_root / component_id, component_kind, component_id)["updated_at"]
+                            activity.append(component_activity[ref])
+                    primary = next(
+                        (item for item in owned if str(item.get("role") or "") == "primary"),
+                        owned[0] if owned else None,
+                    )
+                    dependency_refs = [
+                        str(item.get("ref") or "").strip()
+                        for item in dependencies
+                        if str(item.get("ref") or "").strip()
+                    ]
+                    if current_kind != "project":
+                        dependency_refs = list(manifest.get("depends") or [])
+                    item = {
+                        **metadata_observation,
+                        "kind": current_kind,
+                        "id": f"{current_kind}:{project_id}",
+                        "object_type": current_kind,
+                        "object_id": project_id,
+                        "name": str(manifest.get("name") or project_id),
+                        "title": title,
+                        "description": description,
+                        "subtitle": description or f"{current_kind} - {version}",
+                        "type": (
+                            "Project"
+                            if current_kind == "project"
+                            else "Scenario"
+                            if current_kind == "scenario"
+                            else "Skill"
+                        ),
+                        "type_i18n": {"key": f"builder.project_type.{current_kind}"},
+                        "stage": "Archive" if archived else "Prototype",
+                        "stage_i18n": {
+                            "key": "builder.project_stage.archive" if archived else "builder.project_stage.prototype"
+                        },
+                        "version": version,
+                        "stable": version or "-",
+                        "space": preview_id,
+                        "sync": "Current" if current else "Available in DEV",
+                        "sync_i18n": {
+                            "key": "builder.project_sync.current" if current else "builder.project_sync.available_dev"
+                        },
+                        "updated": (_latest_activity(activity) if current_kind == "project" else state["updated_at"]) or "DEV",
+                        "current": current,
+                        "archived": archived,
+                        "builder_llm_model": state["builder_llm_model"],
+                        "depends": dependency_refs,
+                        "manifest": manifest_path.name if manifest_path else None,
+                        "profiles": list(manifest.get("profiles") or []) if current_kind == "project" else [],
+                        "primary_ref": (
+                            str(primary.get("ref") or "").strip()
+                            if isinstance(primary, Mapping)
+                            else None
+                        ),
+                        "component_refs": [
+                            str(item.get("ref") or "").strip()
+                            for item in owned
+                            if str(item.get("ref") or "").strip()
+                        ],
+                        "entrypoints": [
+                            dict(item)
+                            for item in manifest.get("entrypoints") or []
+                            if isinstance(item, Mapping)
+                        ]
+                        if current_kind == "project"
+                        else [],
+                    }
+                    if isinstance(title_i18n, Mapping):
+                        item["title_i18n"] = dict(title_i18n)
+                    if isinstance(description_i18n, Mapping):
+                        item["description_i18n"] = dict(description_i18n)
+                        item["subtitle_i18n"] = dict(description_i18n)
+                    items.append(item)
+                    if len(items) >= bounded_limit:
+                        break
                 if len(items) >= bounded_limit:
                     break
-            if len(items) >= bounded_limit:
-                break
 
         # The native row observation is already complete. Prepare the optional
         # aggregate once, behind the background-work gate, not ahead of paint.
@@ -637,9 +641,9 @@ class BuilderProjectCatalogService:
                 item.update(final_observation)
         if total_ms >= 250:
             _log.warning(
-                "builder project catalog read source=%s rows=%s work=%s total_ms=%.1f metadata_ms=%.1f registry_ms=%.1f",
+                "builder project catalog read source=%s rows=%s work=%s total_ms=%.1f metadata_ms=%.1f registry_prepare_ms=%.1f",
                 metadata_observation.get("metadata_source", "native"),
-                len(items), work, total_ms, metadata_ms, registry_ms,
+                len(items), work, total_ms, metadata_ms, registry_prepare_ms,
             )
         return items
 
