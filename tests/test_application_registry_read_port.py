@@ -149,6 +149,63 @@ def test_browser_catalog_and_cbs_keep_owner_session_and_export_boundaries(reader
     assert rejected.status_code == 403 and "items" not in rejected.json() and secret not in rejected.text
 
 
+def test_browser_dashboard_exports_exact_versions_and_status_without_control_authority(reader, authority, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from adaos.apps.api import desktop_application_registry as api
+    from adaos.services.desktop_access import DesktopPrincipal
+
+    owner = authority.access.owner
+    guest = SubjectRef("user", "dashboard-guest")
+    authority.share(DesktopPrincipal(owner), "dashboard-room", guest)
+    local = {"X-AdaOS-Token": "owner-node-secret"}
+    paired = {**local, "X-AdaOS-Desktop-Credential": credential(authority, owner)}
+    visitor = {"X-AdaOS-Desktop-Credential": credential(authority, guest)}
+    target = "/api/node/yjs/webspaces/dashboard-room/application-registry/alpha/dashboard"
+    monkeypatch.setattr(api, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(api, "current_subnet_id", lambda: "subnet")
+    private = "private-dashboard-fixture-payload"
+    calls = []
+    revoke = False
+
+    def observe(application_id, *, webspace_id, view):
+        calls.append((application_id, webspace_id, view))
+        if application_id == "absent":
+            raise FileNotFoundError(application_id)
+        if revoke:
+            authority.access.revoke_session("session-" + owner.id, actor=owner)
+        return {"application": {"application_id": application_id, "display": {"title": "Alpha"},
+                                "publisher": {"display_name": "Publisher"}, "metadata": {"owner": private}},
+                "installed": True, "home": {"pinned": True}, "attention": {"status": "blocked", "message": private},
+                "dashboard": {"busy": True, "runtime": {"selected_version": "2.0.0", "selected_stage": "beta",
+                                                          "installed_version": "1.0.0", "credential": private},
+                              "operation": {"action": "finalize", "status": "failed", "phase": "publish_verify",
+                                            "task": {"status": "failed", "error": private, "progress": {"completed": 2, "total": 4}}},
+                              "positions": [{"id": "private_beta", "stage": "beta", "version": "2.0.0", "active": True,
+                                             "actions": {"finalize": {"arguments": {"secret": private}}}}]},
+                "effective_navigation": {"target": {"credential": private}}}
+
+    monkeypatch.setattr(sdk, "get_application", observe)
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api/node")
+    client = TestClient(app)
+    assert client.get(target, headers=visitor).status_code == 403 and calls == []
+    first = client.get(target, headers=paired)
+    assert first.status_code == 200 and first.headers["Cache-Control"] == "private, no-store"
+    value = first.json()
+    assert calls == [("alpha", "dashboard-room", "dashboard")]
+    assert value["administrative_controls"] is False and private not in first.text
+    assert value["dashboard"]["runtime"] == {"selected_version": "2.0.0", "selected_stage": "beta", "installed_version": "1.0.0"}
+    assert value["dashboard"]["operation"]["task"] == {"status": "failed", "progress": {"completed": 2, "total": 4}}
+    assert value["items"] == [{"id": "private_beta", "stage": "beta", "version": "2.0.0", "active": True}]
+    authorized = client.get(target, headers=local).json()
+    assert authorized == {**value, "administrative_controls": True}
+    assert client.get(target.replace("/alpha/", "/absent/"), headers=paired).status_code == 404
+    revoke = True
+    response = client.get(target, headers=paired)
+    assert response.status_code == 403 and "items" not in response.json() and private not in response.text
+
+
 def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_cut(catalog, tmp_path, monkeypatch):
     from jsonschema import Draft202012Validator
     from test_root_mcp_foundation import _make_client

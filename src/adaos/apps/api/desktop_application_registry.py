@@ -32,7 +32,7 @@ _NO_STORE = {"Cache-Control": "private, no-store"}
 
 def _read(
     principal: DesktopPrincipal, webspace_id: str, *,
-    query: dict[str, Any] | None = None, cbs_application_id: str | None = None,
+    query: dict[str, Any] | None = None, application_id: str | None = None, view: str = "summary",
 ) -> RegistryPage[dict[str, Any]]:
     if str(load_config().role or "").lower() != "hub":
         raise HTTPException(status_code=409, detail="hub_role_required")
@@ -60,8 +60,8 @@ def _read(
         cursor_codec=RegistryCursorCodec(encode_opaque_cursor, decode_opaque_cursor),
     )
     kwargs = {"actor": actor, "scope": scope, "read": RegistryReadConstraint()}
-    if cbs_application_id is not None:
-        return provider.get(f"application:{cbs_application_id}", view="cbs", **kwargs)
+    if application_id is not None:
+        return provider.get(f"application:{application_id}", view=view, **kwargs)
     return provider.query(query or {}, **kwargs)
 
 
@@ -134,6 +134,21 @@ async def desktop_application_cbs(
     webspace_id: str,
     application_id: Annotated[str, Path(pattern=r"^[a-z0-9][a-z0-9_.-]{0,127}$")],
 ) -> JSONResponse:
-    page = await asyncio.to_thread(_read, _principal(), webspace_id, cbs_application_id=application_id)
+    page = await asyncio.to_thread(_read, _principal(), webspace_id, application_id=application_id, view="cbs")
     _require_ready(page)
     return JSONResponse(page.records[0].value, headers=_NO_STORE)
+
+
+@router.get("/{application_id}/dashboard")
+async def desktop_application_dashboard(
+    webspace_id: str,
+    application_id: Annotated[str, Path(pattern=r"^[a-z0-9][a-z0-9_.-]{0,127}$")],
+) -> JSONResponse:
+    principal = _principal()
+    page = await asyncio.to_thread(_read, principal, webspace_id, application_id=application_id,
+                                   view="desktop_dashboard")
+    _require_ready(page)
+    # A Desktop session can observe the dashboard. The legacy action
+    # controls require the separately authenticated local node credential.
+    value = {**page.records[0].value, "administrative_controls": principal.session_id is None}
+    return JSONResponse(value, headers=_NO_STORE)

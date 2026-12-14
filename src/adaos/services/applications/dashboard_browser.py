@@ -1,0 +1,55 @@
+"""Compact Application dashboard for an authorized Desktop owner read."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+import re
+from typing import Any
+
+
+_REASON_CODE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,80}$")
+
+
+def browser_application_dashboard(model: Mapping[str, Any]) -> dict[str, Any]:
+    def fields(source: Mapping[str, Any] | None, *names: str) -> dict[str, Any]:
+        return {name: source[name] for name in names if source and name in source}
+
+    application = model["application"]
+    dashboard = model.get("dashboard") or {}
+    operation = dashboard.get("operation")
+    progress = None
+    if operation:
+        task = operation.get("task") or {}
+        lifecycle_operation = (model.get("lifecycle") or {}).get("operation") or {}
+        code = ((lifecycle_operation.get("execution_failure") or {}).get("code")
+                if operation.get("operation_id") and operation.get("operation_id") == lifecycle_operation.get("operation_id")
+                else None)
+        progress = {
+            **fields(operation, "action", "status", "phase", "target_version"),
+            **({"reason_code": code} if isinstance(code, str) and _REASON_CODE.fullmatch(code) else {}),
+            "task": {
+                **fields(task, "status", "started_at", "updated_at", "stage_id"),
+                "progress": fields(task.get("progress"), "completed", "total"),
+            },
+        }
+    return {
+        "application": {
+            "application_id": application["application_id"],
+            "display": fields(application.get("display"), "title", "summary", "categories"),
+            "publisher": fields(application.get("publisher"), "display_name"),
+        },
+        "installed": bool(model.get("installed")),
+        "home": {"pinned": bool((model.get("home") or {}).get("pinned"))},
+        "attention": fields(model.get("attention"), "status"),
+        "dashboard": {
+            **fields(dashboard, "busy", "freshness", "diagnostic"),
+            "runtime": fields(dashboard.get("runtime"), "installed_version", "installed_release_digest",
+                              "selected_version", "selected_release_digest", "selected_stage", "source",
+                              "admission", "integrity", "update_available", "auto_update_enabled"),
+            "operation": progress,
+        },
+        "items": [fields(row, "id", "scope", "stage", "version", "release_digest", "source", "active",
+                        "availability", "hidden_on_desktop", "available_at", "updated_at", "expires_at",
+                        "admission_kind", "update_version", "update_available_at")
+                  for row in (dashboard.get("positions") or ())[:5]],
+    }

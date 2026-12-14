@@ -45,6 +45,8 @@ _PACKAGE_IMPACT_COLLECTION = "applications:installed_package_impact"
 _PACKAGE_IMPACT_NAMESPACE = "application.registry.installed-package-impact.v1"
 _CBS_IMPACT_COLLECTION = "applications:installed_cbs_dependency_impact"
 _CBS_IMPACT_NAMESPACE = "application.registry.installed-cbs-dependency-impact.v1"
+_DASHBOARD_COLLECTION = "applications:desktop_dashboard"
+_DASHBOARD_NAMESPACE = "application.registry.desktop-dashboard.v1"
 _CURRENT_CUT_NAMESPACE = "application.registry.membership-cut.v1"
 _CHANGE_NAMESPACE = "application.registry.change-cut.v1"
 _CURRENT_CUT_FIELD_MASK = "application-membership.v1"
@@ -636,6 +638,8 @@ class ApplicationRegistryReadProvider:
         if not policy.allowed:
             return self._failure("denied", "registry_access_denied")
         prefix, separator, identity = str(resource_ref).partition(":")
+        if view == "desktop_dashboard" and prefix == "application" and separator and _ID.fullmatch(identity):
+            return self._get_desktop_dashboard(identity, actor=actor, scope=scope, read=read, policy=policy)
         if view == "cbs" and prefix == "application" and separator and _ID.fullmatch(identity):
             return self._get_cbs_summary(identity, actor=actor, scope=scope, read=read, policy=policy)
         if view != "summary":
@@ -650,6 +654,32 @@ class ApplicationRegistryReadProvider:
             exact_application_id=identity if prefix == "application" else None,
             exact_project_id=identity if prefix == "project" else None,
             exact_resource_ref=f"{prefix}:{identity}",
+        )
+
+    def _get_desktop_dashboard(
+        self, application_id: str, *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        from adaos.sdk.applications import get_application
+        from .dashboard_browser import browser_application_dashboard
+
+        if scope.kind != "webspace":
+            return self._failure("unsupported", "desktop_dashboard_requires_webspace")
+        resource_ref = f"application:{application_id}"
+
+        def observe(_offset: int) -> _AddressedPage | RegistryPage:
+            try:
+                model = get_application(application_id, webspace_id=scope.id, view="dashboard")
+            except FileNotFoundError:
+                return self._failure("not_found", "application_not_found")
+            value = browser_application_dashboard(model)
+            revision = canonical_payload_digest(value)
+            return _AddressedPage(revision, (RegistryRecord(resource_ref, revision, value),), False)
+
+        return self._read_addressed_page(
+            observe, identity={"resource_ref": resource_ref}, actor=actor, scope=scope, read=read,
+            policy=policy, cursor=None, collection=_DASHBOARD_COLLECTION, namespace=_DASHBOARD_NAMESPACE,
+            field_mask="dashboard", profile="desktop_dashboard",
         )
 
     def _get_cbs_summary(
