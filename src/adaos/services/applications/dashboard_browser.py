@@ -8,14 +8,26 @@ from typing import Any
 
 
 _REASON_CODE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,80}$")
+_CONTROL_FIELDS = (
+    "active_release", "application", "attention", "auto_update_enabled", "channels", "conditions", "dashboard",
+    "effective_navigation", "effective_release", "execution_placement", "home", "installation",
+    "installation_summary", "installed", "installed_release", "lifecycle", "local_development",
+    "marketplace_release", "prerelease_following", "prerelease_release", "readme", "setup", "subscription",
+    "update_available", "use_prerelease",
+)
 
 
-def browser_application_dashboard(model: Mapping[str, Any]) -> dict[str, Any]:
+def browser_application_dashboard(model: Mapping[str, Any], *, administrative_controls: bool = False) -> dict[str, Any]:
     def fields(source: Mapping[str, Any] | None, *names: str) -> dict[str, Any]:
         return {name: source[name] for name in names if source and name in source}
 
     application = model["application"]
     dashboard = model.get("dashboard") or {}
+    positions = (dashboard.get("positions") or ())[:5]
+    if administrative_controls:
+        # This is the compatibility shape of the existing node-owner Dashboard.
+        # The direct node credential admits these controls independently of pairing.
+        return {**fields(model, *_CONTROL_FIELDS), "items": list(positions), "administrative_controls": True}
     operation = dashboard.get("operation")
     progress = None
     if operation:
@@ -48,8 +60,9 @@ def browser_application_dashboard(model: Mapping[str, Any]) -> dict[str, Any]:
                               "admission", "integrity", "update_available", "auto_update_enabled"),
             "operation": progress,
         },
-        "items": [fields(row, "id", "scope", "stage", "version", "release_digest", "source", "active",
+        "items": [fields(row, "id", "scope", "stage", "version", "source", "active",
                         "availability", "hidden_on_desktop", "available_at", "updated_at", "expires_at",
                         "admission_kind", "update_version", "update_available_at")
-                  for row in (dashboard.get("positions") or ())[:5]],
+                  for row in positions],
+        "administrative_controls": False,
     }

@@ -199,7 +199,9 @@ def test_browser_dashboard_exports_exact_versions_and_status_without_control_aut
     assert value["dashboard"]["operation"]["task"] == {"status": "failed", "progress": {"completed": 2, "total": 4}}
     assert value["items"] == [{"id": "private_beta", "stage": "beta", "version": "2.0.0", "active": True}]
     authorized = client.get(target, headers=local).json()
-    assert authorized == {**value, "administrative_controls": True}
+    assert authorized["administrative_controls"] is True
+    assert authorized["items"][0]["actions"]["finalize"]["arguments"] == {"secret": private}
+    assert "effective_navigation" in authorized and authorized["items"] == authorized["dashboard"]["positions"]
     assert client.get(target.replace("/alpha/", "/absent/"), headers=paired).status_code == 404
     revoke = True
     response = client.get(target, headers=paired)

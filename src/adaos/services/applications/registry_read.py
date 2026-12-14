@@ -47,6 +47,7 @@ _CBS_IMPACT_COLLECTION = "applications:installed_cbs_dependency_impact"
 _CBS_IMPACT_NAMESPACE = "application.registry.installed-cbs-dependency-impact.v1"
 _DASHBOARD_COLLECTION = "applications:desktop_dashboard"
 _DASHBOARD_NAMESPACE = "application.registry.desktop-dashboard.v1"
+OWNER_DESKTOP_DASHBOARD_CONTROLS = "node_owner_application_dashboard_controls"
 _CURRENT_CUT_NAMESPACE = "application.registry.membership-cut.v1"
 _CHANGE_NAMESPACE = "application.registry.change-cut.v1"
 _CURRENT_CUT_FIELD_MASK = "application-membership.v1"
@@ -666,13 +667,15 @@ class ApplicationRegistryReadProvider:
         if scope.kind != "webspace":
             return self._failure("unsupported", "desktop_dashboard_requires_webspace")
         resource_ref = f"application:{application_id}"
+        administrative_controls = (policy.visibility_ref == OWNER_DESKTOP_DASHBOARD_CONTROLS
+                                   and actor.actor.kind == "user" and actor.session is None)
 
         def observe(_offset: int) -> _AddressedPage | RegistryPage:
             try:
                 model = get_application(application_id, webspace_id=scope.id, view="dashboard")
             except FileNotFoundError:
                 return self._failure("not_found", "application_not_found")
-            value = browser_application_dashboard(model)
+            value = browser_application_dashboard(model, administrative_controls=administrative_controls)
             revision = canonical_payload_digest(value)
             return _AddressedPage(revision, (RegistryRecord(resource_ref, revision, value),), False)
 

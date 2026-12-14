@@ -15,7 +15,7 @@ from adaos.ports.resource_registry import (
     DEFAULT_REGISTRY_PAGE_ITEMS, MAX_REGISTRY_CURSOR_LENGTH, MAX_REGISTRY_PAGE_ITEMS,
     RegistryCursorCodec, RegistryPage, RegistryPolicyObservation, RegistryReadConstraint,
 )
-from adaos.services.applications.registry_read import ApplicationRegistryReadProvider
+from adaos.services.applications.registry_read import ApplicationRegistryReadProvider, OWNER_DESKTOP_DASHBOARD_CONTROLS
 from adaos.services.bootstrap import load_config
 from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
 from adaos.services.personalization_runtime import current_subnet_id
@@ -53,7 +53,9 @@ def _read(
                 return RegistryPolicyObservation(False)
         except CallerAccessDenied:
             return RegistryPolicyObservation(False)
-        return RegistryPolicyObservation(True, "owner_application_browser")
+        visibility = (OWNER_DESKTOP_DASHBOARD_CONTROLS if view == "desktop_dashboard" and principal.session_id is None
+                      else "owner_application_browser")
+        return RegistryPolicyObservation(True, visibility)
 
     provider = ApplicationRegistryReadProvider(
         authority_ref=ScopeRef("subnet", current_subnet_id()).ref(), authorize=authorize,
@@ -144,11 +146,7 @@ async def desktop_application_dashboard(
     webspace_id: str,
     application_id: Annotated[str, Path(pattern=r"^[a-z0-9][a-z0-9_.-]{0,127}$")],
 ) -> JSONResponse:
-    principal = _principal()
-    page = await asyncio.to_thread(_read, principal, webspace_id, application_id=application_id,
+    page = await asyncio.to_thread(_read, _principal(), webspace_id, application_id=application_id,
                                    view="desktop_dashboard")
     _require_ready(page)
-    # A Desktop session can observe the dashboard. The legacy action
-    # controls require the separately authenticated local node credential.
-    value = {**page.records[0].value, "administrative_controls": principal.session_id is None}
-    return JSONResponse(value, headers=_NO_STORE)
+    return JSONResponse(page.records[0].value, headers=_NO_STORE)
