@@ -1020,27 +1020,29 @@ class ApplicationNavigationProjection:
         self._finish(intent, lambda con: apply_grant_reference(con, value))
 
     def access_grant_references(
-        self, application_id: str, subject_ref: str,
+        self, application_id: str, subject_ref: str | None = None,
     ) -> tuple[AccessGrantReference, ...] | None:
-        """One addressed read cut; empty is distinct from unprepared."""
+        """Read one Application's grants, optionally for a single subject."""
         outcome = "unavailable"
         try:
             with self._read() as con:
-                if con is None:
+                if self._current_state(con) is None:
                     outcome = "unprepared_fallback"
                     return None
-                state = self._state(con)
-                if state["ready"] == 0 or state["profile_version"] != NAVIGATION_PROFILE_VERSION:
-                    outcome = "unprepared_fallback"
-                    return None
-                if state["ready"] != 1:
-                    raise NavigationProjectionUnavailable("registry_rebuilding")
-                if con.execute(
-                    """SELECT 1 FROM application_navigation_dirty_ref
-                       WHERE application_id=? AND view='access_grant_subject'
-                         AND presentation_ref=? LIMIT 1""",
-                    (application_id, subject_ref),
-                ).fetchone():
+                if subject_ref is None:
+                    pending = con.execute(
+                        """SELECT 1 FROM application_navigation_intent
+                           WHERE application_id=? AND fact LIKE 'grant:%' LIMIT 1""",
+                        (application_id,),
+                    ).fetchone()
+                else:
+                    pending = con.execute(
+                        """SELECT 1 FROM application_navigation_dirty_ref
+                           WHERE application_id=? AND view='access_grant_subject'
+                             AND presentation_ref=? LIMIT 1""",
+                        (application_id, subject_ref),
+                    ).fetchone()
+                if pending:
                     raise NavigationProjectionUnavailable("addressed_grant_projection_pending")
                 outcome = "indexed"
                 return grant_references(con, application_id, subject_ref)

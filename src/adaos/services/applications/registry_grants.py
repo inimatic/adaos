@@ -62,10 +62,15 @@ def apply_grant_reference(con: sqlite3.Connection, grant: ApplicationAccessGrant
     )
 
 
-def grant_references(con: sqlite3.Connection, application_id: str, subject_ref: str) -> tuple[AccessGrantReference, ...]:
+def grant_references(
+    con: sqlite3.Connection, application_id: str, subject_ref: str | None = None,
+) -> tuple[AccessGrantReference, ...]:
+    query = """SELECT grant_id,application_id,subject_ref,revision,record_digest
+               FROM application_access_grant_ref WHERE application_id=?"""
+    params = (application_id,)
+    if subject_ref is not None:
+        query += " AND subject_ref=?"
+        params += (subject_ref,)
     return tuple(AccessGrantReference(*row) for row in con.execute(
-        """SELECT grant_id,application_id,subject_ref,revision,record_digest
-           FROM application_access_grant_ref
-           WHERE application_id=? AND subject_ref=? ORDER BY grant_id""",
-        (application_id, subject_ref),
+        query + " ORDER BY grant_id", params,
     ))

@@ -16,6 +16,7 @@ from adaos.services.applications.access import (
     deferred_application_access_audit_queue_snapshot,
     decision_input_cache_diagnostics_snapshot,
 )
+from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 from adaos.services.applications.runtime import (
     get_application_distribution_service,
     get_application_service,
@@ -54,14 +55,16 @@ def _candidate_release(application_id: str, candidate_id: str):
 
 def _raise_access_error(exc: Exception) -> None:
     name = type(exc).__name__
+    detail = {"error": name, "message": str(exc)}
     status = 409 if name == "ApplicationRevisionConflict" else 400
     if isinstance(exc, FileNotFoundError):
         status = 404
     elif isinstance(exc, PermissionError):
         status = 403
-    raise HTTPException(
-        status_code=status, detail={"error": name, "message": str(exc)}
-    ) from exc
+    elif isinstance(exc, NavigationProjectionUnavailable):
+        status = 409
+        detail["reason_code"] = exc.reason_code
+    raise HTTPException(status_code=status, detail=detail) from exc
 
 
 class GrantRequest(BaseModel):
@@ -384,11 +387,14 @@ def access_reviews(
     stale_days: int = 90,
     ctx: AgentContext = Depends(get_ctx),
 ) -> dict[str, Any]:
-    return {
-        "findings": _management(ctx).access_reviews(
-            application_id=application_id, stale_days=stale_days
-        )
-    }
+    try:
+        return {
+            "findings": _management(ctx).access_reviews(
+                application_id=application_id, stale_days=stale_days
+            )
+        }
+    except NavigationProjectionUnavailable as exc:
+        _raise_access_error(exc)
 
 
 @router.get("/application-access/applications/{application_id}/update-review")

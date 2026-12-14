@@ -54,6 +54,31 @@ def test_current_addressed_grant_reads_only_matching_authority(grants, monkeypat
     assert calls == [grants.alice.grant_id]
 
 
+def test_current_application_grant_set_stays_with_its_owner(grants, monkeypatch):
+    from test_application_registry_navigation import application
+
+    store = grants.store
+    store.save_application(application("other"), expected_revision=0)
+    other = replace(grants.alice, application_id="other", grant_id="appgrant.other-fixture")
+    store.save_application_access_grant(other, expected_revision=0)
+    expected = store.list_application_access_grants("family_tasks")
+    reads = []
+    native = store.get_application_access_grant
+
+    def read(grant_id):
+        reads.append(grant_id)
+        return native(grant_id)
+
+    monkeypatch.setattr(store, "get_application_access_grant", read)
+    monkeypatch.setattr(store, "_list_current",
+                        lambda *a, **kw: pytest.fail("a prepared Application review must not scan unrelated grants"))
+    grants.nav.begin_access_grant(replace(other, revision=2, status="revoked"))
+    assert store.list_application_access_grants("family_tasks", require_addressed=True) == expected
+    assert sorted(reads) == sorted((grants.alice.grant_id, grants.bob.grant_id))
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_grant_projection_pending"):
+        store.list_application_access_grants("other", require_addressed=True)
+
+
 def test_access_change_does_not_invalidate_catalog_or_other_subject(grants):
     nav = grants.nav
     before = nav.diagnostics()
@@ -100,6 +125,8 @@ store.save_application_access_grant(replace(grant,status="revoked",revision=gran
     assert result.returncode == 37
     with pytest.raises(NavigationProjectionUnavailable, match="addressed_grant_projection_pending"):
         addressed(grants, "user:alice")
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_grant_projection_pending"):
+        grants.store.list_application_access_grants("family_tasks", require_addressed=True)
     assert addressed(grants, "user:bob") == (grants.bob,)
     assert grants.nav.desktop_catalog_cut(space="workspace")
     raw = grants.store.get_application_access_grant(grants.alice.grant_id)
@@ -107,6 +134,9 @@ store.save_application_access_grant(replace(grant,status="revoked",revision=gran
     recovery = grants.nav.recover_pending(grants.store, older_than_seconds=0)
     assert recovery["recovered"] == 1
     assert addressed(grants, "user:alice") == (raw,)
+    assert {item.grant_id: item.status for item in grants.store.list_application_access_grants("family_tasks")} == {
+        raw.grant_id: raw.status, grants.bob.grant_id: grants.bob.status,
+    }
 
 
 def test_membership_change_between_owner_reads_cannot_deliver_old_cut(grants, monkeypatch):
@@ -137,9 +167,25 @@ def test_existing_reference_checks_actual_record_digest(grants):
     atomic_write_json(path, changed.to_dict())
     with pytest.raises(NavigationProjectionUnavailable, match="access_grant_source_changed"):
         addressed(grants, "user:alice")
+    with pytest.raises(NavigationProjectionUnavailable, match="access_grant_source_changed"):
+        grants.store.list_application_access_grants("family_tasks", require_addressed=True)
     assert addressed(grants, "user:bob") == (grants.bob,)
     grants.nav.rebuild(grants.store)
     assert addressed(grants, "user:alice") == (changed,)
+
+
+def test_deletion_still_checks_native_grant_absence(grants):
+    from test_application_registry_navigation import application
+
+    store = grants.store
+    store.save_application(application("unpublished"), expected_revision=0)
+    unindexed = replace(grants.alice, application_id="unpublished", grant_id="appgrant.unindexed-fixture")
+    path = store._current_path("application_access_grants", unindexed.grant_id)
+    atomic_write_json(path, unindexed.to_dict())
+
+    assert store.list_application_access_grants("unpublished", require_addressed=True) == ()
+    with pytest.raises(ApplicationStoreError, match="access-bearing Application cannot be deleted"):
+        store.delete_unpublished_application("unpublished", expected_revision=1)
 
 
 def test_grant_identity_cannot_move_to_another_subject(grants):

@@ -649,7 +649,8 @@ class ApplicationStore:
                 or self.read_application_runtime_channel(application_id, authority_only=True).selected_edition is not None
                 or bool(ApplicationRuntimeChannel(self.state_dir, application_id).pending_transitions())
                 or bool(self.list_grants(application_id))
-                or bool(self.list_application_access_grants(application_id))
+                # Deletion depends on authoritative absence of native grants.
+                or any(item.application_id == application_id for item in self.list_application_access_grants())
             )
             if referenced:
                 raise ApplicationStoreError(
@@ -1834,7 +1835,7 @@ class ApplicationStore:
         subject_ref: str | None = None,
         require_addressed: bool = False,
     ) -> tuple[ApplicationAccessGrant, ...]:
-        if application_id is not None and subject_ref is not None:
+        if application_id is not None:
             addressed = self.addressed_application_access_grants(application_id, subject_ref)
             if addressed is not None:
                 return addressed
@@ -1849,7 +1850,7 @@ class ApplicationStore:
         return tuple(sorted(values, key=lambda item: (item.updated_at, item.grant_id), reverse=True))
 
     def addressed_application_access_grants(
-        self, application_id: str, subject_ref: str,
+        self, application_id: str, subject_ref: str | None = None,
     ) -> tuple[ApplicationAccessGrant, ...] | None:
         """Hydrate the relevant current owner records between two addressed cuts.
 
