@@ -364,3 +364,77 @@ def test_federated_public_facts_require_the_pinned_root_and_an_unambiguous_targe
     assert federation.observe_release(root, public["application_id"], public["release_digest"], now=NOW) == {
         "state": "not_observed",
     }
+
+
+def test_local_owner_can_import_and_repair_the_exact_federated_catalog(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from typer.testing import CliRunner
+
+    from adaos.apps.cli.commands import applications as cli
+    from adaos.services import runtime_identity
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.store import ApplicationStore
+
+    state = tmp_path / "receiver"
+    registry = ApplicationRegistryProjection(state)
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: state))
+    monkeypatch.setattr(cli, "get_ctx", lambda: ctx)
+    authority = _authority(tmp_path / "first")
+    other = _authority(tmp_path / "other")
+    pin, other_pin = (item.signers["root"].key_id for item in (authority, other))
+    bundle_path = tmp_path / "signed-bundle.json"
+    bundle = authority.publish((_target(authority),))
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+    request = ["--metadata-root-key-id", pin, "--bundle", str(bundle_path)]
+    runner = CliRunner()
+
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: False)
+    denied = runner.invoke(cli.app, ["import-federated-catalog", *request])
+    assert denied.exit_code == 1 and json.loads(denied.output) == {
+        "status": "denied", "reason_code": "application_registry_owner_required",
+    }
+    assert registry.federation.catalog_diagnostics(pin)["status"] == "not_observed"
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    outcome = runner.invoke(cli.app, ["import-federated-catalog", *request])
+    assert outcome.exit_code == 0, outcome.output
+    initial = json.loads(outcome.output)
+    assert initial["status"] == "current" and initial["projected_public_release_count"] == initial["public_release_count"] == 1
+    registry.federation.import_catalog(other_pin, other.publish((_target(other),)))
+    other_before = registry.federation.catalog_diagnostics(other_pin)
+
+    target = _target(authority)
+    with closing(registry._connect()) as con, con:
+        [retained] = con.execute("SELECT * FROM federated_application_fact WHERE authority_ref=?", (f"metadata-root:{pin}",)).fetchall()
+        con.execute("DELETE FROM federated_application_fact WHERE fact_id=?", (retained["fact_id"],))
+    observed = runner.invoke(cli.app, ["federation-diagnostics", "--metadata-root-key-id", pin])
+    damaged = json.loads(observed.output)
+    assert observed.exit_code == 0 and damaged["status"] == "inconsistent"
+    assert damaged["public_release_count"] == 1 and damaged["projected_public_release_count"] == 0
+    replay = runner.invoke(cli.app, ["import-federated-catalog", *request])
+    assert replay.exit_code == 1 and json.loads(replay.output)["status"] == "inconsistent"
+
+    extra = {**dict(retained), "fact_id": "unexpected", "application_id": "extra"}
+    with closing(registry._connect()) as con, con:
+        con.execute("""INSERT INTO federated_application_fact(fact_id,fact_family,origin_ref,authority_ref,application_id,release_digest,
+                       observed_at,expires_at,trust_status,replay_key,payload_digest,payload_json)
+                       VALUES(:fact_id,:fact_family,:origin_ref,:authority_ref,:application_id,:release_digest,
+                              :observed_at,:expires_at,:trust_status,:replay_key,:payload_digest,:payload_json)""", extra)
+    repaired = runner.invoke(cli.app, ["import-federated-catalog", *request, "--repair"])
+    assert repaired.exit_code == 0, repaired.output
+    assert json.loads(repaired.output) == initial
+    record = registry.federation.observe_release(pin, target["application_id"], target["release_digest"])
+    assert record["state"] == "current" and record["release"]["status"] == "active"
+    assert registry.federation.catalog_diagnostics(other_pin) == other_before
+    with closing(registry._connect()) as con:
+        assert con.execute("SELECT count(*) FROM federated_application_fact WHERE fact_id='unexpected'").fetchone()[0] == 0
+
+    newer = authority.publish((_target(authority, status="yanked"),))
+    bundle_path.write_text(json.dumps(newer), encoding="utf-8")
+    assert runner.invoke(cli.app, ["import-federated-catalog", *request]).exit_code == 0
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+    rollback = runner.invoke(cli.app, ["import-federated-catalog", *request, "--repair"])
+    assert rollback.exit_code == 1 and "rollback" in json.loads(rollback.output)["detail"]
+    assert registry.federation.observe_release(pin, target["application_id"], target["release_digest"])["release"]["status"] == "yanked"
+    store = ApplicationStore(state)
+    assert store.list_applications() == store.list_installations() == ()

@@ -134,6 +134,7 @@ class ApplicationFederationProjection:
 
     def import_catalog(
         self, pinned_root_key_id: str, bundle: Mapping[str, Any], *, now: datetime | None = None,
+        repair: bool = False,
     ) -> int:
         """Project a complete target snapshot through this Core's pinned trust state."""
         client = self.metadata_client(pinned_root_key_id)
@@ -143,12 +144,6 @@ class ApplicationFederationProjection:
         metadata_key = _catalog_key(authority)
         receipt = {"bundle_digest": snapshot.bundle_digest, "observed_at": snapshot.observed_at.isoformat(),
                    "expires_at": snapshot.expires_at.isoformat(), "public_release_count": len(releases)}
-        rows = [(
-            _fact_id(authority, record["application_id"], record["release_digest"]),
-            _RELEASE_FAMILY, record["publisher_ref"], authority, record["application_id"], record["release_digest"],
-            snapshot.observed_at.isoformat(), snapshot.expires_at.isoformat(), "verified", snapshot.bundle_digest,
-            canonical_payload_digest(record), canonical_json_bytes(record).decode("utf-8"),
-        ) for record in releases]
         with mutation_lock(client.lock_path, timeout_s=30.0):
             if client.accepted_bundle_digest() != snapshot.bundle_digest:
                 raise TrustedMetadataError("signed Application catalog changed during projection")
@@ -157,7 +152,15 @@ class ApplicationFederationProjection:
                 if previous is not None:
                     old, _ = previous
                     if all(old[key] == receipt[key] for key in ("bundle_digest", "expires_at", "public_release_count")):
-                        return len(rows)
+                        if not repair:
+                            return len(releases)
+                        receipt = old
+            rows = [(
+                _fact_id(authority, record["application_id"], record["release_digest"]),
+                _RELEASE_FAMILY, record["publisher_ref"], authority, record["application_id"], record["release_digest"],
+                receipt["observed_at"], receipt["expires_at"], "verified", snapshot.bundle_digest,
+                canonical_payload_digest(record), canonical_json_bytes(record).decode("utf-8"),
+            ) for record in releases]
             with self.registry.navigation._write() as con:
                 con.executemany("""
                     INSERT INTO federated_application_fact(
@@ -165,13 +168,19 @@ class ApplicationFederationProjection:
                         observed_at,expires_at,trust_status,replay_key,payload_digest,payload_json
                     ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(fact_id) DO UPDATE SET
-                        origin_ref=excluded.origin_ref,observed_at=excluded.observed_at,expires_at=excluded.expires_at,
+                        fact_family=excluded.fact_family,origin_ref=excluded.origin_ref,authority_ref=excluded.authority_ref,
+                        application_id=excluded.application_id,release_digest=excluded.release_digest,
+                        observed_at=excluded.observed_at,expires_at=excluded.expires_at,
                         trust_status=excluded.trust_status,replay_key=excluded.replay_key,
                         payload_digest=excluded.payload_digest,payload_json=excluded.payload_json
                     """, rows)
-                con.execute("""
-                    DELETE FROM federated_application_fact WHERE authority_ref=? AND fact_family=? AND replay_key<>?
-                    """, (authority, _RELEASE_FAMILY, snapshot.bundle_digest))
+                if repair:
+                    con.execute("""DELETE FROM federated_application_fact WHERE authority_ref=? AND fact_family=?
+                                   AND fact_id NOT IN (SELECT value FROM json_each(?))""",
+                                (authority, _RELEASE_FAMILY, json.dumps([row[0] for row in rows])))
+                else:
+                    con.execute("""DELETE FROM federated_application_fact WHERE authority_ref=? AND fact_family=? AND replay_key<>?""",
+                                (authority, _RELEASE_FAMILY, snapshot.bundle_digest))
                 self.registry._set_meta(con, metadata_key, receipt)
         return len(rows)
 
@@ -187,6 +196,9 @@ class ApplicationFederationProjection:
                 return payload | {"status": "not_observed", "reason_code": "federated_catalog_trust_unobserved"}
             with self.registry.navigation._read() as con:
                 stored = self.registry._get_meta(con, _catalog_key(authority)) if con else None
+                count = con.execute("""SELECT count(*) FROM federated_application_fact
+                                       WHERE authority_ref=? AND fact_family=? AND replay_key=? AND trust_status='verified'""",
+                                    (authority, _RELEASE_FAMILY, accepted)).fetchone()[0] if con else 0
             if client.accepted_bundle_digest() != accepted:
                 return payload | {"status": "changing", "reason_code": "federated_catalog_changed_during_read"}
         except (OSError, sqlite3.Error, RuntimeError, ValueError):
@@ -201,10 +213,15 @@ class ApplicationFederationProjection:
             return payload | {"status": "receipt_incomplete", "reason_code": "federated_catalog_receipt_unprepared"}
         recorded, expires_at = receipt
         expired = (now or datetime.now(timezone.utc)).astimezone(timezone.utc) >= expires_at
+        status, reason = "current", None
+        if expired:
+            status, reason = "stale", "federated_catalog_expired"
+        elif count != recorded["public_release_count"]:
+            status, reason = "inconsistent", "federated_catalog_projection_inconsistent"
         return payload | {
-            "status": "stale" if expired else "current", "reason_code": "federated_catalog_expired" if expired else None,
+            "status": status, "reason_code": reason,
             "observed_at": recorded["observed_at"], "expires_at": recorded["expires_at"],
-            "public_release_count": recorded["public_release_count"],
+            "public_release_count": recorded["public_release_count"], "projected_public_release_count": count,
         }
 
     def observe_release(

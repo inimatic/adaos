@@ -557,6 +557,8 @@ class ApplicationRegistryProjection:
             );
             CREATE INDEX IF NOT EXISTS federated_application_fact_freshness
                 ON federated_application_fact(fact_family, application_id, trust_status, expires_at);
+            CREATE INDEX IF NOT EXISTS federated_application_fact_authority
+                ON federated_application_fact(authority_ref, fact_family, replay_key, trust_status);
 
             CREATE TABLE IF NOT EXISTS projection_journal(
                 operation_id TEXT PRIMARY KEY,

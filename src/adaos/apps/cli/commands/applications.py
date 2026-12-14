@@ -1,5 +1,6 @@
 """Local owner lifecycle control, available even when all app UIs expired."""
 import json
+from pathlib import Path
 from typing import Optional
 
 import typer
@@ -105,3 +106,55 @@ def recover(operation_id: str, plan_digest: str):
     from adaos.services.applications.operation_recovery import recover_core_operation
     _print(recover_core_operation(_owner(), operation_id, plan_digest=plan_digest,
         **_authority("applications.recover")))
+
+
+def _federation():
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    return ApplicationRegistryProjection(Path(_owner().paths.state_dir())).federation
+
+
+@app.command("import-federated-catalog")
+def import_federated_catalog(
+    metadata_root_key_id: str = typer.Option(..., "--metadata-root-key-id", help="Pinned metadata authority key digest."),
+    bundle_path: Path = typer.Option(..., "--bundle", exists=True, dir_okay=False, readable=True,
+                                    help="Signed catalog bundle from this metadata authority."),
+    repair: bool = typer.Option(False, "--repair", help="Rebuild the projection of this authority from the verified bundle."),
+):
+    """Admit public release observations from a pinned metadata authority."""
+    from adaos.domain.artifact_release import canonical_payload_digest
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.applications.trusted_metadata import TrustedMetadataError
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    if not runtime_shared_state_write_authorized():
+        _print({"status": "denied", "reason_code": "application_registry_owner_required"})
+        raise typer.Exit(1)
+    federation = _federation()
+    try:
+        with bundle_path.open(encoding="utf-8-sig") as stream:
+            bundle = json.load(stream)
+        if not isinstance(bundle, dict):
+            raise ValueError("The signed catalog bundle must contain an object.")
+        count = federation.import_catalog(metadata_root_key_id, bundle, repair=repair)
+        diagnostic = federation.catalog_diagnostics(metadata_root_key_id)
+    except (OSError, ValueError, TrustedMetadataError, NavigationProjectionUnavailable) as exc:
+        _print({"status": "rejected", "detail": str(exc)[:280]})
+        raise typer.Exit(1) from exc
+    submitted = canonical_payload_digest(bundle)
+    _print({**diagnostic, "submitted_bundle_digest": submitted, "submitted_public_release_count": count})
+    if diagnostic["status"] != "current" or diagnostic.get("projected_bundle_digest") != submitted:
+        raise typer.Exit(1)
+
+
+@app.command("federation-diagnostics")
+def federation_diagnostics(
+    metadata_root_key_id: str = typer.Option(..., "--metadata-root-key-id", help="Pinned metadata authority key digest."),
+):
+    """Observe the accepted and projected catalog for one metadata authority."""
+    from adaos.services.applications.trusted_metadata import TrustedMetadataError
+
+    try:
+        _print(_federation().catalog_diagnostics(metadata_root_key_id))
+    except TrustedMetadataError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--metadata-root-key-id") from exc
