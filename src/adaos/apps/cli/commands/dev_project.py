@@ -241,12 +241,15 @@ def registry_rebuild(
 def registry_recover(
     limit: int = typer.Option(16, "--limit", min=1, max=100),
     json_output: bool = typer.Option(False, "--json"),
-    project_id: str | None = typer.Option(None, "--project-id", help="Recover the projection of one corrected DEV manifest."),
+    project_id: str | None = typer.Option(None, "--project-id", help="Recover the projection of one corrected Project manifest."),
+    workspace: bool = typer.Option(False, "--workspace", help="Address a Project in the node's Workspace."),
 ) -> None:
     """Reconcile exact pending Application registry obligations, not effects."""
+    if workspace and project_id is None:
+        raise typer.BadParameter("Specify an exact --project-id for Workspace recovery.", param_hint="--workspace")
     if project_id is not None:
         try:
-            recovered = compositions.recover_registry_project_source(project_id)
+            recovered = compositions.recover_registry_project_source(project_id, workspace=workspace)
         except compositions.ProjectCompositionError as exc:
             raise typer.BadParameter(str(exc)) from exc
         if json_output:
@@ -296,12 +299,18 @@ def registry_discard_snapshot(
 @app.command("registry-diagnostics")
 def registry_diagnostics(
     json_output: bool = typer.Option(False, "--json"),
-    project_id: str | None = typer.Option(None, "--project-id", help="Observe one DEV Project manifest and its validation report."),
+    project_id: str | None = typer.Option(None, "--project-id", help="Observe one Project manifest and its validation report."),
+    workspace: bool = typer.Option(False, "--workspace", help="Address a Project in the node's Workspace."),
 ) -> None:
     """Show private Application registry projection diagnostics."""
 
+    if workspace and project_id is None:
+        raise typer.BadParameter("Specify an exact --project-id for Workspace diagnostics.", param_hint="--workspace")
     if project_id is not None:
-        result = compositions.inspect_registry_project_source(project_id)
+        try:
+            result = compositions.inspect_registry_project_source(project_id, workspace=workspace)
+        except compositions.ProjectCompositionError as exc:
+            raise typer.BadParameter(str(exc)) from exc
         if json_output:
             _echo(result, json_output=True)
         else:

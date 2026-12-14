@@ -1667,13 +1667,32 @@ class ApplicationRegistryProjection:
         self, path: Path, *, parser: Callable[[bytes, bytes], Mapping[str, Any]], schema_bytes: bytes
     ) -> None:
         """Refresh one source under the caller's development-source write lock."""
+        self._refresh_project_manifest(path, parser=parser, schema_bytes=schema_bytes,
+                                       application_source_kind=DEVELOPMENT_PROJECT_SOURCE_KIND,
+                                       manifest_source_kind=DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND)
+
+    def refresh_workspace_manifest(
+        self, path: Path, *, parser: Callable[[bytes, bytes], Mapping[str, Any]], schema_bytes: bytes,
+    ) -> None:
+        """Refresh the exact Workspace compatibility row and its derived relations."""
+        self._refresh_project_manifest(path, parser=parser, schema_bytes=schema_bytes,
+                                       application_source_kind=WORKSPACE_PROJECT_SOURCE_KIND,
+                                       manifest_source_kind=WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)
+
+    def _refresh_project_manifest(
+        self, path: Path, *, parser: Callable[[bytes, bytes], Mapping[str, Any]], schema_bytes: bytes,
+        application_source_kind: str, manifest_source_kind: str,
+    ) -> None:
         raw = path.read_bytes()
         source_digest = _project_projection_source_digest(raw, _project_readme(path))
         project = parser(raw, schema_bytes)
         if project.get("id") != path.parent.name:
             raise ValueError("The Project manifest identity differs from its source directory")
-        self.upsert_development_project(project, manifest_path=path, schema_bytes=schema_bytes,
-                                        expected_source_digest=source_digest)
+        self._upsert_project_manifest(project, manifest_path=path, schema_bytes=schema_bytes,
+                                      application_source_kind=application_source_kind,
+                                      manifest_source_kind=manifest_source_kind,
+                                      validator_version=APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
+                                      expected_source_digest=source_digest)
 
     def upsert_development_project(
         self,
@@ -1684,45 +1703,68 @@ class ApplicationRegistryProjection:
         validator_version: str = APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
         expected_source_digest: str | None = None,
     ) -> dict[str, Any]:
+        return self._upsert_project_manifest(
+            project, manifest_path=manifest_path, schema_bytes=schema_bytes,
+            application_source_kind=DEVELOPMENT_PROJECT_SOURCE_KIND,
+            manifest_source_kind=DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND,
+            validator_version=validator_version, expected_source_digest=expected_source_digest,
+        )
+
+    def _upsert_project_manifest(
+        self, project: Mapping[str, Any], *, manifest_path: Path, schema_bytes: bytes,
+        application_source_kind: str, manifest_source_kind: str, validator_version: str,
+        expected_source_digest: str | None,
+    ) -> dict[str, Any]:
         path = Path(manifest_path).expanduser().resolve()
-        stat = path.stat()
-        raw = path.read_bytes()
-        readme = _project_readme(path)
-        source_digest = _project_projection_source_digest(raw, readme)
-        if expected_source_digest is not None and source_digest != expected_source_digest:
-            raise ApplicationRegistryProjectionError("Project source changed during validation")
         schema_digest = _digest_bytes(bytes(schema_bytes))
-        payload = _project_row(project, source_path=path, readme=readme)
-        payload_digest = _digest(payload)
-        project_id = str(payload["id"])
-        source_id = _source_identity(DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND, path)
-        source_payload = {
-            "schema": "adaos.application.registry_projection_source.v1",
-            "source_id": source_id,
-            "source_kind": DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND,
-            "source_ref": f"project:{project_id}",
-            "source_path": str(path),
-            "mtime_ns": int(stat.st_mtime_ns),
-            "ctime_ns": int(stat.st_ctime_ns),
-            "size_bytes": int(stat.st_size),
-            "content_digest": source_digest,
-            "schema_digest": schema_digest,
-            "parse_status": "parsed",
-            "validation_status": "valid",
-            "observed_at": _now(),
-            "validated_at": _now(),
-            "payload_digest": payload_digest,
-            "error": None,
-        }
+        source_id = _source_identity(manifest_source_kind, path)
         with mutation_lock(self.lock_path):
+            stat = path.stat()
+            raw = path.read_bytes()
+            readme = _project_readme(path)
+            source_digest = _project_projection_source_digest(raw, readme)
+            if expected_source_digest is not None and source_digest != expected_source_digest:
+                raise ApplicationRegistryProjectionError("Project source changed during validation")
+            payload = _project_row(project, source_path=path, readme=readme, source_kind=application_source_kind)
+            payload_digest = _digest(payload)
+            project_id = str(payload["id"])
+            observed_at = _now()
+            source_payload = {
+                "schema": "adaos.application.registry_projection_source.v1",
+                "source_id": source_id,
+                "source_kind": manifest_source_kind,
+                "source_ref": f"project:{project_id}",
+                "source_path": str(path),
+                "mtime_ns": int(stat.st_mtime_ns),
+                "ctime_ns": int(stat.st_ctime_ns),
+                "size_bytes": int(stat.st_size),
+                "content_digest": source_digest,
+                "schema_digest": schema_digest,
+                "parse_status": "parsed",
+                "validation_status": "valid",
+                "observed_at": observed_at,
+                "validated_at": observed_at,
+                "payload_digest": payload_digest,
+                "error": None,
+            }
             with self._connect() as con:
                 con.execute("BEGIN IMMEDIATE")
                 self.invalidate_closed_epoch(con)
                 previous = con.execute(
-                    "SELECT payload_digest FROM application_index WHERE source_kind=? AND application_id=?",
-                    (DEVELOPMENT_PROJECT_SOURCE_KIND, project_id),
+                    "SELECT payload_digest,source_id FROM application_index WHERE source_kind=? AND application_id=?",
+                    (application_source_kind, project_id),
                 ).fetchone()
-                self._delete_development_project(con, project_id)
+                previous_aliases = ()
+                if expected_source_digest is not None:
+                    if previous is not None and previous["source_id"] != source_id:
+                        raise ApplicationRegistryProjectionError("Another manifest owns the projected Project identity")
+                    previous_aliases = con.execute(
+                        "SELECT application_id FROM application_index WHERE source_kind=? AND source_id=? AND application_id<>?",
+                        (application_source_kind, source_id, project_id),
+                    ).fetchall()
+                    for alias in previous_aliases:
+                        self._delete_project_row(con, alias["application_id"], source_kind=application_source_kind)
+                self._delete_project_row(con, project_id, source_kind=application_source_kind)
                 self._upsert_source(con, source_payload)
                 self._insert_project(
                     con, payload, source_id=source_id, payload_digest=payload_digest
@@ -1730,19 +1772,19 @@ class ApplicationRegistryProjection:
                 self._replace_project_components(
                     con,
                     project,
-                    source_kind=DEVELOPMENT_PROJECT_SOURCE_KIND,
+                    source_kind=application_source_kind,
                     payload_digest=payload_digest,
                 )
                 self._replace_project_entrypoints(
                     con,
                     project,
-                    source_kind=DEVELOPMENT_PROJECT_SOURCE_KIND,
+                    source_kind=application_source_kind,
                     payload_digest=payload_digest,
                 )
                 self._replace_project_permission_profile_and_roles(
                     con,
                     project,
-                    source_kind=DEVELOPMENT_PROJECT_SOURCE_KIND,
+                    source_kind=application_source_kind,
                     payload_digest=payload_digest,
                 )
                 self._insert_validation_report(
@@ -1752,15 +1794,13 @@ class ApplicationRegistryProjection:
                         validator_version=validator_version,
                         status="valid",
                         checked_digest=source_digest,
-                        checked_at=_now(),
+                        checked_at=observed_at,
                         last_known_good_digest=source_digest,
                     ),
                 )
-                self._advance_project_source_generation(con, DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND)
-                if previous is None or previous[0] != payload_digest:
-                    from .applications.registry_catalog import advance_desktop_cut
-
-                    advance_desktop_cut(con, development=True)
+                self._advance_project_source_generation(con, manifest_source_kind)
+                if previous is None or previous["payload_digest"] != payload_digest or previous_aliases:
+                    self._advance_project_catalog_cut(con, application_source_kind=application_source_kind)
                 con.commit()
         return payload
 
@@ -1776,7 +1816,7 @@ class ApplicationRegistryProjection:
                     "SELECT 1 FROM application_index WHERE source_kind=? AND application_id=?",
                     (DEVELOPMENT_PROJECT_SOURCE_KIND, token),
                 ).fetchone()
-                self._delete_development_project(con, token)
+                self._delete_project_row(con, token, source_kind=DEVELOPMENT_PROJECT_SOURCE_KIND)
                 con.execute(
                     """
                     DELETE FROM projection_source
@@ -1788,9 +1828,7 @@ class ApplicationRegistryProjection:
                 # indexed it. Fence that in-flight observation as well.
                 self._advance_project_source_generation(con, DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND)
                 if previous is not None:
-                    from .applications.registry_catalog import advance_desktop_cut
-
-                    advance_desktop_cut(con, development=True)
+                    self._advance_project_catalog_cut(con, application_source_kind=DEVELOPMENT_PROJECT_SOURCE_KIND)
                 con.commit()
 
     def rebuild_application_store(
@@ -2333,7 +2371,30 @@ class ApplicationRegistryProjection:
         validator_version: str = APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
     ) -> dict[str, Any]:
         """Compare one current DEV manifest with its retained validation report."""
-        source_id = _source_identity(DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND, manifest_path)
+        return self._inspect_project_manifest_source(
+            manifest_path, parser=parser, schema_bytes=schema_bytes, validator_version=validator_version,
+            application_source_kind=DEVELOPMENT_PROJECT_SOURCE_KIND,
+            manifest_source_kind=DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND,
+        )
+
+    def inspect_workspace_project_source(
+        self, manifest_path: Path, *, parser: Callable[[bytes, bytes], Mapping[str, Any]], schema_bytes: bytes,
+        validator_version: str = APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
+    ) -> dict[str, Any]:
+        """Compare one current Workspace manifest with its retained validation report."""
+        return self._inspect_project_manifest_source(
+            manifest_path, parser=parser, schema_bytes=schema_bytes, validator_version=validator_version,
+            application_source_kind=WORKSPACE_PROJECT_SOURCE_KIND,
+            manifest_source_kind=WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND,
+        )
+
+    def _inspect_project_manifest_source(
+        self, manifest_path: Path, *, parser: Callable[[bytes, bytes], Mapping[str, Any]], schema_bytes: bytes,
+        validator_version: str, application_source_kind: str, manifest_source_kind: str,
+    ) -> dict[str, Any]:
+        project_id = manifest_path.parent.name
+        source_ref = f"project:{project_id}"
+        source_id = _source_identity(manifest_source_kind, manifest_path)
         projection: dict[str, Any] = {"status": "unavailable"}
         retained = None
         if self.db_path.exists():
@@ -2344,15 +2405,18 @@ class ApplicationRegistryProjection:
                         SELECT ps.source_ref, ps.content_digest, ps.schema_digest, ps.validation_status,
                                vr.validator_version, vr.checked_digest, vr.status AS report_status,
                                json_extract(vr.payload_json, '$.exact_source_observation') AS exact_source_observation,
-                               vr.errors_json, vr.last_known_good_digest
+                               vr.errors_json, vr.last_known_good_digest,
+                               a.validation_status AS indexed_status, a.payload_digest AS indexed_digest,
+                               ps.payload_digest AS projected_digest
                         FROM projection_source ps
+                        LEFT JOIN application_index a ON a.source_kind=? AND a.application_id=? AND a.source_id=ps.source_id
                         LEFT JOIN validation_report vr ON vr.report_id=(
                             SELECT report_id FROM validation_report WHERE source_id=ps.source_id
                             ORDER BY checked_at DESC, rowid DESC LIMIT 1
                         )
                         WHERE ps.source_id=?
                         """,
-                        (source_id,),
+                        (application_source_kind, project_id, source_id),
                     ).fetchone()
             except sqlite3.DatabaseError:
                 projection["reason"] = "registry_projection_unavailable"
@@ -2367,7 +2431,8 @@ class ApplicationRegistryProjection:
                 "checked_digest": retained["checked_digest"],
                 "last_known_good_digest": last_good,
             }
-        result = {"schema": "adaos.application.registry_project_source_diagnostics.v1", "projection": projection}
+        result = {"schema": "adaos.application.registry_project_source_diagnostics.v1",
+                  "source_kind": manifest_source_kind, "projection": projection}
         source: dict[str, Any] = {"basis": "source"}
         try:
             raw = manifest_path.read_bytes()
@@ -2379,23 +2444,27 @@ class ApplicationRegistryProjection:
         except ApplicationRegistryProjectionError as exc:
             return {**result, "source": {**source, "status": "invalid", "errors": [_bounded_error(exc)]}}
         source["content_digest"] = digest
-        if (retained is not None and retained["content_digest"] == digest and retained["checked_digest"] == digest
+        if (retained is not None and retained["source_ref"] == source_ref
+                and retained["content_digest"] == digest and retained["checked_digest"] == digest
                 and retained["schema_digest"] == _digest_bytes(schema_bytes)
                 and retained["validator_version"] == validator_version
                 and retained["report_status"] == retained["validation_status"]
-                and (retained["report_status"] == "valid"
-                     or (retained["report_status"] == "invalid" and retained["exact_source_observation"]))):
+                and ((retained["report_status"] == retained["indexed_status"] == "valid"
+                      and retained["indexed_digest"] == retained["projected_digest"])
+                     or (retained["report_status"] == "invalid" and retained["exact_source_observation"]
+                         and retained["indexed_status"] is None))):
             projection["status"] = "current"
             source.update(status=retained["report_status"], basis="retained_report",
                           source_ref=retained["source_ref"], errors=_load_json(retained["errors_json"], []))
         else:
             try:
                 project = parser(raw, schema_bytes)
+                if project.get("id") != project_id:
+                    raise ValueError("The Project manifest identity differs from its source directory")
             except Exception as exc:
                 source.update(status="invalid", errors=[_bounded_error(exc)])
             else:
-                project_id = str(project.get("id") or manifest_path.parent.name).strip()
-                source.update(status="valid", source_ref=f"project:{project_id}", errors=[])
+                source.update(status="valid", source_ref=source_ref, errors=[])
         return {**result, "source": source}
 
     def project_for_component(self, component_ref: str) -> list[dict[str, Any]]:
@@ -3007,7 +3076,7 @@ class ApplicationRegistryProjection:
                     payload = {**payload, "reason": "project_registry_sources_changed", "indexed": 0}
                 if status == "completed":
                     self.invalidate_closed_epoch(con)
-                    from .applications.registry_catalog import advance_desktop_cut, project_launcher_witness
+                    from .applications.registry_catalog import project_launcher_witness
 
                     previous_projects = project_launcher_witness(con, application_source_kind)
                     with self._ignore_missing_fts(con):
@@ -3076,13 +3145,7 @@ class ApplicationRegistryProjection:
                         self._insert_validation_report(con, report)
                     self._advance_project_source_generation(con, manifest_source_kind)
                     if previous_projects != project_launcher_witness(con, application_source_kind):
-                        advance_desktop_cut(con, development=application_source_kind == DEVELOPMENT_PROJECT_SOURCE_KIND)
-                        if application_source_kind == WORKSPACE_PROJECT_SOURCE_KIND:
-                            # The compact Application page merges Workspace
-                            # compatibility rows in this same database.
-                            con.execute(
-                                "UPDATE application_navigation_state SET generation=generation+1 WHERE singleton=1"
-                            )
+                        self._advance_project_catalog_cut(con, application_source_kind=application_source_kind)
                 source_watermark = self._source_watermark(con, manifest_source_kind)
                 projection_digest = self._projection_digest(con)
                 completed_at = _now()
@@ -3913,26 +3976,35 @@ class ApplicationRegistryProjection:
         )
 
     @staticmethod
-    def _delete_development_project(con: sqlite3.Connection, project_id: str) -> None:
+    def _advance_project_catalog_cut(con: sqlite3.Connection, *, application_source_kind: str) -> None:
+        from .applications.registry_catalog import advance_desktop_cut
+
+        advance_desktop_cut(con, development=application_source_kind == DEVELOPMENT_PROJECT_SOURCE_KIND)
+        if application_source_kind == WORKSPACE_PROJECT_SOURCE_KIND:
+            # The compact Application page merges Workspace compatibility rows.
+            con.execute("UPDATE application_navigation_state SET generation=generation+1 WHERE singleton=1")
+
+    @staticmethod
+    def _delete_project_row(con: sqlite3.Connection, project_id: str, *, source_kind: str) -> None:
         con.execute(
             "DELETE FROM application_component_index WHERE source_kind=? AND application_id=?",
-            (DEVELOPMENT_PROJECT_SOURCE_KIND, project_id),
+            (source_kind, project_id),
         )
         con.execute(
             "DELETE FROM application_entrypoint_index WHERE source_kind=? AND application_id=?",
-            (DEVELOPMENT_PROJECT_SOURCE_KIND, project_id),
+            (source_kind, project_id),
         )
         con.execute(
             "DELETE FROM application_permission_profile_index WHERE source_kind=? AND application_id=?",
-            (DEVELOPMENT_PROJECT_SOURCE_KIND, project_id),
+            (source_kind, project_id),
         )
         con.execute(
             "DELETE FROM application_role_index WHERE source_kind=? AND application_id=?",
-            (DEVELOPMENT_PROJECT_SOURCE_KIND, project_id),
+            (source_kind, project_id),
         )
         rows = con.execute(
             "SELECT rowid FROM application_index WHERE source_kind=? AND application_id=?",
-            (DEVELOPMENT_PROJECT_SOURCE_KIND, project_id),
+            (source_kind, project_id),
         ).fetchall()
         for row in rows:
             try:
@@ -3943,7 +4015,7 @@ class ApplicationRegistryProjection:
                 pass
         con.execute(
             "DELETE FROM application_index WHERE source_kind=? AND application_id=?",
-            (DEVELOPMENT_PROJECT_SOURCE_KIND, project_id),
+            (source_kind, project_id),
         )
 
     @staticmethod

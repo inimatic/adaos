@@ -166,18 +166,33 @@ def rebuild_registry_projection(
     )
 
 
-def inspect_registry_project_source(project_id: str) -> dict[str, Any]:
-    """Observe validation and projection freshness for the exact DEV Project source."""
+def _registry_manifest_source(project_id: str, *, workspace: bool):
+    if not workspace:
+        return resolve_root(project_id, required=False) / "project.yaml", _parse_project
+
+    from adaos.services.project_install import _parse_workspace_project
+
+    ctx = require_ctx("sdk.developer.compositions")
+    projects = Path(ctx.paths.workspace_dir()).resolve() / "projects"
+    root = projects / project_id
+    manifest_path = root / "project.yaml"
+    if root.resolve() != root or manifest_path.resolve() != manifest_path:
+        raise ProjectCompositionError("Project path escapes its Workspace source address")
+    return manifest_path, _parse_workspace_project
+
+
+def inspect_registry_project_source(project_id: str, *, workspace: bool = False) -> dict[str, Any]:
+    """Observe validation and projection freshness for one Project source."""
     token = _project_id(project_id)
-    manifest_path = resolve_root(token, required=False) / "project.yaml"
-    observation = _registry_projection().inspect_development_project_source(
-        manifest_path, parser=_parse_project, schema_bytes=_schema_path().read_bytes(),
-    )
+    manifest_path, parser = _registry_manifest_source(token, workspace=workspace)
+    registry = _registry_projection()
+    inspect = registry.inspect_workspace_project_source if workspace else registry.inspect_development_project_source
+    observation = inspect(manifest_path, parser=parser, schema_bytes=_schema_path().read_bytes())
     return {**observation, "project_ref": f"project:{token}"}
 
 
-def recover_registry_project_source(project_id: str) -> dict[str, Any]:
-    """Refresh one corrected DEV manifest through the shared projection owner."""
+def recover_registry_project_source(project_id: str, *, workspace: bool = False) -> dict[str, Any]:
+    """Refresh one corrected manifest through the shared projection owner."""
     import sqlite3
 
     from adaos.services.application_registry_projection import ApplicationRegistryProjection, ApplicationRegistryProjectionError
@@ -189,20 +204,22 @@ def recover_registry_project_source(project_id: str) -> dict[str, Any]:
     ctx = require_ctx("sdk.developer.compositions")
     owner = getattr(ctx, "authority_context", None) or ctx
     registry = ApplicationRegistryProjection(Path(owner.paths.state_dir()))
-    root = resolve_root(token, required=False)
-    manifest_path = root / "project.yaml"
+    manifest_path, parser = _registry_manifest_source(token, workspace=workspace)
+    refresh = registry.refresh_workspace_manifest if workspace else registry.refresh_development_manifest
+    inspect = registry.inspect_workspace_project_source if workspace else registry.inspect_development_project_source
     schema_bytes = _schema_path().read_bytes()
     result = {"schema": "adaos.application.registry_project_source_recovery.v1", "project_ref": f"project:{token}"}
     try:
-        with source_write_admission(root.parent):
-            registry.refresh_development_manifest(manifest_path, parser=_parse_project, schema_bytes=schema_bytes)
+        with source_write_admission(manifest_path.parent.parent):
+            refresh(manifest_path, parser=parser, schema_bytes=schema_bytes)
+            observation = inspect(manifest_path, parser=parser, schema_bytes=schema_bytes)
     except (ApplicationRegistryProjectionError, ProjectCompositionError, SourceAdmissionError, ValueError, yaml.YAMLError) as exc:
         return {**result, "status": "rejected", "detail": str(exc)[:2000]}
     except (OSError, sqlite3.DatabaseError) as exc:
         return {**result, "status": "unavailable", "detail": str(exc)[:2000]}
-    observation = registry.inspect_development_project_source(
-        manifest_path, parser=_parse_project, schema_bytes=schema_bytes,
-    )
+    if observation["projection"]["status"] != "current" or observation["source"]["status"] != "valid":
+        return {**result, "status": "superseded", "detail": "Project source or projection changed after recovery",
+                "observation": observation}
     return {**result, "status": "recovered", "observation": observation}
 
 
@@ -329,19 +346,20 @@ def _validate_project(value: Mapping[str, Any], schema_bytes: bytes) -> dict[str
     return payload
 
 
-def normalized_definition(value: Mapping[str, Any]) -> dict[str, Any]:
+def normalized_definition(value: Mapping[str, Any], *, schema_bytes: bytes | None = None) -> dict[str, Any]:
     """Return the compatibility-significant Project definition.
 
     Defaults are expanded only for release locking. Source manifests are never
     rewritten, so legacy Project digests and Builder receipts remain stable.
     """
 
-    payload = validate(
+    payload = _validate_project(
         {
             key: item
             for key, item in value.items()
             if key not in {"ref", "manifest_digest", "source_path"}
-        }
+        },
+        _schema_path().read_bytes() if schema_bytes is None else schema_bytes,
     )
     members = []
     for raw in payload["components"]["owned"]:

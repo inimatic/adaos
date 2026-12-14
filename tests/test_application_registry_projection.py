@@ -375,6 +375,37 @@ def test_workspace_projection_commit_does_not_supersede_a_development_rebuild(tm
     assert [row["id"] for row in projection.list_workspace_projects()] == ["ordinary"]
 
 
+def test_addressed_workspace_recovery_wins_over_an_earlier_bulk_observation(tmp_path):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjectionError
+    from adaos.services.project_install import _parse_workspace_project
+
+    workspace = tmp_path / "workspace" / "projects"
+    projection = ApplicationRegistryProjection(tmp_path / "state")
+    schema = compositions._schema_path().read_bytes()
+    original = _project("ordinary", "scenario:ordinary")
+    _write_project(workspace, original)
+    manifest = workspace / "ordinary" / "project.yaml"
+    corrected = {**original, "catalog": {**original["catalog"], "title": "Current Project title"}}
+
+    def observe_workspace(_):
+        _write_project(workspace, corrected)
+        projection.refresh_workspace_manifest(manifest, parser=_parse_workspace_project, schema_bytes=schema)
+
+    result = projection.rebuild_workspace_projects(workspace, parser=_parse_workspace_project,
+                                                   schema_bytes=schema, progress=observe_workspace)
+    assert result["status"] == "superseded"
+    assert projection.workspace_projects_by_ids(("ordinary",))[0]["title"] == "Current Project title"
+
+    def parse_then_replace(raw, actual_schema):
+        parsed = _parse_workspace_project(raw, actual_schema)
+        _write_project(workspace, original)
+        return parsed
+
+    with pytest.raises(ApplicationRegistryProjectionError, match="Project source changed during validation"):
+        projection.refresh_workspace_manifest(manifest, parser=parse_then_replace, schema_bytes=schema)
+    assert projection.workspace_projects_by_ids(("ordinary",))[0]["title"] == "Current Project title"
+
+
 def test_cold_catalog_consumers_share_one_native_preparation(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import contextmanager

@@ -61,7 +61,6 @@ def _project_schema_bytes() -> bytes:
 
 
 def _parse_workspace_project(raw: bytes, schema_bytes: bytes) -> dict[str, Any]:
-    _ = schema_bytes
     value = (
         yaml.load(
             raw.decode("utf-8-sig"),
@@ -71,7 +70,7 @@ def _parse_workspace_project(raw: bytes, schema_bytes: bytes) -> dict[str, Any]:
     )
     if not isinstance(value, Mapping):
         raise ProjectInstallError("Project manifest must contain an object")
-    return normalized_definition(value)
+    return normalized_definition(value, schema_bytes=schema_bytes)
 
 
 def _state_dir_for_workspace(workspace_root: Path) -> Path:

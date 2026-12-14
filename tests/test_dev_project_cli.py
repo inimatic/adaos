@@ -98,6 +98,62 @@ def test_registry_recover_clears_quarantine_for_only_the_corrected_dev_source(tm
     assert registry.get_development_project("unrelated") == unrelated
 
 
+def test_registry_recovers_only_the_addressed_workspace_manifest(tmp_path, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.project_install import _parse_workspace_project
+    from test_application_registry_projection import _project, _rebuild, _write_project
+
+    state, workspace, dev = tmp_path / "state", tmp_path / "workspace", tmp_path / "dev"
+    projects = workspace / "projects"
+    registry = ApplicationRegistryProjection(state)
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: state, workspace_dir=lambda: workspace))
+    target = _project("target", "scenario:workspace_target")
+    _write_project(dev, _project("target", "scenario:dev_target"))
+    _rebuild(registry, dev)
+    _write_project(projects, target)
+    _write_project(projects, _project("unrelated", "scenario:unrelated"))
+    manifest = projects / "target" / "project.yaml"
+    good_manifest = manifest.read_bytes()
+    manifest.write_text("id: [unterminated\n", encoding="utf-8")
+    schema = dev_project.compositions._schema_path().read_bytes()
+    assert registry.rebuild_workspace_projects(projects, parser=_parse_workspace_project, schema_bytes=schema)["invalid"] == 1
+    unrelated = registry.workspace_projects_by_ids(("unrelated",))
+    dev_target = registry.get_development_project("target")
+
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(dev_project.compositions, "require_ctx", lambda _: ctx)
+    monkeypatch.setattr(ApplicationRegistryProjection, "rebuild_workspace_projects",
+                        lambda *_, **__: pytest.fail("addressed recovery entered the global rebuild"))
+    arguments = ["--project-id", "target", "--workspace", "--json"]
+    runner = CliRunner()
+
+    initial = runner.invoke(dev_project.app, ["registry-diagnostics", *arguments])
+    assert initial.exit_code == 0, initial.output
+    assert json.loads(initial.output)["source"]["status"] == "invalid"
+    assert json.loads(initial.output)["projection"]["status"] == "current"
+    wrong_identity = good_manifest.replace(b"id: target", b"id: unrelated", 1)
+    assert wrong_identity != good_manifest
+    manifest.write_bytes(wrong_identity)
+    diagnosed = runner.invoke(dev_project.app, ["registry-diagnostics", *arguments])
+    assert diagnosed.exit_code == 0, diagnosed.output
+    assert json.loads(diagnosed.output)["source"]["status"] == "invalid"
+    rejected = runner.invoke(dev_project.app, ["registry-recover", *arguments])
+    assert rejected.exit_code == 1 and json.loads(rejected.output)["status"] == "rejected"
+
+    manifest.write_bytes(good_manifest)
+    (manifest.parent / "README.md").write_text("# Current Workspace source\n", encoding="utf-8")
+    recovered = runner.invoke(dev_project.app, ["registry-recover", *arguments])
+    assert recovered.exit_code == 0, recovered.output
+    observation = json.loads(recovered.output)["observation"]
+    assert observation["source"]["status"] == "valid" and observation["projection"]["status"] == "current"
+    [indexed] = registry.workspace_projects_by_ids(("target",))
+    assert indexed["readme"] == "# Current Workspace source\n"
+    assert indexed["primary_ref"] == "scenario:workspace_target"
+    assert registry.workspace_projects_by_ids(("unrelated",)) == unrelated
+    assert registry.get_development_project("target") == dev_target
+
+
 @pytest.mark.parametrize("verify_snapshot", (True, False))
 def test_registry_cli_discards_only_the_addressed_closed_snapshot(tmp_path, monkeypatch, verify_snapshot):
     from adaos.services import runtime_identity
@@ -236,7 +292,7 @@ def test_dev_project_registry_diagnostics_can_observe_one_project_without_global
     observation = {"project_ref": "project:kanban", "source": {"status": "invalid"}, "projection": {"status": "stale"}}
     monkeypatch.setattr(dev_project, "_registry_diagnostics", unexpected)
     monkeypatch.setattr(dev_project.compositions, "inspect_registry_project_source",
-                        lambda target: observation if target == "kanban" else pytest.fail(target))
+                        lambda target, *, workspace: observation if target == "kanban" and not workspace else pytest.fail(target))
     result = CliRunner().invoke(dev_project.app, ["registry-diagnostics", "--project-id", "kanban", "--json"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.output) == observation
