@@ -103,7 +103,7 @@ def require_desktop_navigation_policy(
     """
     from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.applications.store import ApplicationStore, ApplicationStoreError
-    from adaos.services.desktop_access import DesktopAccessService, DesktopNavigationAccess
+    from adaos.services.desktop_access import DesktopAccessService
     from adaos.services.policy.caller import CallerAccessDenied
 
     if bound is not None and (bound.principal != principal or (administer is not None and administer != bound.administer)):
@@ -111,14 +111,11 @@ def require_desktop_navigation_policy(
     administer = bound.administer if bound is not None else bool(administer)
     policy = DesktopAccessService()
     with policy.access.read_batch():
-        current = policy.observe_catalog_policy(principal)
-        if (bound is not None and current.subjects != bound.subjects) or not current.permits(
-            webspace_id, administer=administer,
-        ):
-            raise CallerAccessDenied("desktop_system_access_denied" if administer else "desktop_access_denied")
+        current = policy.require_navigation(principal, webspace_id, administer=administer,
+                                            expected_subjects=bound.subjects if bound is not None else None)
         if bool(application_id) != bool(release_digest):
             raise CallerAccessDenied("desktop_application_unavailable")
-        if application_id and not current.owner:
+        if application_id and policy.access.owner not in current.subjects:
             try:
                 ctx = get_ctx()
                 store = ApplicationStore(Path(ctx.paths.state_dir()))
@@ -129,7 +126,7 @@ def require_desktop_navigation_policy(
                 raise CallerAccessDenied("desktop_application_unavailable") from exc
             if not allowed:
                 raise CallerAccessDenied("desktop_application_unavailable")
-    return bound or DesktopNavigationAccess(principal, current.subjects, administer)
+    return bound or current
 
 
 def require_desktop_navigation_access(

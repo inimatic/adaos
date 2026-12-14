@@ -200,8 +200,8 @@ class PersonalizationAccessStore:
         self._write_data: dict[str, Any] = self._empty_facts()
         self._loaded_signature: tuple[int, ...] | None = None
         self._committed_cache: tuple[tuple[int, ...], dict[str, Any]] | None = None
-        self._committed_access_subjects: tuple[
-            dict[str, Any], dict[str, list[tuple[int, Mapping[str, Any]]]],
+        self._committed_desktop_access: tuple[
+            dict[str, Any], dict[str, dict[str, list[tuple[int, Mapping[str, Any]]]]],
         ] | None = None
         self._batch_depth = 0
         self._batch_dirty = False
@@ -744,11 +744,14 @@ class PersonalizationAccessStore:
         ]
 
     @_access_read_transaction
-    def active_desktop_access_records(self, subjects: Iterable[SubjectRef]) -> list[dict[str, Any]]:
+    def active_desktop_access_records(
+        self, subjects: Iterable[SubjectRef], *, workspace_ids: tuple[str, ...] | None = None,
+    ) -> list[dict[str, Any]]:
         """Address access facts within the current owner's read generation."""
         requested = {subject.ref() for subject in subjects}
         if not requested:
             return []
+        scopes = None if workspace_ids is None else {"subnet", *(f"webspace:{item}" for item in workspace_ids)}
         facts = self._data
 
         def active_records():
@@ -760,21 +763,29 @@ class PersonalizationAccessStore:
                     if isinstance(subject, Mapping):
                         kind, identifier = subject.get("kind"), subject.get("id")
                         if isinstance(kind, str) and isinstance(identifier, str):
-                            yield f"{kind}:{identifier}", record
+                            scope = _dict(record.get("scope"))
+                            scope_kind = str(scope.get("kind") or "")
+                            address = _ref_key(scope) if scope_kind == "webspace" else scope_kind
+                            yield f"{kind}:{identifier}", address, record
 
         committed = getattr(_ACCESS_READ_TRANSACTIONS, "active", {}).get(self._transaction_key)
         if self.path is None or committed is not facts:
             # Staged writes are mutable and must observe their own changes.
-            return [dict(record) for key, record in active_records() if key in requested]
+            return [dict(record) for key, scope, record in active_records()
+                    if key in requested and (scopes is None or scope in scopes)]
 
-        cached = self._committed_access_subjects
+        cached = self._committed_desktop_access
         if cached is None or cached[0] is not facts:
-            by_subject: dict[str, list[tuple[int, Mapping[str, Any]]]] = {}
-            for index, (key, record) in enumerate(active_records()):
-                by_subject.setdefault(key, []).append((index, record))
+            by_subject: dict[str, dict[str, list[tuple[int, Mapping[str, Any]]]]] = {}
+            for index, (key, scope, record) in enumerate(active_records()):
+                by_subject.setdefault(key, {}).setdefault(scope, []).append((index, record))
             cached = (facts, by_subject)
-            self._committed_access_subjects = cached
-        ordered = [item for key in requested for item in cached[1].get(key, ())]
+            self._committed_desktop_access = cached
+        ordered = []
+        for key in requested:
+            by_scope = cached[1].get(key, {})
+            for scope in by_scope.keys() if scopes is None else scopes:
+                ordered.extend(by_scope.get(scope, ()))
         ordered.sort(key=lambda item: item[0])
         return [dict(record) for _, record in ordered]
 

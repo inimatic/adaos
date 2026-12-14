@@ -200,14 +200,10 @@ class DesktopAccessService:
         return subjects[-1], f"session:{session_id}" if session_id else None
 
     def _records(self, subjects: tuple[SubjectRef, ...], desktop_id: str | None, *, catalog: bool = False):
-        for record in self.access.store.active_desktop_access_records(subjects):
-            linked_id = str(record.get("grant_id") or "")
-            if linked_id.startswith("membership:"):
-                linked = self.access.store.get_grant(linked_id[len("membership:"):])
-                if not linked or not _active(linked, time.time()):
-                    continue
-                record["metadata"] = linked.get("metadata") or {}
-                record["capabilities"] = linked.get("capabilities") or []
+        workspace_ids = (desktop_id,) if desktop_id else ()
+        for record in self.access.store.active_desktop_access_records(
+            subjects, workspace_ids=None if catalog else workspace_ids,
+        ):
             if not _active(record, time.time()):
                 continue
             scope = record.get("scope") or {}
@@ -220,6 +216,13 @@ class DesktopAccessService:
                 continue
             if not catalog and not _record_matches_desktop(record, desktop_id):
                 continue
+            linked_id = str(record.get("grant_id") or "")
+            if linked_id.startswith("membership:"):
+                linked = self.access.store.get_grant(linked_id[len("membership:"):])
+                if not linked or not _active(linked, time.time()):
+                    continue
+                record["metadata"] = linked.get("metadata") or {}
+                record["capabilities"] = linked.get("capabilities") or []
             metadata = record.get("metadata") or {}
             invite_id = metadata.get("invite_id")
             if invite_id:
@@ -229,6 +232,18 @@ class DesktopAccessService:
                 if (invite.get("scope") or {}).get("kind") == "webspace":
                     record["metadata"] = {**metadata, "desktop_participation_only": True}
             yield record
+
+    def _desktop_limit(self, subjects: tuple[SubjectRef, ...]) -> frozenset[str] | None:
+        limit: frozenset[str] | None = None
+        for subject in subjects:
+            policy = self.access.store.get_desktop_policy(subject)
+            allowed = policy.get("allowed_desktops") if policy else None
+            if allowed is not None:
+                if not isinstance(allowed, list):
+                    return frozenset()
+                values = frozenset(value for value in allowed if isinstance(value, str))
+                limit = values if limit is None else limit & values
+        return limit
 
     def observe_catalog_policy(self, principal: DesktopPrincipal) -> DesktopCatalogPolicy:
         """Derive the existing read law's addresses before owner hydration.
@@ -240,13 +255,7 @@ class DesktopAccessService:
             subjects = self._subjects(principal)
             if self.access.owner in subjects:
                 return DesktopCatalogPolicy(principal.actor, subjects, True, None, ())
-            limit: frozenset[str] | None = None
-            for subject in subjects:
-                policy = self.access.store.get_desktop_policy(subject)
-                if policy and policy.get("allowed_desktops") is not None:
-                    values = frozenset(value for value in policy["allowed_desktops"] if isinstance(value, str))
-                    limit = values if limit is None else limit & values
-            return DesktopCatalogPolicy(principal.actor, subjects, False, limit,
+            return DesktopCatalogPolicy(principal.actor, subjects, False, self._desktop_limit(subjects),
                                         tuple(self._records(subjects, None, catalog=True)))
 
     def catalog_scope(self, principal: DesktopPrincipal) -> tuple[str, ...] | None:
@@ -255,20 +264,29 @@ class DesktopAccessService:
     def allowed(self, principal: DesktopPrincipal, desktop_id: str | None, *, administer: bool = False,
                 capability: str | None = None) -> bool:
         with self.access.read_batch():
-            subjects = self._subjects(principal)
-            if self.access.owner in subjects:
-                return True
-            if capability and not self.allowed(principal, desktop_id):
-                return False
-            for subject in subjects:
-                limit = self.access.store.get_desktop_policy(subject)
-                if limit and limit.get("allowed_desktops") is not None:
-                    if not desktop_id or desktop_id not in limit["allowed_desktops"]:
-                        return False
-            for record in self._records(subjects, desktop_id):
-                if _record_permits(record, administer=administer, capability=capability):
-                    return True
+            return self._allows_subjects(self._subjects(principal), desktop_id, administer=administer, capability=capability)
+
+    def _allows_subjects(self, subjects: tuple[SubjectRef, ...], desktop_id: str | None, *,
+                         administer: bool = False, capability: str | None = None) -> bool:
+        if self.access.owner in subjects:
+            return True
+        if capability and not self._allows_subjects(subjects, desktop_id):
             return False
+        limit = self._desktop_limit(subjects)
+        if limit is not None and (not desktop_id or desktop_id not in limit):
+            return False
+        return any(_record_permits(record, administer=administer, capability=capability)
+                   for record in self._records(subjects, desktop_id))
+
+    def require_navigation(self, principal: DesktopPrincipal, desktop_id: str, *, administer: bool,
+                           expected_subjects: tuple[SubjectRef, ...] | None = None) -> DesktopNavigationAccess:
+        with self.access.read_batch():
+            subjects = self._subjects(principal)
+            if (expected_subjects is not None and subjects != expected_subjects) or not self._allows_subjects(
+                subjects, desktop_id, administer=administer,
+            ):
+                raise CallerAccessDenied("desktop_system_access_denied" if administer else "desktop_access_denied")
+            return DesktopNavigationAccess(principal, subjects, administer)
 
     def require(self, principal: DesktopPrincipal | None, desktop_id: str | None, *, administer: bool = False,
                 capability: str | None = None) -> None:

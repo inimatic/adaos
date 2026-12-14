@@ -80,6 +80,40 @@ def test_catalog_scope_preserves_desktop_policy_semantics(authority):
     assert policy.catalog_scope(caller) is None and policy.catalog_scope(owner) is None
 
 
+def test_navigation_observes_only_the_current_desktop_and_subnet_records(authority, monkeypatch):
+    from adaos.services.desktop_applications import require_desktop_navigation_policy
+
+    owner = DesktopPrincipal(authority.access.owner)
+    member = SubjectRef("user", "navigation-member")
+    session = SubjectRef("session", "navigation-session")
+    authority.access.put_session(SessionKey(session_id=session.id, key_id="paired", subject=member))
+    principal = DesktopPrincipal(session, session.id)
+    with authority.access.store.batch():
+        for room in ("current", *(f"unrelated-{n}" for n in range(50))):
+            grant = authority.share(owner, room, member)
+            authority.access.put_membership(Membership(subject=member, scope=ScopeRef("webspace", room),
+                role="member", grant_id="membership:" + grant["grant_id"]))
+    assert len(authority.catalog_scope(principal)) == 51
+    native = authority.access.store.active_desktop_access_records
+    reads = []
+
+    def observe(*args, **kwargs):
+        rows = native(*args, **kwargs)
+        reads.append([row["scope"]["id"] for row in rows])
+        return rows
+
+    monkeypatch.setattr(authority.access.store, "active_desktop_access_records", observe)
+    observed = require_desktop_navigation_policy("current", principal)
+    assert observed.subjects == (session, member)
+    assert reads == [["current", "current"]]
+    with pytest.raises(CallerAccessDenied):
+        require_desktop_navigation_policy("unshared", principal, bound=observed)
+    assert reads[-1] == []
+    authority.access.store.put_desktop_policy(member, "desktop-current-desktop")
+    with pytest.raises(CallerAccessDenied):
+        require_desktop_navigation_policy("current", principal, bound=observed)
+
+
 def test_switch_observation_records_actual_ingress_and_handler_phases(authority, monkeypatch):
     from adaos.apps.api import node_api
     from adaos.apps.api.desktop_access import current_switch_ingress_timing
