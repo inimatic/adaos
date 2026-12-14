@@ -7,6 +7,7 @@ hydrate and verify only the relevant current records.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import sqlite3
 
 from adaos.domain.application_access import ApplicationAccessGrant
@@ -63,14 +64,14 @@ def apply_grant_reference(con: sqlite3.Connection, grant: ApplicationAccessGrant
 
 
 def grant_references(
-    con: sqlite3.Connection, application_id: str, subject_ref: str | None = None,
+    con: sqlite3.Connection, application_id: str, subject_refs: tuple[str, ...] | None = None,
 ) -> tuple[AccessGrantReference, ...]:
     query = """SELECT grant_id,application_id,subject_ref,revision,record_digest
                FROM application_access_grant_ref WHERE application_id=?"""
     params = (application_id,)
-    if subject_ref is not None:
-        query += " AND subject_ref=?"
-        params += (subject_ref,)
+    if subject_refs is not None:
+        query += " AND subject_ref IN (SELECT value FROM json_each(?))"
+        params += (json.dumps(subject_refs),)
     return tuple(AccessGrantReference(*row) for row in con.execute(
         query + " ORDER BY grant_id", params,
     ))

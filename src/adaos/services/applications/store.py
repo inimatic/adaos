@@ -1882,10 +1882,13 @@ class ApplicationStore:
         application_id: str | None = None,
         *,
         subject_ref: str | None = None,
+        subject_refs: tuple[str, ...] | None = None,
         require_addressed: bool = False,
     ) -> tuple[ApplicationAccessGrant, ...]:
+        if subject_ref is not None and subject_refs is not None:
+            raise ValueError("choose a single grant subject or a subject set")
         if application_id is not None:
-            addressed = self.addressed_application_access_grants(application_id, subject_ref)
+            addressed = self.addressed_application_access_grants(application_id, subject_ref, subject_refs=subject_refs)
             if addressed is not None:
                 return addressed
         if require_addressed:
@@ -1896,10 +1899,13 @@ class ApplicationStore:
             values = tuple(item for item in values if item.application_id == application_id)
         if subject_ref is not None:
             values = tuple(item for item in values if item.subject_ref == subject_ref)
+        if subject_refs is not None:
+            selected = frozenset(subject_refs)
+            values = tuple(item for item in values if item.subject_ref in selected)
         return tuple(sorted(values, key=lambda item: (item.updated_at, item.grant_id), reverse=True))
 
     def addressed_application_access_grants(
-        self, application_id: str, subject_ref: str | None = None,
+        self, application_id: str, subject_ref: str | None = None, *, subject_refs: tuple[str, ...] | None = None,
     ) -> tuple[ApplicationAccessGrant, ...] | None:
         """Hydrate the relevant current owner records between two addressed cuts.
 
@@ -1911,7 +1917,7 @@ class ApplicationStore:
         from .registry_navigation import NavigationProjectionUnavailable
 
         navigation = self._navigation_projection()
-        references = navigation.access_grant_references(application_id, subject_ref)
+        references = navigation.access_grant_references(application_id, subject_ref, subject_refs=subject_refs)
         if references is None:
             return None
         try:
@@ -1920,7 +1926,7 @@ class ApplicationStore:
             raise NavigationProjectionUnavailable("access_grant_source_unavailable") from exc
         if tuple(AccessGrantReference.from_grant(grant) for grant in grants) != references:
             raise NavigationProjectionUnavailable("access_grant_source_changed")
-        if navigation.access_grant_references(application_id, subject_ref) != references:
+        if navigation.access_grant_references(application_id, subject_ref, subject_refs=subject_refs) != references:
             raise NavigationProjectionUnavailable("access_grant_membership_changed")
         return tuple(sorted(grants, key=lambda item: (item.updated_at, item.grant_id), reverse=True))
 

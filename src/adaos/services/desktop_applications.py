@@ -58,6 +58,7 @@ def resolve_home_application(application_id: str) -> dict:
 def application_launcher_access_allowed(store, release, principal, policy, webspace_id: str, *, require_addressed: bool = False) -> bool:
     """Observe existing Application grants; pinning never creates access."""
     from adaos.domain.application_access import evaluate_application_access
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 
     subjects = policy._subjects(principal)
     if policy.access.owner in subjects:
@@ -67,9 +68,9 @@ def application_launcher_access_allowed(store, release, principal, policy, websp
     session = policy.access.store.get_session(principal.session_id or '') or {}
     chain = {'webspace_id': webspace_id, 'session_ref': 'session:' + principal.session_id if principal.session_id else '',
              'device_ref': 'device:' + str(session['device_id']) if session.get('device_id') else ''}
-    for subject in subjects:
-        for grant in store.list_application_access_grants(release.application_id, subject_ref=subject.ref(),
-                **({"require_addressed": True} if require_addressed else {})):
+
+    def permits(grants):
+        for grant in grants:
             if grant.status != 'active' or grant.reviewed_permission_profile_digest != profile.digest:
                 continue
             if grant.expires_at and datetime.fromisoformat(grant.expires_at.replace('Z', '+00:00')) <= datetime.now(timezone.utc):
@@ -84,7 +85,20 @@ def application_launcher_access_allowed(store, release, principal, policy, websp
                         component_capabilities=profile.flat_permissions)
                     if decision.decision == 'allow':
                         return True
-    return False
+        return False
+
+    if require_addressed and len(subjects) > 1:
+        try:
+            return permits(store.list_application_access_grants(
+                release.application_id, subject_refs=tuple(subject.ref() for subject in subjects),
+                require_addressed=True,
+            ))
+        except NavigationProjectionUnavailable:
+            # Preserve the ordinary subject order if one of the scoped
+            # relations is changing. Each fallback remains an addressed read.
+            pass
+    return any(permits(store.list_application_access_grants(release.application_id, subject_ref=subject.ref(),
+               **({"require_addressed": True} if require_addressed else {}))) for subject in subjects)
 
 
 def require_desktop_navigation_policy(

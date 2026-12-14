@@ -1020,16 +1020,20 @@ class ApplicationNavigationProjection:
         self._finish(intent, lambda con: apply_grant_reference(con, value))
 
     def access_grant_references(
-        self, application_id: str, subject_ref: str | None = None,
+        self, application_id: str, subject_ref: str | None = None, *, subject_refs: tuple[str, ...] | None = None,
     ) -> tuple[AccessGrantReference, ...] | None:
-        """Read one Application's grants, optionally for a single subject."""
+        """Read one Application's grant references within the supplied subject scope."""
+        if subject_ref is not None:
+            if subject_refs is not None:
+                raise ValueError("choose a single grant subject or a subject set")
+            subject_refs = (subject_ref,)
         outcome = "unavailable"
         try:
             with self._read() as con:
                 if self._current_state(con) is None:
                     outcome = "unprepared_fallback"
                     return None
-                if subject_ref is None:
+                if subject_refs is None:
                     pending = con.execute(
                         """SELECT 1 FROM application_navigation_intent
                            WHERE application_id=? AND fact LIKE 'grant:%' LIMIT 1""",
@@ -1039,13 +1043,13 @@ class ApplicationNavigationProjection:
                     pending = con.execute(
                         """SELECT 1 FROM application_navigation_dirty_ref
                            WHERE application_id=? AND view='access_grant_subject'
-                             AND presentation_ref=? LIMIT 1""",
-                        (application_id, subject_ref),
+                             AND presentation_ref IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                        (application_id, _json(subject_refs)),
                     ).fetchone()
                 if pending:
                     raise NavigationProjectionUnavailable("addressed_grant_projection_pending")
                 outcome = "indexed"
-                return grant_references(con, application_id, subject_ref)
+                return grant_references(con, application_id, subject_refs)
         finally:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "access_grant", outcome)] += 1

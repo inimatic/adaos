@@ -328,6 +328,40 @@ def test_paired_launcher_catalog_addresses_only_grant_bearing_applications(prepa
         desktop_applications.desktop_application_launchers('desk', r.pins.user)
 
 
+def test_paired_launcher_reads_one_cut_for_session_and_bound_subject(prepared_pins, monkeypatch):
+    import time
+
+    from adaos.domain.personalization_access import SessionKey
+
+    r = prepared_pins
+    session = SubjectRef('session', 'paired-pin-session')
+    policy = r.pins.policy
+    policy.access.put_session(SessionKey(session_id=session.id, key_id='fixture-key',
+                                        subject=r.pins.user.actor, expires_at=time.time() + 3600))
+    principal = DesktopPrincipal(session, session.id)
+    observe = type(r.nav).access_grant_references
+    cuts = []
+
+    def record(navigation, app, subject_ref=None, *, subject_refs=None):
+        cuts.append((subject_ref, subject_refs))
+        return observe(navigation, app, subject_ref, subject_refs=subject_refs)
+
+    monkeypatch.setattr(type(r.nav), 'access_grant_references', record)
+    assert desktop_applications.application_launcher_access_allowed(
+        r.store, r.beta, principal, policy, 'desk', require_addressed=True,
+    )
+    assert cuts == [(None, (session.ref(), r.pins.user.actor.ref()))] * 2
+    r.access.grant_access(r.beta.application_id, release_digest=r.beta.release_digest,
+        subject_ref=session.ref(), application_roles=('viewer',), permission_ceiling=('workspace.read',),
+        issuer_ref=r.pins.owner.actor.ref(), idempotency_key='paired-session-grant')
+    r.nav.begin_access_grant(replace(r.grant, status='revoked', revision=r.grant.revision + 1))
+    cuts.clear()
+    assert desktop_applications.application_launcher_access_allowed(
+        r.store, r.beta, principal, policy, 'desk', require_addressed=True,
+    )
+    assert cuts == [(None, (session.ref(), r.pins.user.actor.ref())), (session.ref(), None), (session.ref(), None)]
+
+
 def test_prepared_owner_home_reads_compact_launchers_and_keeps_exact_legacy_titles(prepared_pins, monkeypatch):
     r = prepared_pins
     installed = r.store.get_installation(r.stable.application_id)
