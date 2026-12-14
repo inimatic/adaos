@@ -1802,7 +1802,11 @@ def contracts() -> list[RootMcpToolContract]:
             id="applications.show",
             title="Show Application",
             surface=RootMcpSurface.OPERATIONS,
-            summary="Read one Application. The summary view uses addressed aggregate lookup and returns a registry cut; optional at_least/exact constraints check a prior cut. Full and dashboard retain their existing detailed views.",
+            summary=(
+                "Read one Application. The summary view uses addressed aggregate lookup, returns a registry cut "
+                "and reports an absent Application as not_found. Optional at_least/exact constraints check a prior cut. "
+                "Full and dashboard retain their existing detailed views."
+            ),
             input_schema=schema_object(
                 properties={
                     "application_id": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -3578,9 +3582,13 @@ def _registry_read_constraint(raw: Any):
 
 
 def _registry_read_error(status: str, reason: str | None) -> RootMcpToolError:
-    code = {"denied": "forbidden", "resync_required": "registry_resync_required",
-            "unsupported": "registry_read_unsupported", "invalid": "invalid_request"}.get(
-                status, "application_registry_unavailable")
+    code = {
+        "denied": "forbidden",
+        "not_found": "not_found",
+        "resync_required": "registry_resync_required",
+        "unsupported": "registry_read_unsupported",
+        "invalid": "invalid_request",
+    }.get(status, "application_registry_unavailable")
     return RootMcpToolError(code, "Application registry read is not available for this request.",
                             details={"reason_code": reason, "read_status": status,
                                      "retryable": status == "unavailable" and reason in {
@@ -3728,8 +3736,6 @@ def _handle_show(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
         identity = _application_id(arguments)
         page = binding.provider.get(f"application:{identity}", actor=binding.actor,
                                     scope=binding.scope, read=read_constraint)
-        if page.status == "not_found":
-            raise FileNotFoundError(f"Application not found: {identity}")
         if page.status != "ready":
             raise _registry_read_error(page.status, page.reason_code)
         record = page.records[0]

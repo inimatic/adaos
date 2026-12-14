@@ -116,7 +116,26 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     assert [(item["resource_ref"], item["kind"], item["revision"]) for item in changes["changes"]] == [
         ("application:alpha", "upsert", 2),
     ]
-    assert len(calls) == 3 and all(call[1] == "/v1/root/mcp/call" for call in calls)
+
+    arguments = {"application_id": "absent", "view": "summary", "read": {"mode": "current"}}
+    absent_rpc = client.post("/v1/root/mcp", headers=auth, json={
+        "jsonrpc": "2.0", "id": "missing", "method": "tools/call",
+        "params": {"name": "applications.show", "arguments": arguments},
+    })
+    absent_direct = client.post("/v1/root/mcp/call", headers=auth,
+                                json={"tool_id": "applications.show", "arguments": arguments})
+    assert absent_rpc.status_code == absent_direct.status_code == 200
+    absent_tool = absent_rpc.json()["result"]
+    assert absent_tool["isError"] is True
+    absent_payload = absent_tool["structuredContent"]
+    Draft202012Validator(tools["applications.show"]["outputSchema"]).validate(absent_payload)
+    error = absent_payload["response"]["error"]
+    assert error == absent_direct.json()["response"]["error"]
+    assert error["code"] == "not_found"
+    assert error["details"] == {
+        "reason_code": "application_not_found", "read_status": "not_found", "retryable": False,
+    }
+    assert len(calls) == 4 and all(call[1] == "/v1/root/mcp/call" for call in calls)
 
 
 def test_published_application_change_snapshot_query_is_the_actual_supported_profile(reader):
