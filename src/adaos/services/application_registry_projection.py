@@ -73,6 +73,13 @@ def _source_identity(source_kind: str, source_path: Path) -> str:
     return "source." + hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _application_store_source_identity(application_id: str) -> str:
+    # One local ApplicationStore owns this record. The path is provenance
+    # and may differ between the current view and an explicit repair.
+    token = f"{APPLICATION_STORE_RECORD_SOURCE_KIND}:application:{application_id}"
+    return "source." + hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 def _operation_id(action: str) -> str:
     return f"apreg.{action}.{uuid.uuid4().hex}"
 
@@ -1845,9 +1852,7 @@ class ApplicationRegistryProjection:
                 }
             )
             source_path = Path(source_root) / f"application-{application_id}.json"
-            source_id = _source_identity(
-                APPLICATION_STORE_RECORD_SOURCE_KIND, source_path
-            )
+            source_id = _application_store_source_identity(application_id)
             timestamp = _now()
             source_rows.append(
                 {

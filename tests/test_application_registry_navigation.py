@@ -645,6 +645,29 @@ def test_navigation_rebuild_reads_definition_once_and_preserves_source_digest(re
     assert r.nav.lookup("scenario:editor", runtime=False) == ("sample",)
 
 
+def test_current_catalog_and_explicit_repair_use_the_same_application_source(tmp_path):
+    store = ApplicationStore(tmp_path)
+    projection = ApplicationRegistryProjection(tmp_path)
+    store.save_application(application(), expected_revision=0)
+
+    def source():
+        with projection.navigation._read() as con:
+            return tuple(con.execute("""
+                SELECT s.source_id,s.source_path FROM application_index a
+                JOIN projection_source s ON s.source_id=a.source_id
+                WHERE a.source_kind='application_store' AND a.application_id='sample'
+                """).fetchone())
+
+    source_id, source_path = source()
+    assert Path(source_path) == store._current_path("definitions", "sample")
+    # Explicit repair of an unprepared profile expands the same authority
+    # into the catalog, with its own diagnostic path and validation report.
+    projection.rebuild_application_store(store)
+    assert source()[0] == source_id
+    projection.navigation.rebuild(store)
+    assert source() == (source_id, source_path)
+
+
 def test_standalone_unprepared_navigation_retains_explicit_compatibility(tmp_path):
     store = ApplicationStore(tmp_path)
     projection = ApplicationRegistryProjection(tmp_path)

@@ -18,7 +18,7 @@ from adaos.services.application_registry_projection import (
     APPLICATION_STORE_SOURCE_KIND,
     DEVELOPMENT_PROJECT_SOURCE_KIND,
     WORKSPACE_PROJECT_SOURCE_KIND,
-    _source_identity,
+    _application_store_source_identity,
 )
 from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition, utc_now
 from .runtime_channel import RuntimeChannelSnapshot
@@ -226,13 +226,15 @@ def write_catalog_header(
         "releases": [],
     }
     digest = canonical_payload_digest(payload)
-    source_path = application_definition_record_path(registry.state_dir, application_id)
-    source_id = _source_identity(APPLICATION_STORE_RECORD_SOURCE_KIND, source_path)
+    source_path = str(application_definition_record_path(registry.state_dir, application_id))
+    source_id = _application_store_source_identity(application_id)
     previous = con.execute(
-        "SELECT payload_digest,source_id FROM application_index WHERE source_kind=? AND application_id=?",
+        """SELECT a.payload_digest,a.source_id,s.source_path FROM application_index a
+           LEFT JOIN projection_source s ON s.source_id=a.source_id
+           WHERE a.source_kind=? AND a.application_id=?""",
         (APPLICATION_STORE_SOURCE_KIND, application_id),
     ).fetchone()
-    if previous is not None and previous[0] == digest and previous[1] == source_id:
+    if previous is not None and tuple(previous) == (digest, source_id, source_path):
         return
     con.execute(
         "DELETE FROM projection_source WHERE source_kind=? AND source_ref=? AND source_id!=?",
@@ -242,7 +244,7 @@ def write_catalog_header(
     registry._upsert_source(con, {
         "schema": "adaos.application.registry_projection_source.v1",
         "source_id": source_id, "source_kind": APPLICATION_STORE_RECORD_SOURCE_KIND,
-        "source_ref": payload["source_ref"], "source_path": str(source_path),
+        "source_ref": payload["source_ref"], "source_path": source_path,
         "content_digest": digest, "parse_status": "parsed", "validation_status": "valid",
         "observed_at": now, "validated_at": now, "payload_digest": digest,
     })
