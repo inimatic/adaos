@@ -2021,7 +2021,9 @@ class ApplicationNavigationProjection:
                     "DELETE FROM application_component_index WHERE source_kind=?",
                     (APPLICATION_STORE_SOURCE_KIND,),
                 )
-                from .registry_catalog import clear_catalog_headers, prune_catalog_headers, write_catalog_header
+                from .registry_catalog import (
+                    clear_catalog_headers, index_catalog_search, prune_catalog_headers, write_catalog_header,
+                )
 
                 if reconcile_catalog:
                     prune_catalog_headers(self.registry, con, by_id.keys())
@@ -2067,9 +2069,13 @@ class ApplicationNavigationProjection:
                         edition_revision=snapshot.edition_revision if snapshot else 0,
                         placements_revision=snapshot.placements_revision if snapshot else 0,
                         channels=(channel_sets.get(app_id) or {}).get("channels"),
+                        catalog_cleared=not reconcile_catalog,
                     ):
                         catalog_writes += 1
                 check_cancelled()
+                if not reconcile_catalog:
+                    index_catalog_search(self.registry, con)
+                    check_cancelled()
                 # Every definition and selection witness has now been read
                 # under its authority barrier, including every pending
                 # release's exact immutable witness (not its history).

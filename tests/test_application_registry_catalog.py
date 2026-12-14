@@ -69,6 +69,30 @@ def identities(rows):
     ) for value in rows]
 
 
+def test_full_catalog_rebuild_keeps_search_rows_bound_to_their_sources(catalog):
+    store, projection, _ = catalog
+
+    def search_rows():
+        with projection.navigation._read() as con:
+            if not projection._get_meta(con, "fts5_available", False):
+                pytest.skip("SQLite build does not provide FTS5")
+            rows = con.execute("""SELECT a.source_kind,a.application_id,f.title,f.search_text,a.search_text
+                FROM application_index a LEFT JOIN application_index_fts f ON f.rowid=a.rowid
+                ORDER BY a.source_kind,a.application_id""").fetchall()
+            assert all(row[3] == row[4] for row in rows)
+            assert len({row[0] for row in rows}) == 2
+            return {(row[0], row[1]): row[2] for row in rows}
+
+    previous = search_rows()
+    app = store.get_application("alpha")
+    store.save_application(replace(app, revision=app.revision + 1, display={"title": "Refreshed Alpha"}),
+                           expected_revision=app.revision)
+    expected = {**previous, ("application_store", "alpha"): "Refreshed Alpha"}
+    assert search_rows() == expected
+    assert projection.navigation.rebuild(store)["catalog_headers_written"] == 4
+    assert search_rows() == expected
+
+
 def test_selected_unplaced_beta_stays_in_catalog_and_sdk_model_without_host_authority(catalog):
     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
     store, projection, service = catalog

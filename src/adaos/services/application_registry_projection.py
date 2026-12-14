@@ -3279,10 +3279,13 @@ class ApplicationRegistryProjection:
         *,
         source_id: str,
         payload_digest: str,
+        index_search: bool = True,
     ) -> None:
         application_id = str(payload["application_id"])
         title = str(payload.get("title") or application_id)
         description = str(payload.get("description") or "")
+        definition = payload.get("application") or {}
+        search_text = _search_text(application_id, title, description)
         channels = (
             payload.get("channels")
             if isinstance(payload.get("channels"), Mapping)
@@ -3295,8 +3298,10 @@ class ApplicationRegistryProjection:
                 description, version, publisher_ref, visibility, lifecycle,
                 installed, local_beta, release_digest, stable_release_digest,
                 prerelease_release_digest, source_path, search_text,
-                payload_digest, validation_status, updated_at, payload_json
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                payload_digest, validation_status, updated_at, payload_json,
+                legacy_project_id, owner_application_id, definition_revision,
+                title_folded, description_folded
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(source_kind, application_id) DO UPDATE SET
                 source_ref=excluded.source_ref,
                 source_id=excluded.source_id,
@@ -3317,7 +3322,12 @@ class ApplicationRegistryProjection:
                 payload_digest=excluded.payload_digest,
                 validation_status=excluded.validation_status,
                 updated_at=excluded.updated_at,
-                payload_json=excluded.payload_json
+                payload_json=excluded.payload_json,
+                legacy_project_id=excluded.legacy_project_id,
+                owner_application_id=excluded.owner_application_id,
+                definition_revision=excluded.definition_revision,
+                title_folded=excluded.title_folded,
+                description_folded=excluded.description_folded
             """,
             (
                 APPLICATION_STORE_SOURCE_KIND,
@@ -3327,7 +3337,7 @@ class ApplicationRegistryProjection:
                 str(payload.get("kind") or "application"),
                 title,
                 description,
-                str((payload.get("application") or {}).get("version") or ""),
+                str(definition.get("version") or ""),
                 payload.get("publisher_ref"),
                 str(payload.get("visibility") or ""),
                 str(payload.get("lifecycle") or ""),
@@ -3337,17 +3347,20 @@ class ApplicationRegistryProjection:
                 channels.get("stable"),
                 channels.get("prerelease"),
                 None,
-                _search_text(application_id, title, description),
+                search_text,
                 payload_digest,
                 "valid",
                 _now(),
                 _json_pretty(dict(payload)),
+                definition.get("legacy_project_id") or application_id,
+                definition.get("owner_application_id"),
+                definition.get("revision"),
+                title.casefold(),
+                description.casefold(),
             ),
         )
-        from .applications.registry_catalog import update_header_columns
-
-        update_header_columns(con, APPLICATION_STORE_SOURCE_KIND, application_id, title, description,
-                              definition=payload.get("application"))
+        if not index_search:
+            return
         rowid = con.execute(
             "SELECT rowid FROM application_index WHERE source_kind=? AND application_id=?",
             (APPLICATION_STORE_SOURCE_KIND, application_id),
@@ -3364,7 +3377,7 @@ class ApplicationRegistryProjection:
                     application_id,
                     title,
                     description,
-                    _search_text(application_id, title, description),
+                    search_text,
                 ),
             )
 

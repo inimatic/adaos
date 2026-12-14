@@ -194,6 +194,7 @@ def write_catalog_header(
     edition_revision: int = 0,
     placements_revision: int = 0,
     channels: Mapping[str, Any] | None = None,
+    catalog_cleared: bool = False,
 ) -> bool:
     """Apply current owner facts and report whether the header changed."""
     from .store import application_definition_record_path
@@ -232,18 +233,19 @@ def write_catalog_header(
     digest = canonical_payload_digest(payload)
     source_path = str(application_definition_record_path(registry.state_dir, application_id))
     source_id = _application_store_source_identity(application_id)
-    previous = con.execute(
-        """SELECT a.payload_digest,a.source_id,s.source_path FROM application_index a
-           LEFT JOIN projection_source s ON s.source_id=a.source_id
-           WHERE a.source_kind=? AND a.application_id=?""",
-        (APPLICATION_STORE_SOURCE_KIND, application_id),
-    ).fetchone()
-    if previous is not None and tuple(previous) == (digest, source_id, source_path):
-        return False
-    con.execute(
-        "DELETE FROM projection_source WHERE source_kind=? AND source_ref=? AND source_id!=?",
-        (APPLICATION_STORE_RECORD_SOURCE_KIND, payload["source_ref"], source_id),
-    )
+    if not catalog_cleared:
+        previous = con.execute(
+            """SELECT a.payload_digest,a.source_id,s.source_path FROM application_index a
+               LEFT JOIN projection_source s ON s.source_id=a.source_id
+               WHERE a.source_kind=? AND a.application_id=?""",
+            (APPLICATION_STORE_SOURCE_KIND, application_id),
+        ).fetchone()
+        if previous is not None and tuple(previous) == (digest, source_id, source_path):
+            return False
+        con.execute(
+            "DELETE FROM projection_source WHERE source_kind=? AND source_ref=? AND source_id!=?",
+            (APPLICATION_STORE_RECORD_SOURCE_KIND, payload["source_ref"], source_id),
+        )
     now = utc_now()
     registry._upsert_source(con, {
         "schema": "adaos.application.registry_projection_source.v1",
@@ -252,7 +254,8 @@ def write_catalog_header(
         "content_digest": digest, "parse_status": "parsed", "validation_status": "valid",
         "observed_at": now, "validated_at": now, "payload_digest": digest,
     })
-    registry._insert_application_store_summary(con, payload, source_id=source_id, payload_digest=digest)
+    registry._insert_application_store_summary(con, payload, source_id=source_id, payload_digest=digest,
+                                               index_search=not catalog_cleared)
     return True
 
 
@@ -337,6 +340,21 @@ def prune_catalog_headers(registry, con: sqlite3.Connection, application_ids: Ab
     for (application_id,) in prior:
         if application_id not in application_ids:
             update_catalog_definition(registry, con, application_id, None)
+
+
+def index_catalog_search(registry, con: sqlite3.Connection) -> None:
+    """Materialize search rows for a cleared catalog in its rebuild transaction."""
+    with registry._ignore_missing_fts(con):
+        con.execute(
+            """DELETE FROM application_index_fts WHERE rowid IN
+               (SELECT rowid FROM application_index WHERE source_kind=?)""",
+            (APPLICATION_STORE_SOURCE_KIND,),
+        )
+        con.execute(
+            """INSERT INTO application_index_fts(rowid, application_id, title, description, search_text)
+               SELECT rowid, application_id, title, description, search_text FROM application_index WHERE source_kind=?""",
+            (APPLICATION_STORE_SOURCE_KIND,),
+        )
 
 
 def _substring_clause(alias: str) -> str:
