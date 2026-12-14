@@ -91,6 +91,8 @@ class ReleaseAccessDeclarations:
 class _ParsedReleaseEntry:
     """Detached access data and full verification have separate parsed forms."""
 
+    application_id: str
+    release_digest: str
     byte_count: int
     release: ApplicationRelease | None = None
     declarations: ReleaseAccessDeclarations | None = None
@@ -928,7 +930,9 @@ class ApplicationStore:
             if prepared is not None:
                 # The exact-byte entry remains usable for declaration reads.
                 # An execution call still requires a fully verified release.
-                self._remember_release_entry(key, _ParsedReleaseEntry(len(content), declarations=prepared))
+                self._remember_release_entry(
+                    key, _ParsedReleaseEntry(application_id, release_digest, len(content), declarations=prepared),
+                )
                 return copy.deepcopy(prepared)
             release = self._parse_release_record(application_id, release_digest, path, content, key)
         return copy.deepcopy(ReleaseAccessDeclarations.from_release(release))
@@ -1050,8 +1054,7 @@ class ApplicationStore:
         with _VERIFIED_RELEASE_CACHE_LOCK:
             cached = _VERIFIED_RELEASE_CACHE.get(key)
             if cached is not None:
-                release = cached.release
-                if release is not None and (release.application_id != application_id or release.release_digest != release_digest):
+                if (cached.application_id, cached.release_digest) != (application_id, release_digest):
                     raise ApplicationStoreError("ApplicationRelease path identity mismatch")
                 _VERIFIED_RELEASE_CACHE.move_to_end(key)
             return cached
@@ -1081,7 +1084,8 @@ class ApplicationStore:
         value = ApplicationRelease.from_mapping(payload)
         if value.application_id != application_id or value.release_digest != release_digest:
             raise ApplicationStoreError("ApplicationRelease path identity mismatch")
-        ApplicationStore._remember_release_entry(key, _ParsedReleaseEntry(len(content), release=value))
+        ApplicationStore._remember_release_entry(key, _ParsedReleaseEntry(application_id, release_digest,
+                                                                         len(content), release=value))
         return value
 
     def _verified_release_record(self, application_id: str, release_digest: str) -> tuple[ApplicationRelease, str]:

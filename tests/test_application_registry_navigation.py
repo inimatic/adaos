@@ -143,6 +143,8 @@ def test_release_access_declarations_use_only_byte_bound_exact_index_rows(tmp_pa
     assert parsed == []
     repeated = store.get_release_access_declarations(app.application_id, value.release_digest)
     assert repeated == actual and repeated is not actual and parsed == []
+    with pytest.raises(ApplicationStoreError, match="path identity mismatch"):
+        store.get_release_access_declarations(app.application_id, value.release_digest.replace("sha256:", "md5:"))
     assert store.get_release(app.application_id, value.release_digest).to_dict() == json.loads(raw)
     assert parsed == [value.release_digest]
 
@@ -620,6 +622,8 @@ def test_release_projection_recovers_exact_immutable_witness(registry, monkeypat
 
 
 def test_prepared_release_summary_is_detached_and_does_not_parse_release_again(registry, monkeypatch):
+    from contextlib import contextmanager
+
     r = registry
     expected = release_summary_payload(r.beta.to_dict())
     original = store_module._read
@@ -631,10 +635,23 @@ def test_prepared_release_summary_is_detached_and_does_not_parse_release_again(r
         return original(candidate)
 
     monkeypatch.setattr(store_module, "_read", read)
+    reader = r.nav._read
+    queries = []
+
+    @contextmanager
+    def trace_read(*args, **kwargs):
+        with reader(*args, **kwargs) as con:
+            if con is not None:
+                con.set_trace_callback(lambda sql: queries.append(sql) if "FROM application_release_interface" in sql else None)
+            yield con
+
+    monkeypatch.setattr(r.nav, "_read", trace_read)
+    monkeypatch.setattr(r.store, "_navigation_projection", lambda: r.nav)
     summary = r.store.get_release_summary("sample", r.beta.release_digest)
     assert summary == expected
     summary["project_release"]["catalog"]["icon"] = "caller-change"
     assert r.store.get_release_summary("sample", r.beta.release_digest) == expected
+    assert len(queries) == 2
 
 
 def test_missing_release_source_does_not_look_like_current_prepared_summary(registry):

@@ -675,14 +675,6 @@ class ApplicationNavigationProjection:
             return None
         return (int(stat.st_mtime_ns), int(stat.st_ctime_ns), int(stat.st_size))
 
-    def _interface_source_matches(self, con: sqlite3.Connection, application_id: str, release_digest: str) -> bool:
-        row = con.execute(
-            """SELECT source_mtime_ns,source_ctime_ns,source_size_bytes FROM application_release_interface
-               WHERE application_id=? AND release_digest=? AND compiler_version=?""",
-            (application_id, release_digest, RELEASE_INTERFACE_COMPILER_VERSION),
-        ).fetchone()
-        return row is not None and self._source_stamp(application_id, release_digest) == tuple(row)
-
     def _put_interface(self, con: sqlite3.Connection, descriptor: Mapping[str, Any]) -> None:
         if not valid_prepared_interface(descriptor):
             raise NavigationProjectionUnavailable("invalid_prepared_interface")
@@ -714,11 +706,10 @@ class ApplicationNavigationProjection:
             ),
         )
 
-    @staticmethod
-    def _get_interface(con: sqlite3.Connection, application_id: str,
-                       release_digest: str) -> dict[str, Any] | None:
+    def _get_interface(self, con: sqlite3.Connection, application_id: str,
+                       release_digest: str, *, current_source: bool) -> dict[str, Any] | None:
         row = con.execute(
-            """SELECT payload_json,descriptor_digest,source_record_digest
+            """SELECT payload_json,descriptor_digest,source_record_digest,source_mtime_ns,source_ctime_ns,source_size_bytes
                FROM application_release_interface
                WHERE application_id=? AND release_digest=? AND compiler_version=?""",
             (application_id, release_digest, RELEASE_INTERFACE_COMPILER_VERSION),
@@ -736,6 +727,10 @@ class ApplicationNavigationProjection:
                 or value.get("source_record_digest") != row["source_record_digest"]
                 or not valid_prepared_interface(value)):
             raise NavigationProjectionUnavailable("invalid_prepared_interface")
+        if current_source:
+            recorded_stamp = (row["source_mtime_ns"], row["source_ctime_ns"], row["source_size_bytes"])
+            if self._source_stamp(application_id, release_digest) != recorded_stamp:
+                return None
         return value
 
     def release_interface(
@@ -757,10 +752,7 @@ class ApplicationNavigationProjection:
             (application_id, "release:" + release_digest),
         ).fetchone():
             raise NavigationProjectionUnavailable("release_projection_pending")
-        value = self._get_interface(con, application_id, release_digest)
-        if current_source and value is not None and not self._interface_source_matches(con, application_id, release_digest):
-            return None
-        return value
+        return self._get_interface(con, application_id, release_digest, current_source=current_source)
 
     def prepared_release_summary(self, application_id: str, release_digest: str) -> dict[str, Any] | None:
         """Exact display metadata; source stat is not admission integrity proof."""
@@ -981,9 +973,7 @@ class ApplicationNavigationProjection:
             self._put_interface(con, descriptor)
         # A release import may have committed after selection preparation.
         # Apply the latest prepared exact descriptor in this transaction.
-        current = self._get_interface(con, application_id, digest)
-        if current is not None and not self._interface_source_matches(con, application_id, digest):
-            current = None
+        current = self._get_interface(con, application_id, digest, current_source=True)
         # The complete owner-cut digest still covers every actual placement.
         # The former aggregate JSON column is a compatibility schema column,
         # not another placement payload. Store each row only in its addressed
@@ -1015,10 +1005,8 @@ class ApplicationNavigationProjection:
     def _apply_installation(self, con: sqlite3.Connection, value: ApplicationInstallation,
                             *, update_catalog: bool = True) -> None:
         payload = value.to_dict()
-        descriptor = self._get_interface(con, value.application_id, value.installed_release_digest) if (
+        descriptor = self._get_interface(con, value.application_id, value.installed_release_digest, current_source=True) if (
             value.status == "active") else None
-        if descriptor is not None and not self._interface_source_matches(con, value.application_id, value.installed_release_digest):
-            descriptor = None
         delivery_status = ("inactive" if value.status != "active" else
                            "ready" if descriptor is not None else "unresolved")
         con.execute(
