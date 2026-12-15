@@ -16,6 +16,8 @@ const knownReasons = new Set([
 ])
 const timingFields = new Set([
   'runtime-selection', 'application-admission', 'application-decision',
+  'selection-worker-queue', 'selection-desktop-principal', 'selection-launch', 'selection-component',
+  'selection-runtime', 'selection-prepare-binding',
   'application-decision-queue', 'application-decision-work', 'action-admission',
   'executor-binding', 'skill-dispatch', 'control-queue', 'principal', 'authority', 'publication-wait', 'total',
   'principal-store', 'principal-facts', 'principal-desktop', 'principal-subject',

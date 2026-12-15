@@ -3812,8 +3812,15 @@ async def _call_tool_from_launch(
                     "controller_device_ref", "controller_playback_target_id")
     ):
         raise InvocationAdmissionError("authority_invalid", "logical_physical_route_override")
+    selection_timings = {"request_started_at": started_at}
+    worker_queued_at = time.perf_counter()
+
     def resolve_authority():
+        principal_started_at = time.perf_counter()
+        selection_timings["selection_worker_queue_ms"] = (principal_started_at - worker_queued_at) * 1000.0
         principal, _desktop = verified_browser_invocation_principal(request, ctx, webspace, production_workspace=True)
+        launch_started_at = time.perf_counter()
+        selection_timings["selection_desktop_principal_ms"] = (launch_started_at - principal_started_at) * 1000.0
         # Authenticate the caller before canonicalizing attacker-controlled
         # tool arguments. The byte limit bounds this work; it is not an
         # authorization check and must not run on the unauthenticated path.
@@ -3856,9 +3863,12 @@ async def _call_tool_from_launch(
             normalized = InvocationRequest.bind(
                 arguments=arguments, operation_ref=f"tool:{resolved_skill}:{resolved_tool}", **claims,
             )
+        component_started_at = time.perf_counter()
+        selection_timings["selection_launch_ms"] = (component_started_at - launch_started_at) * 1000.0
         requirement = service.authority.component(
             selected, f"skill:{resolved_skill}", workspace_root=Path(ctx.paths.workspace_dir()),
         )
+        selection_timings["selection_component_ms"] = (time.perf_counter() - component_started_at) * 1000.0
         if logical_binding is not None and requirement.package != logical_binding.package:
             raise InvocationAdmissionError("binding_mismatch", "logical_release_component_changed")
         return principal, normalized, launch, selected, requirement, resolved_skill, resolved_tool, logical_binding
@@ -3873,6 +3883,7 @@ async def _call_tool_from_launch(
         and provider.runtime_root_ref == "workspace"
     )
     try:
+        runtime_started_at = time.perf_counter()
         if semantic_first:
             # A real current launch and exact closure already bind this
             # immutable effect declaration. A local slot is not required
@@ -3903,11 +3914,14 @@ async def _call_tool_from_launch(
             manager = await _ready_trial_manager_singleflight(trial_runtime, skill)
         else:
             manager = await _skill_manager_for_context(ctx)
+        binding_started_at = time.perf_counter()
+        selection_timings["selection_runtime_ms"] = (binding_started_at - runtime_started_at) * 1000.0
         if not semantic_first:
             binding, contract = await asyncio.to_thread(
                 prepare_component_binding, manager, requirement, public_tool,
                 **({"logical_binding": logical_binding} if logical_binding is not None else {}),
             )
+            selection_timings["selection_prepare_binding_ms"] = (time.perf_counter() - binding_started_at) * 1000.0
     except InvocationAdmissionError:
         raise
     except (TrialRuntimeUnavailable, FileNotFoundError, RuntimeChannelConflict) as exc:
@@ -3942,11 +3956,11 @@ async def _call_tool_from_launch(
     })
     prepared = PreparedInvocation(launch, principal, selected, requirement, binding, contract,
                                   deadline_at, normalized_request, logical_address, logical_binding)
+    selection_timings["runtime_selection_ms"] = (time.perf_counter() - started_at) * 1000.0
     return await _call_tool_impl(
         body, request, response, ctx, trial_runtime=trial_runtime, resolved_manager=manager,
         implicit_dev_webspace=False, prepared_invocation=prepared,
-        outer_timings={"request_started_at": started_at,
-                       "runtime_selection_ms": (time.perf_counter() - started_at) * 1000.0},
+        outer_timings=selection_timings,
     )
 
 
@@ -4720,6 +4734,12 @@ async def _execute_exact_local_invocation(
     _remember_exact_execution(request, response, envelope, manager, result)
     response.headers["Server-Timing"] = ", ".join([
         f"runtime-selection;dur={float(phase_timings.get('runtime_selection_ms') or 0):.1f}",
+        f"selection-worker-queue;dur={float(phase_timings.get('selection_worker_queue_ms') or 0):.1f}",
+        f"selection-desktop-principal;dur={float(phase_timings.get('selection_desktop_principal_ms') or 0):.1f}",
+        f"selection-launch;dur={float(phase_timings.get('selection_launch_ms') or 0):.1f}",
+        f"selection-component;dur={float(phase_timings.get('selection_component_ms') or 0):.1f}",
+        f"selection-runtime;dur={float(phase_timings.get('selection_runtime_ms') or 0):.1f}",
+        f"selection-prepare-binding;dur={float(phase_timings.get('selection_prepare_binding_ms') or 0):.1f}",
         f"application-admission;dur={float(phase_timings.get('application_admission_ms') or 0):.1f}",
         f"application-decision;dur={float(phase_timings.get('application_access_decision_ms') or 0):.1f}",
         f"application-decision-queue;dur={float(phase_timings.get('application_access_queue_ms') or 0):.1f}",
