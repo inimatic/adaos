@@ -19,6 +19,7 @@ from adaos.domain.application_access import (
     ApplicationPermissionProfile,
     ApplicationVerificationReport,
     VerificationCheck,
+    access_profile_update_requires_review,
     build_application_verification_report,
     canonical_payload_digest,
     classify_access_profile_diff,
@@ -1700,13 +1701,7 @@ class ApplicationAccessManagementService:
         )
         permission_changes = diff["permission_changes"]
         role_changes = diff["role_changes"]
-        review_required = bool(
-            permission_changes["added"]
-            or permission_changes["elevated"]
-            or permission_changes["sensitive_added"]
-            or role_changes["elevated"]
-            or role_changes["remap_required"]
-        )
+        review_required = access_profile_update_requires_review(diff)
         result = {
             **diff,
             "review_required": review_required,

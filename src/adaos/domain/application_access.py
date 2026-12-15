@@ -609,6 +609,13 @@ def classify_access_profile_diff(
     }
 
 
+def access_profile_update_requires_review(diff: Mapping[str, Any]) -> bool:
+    permissions = diff["permission_changes"]
+    roles = diff["role_changes"]
+    return bool(permissions["added"] or permissions["elevated"] or permissions["sensitive_added"]
+                or roles["elevated"] or roles["remap_required"])
+
+
 @dataclass(frozen=True, slots=True)
 class ApplicationAccessGrant:
     grant_id: str
@@ -1243,6 +1250,7 @@ __all__ = [
     "PermissionDeclaration",
     "VerificationCheck",
     "build_application_verification_report",
+    "access_profile_update_requires_review",
     "classify_access_profile_diff",
     "evaluate_application_access",
     "is_high_risk_permission",

@@ -807,6 +807,63 @@ def test_update_permission_review_requires_only_added_or_elevated_permissions(
     assert first.release_digest not in full_reads
 
 
+def test_update_permission_review_agrees_with_access_management_on_role_changes(service):
+    from adaos.services.applications.access import ApplicationAccessService
+    from adaos.services.applications.access_management import ApplicationAccessManagementService
+
+    baseline = _release()
+    declarations = (
+        {"id": "owner", "title": "Owner", "grants": ["recipes.read"],
+         "assignable_to": ["owner"], "default_for": {"owner": "owner"}},
+        {"id": "editor", "title": "Editor", "grants": ["recipes.read"], "assignable_to": ["member"]},
+    )
+    roles = normalize_application_roles(declarations, known_permissions=baseline.permission_profile.flat_permissions)
+    base = service.register_release(replace(baseline, application_roles=roles))
+    actor = {"actor_ref": "user:owner", "subnet_ref": "subnet:sn_home"}
+    install = service.plan_operation(base.application_id, "install", release_digest=base.release_digest,
+        expected_revision=0, capability="applications.plan", idempotency_key="install-role-base", **actor)
+    service.apply_operation(install.operation_id, plan_digest=install.plan_digest,
+        idempotency_key=install.idempotency_key, capability="applications.apply", **actor)
+
+    expanded_roles = normalize_application_roles((declarations[0], {
+        **declarations[1], "grants": ["recipes.read", "recipes.edit"],
+    }), known_permissions=baseline.permission_profile.flat_permissions)
+    expanded = service.register_release(replace(_release(version="1.1.0", package_digest=DIGEST_B),
+                                                application_roles=expanded_roles))
+    owner_roles = tuple(role for role in roles if role.role_id == "owner")
+    removed = service.register_release(replace(_release(version="1.2.0", package_digest=DIGEST_C), application_roles=owner_roles))
+    assert base.permission_profile.digest == expanded.permission_profile.digest == removed.permission_profile.digest
+    access = ApplicationAccessManagementService(service)
+
+    def review(release, identity):
+        result = service.plan_operation(base.application_id, "update", release_digest=release.release_digest,
+            expected_revision=1, capability="applications.plan", idempotency_key=identity, **actor)
+        registry_review = access.update_review(base.application_id, old_release_digest=base.release_digest,
+                                               new_release_digest=release.release_digest)
+        assert result.plan["permission_review"]["approval_required"] == registry_review["review_required"]
+        assert result.plan["permission_review"]["approval_permissions"] == []
+        return result
+
+    expanded_review = review(expanded, "expand-role")
+    assert expanded_review.plan["permission_review"]["diff"]["role_changes"]["elevated"] == ["editor"]
+    before_assignment = review(removed, "remove-unused-role")
+    assert before_assignment.plan["permission_review"]["approval_required"] is False
+
+    grant = ApplicationAccessService(service).grant_access(base.application_id, release_digest=base.release_digest,
+        subject_ref="user:member", application_roles=("editor",), permission_ceiling=("workspace.read",),
+        issuer_ref=actor["actor_ref"], idempotency_key="editor-assignment", constraints={"platform_role": "member"})
+    blocked = service.apply_operation(before_assignment.operation_id, plan_digest=before_assignment.plan_digest,
+        idempotency_key=before_assignment.idempotency_key, capability="applications.apply", **actor)
+    assert blocked.status == "failed" and blocked.recovery_reason == "application_role_review_changed"
+    assert blocked.result["effects_started"] is False
+    assert service.store.get_installation(base.application_id).installed_release_digest == base.release_digest
+    assert service.store.get_application_access_grant(grant.grant_id) == grant
+
+    after_assignment = review(removed, "remove-assigned-role").plan["permission_review"]
+    assert after_assignment["diff"]["role_changes"]["remap_required"] == ["editor"]
+    assert after_assignment["diff"]["role_changes"]["affected_users"] == {}
+
+
 def test_local_builder_beta_updates_display_flag_without_joining_public_testing(
     service,
 ):

@@ -21,7 +21,7 @@ from adaos.domain.application import (
     utc_now,
 )
 from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest
-from adaos.domain.application_access import classify_access_profile_diff
+from adaos.domain.application_access import access_profile_update_requires_review, classify_access_profile_diff
 from adaos.services.artifact_pipeline.releases import normalize_version_spec
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.trial_activation import (
@@ -1582,8 +1582,15 @@ class ApplicationService:
             ),
         }
 
-    @staticmethod
+    def _assigned_removed_roles(self, application_id: str, removed_roles: Iterable[str]) -> list[str]:
+        removed = set(removed_roles)
+        if not removed:
+            return []
+        grants = self.store.list_application_access_grants(application_id)
+        return sorted({role for grant in grants for role in grant.application_roles if role in removed})
+
     def _permission_review(
+        self,
         release: ApplicationRelease,
         *,
         previous_declarations: ReleaseAccessDeclarations | None = None,
@@ -1599,6 +1606,7 @@ class ApplicationService:
         ]
         diff = None
         approval_permissions = list(profile.flat_permissions)
+        approval_required = bool(approval_permissions)
         if previous_declarations is not None:
             diff = classify_access_profile_diff(
                 previous_declarations.permission_profile,
@@ -1606,6 +1614,8 @@ class ApplicationService:
                 old_roles=previous_declarations.application_roles,
                 new_roles=release.application_roles,
             )
+            roles = diff["role_changes"]
+            roles["remap_required"] = self._assigned_removed_roles(release.application_id, roles["removed"])
             changes = diff["permission_changes"]
             approval_permissions = sorted(
                 {
@@ -1613,13 +1623,14 @@ class ApplicationService:
                     *changes.get("elevated", ()),
                 }
             )
+            approval_required = access_profile_update_requires_review(diff)
         return {
             "schema": "adaos.application.permission_review.v1",
             "profile_digest": profile.digest,
             "items": items,
             "required": [item.permission_id for item in profile.required],
             "optional": [item.permission_id for item in profile.optional],
-            "approval_required": bool(approval_permissions),
+            "approval_required": approval_required,
             "approval_permissions": approval_permissions,
             "diff": diff,
         }
@@ -2362,6 +2373,12 @@ class ApplicationService:
         install_access = None
         if operation.kind in {"install", "update"}:
             permission_review = operation.plan.get("permission_review")
+            if operation.kind == "update" and isinstance(permission_review, Mapping):
+                roles = (permission_review.get("diff") or {}).get("role_changes") or {}
+                remap = set(self._assigned_removed_roles(operation.application_id, roles.get("removed") or ()))
+                if (remap.difference(roles.get("remap_required") or ())
+                        or ((remap or roles.get("elevated")) and not permission_review.get("approval_required"))):
+                    return self._reject_review_change(operation, "application_role_review_changed")
             reviewed_permissions = (
                 tuple(permission_review.get("approval_permissions") or ())
                 if isinstance(permission_review, Mapping)
