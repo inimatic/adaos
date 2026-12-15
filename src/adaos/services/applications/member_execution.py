@@ -18,7 +18,9 @@ from adaos.services.distributed_runtime.executor_observation import (
 from adaos.services.distributed_runtime.logical_service import LogicalServiceRouteObservation
 from adaos.services.distributed_runtime.operations import TopologyExecutionError
 from adaos.services.invocation_journal import InvocationJournal, MemberReconciliationTarget, MemberTerminalOutcome
-from adaos.services.subnet.rpc_errors import MemberRpcNotSent, RemoteMemberRpcError, rpc_error_code
+from adaos.services.subnet.rpc_errors import (
+    MemberRpcIncompatibleProtocol, MemberRpcNotSent, RemoteMemberRpcError, rpc_error_code,
+)
 
 from .invocation_attempt import MemberInvocationAttempt
 from .invocation_execution import PreparedInvocation, workspace_execution_lock
@@ -50,7 +52,10 @@ async def probe_member_outcome(ctx: Any, target: MemberReconciliationTarget) -> 
     if attempt.dispatched_at is None or attempt.node_ref == target.admitted_by:
         return None, "invocation_member_dispatch_missing"
     manager = get_hub_link_manager()
-    link_ref = manager.application_execution_link_ref(node_id)
+    try:
+        link_ref = manager.application_execution_link_ref(node_id, require_protocol=True)
+    except MemberRpcIncompatibleProtocol:
+        return None, "member_outcome_protocol_unavailable"
     if link_ref is None:
         return None, "member_outcome_link_unavailable"
     address = MemberAuthorizationRequest(attempt.invocation_id, attempt.attempt_id, target.envelope_digest)
@@ -79,7 +84,10 @@ def prepare_member_executor(ctx: Any, prepared: PreparedInvocation,
     if config.role != "hub" or selected is None or selected.transport != "member":
         raise InvocationAdmissionError("binding_unavailable", "logical_remote_invocation_not_qualified")
     manager = get_hub_link_manager()
-    link_ref = manager.application_execution_link_ref(selected.node_id)
+    try:
+        link_ref = manager.application_execution_link_ref(selected.node_id, require_protocol=True)
+    except MemberRpcIncompatibleProtocol as exc:
+        raise InvocationAdmissionError("binding_unavailable", "member_execution_protocol_unavailable") from exc
     if link_ref is None:
         raise InvocationAdmissionError("binding_unavailable", "logical_remote_invocation_not_qualified")
     try:

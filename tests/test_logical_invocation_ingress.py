@@ -757,6 +757,26 @@ def test_remote_only_and_route_change_before_actual_acceptance_never_execute(log
     assert not count_path(f).exists()
 
 
+def test_incompatible_member_execution_protocol_is_reported_before_dispatch(logical_executor, monkeypatch):
+    from adaos.services.subnet import link_manager
+
+    f = logical_executor
+    drain(f)
+    monkeypatch.setattr(link_manager, "_HUB_MANAGER", None)
+    manager = link_manager.get_hub_link_manager()
+    manager._links["member"] = SimpleNamespace(application_execution_version=None, identity_verifier=None)
+    monkeypatch.setattr(manager, "rpc_call_sync", lambda *_, **__: pytest.fail("incompatible Member received an RPC"))
+    monkeypatch.setattr(InvocationJournal, "reserve", lambda *_: pytest.fail("incompatible route reserved an attempt"))
+
+    response = logical_call(f, issue_modal(f.world).ref, operation="value.write", key="legacy-member")
+    assert response.status_code == 503, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "binding_unavailable"
+    assert detail["reason"] == "member_execution_protocol_unavailable"
+    assert "attempt" not in detail
+    assert not count_path(f).exists()
+
+
 def test_route_change_after_durable_acceptance_is_unknown_and_never_replayed(logical_executor, monkeypatch):
     f = logical_executor
     ref = issue_modal(f.world).ref

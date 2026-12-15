@@ -1538,11 +1538,15 @@ class HubLinkManager:
             timeout=timeout,
         )
 
-    def application_execution_link_ref(self, node_id: str) -> str | None:
+    def application_execution_link_ref(self, node_id: str, *, require_protocol: bool = False) -> str | None:
         link = self._links.get(node_id)
-        if link and link.identity_verifier and link.application_execution_version == MEMBER_EXECUTION_VERSION:
-            return link.invocation_link_ref
-        return None
+        if link is None:
+            return None
+        if link.application_execution_version != MEMBER_EXECUTION_VERSION:
+            if require_protocol:
+                raise MemberRpcIncompatibleProtocol("member_rpc_protocol_incompatible")
+            return None
+        return link.invocation_link_ref if link.identity_verifier else None
 
     async def rpc_call(
         self,
