@@ -381,9 +381,18 @@ def _substring_clause(alias: str) -> str:
     ) + ")"
 
 
+def _unclaimed_workspace_project(owner_filters: str) -> str:
+    # A fresh projection can plan an OR across the two keys as a full owner
+    # scan for every Workspace row. Probe the primary key and legacy index.
+    return f"""NOT EXISTS (SELECT 1 FROM application_index a WHERE {owner_filters}
+                          AND a.application_id=w.application_id)
+               AND NOT EXISTS (SELECT 1 FROM application_index a INDEXED BY application_index_legacy_identity
+                               WHERE {owner_filters} AND a.legacy_project_id=w.application_id)"""
+
+
 def _installed_catalog_rows(
     con: sqlite3.Connection, *, presentation: Mapping[str, Any],
-    clause: str, args: Sequence[Any], claim_clause: str, claim_args: Sequence[Any],
+    clause: str, args: Sequence[Any], unclaimed: str, claim_args: Sequence[Any],
     limit: int, offset: int,
 ) -> list[sqlite3.Row]:
     by_title = presentation["sort"] == "application"
@@ -401,8 +410,7 @@ def _installed_catalog_rows(
             FROM application_index w
             WHERE w.source_kind=? AND w.validation_status='valid' AND w.visibility!='hidden'
               AND (?='' OR instr(w.title_folded,?)>0)
-              AND NOT EXISTS(SELECT 1 FROM application_index a WHERE {claim_clause}
-                            AND (a.application_id=w.application_id OR a.legacy_project_id=w.application_id))
+              AND {unclaimed}
         ), selected AS (
             SELECT * FROM matches candidate
             ORDER BY {order_by} LIMIT ? OFFSET ?
@@ -433,6 +441,8 @@ def catalog_candidates(
     common_args: list[Any] = [APPLICATION_STORE_SOURCE_KIND]
     if installed_only:
         common.append("(a.installed=1 OR a.local_beta=1)")
+    unclaimed = _unclaimed_workspace_project(" AND ".join(common))
+    claim_args = (*common_args, *common_args)
     where = list(common)
     args = list(common_args)
     if exact_application_id is not None:
@@ -477,8 +487,7 @@ def catalog_candidates(
         if not installed_only or not include_workspace_compatibility or exact_application_id or exact_project_id:
             raise ValueError("Installed presentation requires the complete installed catalog")
         rows = _installed_catalog_rows(con, presentation=installed_presentation, clause=clause, args=args,
-                                       claim_clause=" AND ".join(common), claim_args=common_args,
-                                       limit=limit, offset=offset)
+                                       unclaimed=unclaimed, claim_args=claim_args, limit=limit, offset=offset)
         record_order = tuple(identity for _, identity, _ in rows)
         application_rows = [(identity, raw) for source, identity, raw in rows if source == APPLICATION_STORE_SOURCE_KIND]
         projects = tuple(json.loads(raw) for source, _, raw in rows if source == WORKSPACE_PROJECT_SOURCE_KIND)
@@ -503,15 +512,11 @@ def catalog_candidates(
     # is excluded by the catalog or managed-project filter. The Installed
     # browser has already selected both source kinds in one order.
     if exact_project_id is not None and include_workspace_compatibility:
-        claim_predicate = (
-            f"NOT EXISTS(SELECT 1 FROM application_index a WHERE {' AND '.join(common)} "
-            "AND (a.application_id=w.application_id OR a.legacy_project_id=w.application_id))"
-        )
         row = con.execute(
             f"""SELECT w.payload_json FROM application_index w
                 WHERE w.source_kind=? AND w.application_id=? AND w.validation_status='valid'
-                  AND w.visibility!='hidden' AND {claim_predicate} LIMIT 1""",
-            (WORKSPACE_PROJECT_SOURCE_KIND, exact_project_id, *common_args),
+                  AND w.visibility!='hidden' AND {unclaimed} LIMIT 1""",
+            (WORKSPACE_PROJECT_SOURCE_KIND, exact_project_id, *claim_args),
         ).fetchone()
         projects = (json.loads(row[0]),) if row is not None else ()
     elif (installed_presentation is None and include_workspace_compatibility and len(application_ids) < limit and not catalog_only
@@ -520,11 +525,8 @@ def catalog_candidates(
             f"SELECT count(*) FROM application_index a WHERE {clause}", args,
         ).fetchone()[0]
         compat_offset = max(0, offset - aggregate_count)
-        compat_where = [
-            f"""NOT EXISTS(SELECT 1 FROM application_index a WHERE {" AND ".join(common)}
-                  AND (a.application_id=w.application_id OR a.legacy_project_id=w.application_id))"""
-        ]
-        compat_args = list(common_args)
+        compat_where = [unclaimed]
+        compat_args = list(claim_args)
         if query:
             compat_where.append(_substring_clause("w"))
             compat_args.extend([query] * 4)

@@ -1,5 +1,7 @@
 """Bounded catalog candidate page through the existing SDK consumer."""
+from contextlib import closing
 from dataclasses import replace
+import json
 import sqlite3
 
 import pytest
@@ -67,6 +69,52 @@ def identities(rows):
         value.get("installed"), value.get("local_beta_active"),
         (value.get("channels") or {}).get("stable"),
     ) for value in rows]
+
+
+def test_installed_compatibility_checks_are_addressed_on_a_fresh_projection(tmp_path):
+    from adaos.services.application_registry_projection import APPLICATION_STORE_SOURCE_KIND, WORKSPACE_PROJECT_SOURCE_KIND
+    from adaos.services.applications.registry_catalog import catalog_candidates
+
+    with closing(sqlite3.connect(":memory:")) as con:
+        ApplicationRegistryProjection(tmp_path)._ensure_schema(con)
+        records = []
+        for ordinal in range(500):
+            project = f"project_{ordinal:04d}"
+            direct = ordinal % 2 == 0
+            native = project if direct else f"application_{ordinal:04d}"
+            legacy = "" if direct else project
+            records.extend((
+                (APPLICATION_STORE_SOURCE_KIND, native, native, "application", native, native, legacy,
+                 int(direct), int(ordinal % 4 == 1), json.dumps({"application_id": native})),
+                (WORKSPACE_PROJECT_SOURCE_KIND, project, project, "project", project, project, project,
+                 0, 0, json.dumps({"id": project})),
+            ))
+        con.executemany(
+            """INSERT INTO application_index(source_kind,application_id,source_ref,kind,title,title_folded,
+               legacy_project_id,installed,local_beta,payload_json,validation_status,visibility,
+               description,search_text,payload_digest,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,'valid','private','','','','')""",
+            records,
+        )
+        progress_ticks = 0
+
+        def measure_progress():
+            nonlocal progress_ticks
+            progress_ticks += 1
+            return 0
+
+        con.set_progress_handler(measure_progress, 1000)
+        result = catalog_candidates(
+            con, generation=1, installed_only=True, catalog_only=False, available_only=False,
+            include_projects=True, owner_application_id="", query="", offset=0, limit=6,
+            local_publisher_ref="subnet:fixture", installed_presentation={"title": "project_", "sort": "application"},
+        )
+        con.set_progress_handler(None, 0)
+        assert result.record_order == (
+            "project_0000", "project_0002", "project_0003", "project_0004", "project_0006", "project_0007",
+        )
+        assert [row["id"] for row in result.workspace_projects] == ["project_0003", "project_0007"]
+        assert progress_ticks < 120, "Workspace aliases must probe the two owner indexes without ANALYZE"
 
 
 def test_full_catalog_rebuild_keeps_search_rows_bound_to_their_sources(catalog):
