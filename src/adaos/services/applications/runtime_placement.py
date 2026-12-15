@@ -8,7 +8,7 @@ from adaos.services.agent_context import use_ctx
 from adaos.services.workspaces.index import WebspaceManifest, get_workspace, is_workspace_deleted, workspace_lifecycle_lock
 
 from .lifecycle import observe_runtime_admission, trial_launcher_blocker
-from .runtime_channel import RuntimeChannelConflict
+from .runtime_channel import RuntimeChannelConflict, RuntimePlacementReceipt
 from .store import ApplicationRevisionConflict, ApplicationStore
 from .trial_runtime import TrialRuntimeUnavailable
 
@@ -76,6 +76,7 @@ def attach_scenario_runtime(
     release_expectation: ApplicationReleaseExpectation | None = None,
     open_observation: "RuntimeAuthorityObservation | None" = None,
     desktop_access: "DesktopNavigationAccess | None" = None,
+    placement_receipts: list[RuntimePlacementReceipt] | None = None,
 ) -> bool:
     """Join the same admitted edition; never select another or copy data.
 
@@ -83,6 +84,7 @@ def attach_scenario_runtime(
     at which a previously unused desktop needs an exact runtime placement.
     Both temporary and installed local Betas use the same placement rule;
     a temporary Trial's original expiry and security grants remain unchanged.
+    A release-bound caller can observe the native incarnation for publication.
     """
     if workspace is None:
         with use_ctx(ctx):
@@ -182,17 +184,21 @@ def attach_scenario_runtime(
             raise TrialRuntimeUnavailable("Workspace no longer admits an Application placement")
         try:
             # The channel's transaction rejects a concurrent cutover:
-            # joining a desktop cannot switch another desktop's edition.
+            # join only the observed edition and an empty target room. A
+            # placement in another room does not change either precondition.
             store.save_runtime_selection(target, expected_revision=0, join_existing=True,
                                          expected_edition_revision=snapshot.edition_revision,
-                                         **({"expected_channel": snapshot.review_payload()} if open_observation is not None else {}),
+                                         **({"placement_receipts": placement_receipts}
+                                            if placement_receipts is not None else {}),
                                          **({"authorize": verify_attachment_effect}
-                                            if desktop_access is not None else {}))
+                                            if desktop_access is not None or open_observation is not None else {}))
         except RuntimeChannelConflict as exc:
             if open_observation is not None:
                 raise ApplicationReleaseChanged() from exc
             raise
-        except ApplicationRevisionConflict:
+        except ApplicationRevisionConflict as exc:
+            if open_observation is not None:
+                raise ApplicationReleaseChanged() from exc
             current = store.read_application_runtime_channel(selected.application_id)
             placed = current.placement(webspace_id)
             if current.selected_edition != selected or placed is None or not selected.matches(placed):

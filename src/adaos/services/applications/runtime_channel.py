@@ -25,6 +25,14 @@ class RuntimeChannelConflict(RuntimeError):
     pass
 
 
+@dataclass(frozen=True, slots=True)
+class RuntimePlacementReceipt:
+    """The selection and incarnation just committed by the channel owner."""
+
+    selection: RuntimeSelection
+    generation: int
+
+
 RUNTIME_TRANSITION_PENDING_MESSAGE = "Application transition requires completion or recovery; runtime is fenced"
 
 
@@ -469,7 +477,8 @@ class ApplicationRuntimeChannel:
                legacy: Sequence[RuntimeSelection] = (), join_existing: bool = False,
                expected_edition_revision: int | None = None,
                expected_channel: Mapping | None = None,
-               authorize: Callable[[], None] | None = None) -> RuntimeSelection:
+               authorize: Callable[[], None] | None = None,
+               placement_receipts: list[RuntimePlacementReceipt] | None = None) -> RuntimeSelection:
         from adaos.services.applications.store import ApplicationRevisionConflict
 
         with self._connection() as connection:
@@ -512,7 +521,10 @@ class ApplicationRuntimeChannel:
                                    updated_at=value.updated_at)
                 projected.append(item)
             projected.append(value)
-            self._commit_snapshot(connection, snapshot.with_edition(value, projected))
+            committed = snapshot.with_edition(value, projected)
+            self._commit_snapshot(connection, committed)
+            if placement_receipts is not None:
+                placement_receipts.append(RuntimePlacementReceipt(value, committed.placements_revision))
             return value
 
     def reconcile_edition(self, value: SelectedRuntimeEdition, *, expected: RuntimeChannelSnapshot

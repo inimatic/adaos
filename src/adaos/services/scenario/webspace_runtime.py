@@ -10341,11 +10341,8 @@ def _scenario_switch_operations(
         sync_webspace_listing_target=_sync_webspace_listing_target,
         schedule_scenario_switch_rebuild=_schedule_scenario_switch_rebuild,
         complete_scenario_switch_rebuild=_complete_scenario_switch_rebuild,
-        prepare_scenario_runtime=lambda target, scenario, *, workspace, release_expectation=None, open_observation=None, desktop_access=None: attach_scenario_runtime(
-            get_ctx(), target, scenario, home_navigation=home_navigation, workspace=workspace,
-            **({"release_expectation": release_expectation} if release_expectation is not None else {}),
-            **({"open_observation": open_observation} if open_observation is not None else {}),
-            **({"desktop_access": desktop_access} if desktop_access is not None else {}),
+        prepare_scenario_runtime=lambda target, scenario, *, workspace, **authority: attach_scenario_runtime(
+            get_ctx(), target, scenario, home_navigation=home_navigation, workspace=workspace, **authority,
         ),
         read_switch_snapshot=_read_webspace_switch_snapshot,
         home_navigation=home_navigation,

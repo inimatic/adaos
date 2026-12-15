@@ -982,9 +982,8 @@ def test_bound_placement_cannot_join_a_same_release_edition_changed_after_prefli
 
 
 def test_exact_logical_open_can_bind_only_the_single_actual_attachment(tmp_path, monkeypatch):
-    from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation, SelectedRuntimeEdition
+    from adaos.domain.application import ApplicationReleaseExpectation, SelectedRuntimeEdition
     from adaos.services.applications import runtime_placement
-    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
 
     store, _, ctx, app, value = fixture_state(tmp_path)
     store.save_runtime_selection(selection(value, room="other", trial=False), expected_revision=0)
@@ -997,26 +996,25 @@ def test_exact_logical_open_can_bind_only_the_single_actual_attachment(tmp_path,
     before = observe()
     assert isinstance(before.authority, SelectedRuntimeEdition)
     expected = ApplicationReleaseExpectation(app.application_id, value.release_digest, before.digest)
-    # Another actual placement changes the complete native review, even
-    # without switching the selected edition or release digest.
+    # Other placements can commit between observation, attachment and the
+    # next read. The selected edition and this room define the native effect.
     store.save_runtime_selection(selection(value, room="another", trial=False), expected_revision=0)
-    channel = ApplicationRuntimeChannel(store.state_dir, app.application_id)
-    unchanged = channel.read_snapshot()
-    with pytest.raises(ApplicationReleaseChanged):
-        runtime_placement.attach_scenario_runtime(ctx, "desktop", "editor", workspace=row,
-            release_expectation=expected, open_observation=before)
-    assert channel.read_snapshot() == unchanged and unchanged.placement("desktop") is None
-    before = observe()
-    expected = ApplicationReleaseExpectation(app.application_id, value.release_digest, before.digest)
+    receipts = []
     assert runtime_placement.attach_scenario_runtime(ctx, "desktop", "editor", workspace=row,
-        release_expectation=expected, open_observation=before)
+        release_expectation=expected, open_observation=before, placement_receipts=receipts)
+    receipt, = receipts
     after = observe()
-    assert after.digest != before.digest and before.matches_attachment(after)
-    assert not after.matches_attachment(before)
+    assert after.digest != before.digest and before.matches_attachment(after, receipt)
+    assert not after.matches_attachment(before, receipt)
     store.save_runtime_selection(selection(value, room="third", trial=False), expected_revision=0)
     later = observe()
-    assert not before.matches_attachment(later)
-    assert later.digest == after.digest  # current placed authority, not logical first-attachment proof
+    assert before.matches_attachment(later, receipt) and later.digest == after.digest
+
+    assert store.detach_runtime_placement(receipt.selection) == "detached"
+    store.save_runtime_selection(receipt.selection, expected_revision=0)
+    replaced = observe()
+    assert replaced.authority == receipt.selection
+    assert not before.matches_attachment(replaced, receipt)
 
 
 @pytest.mark.asyncio

@@ -14,6 +14,7 @@ from adaos.services.runtime_executor import run_runtime_interactive
 from .state import WebspaceTaskState
 
 if TYPE_CHECKING:
+    from adaos.services.applications.runtime_channel import RuntimePlacementReceipt
     from adaos.services.applications.runtime_selection import RuntimeAuthorityObservation
     from adaos.services.desktop_access import DesktopNavigationAccess, DesktopPrincipal
 
@@ -586,6 +587,7 @@ class WebspaceScenarioSwitchingService:
             return observed
 
         prepare_runtime = getattr(operations, "prepare_scenario_runtime", None)
+        placement_receipts: list[RuntimePlacementReceipt] = []
         if prepare_runtime is not None and self.loader_space(row) != "dev":
             stage_started = time.perf_counter()
             try:
@@ -594,7 +596,8 @@ class WebspaceScenarioSwitchingService:
                 placement_changed = await run_runtime_interactive(
                     prepare_runtime, webspace_id, scenario_id, workspace=row,
                     **({"release_expectation": effect_expectation} if effect_expectation is not None else {}),
-                    **({"open_observation": open_observation} if open_observation is not None else {}),
+                    **({"open_observation": open_observation, "placement_receipts": placement_receipts}
+                       if open_observation is not None else {}),
                     **({"desktop_access": desktop_access} if desktop_access is not None else {}),
                 )
             except ApplicationReleaseChanged:
@@ -612,7 +615,8 @@ class WebspaceScenarioSwitchingService:
                                                      webspace_id, scenario_id, expectation)
                 assert_current_navigation()
                 operations.record_timing(timings_ms, "verify_attached_runtime_authority", stage_started)
-                if not isinstance(post, RuntimeAuthorityObservation) or not open_observation.matches_attachment(post):
+                if (len(placement_receipts) != 1 or not isinstance(post, RuntimeAuthorityObservation)
+                        or not open_observation.matches_attachment(post, placement_receipts[0])):
                     return await reject_preflight(ApplicationReleaseChanged.code)
                 open_observation = post
                 open_digest = post.digest

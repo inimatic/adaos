@@ -20,7 +20,7 @@ from adaos.services.agent_context import AgentContext
 from adaos.services.applications.store import ApplicationStore, ReleaseComponentObservation
 from adaos.services.applications.trial_runtime import NativeTrialRuntime, TrialRuntimeUnavailable
 from adaos.services.applications.operation_flights import keyed_operation_flight
-from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelObservation
+from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelObservation, RuntimePlacementReceipt
 from .read_observation import observe_read, read_phase
 
 if TYPE_CHECKING:
@@ -269,35 +269,22 @@ class RuntimeAuthorityObservation:
     # Only an exact native placement can use it at a later owner boundary.
     component_cut: tuple[int, str] | None = None
 
-    def matches_attachment(self, after: RuntimeAuthorityObservation) -> bool:
-        """Recognize only the actual single-placement effect of this Open.
-
-        The logical precondition cannot certify a different same-digest
-        edition, installed baseline, release source or a changed other
-        placement set. Subsequent publication binds the post-effect digest.
-        """
+    def matches_attachment(self, after: RuntimeAuthorityObservation, receipt: RuntimePlacementReceipt) -> bool:
+        """Verify this Open's native placement against the current authority."""
         before_channel, after_channel = self.channel.snapshot, after.channel.snapshot
-        if (not isinstance(self.authority, SelectedRuntimeEdition)
-                or not isinstance(after.authority, RuntimeSelection)
-                or self.webspace_id != after.webspace_id or after.authority.webspace_id != self.webspace_id
-                or before_channel is None or after_channel is None
-                or before_channel.selected_edition != self.authority
-                or after_channel.selected_edition != self.authority
-                or before_channel.edition_revision != after_channel.edition_revision
-                or after_channel.placements_revision != before_channel.placements_revision + 1
-                or before_channel.placement(self.webspace_id) is not None
-                or after_channel.placement(self.webspace_id) != after.authority
-                or after_channel.placement_generation(self.webspace_id) != after_channel.placements_revision
-                or not self.authority.matches(after.authority)
-                or self.channel.transition_pending or after.channel.transition_pending
-                or self.installation != after.installation
-                or replace(self.release, runtime_entrypoint=None) != replace(after.release, runtime_entrypoint=None)):
-            return False
-        return (before_channel.placement_generations ==
-                tuple((room, stamp) for room, stamp in after_channel.placement_generations if room != self.webspace_id)
-                and tuple(sorted(before_channel.placements, key=lambda value: value.webspace_id)) ==
-                tuple(sorted((value for value in after_channel.placements if value.webspace_id != self.webspace_id),
-                             key=lambda value: value.webspace_id)))
+        return (isinstance(self.authority, SelectedRuntimeEdition)
+                and isinstance(after.authority, RuntimeSelection)
+                and self.webspace_id == after.webspace_id == receipt.selection.webspace_id
+                and before_channel is not None and after_channel is not None and not after_channel.legacy
+                and before_channel.selected_edition == after_channel.selected_edition == self.authority
+                and before_channel.placement(self.webspace_id) is None
+                and receipt.generation > before_channel.placements_revision
+                and after_channel.placement(self.webspace_id) == after.authority == receipt.selection
+                and after_channel.placement_generation(self.webspace_id) == receipt.generation
+                and self.authority.matches(after.authority)
+                and not (self.channel.transition_pending or after.channel.transition_pending)
+                and self.installation == after.installation
+                and replace(self.release, runtime_entrypoint=None) == replace(after.release, runtime_entrypoint=None))
 
     @property
     def digest(self) -> str:

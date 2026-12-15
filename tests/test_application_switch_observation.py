@@ -302,10 +302,12 @@ def _placed_navigation_access(r, request_id):
         application_id=r.beta.application_id, release_digest=r.beta.release_digest)
     before = addressed_scenario_release_observation(r.ctx, r.room, "family_tasks", observe_admission=True)
     expectation = ApplicationReleaseExpectation(r.beta.application_id, r.beta.release_digest, before.digest)
+    receipts = []
     assert attach_scenario_runtime(r.ctx, r.room, "family_tasks", release_expectation=expectation,
-        open_observation=before, desktop_access=binding)
+        open_observation=before, desktop_access=binding, placement_receipts=receipts)
     placed = addressed_scenario_release_observation(r.ctx, r.room, "family_tasks", observe_admission=True)
-    assert before.matches_attachment(placed)
+    receipt, = receipts
+    assert before.matches_attachment(placed, receipt)
     assert convergence.claim_navigation(r.room, request_id, target=convergence.NavigationTarget(
         "family_tasks", release_expectation=expectation, desktop_access=binding))
     convergence.bind_navigation_runtime_authority(r.room, request_id, "family_tasks", placed.digest,
