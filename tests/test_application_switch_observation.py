@@ -741,6 +741,43 @@ def test_addressed_launcher_rechecks_current_authority_and_policy_before_disclos
     assert r.store.read_application_runtime_channel(r.beta.application_id).placements == ()
 
 
+def test_delegated_application_group_reuses_one_actor_chain_and_observes_revoked_grants(native_launcher, monkeypatch):
+    import time
+
+    from adaos.domain.personalization_access import SessionKey, SubjectRef
+    from adaos.services.desktop_access import DesktopPrincipal
+    from adaos.services.desktop_applications import observe_desktop_navigation_applications
+    from test_application_registry_navigation import application, release
+
+    fixture = native_launcher
+    session_id = "launcher-group-session"
+    fixture.policy.access.put_session(SessionKey(session_id=session_id, key_id="launcher-group-fixture",
+                                                subject=fixture.visitor.actor, expires_at=time.time() + 3600))
+    principal = DesktopPrincipal(SubjectRef("session", session_id), session_id)
+    allowed = (fixture.beta.application_id, fixture.beta.release_digest)
+    addresses = [allowed]
+    for index in range(8):
+        value = fixture.store.save_application(application(f"other-launcher-{index}"), expected_revision=0)
+        record = fixture.store.put_release(release(value))
+        addresses.append((record.application_id, record.release_digest))
+
+    get_session = fixture.policy.access.store.get_session
+    lookups = []
+
+    def observe_session(key):
+        lookups.append(key)
+        return get_session(key)
+
+    monkeypatch.setattr(fixture.policy.access.store, "get_session", observe_session)
+    binding, seen = observe_desktop_navigation_applications(fixture.room, principal, addresses)
+    assert seen == frozenset({allowed})
+    assert lookups == [session_id] * 4
+    fixture.access.revoke_access(fixture.grant.grant_id, expected_revision=fixture.grant.revision,
+                                 issuer_ref=fixture.owner.actor.ref())
+    _, current = observe_desktop_navigation_applications(fixture.room, principal, addresses, bound=binding)
+    assert current == frozenset()
+
+
 def test_local_sdk_and_http_observe_same_current_native_launcher_and_delegated_policy(native_launcher, monkeypatch):
     from fastapi import Depends, FastAPI
     from fastapi.testclient import TestClient
