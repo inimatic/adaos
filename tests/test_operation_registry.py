@@ -103,6 +103,27 @@ def test_authoring_contract_describes_actual_publication_rows():
     validate({"items":[{"task":row}]}, contract["payload_schema"])
 
 
+def test_native_operation_publisher_emits_an_address_only_dashboard_notification():
+    from types import SimpleNamespace
+
+    from adaos.services.application_operation_projection import APPLICATION_DASHBOARD_CHANGED_TOPIC
+    from adaos.services.eventbus import LocalEventBus
+    from adaos.services.project_deployment.default_runtime import _application_operation_publisher
+
+    bus = LocalEventBus()
+    operations, dashboard = [], []
+    bus.subscribe("application.operation.changed", operations.append)
+    bus.subscribe(APPLICATION_DASHBOARD_CHANGED_TOPIC, dashboard.append)
+    publish = _application_operation_publisher(SimpleNamespace(bus=bus))
+    operation = {"kind": "update", "application_id": "calendar", "status": "planned", "private": "review payload"}
+
+    publish({"operation": operation})
+    assert len(operations) == 1 and not dashboard
+    publish({"operation": {**operation, "status": "succeeded"}})
+    assert len(operations) == 2
+    assert [event.payload for event in dashboard] == [{"application_id": "calendar"}]
+
+
 def test_frozen_trials_catch_up_after_upgrade_and_share_only_operation_metadata(tmp_path):
     from adaos.services.applications.store import ApplicationStore
     owner = {"schema": "adaos.application.development_operation.v1", "operation_id": "trial.1",

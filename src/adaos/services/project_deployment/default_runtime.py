@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import os
 import platform
 import shutil
@@ -744,16 +745,17 @@ def _publisher(ctx: AgentContext, topic: str):
 def _application_operation_publisher(ctx: AgentContext):
     from adaos.services.application_operation_projection import APPLICATION_DASHBOARD_CHANGED_TOPIC
 
-    publish_operation = _publisher(ctx, "application.operation.changed")
-    notify_dashboard = _publisher(ctx, APPLICATION_DASHBOARD_CHANGED_TOPIC)
-
     def publish(payload: Mapping[str, Any]) -> None:
-        publish_operation(payload)
         operation = payload["operation"]
-        if operation["kind"] in {"install", "update"} and operation["status"] != "planned":
-            # The browser only needs an address at which to reread current facts.
-            # Avoid carrying the mutation's invocation metadata into this event.
-            Context().run(notify_dashboard, {"application_id": operation["application_id"]})
+        try:
+            bus_emit(ctx.bus, "application.operation.changed", dict(payload), "distributed.runtime", actor="system")
+            if operation["kind"] in {"install", "update"} and operation["status"] != "planned":
+                # The browser needs the address of the current read. The new
+                # context prevents inheriting the invocation's private fields.
+                Context().run(bus_emit, ctx.bus, APPLICATION_DASHBOARD_CHANGED_TOPIC,
+                              {"application_id": operation["application_id"]}, "distributed.runtime")
+        except Exception:
+            logging.getLogger(__name__).warning("Application operation notification failed", exc_info=True)
 
     return publish
 
