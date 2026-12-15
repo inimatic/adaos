@@ -104,6 +104,15 @@ class InstallationCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class PublisherDefinitionCandidate:
+    application_id: str
+    revision: int
+    updated_at: str
+    legacy_project_id: str
+    title: str
+
+
+@dataclass(frozen=True, slots=True)
 class ComponentCandidates:
     selections: tuple[RuntimeSelection, ...]
     installations: tuple[InstallationCandidate, ...]
@@ -504,7 +513,7 @@ class ApplicationNavigationProjection:
         self, application_id: str, fact: str, *,
         definition_refs: set[str] | None = None, runtime_refs: set[str] | None = None,
         selected_components: set[str] | None = None, installed_components: set[str] | None = None,
-        definition_relations: tuple[str | None, str | None] | None = None,
+        definition_relations: tuple[str | None, str | None, str | None] | None = None,
         delivery_refs: set[str] | None = None,
         access_subject_ref: str | None = None,
         placement_refs: set[str] | None = None,
@@ -538,12 +547,13 @@ class ApplicationNavigationProjection:
                 affected.extend(("definition", ref) for ref in current | definition_refs)
             if definition_relations is not None:
                 previous_definition = con.execute(
-                    """SELECT legacy_project_id,owner_application_id FROM application_index
+                    """SELECT legacy_project_id,owner_application_id,publisher_ref FROM application_index
                        WHERE source_kind=? AND application_id=?""",
                     (APPLICATION_STORE_SOURCE_KIND, application_id),
                 ).fetchone()
-                old_values = tuple(previous_definition) if previous_definition is not None else (None, None)
-                for view, old, new in zip(("legacy_project", "managed_owner"), old_values, definition_relations):
+                old_values = tuple(previous_definition) if previous_definition is not None else (None, None, None)
+                for view, old, new in zip(("legacy_project", "managed_owner", "definition_publisher"),
+                                          old_values, definition_relations):
                     affected.extend((view, ref) for ref in {old, new} if ref)
             if runtime_refs is not None:
                 affected.extend(
@@ -583,6 +593,12 @@ class ApplicationNavigationProjection:
                 # An unresolved pre-scoped obligation could have changed an
                 # unknown room. Its global fence survives supersession.
                 affected.append(("placement", "*"))
+            if (definition_relations is not None
+                    and not any(view == "definition_publisher" for view, _ in previous)
+                    and con.execute("SELECT 1 FROM application_navigation_intent WHERE application_id=? AND fact='definition'",
+                                    (application_id,)).fetchone()):
+                # The earlier writer could have affected an unknown publisher.
+                affected.append(("definition_publisher", "*"))
             self._record_intent(con, intent, affected + [(view, ref) for view, ref in previous
                                                          if view != "placement_only"])
         return intent
@@ -649,7 +665,10 @@ class ApplicationNavigationProjection:
         refs = _definition_refs(value)
         return self._begin(
             application_id, "definition", definition_refs=refs, runtime_refs=refs,
-            definition_relations=(value.legacy_project_id, value.owner_application_id) if value else (None, None),
+            definition_relations=(
+                (value.legacy_project_id, value.owner_application_id, value.publisher_ref)
+                if value else (None, None, None)
+            ),
         )
 
     def _apply_definition(self, con: sqlite3.Connection, application_id: str,
@@ -1645,6 +1664,42 @@ class ApplicationNavigationProjection:
             if any(row["validation_status"] != "valid" or type(row["definition_revision"]) is not int for row in rows):
                 raise NavigationProjectionUnavailable("publisher_catalog_definition_invalid")
             return tuple((row["application_id"], row["definition_revision"]) for row in rows)
+
+    def publisher_definition_page(
+        self, publisher_ref: str, *, offset: int, limit: int,
+    ) -> tuple[PublisherDefinitionCandidate, ...] | None:
+        """Bounded definition witnesses for the current publisher's planning page."""
+        with self._read() as con:
+            if self._current_state(con) is None:
+                return None
+            if con.execute(
+                """SELECT 1 FROM application_navigation_dirty_ref
+                   WHERE view='definition_publisher' AND presentation_ref IN (?, '*')
+                   UNION ALL
+                   SELECT 1 FROM application_navigation_intent i WHERE i.fact='definition'
+                     AND NOT EXISTS(SELECT 1 FROM application_navigation_dirty_ref d
+                       WHERE d.application_id=i.application_id AND d.fact=i.fact AND d.view='definition_publisher')
+                   LIMIT 1""", (publisher_ref,),
+            ).fetchone():
+                raise NavigationProjectionUnavailable("publisher_catalog_projection_pending")
+            rows = con.execute(
+                """SELECT application_id,definition_revision,legacy_project_id,title,validation_status,
+                          CASE WHEN json_valid(payload_json)
+                            THEN json_extract(payload_json,'$.application.updated_at') END AS definition_updated_at
+                   FROM application_index WHERE source_kind=? AND publisher_ref=?
+                   ORDER BY definition_updated_at DESC, application_id DESC LIMIT ? OFFSET ?""",
+                (APPLICATION_STORE_SOURCE_KIND, publisher_ref, limit, min(offset, (1 << 63) - 1)),
+            )
+            result = []
+            for row in rows:
+                if (row["validation_status"] != "valid" or type(row["definition_revision"]) is not int
+                        or not isinstance(row["definition_updated_at"], str) or not row["legacy_project_id"]):
+                    raise NavigationProjectionUnavailable("publisher_catalog_definition_invalid")
+                result.append(PublisherDefinitionCandidate(
+                    row["application_id"], row["definition_revision"], row["definition_updated_at"],
+                    row["legacy_project_id"], row["title"],
+                ))
+            return tuple(result)
 
     def selections_for_application(self, application_id: str) -> tuple[RuntimeSelection, ...] | None:
         """Exact scoped legacy selection candidates; not an execution lease."""

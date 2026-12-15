@@ -482,6 +482,11 @@ class ApplicationRegistryProjection:
                 ON application_index(source_kind, release_digest);
             CREATE INDEX IF NOT EXISTS application_index_source
                 ON application_index(source_kind, source_id);
+            CREATE INDEX IF NOT EXISTS application_index_publisher_updates
+                ON application_index(source_kind, publisher_ref,
+                    (CASE WHEN json_valid(payload_json)
+                        THEN json_extract(payload_json,'$.application.updated_at') END) DESC,
+                    application_id DESC);
 
             CREATE TABLE IF NOT EXISTS application_component_index(
                 source_kind TEXT NOT NULL,

@@ -53,7 +53,13 @@ def _publisher_plans(capability: str):
 
 
 def list_planning_applications(*, offset: int = 0, limit: int = 100) -> dict[str, Any]:
-    return _publisher_plans("applications.develop").list_applications(offset=offset, limit=limit)
+    from adaos.sdk.core._ctx import require_ctx
+
+    plans = _publisher_plans("applications.develop")
+    ctx = require_ctx("sdk.development_tickets")
+    owner = getattr(ctx, "authority_context", None) or ctx
+    return plans.list_applications(offset=offset, limit=limit,
+        require_addressed=bool(getattr(owner, "application_registry_profile_required", False)))
 
 
 def get_work_plan(application_id: str) -> dict[str, Any]:

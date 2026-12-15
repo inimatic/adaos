@@ -3772,6 +3772,8 @@ def _read_application_registry(read: Callable[[], Any]) -> Any:
                 "retryable": exc.reason_code in {
                     "addressed_projection_pending", "catalog_projection_pending",
                     "catalog_changed_during_read", "registry_rebuilding",
+                    "registry_profile_unprepared", "publisher_catalog_projection_pending",
+                    "publisher_definition_page_changed",
                     "registry_read_failed", "desktop_catalog_projection_pending",
                     "desktop_pin_basis_preparing", "desktop_pin_basis_changed",
                     "operation_profile_unprepared", "operation_membership_changed",
@@ -4841,7 +4843,7 @@ def _handle_conversation_context(arguments: dict[str, Any], *, dry_run: bool) ->
 
 
 def _handle_planning_applications(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
-    return _builder_sdk().list_planning_applications(**_builder_request(arguments))
+    return _read_application_registry(lambda: _builder_sdk().list_planning_applications(**_builder_request(arguments)))
 
 
 def _handle_compare_editions(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:

@@ -296,6 +296,32 @@ class ApplicationStore:
     def list_applications(self) -> tuple[Application, ...]:
         return tuple(sorted(self._list_current("definitions", Application.from_mapping), key=lambda item: item.application_id))
 
+    def publisher_application_page(
+        self, publisher_ref: str, *, offset: int, limit: int,
+    ) -> tuple[Application, ...] | None:
+        """Verify the bounded publisher page against the owning definitions."""
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        navigation = self._navigation_projection()
+        candidates = navigation.publisher_definition_page(publisher_ref, offset=offset, limit=limit)
+        if candidates is None:
+            return None
+        applications = []
+        for candidate in candidates:
+            try:
+                application = self.get_application(candidate.application_id)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise NavigationProjectionUnavailable("publisher_definition_page_changed") from exc
+            if (application.publisher_ref != publisher_ref or application.revision != candidate.revision
+                    or application.updated_at != candidate.updated_at
+                    or application.legacy_project_id != candidate.legacy_project_id
+                    or (application.display.get("title") or application.application_id) != candidate.title):
+                raise NavigationProjectionUnavailable("publisher_definition_page_changed")
+            applications.append(application)
+        if navigation.publisher_definition_page(publisher_ref, offset=offset, limit=limit) != candidates:
+            raise NavigationProjectionUnavailable("publisher_definition_page_changed")
+        return tuple(applications)
+
     def read_navigation_definitions(self) -> tuple[tuple[Application, ...], dict[Path, str]]:
         """Read definition records and their exact byte digests under the owner lock."""
         digests: dict[Path, str] = {}
