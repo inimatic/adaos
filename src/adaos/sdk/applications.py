@@ -4437,6 +4437,29 @@ def _application_home_pin_facts(application_id: str, *, webspace_id: str | None 
     return _application_home_aliases(model), bool(model.get("installed"))
 
 
+def _uses_native_home_pins(application_id: str) -> bool:
+    try:
+        ctx = require_ctx("sdk.applications")
+    except SdkRuntimeNotInitialized:
+        return False
+    owner = getattr(ctx, "authority_context", None) or ctx
+    if not getattr(owner, "application_registry_profile_required", False):
+        return False
+    try:
+        return _service().store.get_application(application_id).kind == "application"
+    except FileNotFoundError:
+        return False
+
+
+def _native_home_pin_result(application_id: str, webspace_id: str, choice: dict) -> dict[str, Any]:
+    result = {"schema": "adaos.application.home_projection.v1", "application_id": application_id,
+              "application_ref": choice["application_ref"], "webspace_id": webspace_id,
+              "installed": True, "pinnable": True, "pinned": choice["pinned"], "status": "ready"}
+    if "projection_reconciled" in choice:
+        result["projection_reconciled"] = choice["projection_reconciled"]
+    return result
+
+
 def set_home_pinned(
     application_id: str,
     *,
@@ -4458,30 +4481,11 @@ def set_home_pinned(
     if current_caller() is not None:
         principal = require_sdk_desktop(webspace, capability="desktop.applications.pin")
         delegated = not DesktopAccessService().allowed(principal, webspace, administer=True)
-    if not delegated:
-        try:
-            ctx = require_ctx("sdk.applications")
-        except SdkRuntimeNotInitialized:
-            ctx = None
-        owner = getattr(ctx, "authority_context", None) or ctx
-        if getattr(owner, "application_registry_profile_required", False):
-            try:
-                app = _service().store.get_application(token)
-            except FileNotFoundError:
-                app = None
-            if app is not None and app.kind == "application":
-                principal = principal or DesktopPrincipal(DesktopAccessService().access.owner)
-            else:
-                principal = None
-        else:
-            principal = None
-    if principal is not None:
+    if delegated or _uses_native_home_pins(token):
+        principal = principal or DesktopPrincipal(DesktopAccessService().access.owner)
         choice = set_desktop_application_pin(webspace, token, pinned=pinned, principal=principal,
                                               update_icon_order=not delegated)
-        return {"schema": "adaos.application.home_projection.v1", "application_id": application_id,
-                "application_ref": choice["application_ref"], "webspace_id": webspace,
-                "installed": True, "pinnable": True, "pinned": choice["pinned"], "status": "ready",
-                **({"projection_reconciled": choice["projection_reconciled"]} if not delegated else {})}
+        return _native_home_pin_result(application_id, webspace, choice)
     service = WebDesktopService()
     snapshot = _durable_home_snapshot(webspace)
     try:
@@ -4639,6 +4643,36 @@ def set_home_pinned_many(
     desired = set(requested)
     changes = {workspace_id: workspace_id in desired for workspace_id, item in known.items()
                if bool(item.get("pinned")) != (workspace_id in desired)}
+    changed = _apply_home_pin_changes(application_id, changes) if changes else []
+    return {
+        "schema": "adaos.application.home_targets.v1",
+        "application_id": str(application_id or "").strip(),
+        "pinned_webspace_ids": requested,
+        "changed": changed,
+        "targets": list_home_targets(application_id)["targets"] if changed else targets,
+        "status": "ready",
+    }
+
+
+def _apply_home_pin_changes(application_id: str, changes: dict[str, bool]) -> list[dict[str, Any]]:
+    from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal, require_sdk_desktop
+    from adaos.services.desktop_applications import set_desktop_application_pin_states
+    from adaos.services.policy.caller import current_caller
+
+    token = str(application_id or "").strip()
+    principal = None
+    layout_targets = frozenset(changes)
+    if current_caller() is not None:
+        principal = require_sdk_desktop(next(iter(changes)), capability="desktop.applications.pin")
+        policy = DesktopAccessService()
+        layout_targets = frozenset(room for room in changes if policy.allowed(principal, room, administer=True))
+    if len(layout_targets) < len(changes) or _uses_native_home_pins(token):
+        principal = principal or DesktopPrincipal(DesktopAccessService().access.owner)
+        choices = set_desktop_application_pin_states(token, changes, principal, layout_targets=layout_targets)
+        return [_native_home_pin_result(application_id, room, choice) for room, choice in choices.items()]
+
+    # Standalone Projects can still carry legacy scenario aliases without an
+    # Application release. Retain the compatibility writer for those targets.
     before = {workspace_id: _durable_home_snapshot(workspace_id) for workspace_id in changes}
     changed: list[dict[str, Any]] = []
     attempted: list[str] = []
@@ -4655,14 +4689,7 @@ def set_home_pinned_many(
                 list(snapshot.pinned_applications), webspace_id
             )
         raise
-    return {
-        "schema": "adaos.application.home_targets.v1",
-        "application_id": str(application_id or "").strip(),
-        "pinned_webspace_ids": requested,
-        "changed": changed,
-        "targets": list_home_targets(application_id)["targets"],
-        "status": "ready",
-    }
+    return changed
 
 
 def reorder_home_application(

@@ -1491,6 +1491,44 @@ def set_workspace_manifest(
     return updated
 
 
+class WorkspaceOverlayConflict(ValueError):
+    """The observed Workspace ceased to be the requested target before the write."""
+
+
+def patch_existing_workspace_overlays(
+    patches: list[tuple[WebspaceManifest, Callable[[dict[str, Any]], None]]],
+) -> None:
+    """Apply addressed overlay patches in one transaction on the Workspace owner."""
+    if not patches:
+        return
+    updated = []
+    with get_ctx().sql.connect() as con:
+        _ensure_schema(con)
+        con.execute("BEGIN IMMEDIATE")
+        for observed, patch in patches:
+            workspace_id = _require_concrete_workspace_id(observed.workspace_id)
+            native = con.execute(
+                f"SELECT {_ROW_SELECT} FROM y_workspaces WHERE workspace_id=?", (workspace_id,),
+            ).fetchone()
+            if native is None:
+                raise WorkspaceOverlayConflict(workspace_id)
+            current = _row_from_db(native)
+            if (current.created_at, current.effective_kind) != (observed.created_at, observed.effective_kind):
+                raise WorkspaceOverlayConflict(workspace_id)
+            overlay = current.ui_overlay
+            patch(overlay)
+            next_overlay = _encode_ui_overlay_json(overlay)
+            if next_overlay == current.ui_overlay_json:
+                continue
+            con.execute("UPDATE y_workspaces SET ui_overlay_json=? WHERE workspace_id=?", (next_overlay, workspace_id))
+            revision = con.execute("SELECT selection_revision FROM y_workspaces WHERE workspace_id=?", (workspace_id,)).fetchone()[0]
+            updated.append(replace(current, ui_overlay_json=next_overlay, selection_revision=revision))
+        catalog_version = _bump_workspace_catalog_version(con) if updated else None
+        con.commit()
+    for row in updated:
+        _emit_workspace_event("workspace.manifest.changed", row, catalog_version=catalog_version)
+
+
 def set_display_name(workspace_id: str, display_name: Optional[str]) -> WebspaceManifest:
     return set_workspace_manifest(workspace_id, display_name=display_name)
 

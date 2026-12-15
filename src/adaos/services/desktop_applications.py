@@ -6,7 +6,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 import re
 import time
-from typing import Iterable, TYPE_CHECKING
+from typing import Iterable, Mapping, TYPE_CHECKING
 
 from adaos.services.agent_context import get_ctx
 from adaos.services.applications import get_application_service
@@ -661,43 +661,71 @@ def _observe_desktop_application_choices(webspace_id: str, principal, *,
 
 
 def set_desktop_application_pins(webspace_id: str, application_ids: list[str], principal) -> list[dict]:
-    return _set_desktop_application_pins(webspace_id, application_ids, principal)
+    return _set_desktop_application_pins({webspace_id: set(application_ids)}, principal)[webspace_id]
 
 
 def set_desktop_application_pin(webspace_id: str, application_id: str, *, pinned: bool, principal,
                                 update_icon_order: bool = False) -> dict:
-    requested = [application_id] if pinned else []
-    return _set_desktop_application_pins(
-        webspace_id, requested, principal, application_id=application_id, update_icon_order=update_icon_order,
-    )[0]
+    layout_targets = frozenset({webspace_id}) if update_icon_order else frozenset()
+    return set_desktop_application_pin_states(
+        application_id, {webspace_id: pinned}, principal, layout_targets=layout_targets,
+    )[webspace_id]
 
 
-def _set_desktop_application_pins(webspace_id: str, application_ids: list[str], principal, *,
-                                  application_id: str | None = None, update_icon_order: bool = False) -> list[dict]:
+def set_desktop_application_pin_states(application_id: str, states: Mapping[str, bool], principal, *,
+                                      layout_targets: frozenset[str]) -> dict[str, dict]:
+    """Set one Application's pin state across all addressed Home desktops."""
+    requested = {room: {application_id} if pinned else set() for room, pinned in states.items()}
+    choices = _set_desktop_application_pins(requested, principal, application_id=application_id,
+                                            layout_targets=layout_targets)
+    return {room: items[0] for room, items in choices.items()}
+
+
+def _set_desktop_application_pins(requested_by_room: Mapping[str, set[str]], principal, *,
+                                  application_id: str | None = None,
+                                  layout_targets: frozenset[str] = frozenset()) -> dict[str, list[dict]]:
     from adaos.services.desktop_access import DesktopAccessService
-    from adaos.services.io_web.desktop import WebDesktopService
+    from adaos.services.io_web.desktop import DesktopApplicationPinEdit, WebDesktopService
     from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.workspaces.index import WorkspaceOverlayConflict
 
     policy = DesktopAccessService()
-    policy.require(principal, webspace_id, capability='desktop.applications.pin')
-    observation = _current_pin_observation(webspace_id, principal, application_id=application_id)
-    choices = observation.choices
-    requested = set(application_ids)
-    if (application_id is not None and not choices) or requested - {item['application_id'] for item in choices}:
-        raise CallerAccessDenied('desktop_application_unavailable')
     service = WebDesktopService()
-    snapshot = service.get_snapshot(webspace_id)
-    editable = {alias for item in choices for alias in item['aliases']}
-    selected = [item['application_ref'] for item in choices if item['application_id'] in requested]
-    # Do not keep the initial edit decision or a prepared launcher cut across
-    # the potentially slow current overlay read. This remains a pre-effect
-    # observation, not an execution grant or a receipt for a pin already made.
-    _require_current_pin_effect(observation, principal, policy, webspace_id, update_icon_order=update_icon_order)
-    reconciled = service._commit_application_pins(
-        webspace_id, snapshot, editable=editable, selected=selected, update_icon_order=update_icon_order,
-    )
-    return [{**item, 'pinned': item['application_id'] in requested,
-             **({'projection_reconciled': reconciled} if update_icon_order else {})} for item in choices]
+    observed = {}
+    for room, requested in requested_by_room.items():
+        policy.require(principal, room, capability='desktop.applications.pin')
+        observation = _current_pin_observation(room, principal, application_id=application_id)
+        choices = observation.choices
+        if (application_id is not None and not choices) or requested - {item['application_id'] for item in choices}:
+            raise CallerAccessDenied('desktop_application_unavailable')
+        observed[room] = (observation, service.get_snapshot(room))
+
+    if len({observation.prepared_cut for observation, _ in observed.values()}) > 1:
+        raise DesktopPinChoicesUnavailable('desktop_pin_basis_changed')
+
+    # Finish the live permission and release checks after all snapshot reads.
+    # The Workspace writer merges the result into the current overlay rows.
+    edits = []
+    for room, (observation, snapshot) in observed.items():
+        update_icon_order = room in layout_targets
+        row = _require_current_pin_effect(observation, principal, policy, room, update_icon_order=update_icon_order)
+        requested = requested_by_room[room]
+        edits.append(DesktopApplicationPinEdit(
+            workspace=row, snapshot=snapshot,
+            editable={alias for item in observation.choices for alias in item['aliases']},
+            selected=[item['application_ref'] for item in observation.choices if item['application_id'] in requested],
+            update_icon_order=update_icon_order,
+        ))
+    try:
+        reconciled = service._commit_application_pins(edits)
+    except WorkspaceOverlayConflict as exc:
+        raise DesktopPinChoicesUnavailable('desktop_pin_workspace_changed') from exc
+    return {
+        room: [{**item, 'pinned': item['application_id'] in requested_by_room[room],
+                **({'projection_reconciled': reconciled[room]} if room in layout_targets else {})}
+               for item in observation.choices]
+        for room, (observation, _) in observed.items()
+    }
 
 
 def authorize_application_pin_refs(webspace_id: str, items: list[str]) -> None:

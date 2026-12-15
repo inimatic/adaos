@@ -2,6 +2,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+import sqlite3
 
 import pytest
 
@@ -537,6 +538,136 @@ def test_native_pin_keeps_a_newer_workspace_edit_in_one_owner_commit(prepared_pi
     desktop_applications.set_desktop_application_pin('desk', r.beta.application_id, pinned=True, principal=r.pins.user)
     assert index.get_workspace('desk') == current
     assert emitted == []
+
+
+@pytest.fixture
+def sdk_pin_batch(prepared_pins, monkeypatch):
+    from adaos.sdk import applications
+    from adaos.services.agent_context import get_ctx
+
+    r = prepared_pins
+    monkeypatch.setattr(get_ctx(), 'application_registry_profile_required', True)
+    monkeypatch.setattr(applications, '_service', lambda: SimpleNamespace(store=r.store))
+    monkeypatch.setattr(applications, 'get_application',
+                        lambda *_args, **_kwargs: pytest.fail('prepared batch pin must not hydrate the Dashboard'))
+    for room in ('desk-second', 'desk-untouched'):
+        index.ensure_workspace(room)
+        index.set_workspace_pinned_applications_overlay(room, ['scenario:neighbor'])
+    return r
+
+
+def test_native_mcp_home_batch_publishes_only_committed_room_changes(sdk_pin_batch, monkeypatch):
+    from adaos.services.root_mcp.applications_plane import _handle_set_home_pins
+
+    r = sdk_pin_batch
+    app_id, alias = 'stable_pin', 'scenario:stable_screen'
+    index.set_workspace_pinned_applications_overlay('desk', ['scenario:private', alias])
+    index.set_workspace_icon_order_overlay('desk', [alias, 'scenario:private'])
+    untouched = index.get_workspace('desk-untouched')
+    native = r.store.read_application_runtime_channel(app_id)
+    desktop_service = desktop.WebDesktopService()
+    original_snapshot = desktop_service.get_snapshot
+    version_at_write = []
+    events = []
+
+    def observe_event(topic, row, *, catalog_version):
+        events.append((topic, row.workspace_id, catalog_version,
+                       index.get_workspace('desk').pinned_applications_overlay,
+                       index.get_workspace('desk-second').pinned_applications_overlay))
+
+    def snapshot_with_later_edit(room):
+        snapshot = original_snapshot(room)
+        if room == 'desk-second':
+            index.set_workspace_installed_overlay(room, {'apps': ['scenario:neighbor'], 'widgets': ['new-widget']})
+            index.set_workspace_pinned_applications_overlay(room, ['scenario:neighbor', 'scenario:late'])
+            index.set_workspace_icon_order_overlay(room, ['scenario:late', 'scenario:neighbor'])
+            events.clear()
+            version_at_write.append(index.workspace_catalog_version())
+        return snapshot
+
+    monkeypatch.setattr(index, '_emit_workspace_event', observe_event)
+    monkeypatch.setattr(desktop_service, 'get_snapshot', snapshot_with_later_edit)
+    args = {'application_id': app_id, 'webspace_ids': ['desk-second']}
+    result = _handle_set_home_pins(args, dry_run=False)['home_targets']
+
+    assert {item['webspace_id']: (item['pinned'], item['application_ref']) for item in result['changed']} == {
+        'desk': (False, alias), 'desk-second': (True, alias),
+    }
+    version = version_at_write[0] + 1
+    expected_order = ['scenario:neighbor', 'scenario:late', alias]
+    assert len(events) == 2
+    assert {room for _, room, *_ in events} == {'desk', 'desk-second'}
+    assert all(topic == 'workspace.manifest.changed' and seq == version and
+               source == ['scenario:private'] and target == expected_order
+               for topic, _, seq, source, target in events)
+    second = index.get_workspace('desk-second')
+    assert second.installed_overlay['widgets'] == ['new-widget']
+    assert second.icon_order_overlay == [alias, 'scenario:late', 'scenario:neighbor']
+    assert index.get_workspace('desk').icon_order_overlay == ['scenario:private']
+    assert index.get_workspace('desk-untouched') == untouched
+    assert r.store.read_application_runtime_channel(app_id) == native
+
+    events.clear()
+    r.pins.writes.clear()
+    retry = _handle_set_home_pins(args, dry_run=False)['home_targets']
+    assert retry['changed'] == []
+    assert events == r.pins.writes == []
+    assert index.workspace_catalog_version() == version
+
+
+def test_native_home_batch_rolls_back_if_the_second_overlay_write_fails(sdk_pin_batch, monkeypatch):
+    from adaos.sdk import applications
+    from adaos.services.agent_context import get_ctx
+
+    rooms = [row['webspace_id'] for row in applications.list_home_targets('stable_pin')['targets']
+             if row['webspace_id'] in {'desk', 'desk-second'}]
+    before = {room: index.get_workspace(room) for room in rooms}
+    version = index.workspace_catalog_version()
+    events = []
+    monkeypatch.setattr(index, '_emit_workspace_event', lambda *args, **kwargs: events.append(args))
+    with get_ctx().sql.connect() as con:
+        con.execute(f"""
+            CREATE TRIGGER reject_second_pin BEFORE UPDATE OF ui_overlay_json ON y_workspaces
+            WHEN NEW.workspace_id = '{rooms[1]}'
+            BEGIN SELECT RAISE(ABORT, 'second pin overlay rejected'); END
+        """)
+        con.commit()
+
+    with pytest.raises(sqlite3.IntegrityError, match='second pin overlay rejected'):
+        applications.set_home_pinned_many('stable_pin', webspace_ids=rooms)
+
+    assert {room: index.get_workspace(room) for room in rooms} == before
+    assert index.workspace_catalog_version() == version
+    assert events == sdk_pin_batch.pins.writes == []
+
+
+def test_native_home_batch_rechecks_delegated_permission_after_all_reads(sdk_pin_batch, monkeypatch):
+    from adaos.sdk import applications
+    from adaos.services.policy.caller import verified_caller
+
+    r = sdk_pin_batch
+    owner, user, policy = r.pins.owner, r.pins.user, r.pins.policy
+    rooms = [row['webspace_id'] for row in applications.list_home_targets(r.beta.application_id)['targets']
+             if row['webspace_id'] in {'desk', 'desk-second'}]
+    grant = policy.share(owner, 'desk-second', user.actor)
+    policy.set_permissions(owner, 'desk-second', grant['grant_id'], ['desktop.applications.pin'])
+    first_grant = r.pins.grant if rooms[0] == 'desk' else grant
+    desktop_service = desktop.WebDesktopService()
+    original_snapshot = desktop_service.get_snapshot
+
+    def snapshot_with_revocation(room):
+        snapshot = original_snapshot(room)
+        if room == rooms[1]:
+            policy.revoke(owner, rooms[0], first_grant['grant_id'])
+        return snapshot
+
+    monkeypatch.setattr(desktop_service, 'get_snapshot', snapshot_with_revocation)
+    before = {room: index.get_workspace(room) for room in rooms}
+    with verified_caller(user.actor), pytest.raises(CallerAccessDenied):
+        applications.set_home_pinned_many(r.beta.application_id, webspace_ids=rooms)
+    assert {room: index.get_workspace(room) for room in rooms} == before
+    assert r.pins.writes == []
+    assert r.store.read_application_runtime_channel(r.beta.application_id) == r.native
 
 
 @pytest.mark.parametrize('error,expected_attempts', [
