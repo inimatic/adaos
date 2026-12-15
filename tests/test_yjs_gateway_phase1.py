@@ -4572,30 +4572,35 @@ def test_materialized_payload_force_full_state_replaces_ystore_snapshot(monkeypa
     reset_backend_room_update_markers()
 
 
-@pytest.mark.parametrize("space", ["dev", "workspace"])
-def test_room_bootstrap_selects_current_owner_after_seed(monkeypatch, space) -> None:
+@pytest.mark.parametrize(("space", "owner_scenario", "seed_scenario", "expected"), [
+    ("dev", "old_prompt_scenario", "todo_list_5b9319fa", "todo_list_5b9319fa"),
+    ("workspace", "old_prompt_scenario", "todo_list_5b9319fa", "old_prompt_scenario"),
+    ("workspace", "web_desktop", "web_desktop", "web_desktop"),
+    ("dev", "web_desktop", "web_desktop", "web_desktop"),
+])
+def test_room_bootstrap_selects_current_owner_after_seed(monkeypatch, space, owner_scenario, seed_scenario, expected) -> None:
     import y_py as Y
 
     from adaos.services.scenario import webspace_runtime as webspace_runtime_module
     from adaos.services.yjs import projection_convergence as convergence
 
-    webspace_id = f"bootstrap-lease-{space}"
+    webspace_id = f"bootstrap-lease-{space}-{owner_scenario}"
     gateway_module._AUTHORITATIVE_SCENARIO_LEASES.clear()
     gateway_module.note_authoritative_current_scenario(
         webspace_id,
-        "old_prompt_scenario",
+        owner_scenario,
         reason="test_owner_commit",
     )
     if space == "workspace":
         request = "nav:committed-during-seed"
         assert convergence.claim_navigation(webspace_id, request,
-                                            target=convergence.NavigationTarget("old_prompt_scenario"))
-        receipt = convergence.confirm_navigation_selection(webspace_id, request, "old_prompt_scenario")
+                                            target=convergence.NavigationTarget(owner_scenario))
+        receipt = convergence.confirm_navigation_selection(webspace_id, request, owner_scenario)
         assert convergence.mark_navigation_selector_persistence(receipt, "deferred", reason="sqlite_locked")
 
     ydoc = Y.YDoc()
     with ydoc.begin_transaction() as txn:
-        ydoc.get_map("ui").set(txn, "current_scenario", "old_prompt_scenario")
+        ydoc.get_map("ui").set(txn, "current_scenario", owner_scenario)
         ydoc.get_map("ui").set(
             txn,
             "application",
@@ -4632,9 +4637,11 @@ def test_room_bootstrap_selects_current_owner_after_seed(monkeypatch, space) -> 
         *,
         scenario_id=None,
         operational_ydoc=None,
+        isolate_process=None,
         **_kwargs,
     ) -> None:
         assert operational_ydoc is ydoc
+        assert isolate_process is (space != "workspace" or expected != "web_desktop")
         current = str(scenario_id or "")
         seen_current.append(current)
         self._last_materialized_payload = {
@@ -4669,7 +4676,7 @@ def test_room_bootstrap_selects_current_owner_after_seed(monkeypatch, space) -> 
             store,
             room,
             seed_result={
-                "scenario_id": "todo_list_5b9319fa",
+                "scenario_id": seed_scenario,
                 "current_scenario_overridden": True,
                 "mode": "projected_seed_reuse",
                 "space": space,
@@ -4678,7 +4685,6 @@ def test_room_bootstrap_selects_current_owner_after_seed(monkeypatch, space) -> 
     )
 
     assert result is True
-    expected = "old_prompt_scenario" if space == "workspace" else "todo_list_5b9319fa"
     assert seen_current == [expected]
     assert gateway_module._authoritative_current_scenario(webspace_id) == expected
     assert room._diag_effective_branch_snapshot["ready"] is True

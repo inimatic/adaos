@@ -10142,16 +10142,17 @@ async def _ensure_room_effective_materialized(
             )):
                 raise ApplicationReleaseChanged()
         runtime = WebspaceScenarioRuntime()
+        # The built-in Workspace Home already has its seeded document on
+        # the room owner. Resolve from that document and send only detached
+        # inputs to the bounded resolver, so this cold attach does not start
+        # another Core process and replay the same YStore.
+        local_home = space == "workspace" and expected_scenario == DEFAULT_HOME_SCENARIO and identity is None
         resolve_started = time.perf_counter()
         await runtime.resolve_materialized_payload_async(
             webspace_id,
             scenario_id=expected_scenario,
-            isolate_process=True,
+            isolate_process=not local_home,
             **({"materialization_identity": identity} if identity is not None else {}),
-            # The cold room has already replayed its YStore into this owner-
-            # thread document.  Borrow it for semantic resolution instead of
-            # opening a detached read session and replaying the same multi-MB
-            # store a second time before first paint.
             operational_ydoc=ydoc,
         )
         resolve_wall_ms = round((time.perf_counter() - resolve_started) * 1000, 3)
