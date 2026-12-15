@@ -4186,7 +4186,7 @@ def prepare_scenario_switch_identity_basis(
     phase_started = time.perf_counter()
     ctx = get_ctx()
     navigation = ApplicationRegistryProjection(Path(ctx.paths.state_dir())).navigation
-    registry_cut = navigation.materialization_cut(space=source_mode)
+    registry_cut = navigation.materialization_cut(space=source_mode, webspace_id=webspace_id)
     timings["shared_basis.registry_cut"] = _elapsed_ms(phase_started)
     if registry_cut is None:
         return None
@@ -4287,7 +4287,8 @@ def _scenario_switch_materialization_identity(
         phase_started = time.perf_counter()
         want_shared = retention_sink is not None and basis is None and str(source_mode).lower() == "workspace"
         registry_cut = (basis.registry_cut if basis is not None else
-                        navigation.materialization_cut(space=source_mode, include_shared=want_shared))
+                        navigation.materialization_cut(space=source_mode, include_shared=want_shared,
+                                                       webspace_id=target_webspace))
         phases_ms["registry_cut"] = _elapsed_ms(phase_started) if basis is None else 0.0
         addressed = registry_cut is not None
         current_generation = registry_cut.generation if addressed else None
@@ -4471,7 +4472,7 @@ def _scenario_switch_materialization_identity(
         # retention; an identity-cut change cannot certify exact Open.
         try:
             current_cut = navigation.materialization_cut(
-                space=source_mode, include_shared=shared_projection_context is not None,
+                space=source_mode, include_shared=shared_projection_context is not None, webspace_id=target_webspace,
             )
         except (OSError, RuntimeError, ValueError):
             current_cut = None

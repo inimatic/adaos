@@ -83,6 +83,50 @@ def test_combined_materialization_cut_preserves_independent_access_and_epoch_fen
     assert not nav.materialization_cut_current(initial, space="workspace")
 
 
+def test_placement_publication_keeps_another_webspace_resolvable(tmp_path, monkeypatch):
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+
+    store, nav, ctx, app, value = fixture_state(tmp_path)
+    left = store.save_runtime_selection(selection(value, trial=False), expected_revision=0)
+    right = selection(value, room="another-webspace", trial=False)
+    before = runtime_selection.addressed_scenario_release_observation(
+        ctx, left.webspace_id, "editor", workspace_is_dev=False,
+    )
+
+    with monkeypatch.context() as interrupted:
+        def lose_publication(_nav, _intent, _snapshot, _descriptor, *, transition_pending, placement_webspace_id):
+            assert not transition_pending and placement_webspace_id == right.webspace_id
+        interrupted.setattr(ApplicationNavigationProjection, "finish_selection", lose_publication)
+        store.save_runtime_selection(right, expected_revision=0)
+
+    assert store.get_runtime_selection(right.webspace_id, app.application_id) == right
+    assert nav.materialization_cut(space="workspace", webspace_id=left.webspace_id) is not None
+    assert nav.desktop_inventory(webspace_id=left.webspace_id).selections == (left,)
+    during = runtime_selection.addressed_scenario_release_observation(
+        ctx, left.webspace_id, "editor", workspace_is_dev=False,
+    )
+    assert during.digest == before.digest
+    with pytest.raises(NavigationProjectionUnavailable, match="desktop_catalog_projection_pending"):
+        nav.materialization_cut(space="workspace", webspace_id=right.webspace_id)
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_projection_pending"):
+        nav.component_candidates("scenario:editor", webspace_id=right.webspace_id)
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_projection_pending"):
+        nav.selections_for_application(app.application_id)
+
+    assert nav.recover_pending(store, older_than_seconds=0)["recovered"] == 1
+    assert nav.selections_for_application(app.application_id) == (right, left)
+
+    def unexpected_release_work(*_args, **_kwargs):
+        pytest.fail("a placement change cannot recompile or rewrite the selected release")
+
+    with monkeypatch.context() as ordinary:
+        ordinary.setattr(ApplicationNavigationProjection, "prepare_selection_interface", unexpected_release_work)
+        ordinary.setattr(ApplicationNavigationProjection, "_apply_selection", unexpected_release_work)
+        assert store.detach_runtime_placement(right) == "detached"
+    assert nav.selections_for_application(app.application_id) == (left,)
+    assert nav.desktop_inventory(webspace_id=right.webspace_id).selections == ()
+
+
 def test_warm_exact_materialization_reuses_combined_registry_cut(tmp_path, monkeypatch):
     from contextlib import contextmanager
     from adaos.services.applications.registry_navigation import ApplicationNavigationProjection

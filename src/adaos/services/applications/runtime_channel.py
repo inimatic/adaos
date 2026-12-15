@@ -324,7 +324,8 @@ class ApplicationRuntimeChannel:
         self._initialize(connection, legacy)
 
     def _commit_snapshot(self, connection: sqlite3.Connection, snapshot: RuntimeChannelSnapshot,
-                         *, write_document: bool = True) -> None:
+                         *, write_document: bool = True,
+                         placement_change: tuple[RuntimeChannelSnapshot, str] | None = None) -> None:
         """Commit the channel and its recoverable APREG update obligation.
 
         All callers hold the exclusive channel transaction. Transition
@@ -346,14 +347,25 @@ class ApplicationRuntimeChannel:
             and self._pending_transitions(connection)
         )
         try:
-            descriptor = projection.prepare_selection_interface(snapshot)
-            intent = projection.begin_selection(snapshot, descriptor)
+            placement_webspace_id = None
+            intent, descriptor = None, None
+            if placement_change is not None and not transition_pending:
+                prior, webspace_id = placement_change
+                if prior.selected_edition == snapshot.selected_edition:
+                    intent = projection.begin_placement_change(prior, webspace_id)
+                    if intent is not None:
+                        placement_webspace_id = webspace_id
+            if intent is None:
+                descriptor = projection.prepare_selection_interface(snapshot)
+                intent = projection.begin_selection(snapshot, descriptor)
         except NavigationProjectionUnavailable as exc:
             raise RuntimeChannelConflict("Application registry update obligation unavailable") from exc
         if write_document:
             connection.execute("UPDATE channel SET document=? WHERE id=1", (self._encode_snapshot(snapshot),))
         connection.commit()
-        projection.finish_selection(intent, snapshot, descriptor, transition_pending=transition_pending)
+        projection.finish_selection(intent, snapshot, descriptor, transition_pending=transition_pending,
+                                    **({"placement_webspace_id": placement_webspace_id}
+                                       if placement_webspace_id is not None else {}))
 
     def observe_snapshot(self, *, include_pending: bool = True) -> RuntimeChannelObservation:
         """Observe the exact channel and recovery fence in the same SQLite cut."""
@@ -522,7 +534,7 @@ class ApplicationRuntimeChannel:
                 projected.append(item)
             projected.append(value)
             committed = snapshot.with_edition(value, projected)
-            self._commit_snapshot(connection, committed)
+            self._commit_snapshot(connection, committed, placement_change=(snapshot, value.webspace_id))
             if placement_receipts is not None:
                 placement_receipts.append(RuntimePlacementReceipt(value, committed.placements_revision))
             return value
@@ -602,7 +614,8 @@ class ApplicationRuntimeChannel:
             if snapshot.review_payload() != dict(expected_channel):
                 raise RuntimeChannelConflict("Application placement cut changed before detachment")
             self._commit_snapshot(connection, snapshot.with_edition(
-                snapshot.selected_edition, [item for item in values if item.webspace_id != expected.webspace_id]))
+                snapshot.selected_edition, [item for item in values if item.webspace_id != expected.webspace_id]),
+                placement_change=(snapshot, expected.webspace_id))
             return "detached"
 
     # Retain the previous internal method name without a second owner path.

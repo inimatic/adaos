@@ -503,13 +503,18 @@ def catalog_candidates(
     return CatalogCandidates(application_ids, projects, local_definition, generation, tuple(sorted(release_refs)))
 
 
-def desktop_projection_pending(con: sqlite3.Connection, application_id: str | None = None) -> bool:
+def desktop_projection_pending(con: sqlite3.Connection, application_id: str | None = None, *,
+                               webspace_id: str = "") -> bool:
     """An unrelated unpublished definition/release is not a launcher change."""
     scope = "i.application_id=? AND " if application_id is not None else ""
     params = (application_id,) if application_id is not None else ()
     return con.execute(
         f"""SELECT 1 FROM application_navigation_intent i
-           WHERE {scope}(i.fact IN ('installation','selection')
+           WHERE {scope}(i.fact='installation'
+              OR (i.fact='selection' AND NOT EXISTS (
+                  SELECT 1 FROM application_navigation_dirty_ref d
+                  WHERE d.application_id=i.application_id AND d.fact=i.fact AND d.view='placement_only'
+                    AND ?<>'' AND d.presentation_ref<>?))
               OR (i.fact IN ('definition','channels') AND (
                   EXISTS(SELECT 1 FROM application_installation_index a WHERE a.application_id=i.application_id)
                   OR EXISTS(SELECT 1 FROM application_selected_release_index s WHERE s.application_id=i.application_id)))
@@ -518,7 +523,7 @@ def desktop_projection_pending(con: sqlite3.Connection, application_id: str | No
                          AND i.fact='release:'||a.release_digest)
                   OR EXISTS(SELECT 1 FROM application_selected_release_index s WHERE s.application_id=i.application_id
                          AND i.fact='release:'||s.release_digest))))
-           LIMIT 1""", params,
+           LIMIT 1""", (*params, webspace_id, webspace_id),
     ).fetchone() is not None
 
 

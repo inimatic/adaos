@@ -1016,18 +1016,20 @@ def test_placement_owner_commit_only_writes_changed_placement_rows(registry, mon
     r = registry
     stable = release(r.app, "stable_screen", version="1.1.0")
     r.store.put_release(stable)
-    original = ApplicationNavigationProjection._apply_selection
+    original = ApplicationNavigationProjection._finish
     changes = []
-    def traced(owner, con, snapshot, descriptor, **kwargs):
-        # Record actual SQL row effects in this projection transaction.
-        # Connection-local triggers do not add persistent diagnostic state.
-        con.create_function("trace_placement_change", 2, lambda action, room: changes.append((action, room)))
-        for action, ref in (("INSERT", "new"), ("UPDATE", "new"), ("DELETE", "old")):
-            con.execute(f"""CREATE TEMP TRIGGER trace_placement_{action}
-                AFTER {action} ON application_selected_placement_index
-                BEGIN SELECT trace_placement_change('{action}', {ref}.webspace_id); END""")
-        return original(owner, con, snapshot, descriptor, **kwargs)
-    monkeypatch.setattr(ApplicationNavigationProjection, "_apply_selection", traced)
+
+    def traced(owner, intent, apply):
+        def trace_rows(con):
+            con.create_function("trace_placement_change", 2, lambda action, room: changes.append((action, room)))
+            for action, ref in (("INSERT", "new"), ("UPDATE", "new"), ("DELETE", "old")):
+                con.execute(f"""CREATE TEMP TRIGGER trace_placement_{action}
+                    AFTER {action} ON application_selected_placement_index
+                    BEGIN SELECT trace_placement_change('{action}', {ref}.webspace_id); END""")
+            apply(con)
+        return original(owner, intent, trace_rows)
+
+    monkeypatch.setattr(ApplicationNavigationProjection, "_finish", traced)
     r.store.save_runtime_selection(selection(r.beta, room="other-room"), expected_revision=0)
     assert changes == [("INSERT", "other-room")]
     changes.clear()

@@ -621,7 +621,7 @@ def observe_application_switches(
         if (current_workspace is None or current_workspace.is_dev
                 or current_workspace.effective_source_mode != basis.source_mode):
             changed = "workspace_scope_changed"
-        elif not registry.materialization_cut_current(basis.registry_cut, space=basis.source_mode):
+        elif not registry.materialization_cut_current(basis.registry_cut, space=basis.source_mode, webspace_id=webspace_id):
             changed = "registry_cut_changed"
         elif runtime._scenario_identity_desktop_overlay(
             webspace_id, workspace_row=current_workspace,
