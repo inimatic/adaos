@@ -452,6 +452,22 @@ def test_root_mcp_response_preserves_empty_application_collections() -> None:
     assert response.to_dict()["result"] == {"applications": [], "page": {}}
 
 
+def test_install_access_outcome_has_the_same_mcp_apply_and_observation_contract() -> None:
+    from jsonschema import Draft202012Validator
+
+    contracts = {item.id: item for item in applications_plane.contracts()}
+    schemas = [contracts[tool].output_schema["properties"]["result"]["properties"]["operation"]
+               ["properties"]["result"] for tool in ("applications.apply", "applications.get_operation")]
+    assert schemas[0] == schemas[1]
+    outcome = Draft202012Validator(schemas[0])
+    assert outcome.is_valid({})
+    review = {"schema": "adaos.application.install_access.v1", "status": "review_required",
+              "application_id": "app_recipes", "release_digest": "sha256:" + "a" * 64,
+              "permissions": ["workspace.read"]}
+    assert not outcome.is_valid({"install_access": review})
+    assert outcome.is_valid({"install_access": {**review, "reason": "existing_owner_grant_requires_review"}})
+
+
 def test_application_catalog_contracts_publish_exact_records_and_cas_paths() -> None:
     contracts = {item.id: item for item in applications_plane.contracts()}
     listed = contracts["applications.list"]
