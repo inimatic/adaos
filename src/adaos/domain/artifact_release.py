@@ -1469,9 +1469,16 @@ class WorkspaceLock:
 
     def project_slot_for_release(self, release_digest: str) -> WorkspaceSlot | None:
         """Find the unique native Project slot for an immutable release."""
-        matches = [slot for slot in self.slots if slot.slot_id == slot.project_id
-                   and slot.release_digest == release_digest]
-        return matches[0] if len(matches) == 1 else None
+        return self.project_slots_by_release({release_digest}).get(release_digest)
+
+    def project_slots_by_release(self, releases: set[str] | None = None) -> dict[str, WorkspaceSlot | None]:
+        """Address native Project slots by release. Ambiguous releases have no slot witness."""
+        matches: dict[str, WorkspaceSlot | None] = {}
+        for slot in self.slots:
+            digest = slot.release_digest
+            if slot.slot_id == slot.project_id and (releases is None or digest in releases):
+                matches[digest] = None if digest in matches else slot
+        return matches
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {

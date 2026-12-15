@@ -739,7 +739,8 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
                                         offset=0, limit=2)[1].applications == ()
 
 
-def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_path, monkeypatch):
+@pytest.mark.parametrize("application_id", ["mail_client", "mail_focus"])
+def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_path, monkeypatch, application_id):
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications import registry_cbs_dependencies
     from adaos.services.applications.cbs_activation import read_committed_cbs_resolution_set
@@ -755,7 +756,8 @@ def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_pa
         source_ref=_source("projects/other_app/"), components=(neighbour.ref,), catalog=PackageCatalog())
     policy = {"mode": "skip", "approved_by": "pytest", "reason": "no runtime in this fixture"}
     manager.activate(other_plan, slot_id="other_app", idempotency_key="neighbour", reload_policy=policy, health_policy=policy)
-    compilation = {**_compilation(), "application_ref": "application:mail_client"}
+    project_id = plan.release.project_id
+    compilation = {**_compilation(), "application_ref": f"application:{application_id}"}
     compilation["compilation_digest"] = canonical_payload_digest(
         {key: value for key, value in compilation.items() if key != "compilation_digest"},
     )
@@ -764,13 +766,15 @@ def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_pa
         release_plan=plan, package_store=packages, workspace_ref="workspace:home",
     )
     applications = ApplicationStore(state)
-    app = applications.save_application(application("mail_client", "mail_client"), expected_revision=0)
+    app = applications.save_application(
+        replace(application(application_id, project_id), legacy_project_id=project_id), expected_revision=0,
+    )
     release = applications.put_release(ApplicationRelease(application_id=app.application_id, publisher_ref=app.publisher_ref,
         project_release=plan.release, accepted_candidate_id="candidate-mail", lifecycle="stable",
         acceptance_evidence=({"status": "passed", "validator": "test"},), provenance_refs=(plan.release.release_digest,)))
     applications.save_installation(installation(release), expected_revision=0)
     ApplicationRegistryProjection(state).navigation.rebuild(applications)
-    activation = owner.activate(admission=admitted, release_plan=plan, application_id="mail_client",
+    activation = owner.activate(admission=admitted, release_plan=plan, application_id=application_id,
         idempotency_key="activate-cbs", actor_ref="user:owner")
     previous = activation.activation.workspace_lock
     binding_digest = previous.cbs["binding_instances"][0]["revision_digest"]
@@ -778,7 +782,25 @@ def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_pa
         state, workspace, "binding_instance", binding_digest, offset=0, limit=2,
     )
     assert [row["application_id"] for row in before.applications] == [app.application_id]
-    proof = owner.retire_workspace_slot(application_id="mail_client", project_id="mail_client",
+    if application_id != project_id:
+        navigation = ApplicationRegistryProjection(state).navigation
+        scope = registry_cbs_dependencies._indexed_scope(workspace)
+        legacy_scope = registry_cbs_dependencies._indexed_scope(workspace, canonical_project_slots=False)
+        with navigation._write() as connection:
+            connection.execute("UPDATE application_cbs_dependency_edge SET scope=?,slot_current=0 WHERE scope=?",
+                               (legacy_scope, scope))
+            connection.execute("UPDATE application_cbs_dependency_cut SET scope=? WHERE scope=?", (legacy_scope, scope))
+        with monkeypatch.context() as legacy:
+            legacy.setattr(NativeApplicationCBSActivationService, "_load_current_members",
+                           staticmethod(lambda *_: pytest.fail("legacy prepared cut scanned the resolution set")))
+            legacy_basis, legacy_impacts = registry_cbs_dependencies.observe_installed_cbs_impact(
+                state, workspace, "binding_instance", binding_digest, offset=0, limit=2,
+            )
+        assert legacy_basis == previous.to_dict()["lock_digest"]
+        assert legacy_impacts.applications == before.applications
+        assert registry_cbs_dependencies.rebuild_current_cbs_dependencies(state, workspace)["status"] == "ready"
+
+    proof = owner.retire_workspace_slot(application_id=application_id, project_id=project_id,
         release_digest=plan.release.release_digest, removable_packages={item.key: item.digest for item in plan.packages})
     assert proof["status"] == "retired"
     current = manager.load_lock()

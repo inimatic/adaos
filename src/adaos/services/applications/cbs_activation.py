@@ -486,7 +486,7 @@ class NativeApplicationCBSActivationService:
                     publish_committed_cbs_dependencies(
                         self.state_dir, self.workspace_root, previous_lock=previous, lock=current,
                         resolution_set=record, source_bytes_digest=sha256_digest(source),
-                        changed_application_ref=application_ref, retired=True,
+                        changed_application_ref=application_ref, changed_project_id=project_id, retired=True,
                     )
             except (ActivationError, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                 _log.warning("CBS retirement projection deferred application=%s reason=%s",
@@ -1067,7 +1067,7 @@ class NativeApplicationCBSActivationService:
                     publish_committed_cbs_dependencies(
                         self.state_dir, self.workspace_root, previous_lock=current, lock=activation.workspace_lock,
                         resolution_set=resolution_set, source_bytes_digest=source_bytes_digest,
-                        changed_application_ref=application_ref,
+                        changed_application_ref=application_ref, changed_project_id=release_plan.release.project_id,
                     )
             except (ActivationError, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                 _log.warning("CBS dependency projection deferred application=%s reason=%s",

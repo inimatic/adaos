@@ -67,8 +67,11 @@ def _member_revisions(state_dir: Path, member: Mapping[str, Any]) -> dict[str, l
                         for kind, (relation, address) in _MEMBER_RELATIONS.items()}
 
 
-def _indexed_scope(workspace_dir: Path) -> str:
-    return canonical_payload_digest({"workspace_dir": str(workspace_dir.resolve())})
+def _indexed_scope(workspace_dir: Path, *, canonical_project_slots: bool = True) -> str:
+    address = {"workspace_dir": str(workspace_dir.resolve())}
+    if canonical_project_slots:
+        address["slot_address"] = "project_release"
+    return canonical_payload_digest(address)
 
 
 def _resolution_set(lock: WorkspaceLock | None) -> tuple[str, str] | None:
@@ -100,7 +103,7 @@ def _decode_workspace_lock(source: bytes | None) -> WorkspaceLock | None:
 def publish_committed_cbs_dependencies(
     state_dir: Path, workspace_dir: Path, *, previous_lock: WorkspaceLock | None, lock: WorkspaceLock,
     resolution_set: Mapping[str, Any], source_bytes_digest: str, changed_application_ref: str | None,
-    retired: bool = False,
+    changed_project_id: str | None = None, retired: bool = False,
 ) -> None:
     """Advance the read projection under the native Workspace writer lock."""
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
@@ -115,7 +118,9 @@ def publish_committed_cbs_dependencies(
         raise NavigationProjectionUnavailable("cbs_workspace_resolution_cut_changed")
     lock_bytes_digest = sha256_digest(lock_source)
     slots = {slot.slot_id: slot for slot in observed_lock.slots}
+    project_slots = observed_lock.project_slots_by_release()
     scope = _indexed_scope(workspace_dir)
+    legacy_scope = _indexed_scope(workspace_dir, canonical_project_slots=False)
     navigation = ApplicationRegistryProjection(state_dir).navigation
     with navigation._write() as con:
         con.execute("""CREATE TABLE IF NOT EXISTS application_cbs_dependency_cut(
@@ -134,17 +139,17 @@ def publish_committed_cbs_dependencies(
         if changed_application_ref is not None and former is not None and tuple(former) == (
                 *current, source_bytes_digest, lock_digest, lock_bytes_digest):
             return
-        changed_id = changed_application_ref.removeprefix("application:") if changed_application_ref else None
-        unchanged_slots = (previous_lock is not None and
-                           {slot.slot_id: slot for slot in previous_lock.slots if slot.slot_id != changed_id}
-                           == {slot_id: slot for slot_id, slot in slots.items() if slot_id != changed_id})
-        if (changed_application_ref is not None and former is not None and previous_lock is not None
-                and unchanged_slots
+        previous_slots = {slot.slot_id: slot for slot in previous_lock.slots} if previous_lock is not None else {}
+        if (changed_application_ref is not None and changed_project_id is not None
+                and former is not None and previous_lock is not None
+                and {key: value for key, value in previous_slots.items() if key != changed_project_id}
+                == {key: value for key, value in slots.items() if key != changed_project_id}
                 and tuple(former)[:2] == _resolution_set(previous_lock)
                 and former["lock_digest"] == previous_lock.to_dict()["lock_digest"]):
             members = [member for member in members if member.get("application_ref") == changed_application_ref]
             if len(members) != (0 if retired else 1):
                 raise NavigationProjectionUnavailable("cbs_changed_resolution_member_invalid")
+            changed_id = changed_application_ref.removeprefix("application:")
             con.execute("DELETE FROM application_cbs_dependency_edge WHERE scope=? AND application_id=?", (scope, changed_id))
         else:
             con.execute("DELETE FROM application_cbs_dependency_edge WHERE scope=?", (scope,))
@@ -152,9 +157,8 @@ def publish_committed_cbs_dependencies(
         for member in members:
             address = _member_address(member)
             if address is not None:
-                application_id, release_digest, _ = address
-                slot = slots.get(application_id)
-                slot_current = bool(slot and slot.project_id == application_id and slot.release_digest == release_digest)
+                _, release_digest, _ = address
+                slot_current = project_slots.get(release_digest) is not None
                 for kind, revisions in _member_revisions(state_dir, member).items():
                     rows.extend((scope, kind, digest, *address, slot_current) for digest in sorted(set(revisions)))
         con.executemany("INSERT INTO application_cbs_dependency_edge VALUES(?,?,?,?,?,?,?)", rows)
@@ -163,6 +167,8 @@ def publish_committed_cbs_dependencies(
                        resolution_digest=excluded.resolution_digest,source_bytes_digest=excluded.source_bytes_digest,
                        lock_digest=excluded.lock_digest,lock_bytes_digest=excluded.lock_bytes_digest""",
                     (scope, *current, source_bytes_digest, lock_digest, lock_bytes_digest))
+        con.execute("DELETE FROM application_cbs_dependency_edge WHERE scope=?", (legacy_scope,))
+        con.execute("DELETE FROM application_cbs_dependency_cut WHERE scope=?", (legacy_scope,))
 
 
 def rebuild_current_cbs_dependencies(state_dir: Path, workspace_dir: Path) -> dict[str, Any]:
@@ -193,16 +199,21 @@ def _read_indexed_members(state_dir: Path, workspace_dir: Path, lock_source: byt
     if lock_source is None:
         return None
     navigation = ApplicationRegistryProjection(state_dir).navigation
+    lock_bytes_digest = sha256_digest(lock_source)
+    query = """SELECT c.resolution_digest,c.source_bytes_digest,c.lock_digest,
+                      e.application_id,e.release_digest,e.admission_digest
+               FROM application_cbs_dependency_cut c LEFT JOIN application_cbs_dependency_edge e
+                 ON e.scope=c.scope AND e.kind=? AND e.dependency_digest=? AND (e.slot_current=1 OR ?)
+               WHERE c.scope=? AND c.lock_bytes_digest=?"""
     with navigation._read() as con:
         if con is None or not con.execute("""SELECT 1 FROM sqlite_schema
                        WHERE type='table' AND name='application_cbs_dependency_cut'""").fetchone():
             return None
-        rows = con.execute("""SELECT c.resolution_digest,c.source_bytes_digest,c.lock_digest,
-                                     e.application_id,e.release_digest,e.admission_digest
-            FROM application_cbs_dependency_cut c LEFT JOIN application_cbs_dependency_edge e
-              ON e.scope=c.scope AND e.kind=? AND e.dependency_digest=? AND e.slot_current=1
-            WHERE c.scope=? AND c.lock_bytes_digest=?""",
-            (kind, digest, _indexed_scope(workspace_dir), sha256_digest(lock_source))).fetchall()
+        rows = con.execute(query, (kind, digest, False, _indexed_scope(workspace_dir), lock_bytes_digest)).fetchall()
+        legacy = not rows
+        if legacy:
+            scope = _indexed_scope(workspace_dir, canonical_project_slots=False)
+            rows = con.execute(query, (kind, digest, True, scope, lock_bytes_digest)).fetchall()
     if not rows:
         return None
     # The committed owner stays authoritative. Check the same immutable bytes
@@ -212,8 +223,18 @@ def _read_indexed_members(state_dir: Path, workspace_dir: Path, lock_source: byt
         actual = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
     if actual != rows[0]["source_bytes_digest"]:
         return None
-    return rows[0]["lock_digest"], [(row["application_id"], row["release_digest"], row["admission_digest"])
-                                   for row in rows if row["application_id"] is not None]
+    lock_digest = rows[0]["lock_digest"]
+    members = [(row["application_id"], row["release_digest"], row["admission_digest"])
+               for row in rows if row["application_id"] is not None]
+    if legacy and members:
+        # A legacy cut still knows the exact dependency edges. Verify only
+        # those members against the current lock until its owner republishes.
+        lock = _decode_workspace_lock(lock_source)
+        if lock is None or lock.to_dict()["lock_digest"] != lock_digest:
+            return None
+        slots = lock.project_slots_by_release({member[1] for member in members})
+        members = [member for member in members if slots.get(member[1]) is not None]
+    return lock_digest, members
 
 
 def observe_installed_cbs_impact(
@@ -227,16 +248,15 @@ def observe_installed_cbs_impact(
     prepared = _read_indexed_members(state_dir, workspace_dir, lock_source, kind, digest)
     if prepared is None:
         lock = _decode_workspace_lock(lock_source)
-        slots = {slot.slot_id: slot for slot in lock.slots} if lock is not None else {}
+        slots = lock.project_slots_by_release() if lock is not None else {}
         lock_digest = lock.to_dict()["lock_digest"] if lock is not None else None
         members = []
         for member in NativeApplicationCBSActivationService._load_current_members(state_dir, lock):
             address = _member_address(member)
             if address is None:
                 continue
-            application_id, release_digest, _ = address
-            slot = slots.get(application_id)
-            if slot is None or slot.project_id != application_id or slot.release_digest != release_digest:
+            _, release_digest, _ = address
+            if slots.get(release_digest) is None:
                 continue
             if kind in _CONTRACT_KINDS:
                 revisions = _read_committed_contracts(state_dir, member)[kind]
