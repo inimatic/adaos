@@ -869,12 +869,24 @@ def test_restart_reconciles_catalog_headers_only_from_a_closed_profile(registry,
     assert r.nav.lookup("scenario:obsolete", runtime=False) == ()
 
 
-def test_navigation_rebuild_reuses_verified_definition_and_release_bytes(registry, monkeypatch):
+def test_navigation_rebuild_reuses_verified_native_source_bytes(registry, monkeypatch):
+    from adaos.domain.application_access import ApplicationAccessGrant
+
     r = registry
+    native_installation = r.store.save_installation(installation(r.beta), expected_revision=0)
+    native_grant = r.store.save_application_access_grant(ApplicationAccessGrant(
+        grant_id="appgrant.fixture", subject_ref="user:fixture", application_id=r.app.application_id,
+        application_roles=(), permission_ceiling=(), explicit_denies=(), constraints={},
+        issuer_ref="user:owner", reviewed_permission_profile_digest=digest("profile"),
+    ), expected_revision=0)
     current = r.store._current_path("definitions", "sample")
     current.write_bytes(current.read_bytes() + b"\r\n")
     release = r.store._release_path("sample", r.beta.release_digest)
     release.write_bytes(release.read_bytes() + b"\r\n")
+    installed = r.store._current_path("installations", native_installation.application_id)
+    installed.write_bytes(installed.read_bytes() + b"\r\n")
+    grant_path = r.store._current_path("application_access_grants", native_grant.grant_id)
+    grant_path.write_bytes(grant_path.read_bytes() + b"\r\n")
     retained = r.store._current_path("definitions", "retained").with_name("previous.json")
     retained.parent.mkdir()
     retained.write_text("{}", encoding="utf-8")
@@ -886,7 +898,7 @@ def test_navigation_rebuild_reuses_verified_definition_and_release_bytes(registr
     metadata_probes = []
 
     def observe_open(path, mode="r", *args, **kwargs):
-        if path in (current, release) and mode in {"r", "rb"}:
+        if path in (current, release, installed, grant_path) and mode in {"r", "rb"}:
             reads.append(path)
         return native_open(path, mode, *args, **kwargs)
 
@@ -899,12 +911,13 @@ def test_navigation_rebuild_reuses_verified_definition_and_release_bytes(registr
     monkeypatch.setattr(Path, "stat", observe_stat)
     rebuilt = r.nav.rebuild(r.store)
     assert rebuilt["definitions"] == 1
-    assert reads.count(current) == 1
-    assert reads.count(release) == 1
+    assert rebuilt["installations"] == rebuilt["access_grants"] == 1
+    assert all(reads.count(path) == 1 for path in (current, release, installed, grant_path))
     assert current not in metadata_probes
     with r.nav._read() as con:
         assert r.projection._get_meta(con, registry_navigation._NAVIGATION_WITNESS_META_KEY)["source_digest"] == expected
     assert r.nav.lookup("scenario:editor", runtime=False) == ("sample",)
+    assert r.store.addressed_application_access_grants(r.app.application_id, native_grant.subject_ref) == (native_grant,)
     metadata_probes.clear()
     assert r.store._verified_release_record("sample", r.beta.release_digest)[0] == r.beta
     assert metadata_probes == []

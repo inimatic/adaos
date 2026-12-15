@@ -2433,7 +2433,7 @@ class ApplicationNavigationProjection:
                         )
                     return {"status": "ready", "generation": generation + 1, "reused": True}
             definitions, definition_digests = store.read_navigation_definitions()
-            installations = tuple(store.list_installations())
+            installations, grants, owner_record_digests = store.read_navigation_installations_and_grants()
             installation_by_id = {item.application_id: item for item in installations}
             pending_installation_digests = {}
             for app_id, fact in pending_records:
@@ -2444,7 +2444,6 @@ class ApplicationNavigationProjection:
                 if observed != installation_by_id[app_id]:
                     raise NavigationProjectionUnavailable("installation_source_changed_during_rebuild")
                 pending_installation_digests[app_id] = source["content_digest"]
-            grants = tuple(store.list_application_access_grants())
             channel_sets = store.list_channel_sets()
             check_cancelled()
             by_id = {item.application_id: item for item in definitions}
@@ -2492,7 +2491,8 @@ class ApplicationNavigationProjection:
                         pending_release_values[(app_id, release_digest)] = release
                 descriptors[(app_id, release_digest)] = descriptor
             source_digest = store.navigation_source_digest(
-                release_refs, definition_digests=definition_digests, release_record_digests=release_record_digests,
+                release_refs, definition_digests=definition_digests, owner_record_digests=owner_record_digests,
+                release_record_digests=release_record_digests,
             )
             phase = finish_phase("native_sources", phase)
             with self._write() as con:

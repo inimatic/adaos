@@ -285,11 +285,12 @@ class ApplicationStore:
         # can address a missing or existing record without creating a directory.
         return self._records_dir / collection / _key(identity) / "current.json"
 
-    def _list_current(self, collection: str, loader: Callable[[Mapping[str, Any]], _T]) -> tuple[_T, ...]:
+    def _list_current(self, collection: str, loader: Callable[[Mapping[str, Any]], _T], *,
+                      source_digests: dict[Path, str] | None = None) -> tuple[_T, ...]:
         parent = self.root / collection
         if not parent.is_dir():
             return ()
-        values = [loader(_read(path)) for path in parent.glob("*/current.json")]
+        values = [loader(_read(path, source_digests=source_digests)) for path in parent.glob("*/current.json")]
         return tuple(values)
 
     def get_application(self, application_id: str) -> Application:
@@ -356,17 +357,29 @@ class ApplicationStore:
         definitions.sort(key=lambda item: item.application_id)
         return tuple(definitions), digests
 
+    def read_navigation_installations_and_grants(
+        self,
+    ) -> tuple[tuple[ApplicationInstallation, ...], tuple[ApplicationAccessGrant, ...], dict[Path, str]]:
+        """Use the bytes parsed for reconciliation as the same owner witness."""
+        digests: dict[Path, str] = {}
+        installations = self._list_current("installations", ApplicationInstallation.from_mapping, source_digests=digests)
+        grants = self._list_current("application_access_grants", ApplicationAccessGrant.from_mapping, source_digests=digests)
+        return (tuple(sorted(installations, key=lambda item: item.application_id)),
+                tuple(sorted(grants, key=lambda item: (item.updated_at, item.grant_id), reverse=True)), digests)
+
     def navigation_source_digest(
         self, release_refs: Iterable[tuple[str, str]], *,
         definition_digests: Mapping[Path, str] | None = None,
+        owner_record_digests: Mapping[Path, str] | None = None,
         release_record_digests: Mapping[tuple[str, str], str] | None = None,
     ) -> str | None:
         """Fingerprint the exact sources of a prepared navigation generation."""
         root = self.root
-        collections = ("installations", "application_access_grants", "runtime_selections")
+        collections = ("runtime_selections",)
+        if owner_record_digests is None:
+            collections = ("installations", "application_access_grants", *collections)
         if definition_digests is None:
             collections = ("definitions", *collections)
-            definition_digests = {}
         paths = [path for collection in collections
                  for path in (root / collection).glob("*/current.json")]
         paths.extend((root / "channels").glob("*.json"))
@@ -376,13 +389,13 @@ class ApplicationStore:
         if any(path.exists() for path in sidecars):
             return None
         releases = {self._release_path(app_id, digest): (app_id, digest) for app_id, digest in release_refs}
-        known_digests = dict(definition_digests)
+        known_digests = {**(definition_digests or {}), **(owner_record_digests or {})}
         if release_record_digests:
             known_digests.update({path: release_record_digests[ref].removeprefix("sha256:")
                                   for path, ref in releases.items() if ref in release_record_digests})
         contents = []
         try:
-            for path in sorted(set(paths) | releases.keys() | definition_digests.keys()):
+            for path in sorted(set(paths) | releases.keys() | known_digests.keys()):
                 digest = known_digests.get(path)
                 if digest is None:
                     try:
