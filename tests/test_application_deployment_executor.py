@@ -173,11 +173,7 @@ class Adapter:
         return {"ok": True}
 
 
-class PaginatedRuntime(ProjectDeploymentRuntime):
-    def inspect(self, *args: Any, **kwargs: Any):
-        kwargs["limit"] = min(int(kwargs.get("limit", 50)), 50)
-        return super().inspect(*args, **kwargs)
-
+class RemovalObservationRuntime(ProjectDeploymentRuntime):
     def remove(self, activation_id: str, **kwargs: Any):
         class Result:
             uncertain = False
@@ -788,9 +784,9 @@ def test_snapshot_store_rejects_symlinked_data(tmp_path: Path) -> None:
         raise AssertionError("snapshot accepted a symbolic link")
 
 
-def test_remove_enumerates_every_activation_page(tmp_path: Path) -> None:
+def test_remove_observes_owned_and_exact_shared_activations_once(tmp_path: Path, monkeypatch) -> None:
     release = _release("1.0.0", "a")
-    runtime = PaginatedRuntime(
+    runtime = RemovalObservationRuntime(
         store=ProjectDeploymentStore(state_dir=tmp_path),
         releases=Releases(release),
         inventory=Inventory(),
@@ -815,10 +811,36 @@ def test_remove_enumerates_every_activation_page(tmp_path: Path) -> None:
             )
         )
 
-    removed = executor(_plan("remove", release))
+    package = release.packages[0]
+    original = runtime.store.get_deployment("application-deployment:app_test")
+    ids = {"matching": package.digest, "different": "sha256:" + "b" * 64}
+    for label, digest in ids.items():
+        runtime.store.put_activation(ComponentActivation(
+            activation_id=f"retired-{label}", deployment_id=f"application-deployment:retired-{label}",
+            component_ref="scenario:app", node_id="node-local", release_digest=original.release_digest,
+            package_digest=digest, generation=1, status="active",
+            created_at="2026-09-05T12:00:00+00:00", updated_at="2026-09-05T12:00:00+00:00",
+        ))
 
-    assert removed["status"] == "removed"
-    assert len(removed["deployment_operations"]) == 75
+    passes = []
+    read = runtime.store.iter_authoritative_activations
+
+    def observe():
+        passes.append(True)
+        yield from read()
+
+    monkeypatch.setattr(runtime.store, "iter_authoritative_activations", observe)
+    monkeypatch.setattr(runtime, "inspect", lambda *_args, **_kwargs: pytest.fail("removal requested an inspect page"))
+    plan = _plan("remove", release)
+    plan["removal"] = {"components": [{
+        "component_ref": "scenario:app", "package_digest": package.digest, "remove_package": True,
+    }]}
+    removed = executor(plan)
+
+    assert removed["status"] == "removed" and passes == [True]
+    outcomes = [operation["activation_id"] for operation in removed["deployment_operations"]]
+    assert len(outcomes) == 76 and outcomes[-1] == "retired-matching"
+    assert "retired-different" not in outcomes
 
 
 def _local_guarded_executor(tmp_path):
