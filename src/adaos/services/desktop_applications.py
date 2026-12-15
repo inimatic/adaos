@@ -5,15 +5,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime, timezone
 import time
-from typing import TYPE_CHECKING
+from typing import Iterable, TYPE_CHECKING
 
 from adaos.services.agent_context import get_ctx
 from adaos.services.applications import get_application_service
 
 if TYPE_CHECKING:
     from adaos.domain.application import ApplicationInstallation, ApplicationRelease, RuntimeSelection, SelectedRuntimeEdition
+    from adaos.domain.application_access import ApplicationAccessGrant
     from adaos.services.applications.store import ApplicationStore
-    from adaos.services.desktop_access import DesktopNavigationAccess, DesktopPrincipal
+    from adaos.services.desktop_access import DesktopAccessService, DesktopNavigationAccess, DesktopPrincipal
 
 
 _CORE_DESKTOP_HOME = {'application_id': 'core:desktop', 'title': 'Desktop', 'scenario_id': 'web_desktop'}
@@ -81,7 +82,10 @@ def resolve_home_application(application_id: str) -> dict:
     raise ValueError('home_application_unavailable')
 
 
-def application_launcher_access_allowed(store, release, principal, policy, webspace_id: str, *, require_addressed: bool = False) -> bool:
+def application_launcher_access_allowed(
+    store, release, principal, policy, webspace_id: str, *, require_addressed: bool = False,
+    current_grants: tuple[ApplicationAccessGrant, ...] | None = None,
+) -> bool:
     """Observe existing Application grants; pinning never creates access."""
     from adaos.domain.application_access import evaluate_application_access
     from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
@@ -113,6 +117,10 @@ def application_launcher_access_allowed(store, release, principal, policy, websp
                         return True
         return False
 
+    if current_grants is not None:
+        scoped_subjects = {subject.ref() for subject in subjects}
+        return permits(grant for grant in current_grants if grant.application_id == release.application_id
+                       and grant.subject_ref in scoped_subjects)
     if require_addressed and len(subjects) > 1:
         try:
             return permits(store.list_application_access_grants(
@@ -125,6 +133,38 @@ def application_launcher_access_allowed(store, release, principal, policy, websp
             pass
     return any(permits(store.list_application_access_grants(release.application_id, subject_ref=subject.ref(),
                **({"require_addressed": True} if require_addressed else {}))) for subject in subjects)
+
+
+def _read_application_navigation_release(store: ApplicationStore, application_id: str, release_digest: str) -> ApplicationRelease:
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.applications.store import ApplicationStoreError
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    try:
+        release, _ = store._verified_release_record(application_id, release_digest)
+        return release
+    except (NavigationProjectionUnavailable, ApplicationStoreError, OSError, ValueError) as exc:
+        raise CallerAccessDenied("desktop_application_unavailable") from exc
+
+
+def _require_application_navigation_grant(
+    store: ApplicationStore, release: ApplicationRelease, webspace_id: str,
+    policy: DesktopAccessService, current: DesktopNavigationAccess, *,
+    current_grants: tuple[ApplicationAccessGrant, ...] | None = None,
+) -> None:
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.applications.store import ApplicationStoreError
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    try:
+        allowed = application_launcher_access_allowed(
+            store, release, current.principal, policy, webspace_id, require_addressed=True,
+            current_grants=current_grants,
+        )
+    except (NavigationProjectionUnavailable, ApplicationStoreError, OSError, ValueError) as exc:
+        raise CallerAccessDenied("desktop_application_unavailable") from exc
+    if not allowed:
+        raise CallerAccessDenied("desktop_application_unavailable")
 
 
 def require_desktop_navigation_policy(
@@ -142,8 +182,7 @@ def require_desktop_navigation_policy(
     inputs to this owner-side check. Native placement/release admission and
     skill execution permission remain separate checks.
     """
-    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
-    from adaos.services.applications.store import ApplicationStore, ApplicationStoreError
+    from adaos.services.applications.store import ApplicationStore
     from adaos.services.desktop_access import DesktopAccessService
     from adaos.services.policy.caller import CallerAccessDenied
 
@@ -168,19 +207,60 @@ def require_desktop_navigation_policy(
             phase = finish_phase("desktop_grant", phase)
         if bool(application_id) != bool(release_digest):
             raise CallerAccessDenied("desktop_application_unavailable")
-        if application_id and policy.access.owner not in current.subjects:
-            try:
-                store = ApplicationStore(_application_state_dir(get_ctx()))
-                release, _ = store._verified_release_record(application_id, release_digest)
-                phase = finish_phase("release_record", phase)
-                allowed = application_launcher_access_allowed(store, release, principal, policy, webspace_id,
-                                                              require_addressed=True)
-                finish_phase("application_grant", phase)
-            except (NavigationProjectionUnavailable, ApplicationStoreError, OSError, ValueError) as exc:
-                raise CallerAccessDenied("desktop_application_unavailable") from exc
-            if not allowed:
-                raise CallerAccessDenied("desktop_application_unavailable")
+        if application_id and release_digest and policy.access.owner not in current.subjects:
+            store = ApplicationStore(_application_state_dir(get_ctx()))
+            release = _read_application_navigation_release(store, application_id, release_digest)
+            phase = finish_phase("release_record", phase)
+            _require_application_navigation_grant(store, release, webspace_id, policy, current)
+            finish_phase("application_grant", phase)
     return bound or current
+
+
+def observe_desktop_navigation_applications(
+    webspace_id: str, principal: DesktopPrincipal, addresses: Iterable[tuple[str, str]], *,
+    bound: DesktopNavigationAccess | None = None,
+) -> tuple[DesktopNavigationAccess, frozenset[tuple[str, str]]]:
+    """Check a group of exact releases against one current Desktop observation."""
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.services.desktop_access import DesktopAccessService
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    if bound is not None and (bound.principal != principal or bound.administer):
+        raise CallerAccessDenied("desktop_access_denied")
+    policy = DesktopAccessService()
+    with policy.access.read_batch():
+        current = policy.require_navigation(principal, webspace_id, administer=False,
+                                            expected_subjects=bound.subjects if bound is not None else None)
+        requested = tuple((application_id, release_digest) for application_id, release_digest in dict.fromkeys(addresses)
+                          if application_id and release_digest)
+        if not requested or policy.access.owner in current.subjects:
+            return current, frozenset(requested)
+        store = ApplicationStore(_application_state_dir(get_ctx()))
+        releases = {}
+        for application_id, release_digest in requested:
+            try:
+                releases[(application_id, release_digest)] = _read_application_navigation_release(
+                    store, application_id, release_digest,
+                )
+            except CallerAccessDenied:
+                continue
+        application_ids = tuple(dict.fromkeys(application_id for application_id, _ in releases))
+        subject_refs = tuple(subject.ref() for subject in current.subjects)
+        try:
+            grants = store.addressed_application_access_grants_by_application(application_ids, subject_refs)
+        except NavigationProjectionUnavailable:
+            grants = {}
+        allowed = set()
+        for address, release in releases.items():
+            try:
+                _require_application_navigation_grant(
+                    store, release, webspace_id, policy, current, current_grants=grants.get(release.application_id),
+                )
+            except CallerAccessDenied:
+                continue
+            allowed.add(address)
+    return current, frozenset(allowed)
 
 
 def require_desktop_navigation_access(

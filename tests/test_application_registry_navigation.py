@@ -287,6 +287,42 @@ def test_shared_render_cut_tracks_launcher_and_access_owner_not_unpublished_hist
     assert r.nav.shared_render_cut() not in (None, after_grant)
 
 
+def test_grouped_grant_read_rechecks_changed_application_without_losing_other_scopes(registry, monkeypatch):
+    from adaos.domain.application_access import ApplicationAccessGrant
+
+    store = registry.store
+    requested = (registry.app.application_id, "another", "empty")
+    subject = "user:member"
+    first, second = [ApplicationAccessGrant(
+        grant_id=f"appgrant.{application_id}", subject_ref=subject, application_id=application_id,
+        application_roles=(), permission_ceiling=(), explicit_denies=(), constraints={},
+        issuer_ref="user:owner", reviewed_permission_profile_digest=digest("profile"),
+    ) for application_id in requested[:2]]
+    store.save_application(application("another"), expected_revision=0)
+    store.save_application_access_grant(first, expected_revision=0)
+    store.save_application_access_grant(second, expected_revision=0)
+    registry.nav.begin_access_grant(replace(first, grant_id="appgrant.unrelated", subject_ref="user:other"))
+    assert store.addressed_application_access_grants_by_application(requested, (subject,)) == {
+        first.application_id: (first,), second.application_id: (second,), "empty": (),
+    }
+
+    read_grant = store.get_application_access_grant
+    pending = False
+
+    def read_while_revoke_begins(grant_id):
+        nonlocal pending
+        if grant_id == first.grant_id and not pending:
+            registry.nav.begin_access_grant(replace(first, revision=2, status="revoked"))
+            pending = True
+        return read_grant(grant_id)
+
+    monkeypatch.setattr(store, "get_application_access_grant", read_while_revoke_begins)
+    assert store.addressed_application_access_grants_by_application(requested, (subject,)) == {
+        second.application_id: (second,), "empty": (),
+    }
+    assert pending
+
+
 def test_bounded_menu_component_candidates_share_the_exact_cut(registry, monkeypatch):
     from contextlib import contextmanager
     from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable

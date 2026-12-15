@@ -33,6 +33,7 @@ from adaos.domain.application_access import (
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 
 if TYPE_CHECKING:
+    from .registry_grants import AccessGrantReference
     from .runtime_channel import RuntimeChannelSnapshot, RuntimeChannelObservation
 
 
@@ -2005,22 +2006,48 @@ class ApplicationStore:
         changed prepared view fails closed rather than scanning unrelated
         files or returning a previous grant decision.
         """
-        from .registry_grants import AccessGrantReference
         from .registry_navigation import NavigationProjectionUnavailable
 
         navigation = self._navigation_projection()
         references = navigation.access_grant_references(application_id, subject_ref, subject_refs=subject_refs)
         if references is None:
             return None
+        grants = self._verified_application_access_grants(references)
+        if navigation.access_grant_references(application_id, subject_ref, subject_refs=subject_refs) != references:
+            raise NavigationProjectionUnavailable("access_grant_membership_changed")
+        return grants
+
+    def _verified_application_access_grants(
+        self, references: tuple[AccessGrantReference, ...],
+    ) -> tuple[ApplicationAccessGrant, ...]:
+        from .registry_grants import AccessGrantReference
+        from .registry_navigation import NavigationProjectionUnavailable
+
         try:
             grants = tuple(self.get_application_access_grant(item.grant_id) for item in references)
         except (FileNotFoundError, ApplicationStoreError, ValueError) as exc:
             raise NavigationProjectionUnavailable("access_grant_source_unavailable") from exc
         if tuple(AccessGrantReference.from_grant(grant) for grant in grants) != references:
             raise NavigationProjectionUnavailable("access_grant_source_changed")
-        if navigation.access_grant_references(application_id, subject_ref, subject_refs=subject_refs) != references:
-            raise NavigationProjectionUnavailable("access_grant_membership_changed")
         return tuple(sorted(grants, key=lambda item: (item.updated_at, item.grant_id), reverse=True))
+
+    def addressed_application_access_grants_by_application(
+        self, application_ids: tuple[str, ...], subject_refs: tuple[str, ...],
+    ) -> dict[str, tuple[ApplicationAccessGrant, ...]]:
+        """Resolve each verified owner group between the same two scoped reads."""
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        navigation = self._navigation_projection()
+        references = navigation.access_grant_references_by_application(application_ids, subject_refs)
+        grants = {}
+        for application_id, expected in references.items():
+            try:
+                grants[application_id] = self._verified_application_access_grants(expected)
+            except NavigationProjectionUnavailable:
+                continue
+        current = navigation.access_grant_references_by_application(tuple(grants), subject_refs)
+        return {application_id: rows for application_id, rows in grants.items()
+                if current.get(application_id) == references[application_id]}
 
     def save_application_access_grant(
         self,

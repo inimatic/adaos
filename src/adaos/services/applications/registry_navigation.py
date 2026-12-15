@@ -48,7 +48,9 @@ from .release_interface import (
 )
 from .read_observation import observe_read, read_phase
 from .runtime_channel import RuntimeChannelConflict, RuntimeChannelSnapshot
-from .registry_grants import AccessGrantReference, apply_grant_reference, ensure_grant_schema, grant_references
+from .registry_grants import (
+    AccessGrantReference, apply_grant_reference, ensure_grant_schema, grant_references, grant_references_by_application,
+)
 from .registry_owner_operations import (
     OWNER_OPERATION_FAMILIES,
     OwnerOperationQuery,
@@ -1135,6 +1137,26 @@ class ApplicationNavigationProjection:
         finally:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "access_grant", outcome)] += 1
+
+    @observe_read("application_registry.access_grant_references_by_application")
+    def access_grant_references_by_application(
+        self, application_ids: tuple[str, ...], subject_refs: tuple[str, ...],
+    ) -> dict[str, tuple[AccessGrantReference, ...]]:
+        """Read exact subject scopes and omit changing or unprepared Applications."""
+        if not application_ids or not subject_refs:
+            return {}
+        with self._read() as con:
+            if self._current_state(con) is None:
+                return {}
+            pending = {row[0] for row in con.execute(
+                """SELECT DISTINCT application_id FROM application_navigation_dirty_ref
+                   WHERE view='access_grant_subject'
+                     AND application_id IN (SELECT value FROM json_each(?))
+                     AND presentation_ref IN (SELECT value FROM json_each(?))""",
+                (_json(application_ids), _json(subject_refs)),
+            )}
+            available = tuple(application_id for application_id in application_ids if application_id not in pending)
+            return grant_references_by_application(con, available, subject_refs)
 
     @observe_read("application_registry.access_grant_application_ids")
     def access_grant_application_ids(

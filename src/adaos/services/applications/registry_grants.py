@@ -76,3 +76,20 @@ def grant_references(
     return tuple(AccessGrantReference(*row) for row in con.execute(
         query + " ORDER BY grant_id", params,
     ))
+
+
+def grant_references_by_application(
+    con: sqlite3.Connection, application_ids: tuple[str, ...], subject_refs: tuple[str, ...],
+) -> dict[str, tuple[AccessGrantReference, ...]]:
+    grouped: dict[str, list[AccessGrantReference]] = {application_id: [] for application_id in application_ids}
+    for row in con.execute(
+        """SELECT grant_id,application_id,subject_ref,revision,record_digest
+           FROM application_access_grant_ref
+           WHERE application_id IN (SELECT value FROM json_each(?))
+             AND subject_ref IN (SELECT value FROM json_each(?))
+           ORDER BY application_id,grant_id""",
+        (json.dumps(application_ids), json.dumps(subject_refs)),
+    ):
+        reference = AccessGrantReference(*row)
+        grouped[reference.application_id].append(reference)
+    return {application_id: tuple(references) for application_id, references in grouped.items()}

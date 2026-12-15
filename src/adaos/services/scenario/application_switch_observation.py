@@ -200,8 +200,9 @@ def observe_delegated_application_switches(
     webspace_id: str, principal: DesktopPrincipal, *, workspace_row: Any, timing_sink: dict[str, float],
 ) -> dict[str, Any]:
     """Disclose the current exact shared views allowed by both native owners."""
-    from adaos.services.desktop_applications import require_desktop_navigation_policy
-    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.desktop_applications import (
+        observe_desktop_navigation_applications, require_desktop_navigation_policy,
+    )
     from adaos.services.scenario import webspace_runtime as runtime
     from adaos.services.yjs import projection_convergence as convergence
 
@@ -219,17 +220,12 @@ def observe_delegated_application_switches(
                 scopes.add(scope)
     if not scopes:
         return unavailable
-    bound = require_desktop_navigation_policy(webspace_id, principal)
-
-    def permits(application_id: str, release_digest: str) -> bool:
-        try:
-            require_desktop_navigation_policy(webspace_id, principal, bound=bound,
-                                              application_id=application_id, release_digest=release_digest)
-        except CallerAccessDenied:
-            return False
-        return True
-
-    eligible = frozenset(scope for scope in scopes if permits(scope[1], scope[2]))
+    started = time.perf_counter()
+    bound, current_releases = observe_desktop_navigation_applications(
+        webspace_id, principal, ((application_id, release) for _, application_id, release in scopes),
+    )
+    timing_sink["delegated_access_candidates"] = round((time.perf_counter() - started) * 1000, 3)
+    eligible = frozenset(scope for scope in scopes if scope[1:] in current_releases)
     if not eligible:
         return unavailable
     result = observe_application_switches(webspace_id, workspace_row=workspace_row, timing_sink=timing_sink,
@@ -241,9 +237,15 @@ def observe_delegated_application_switches(
         return unavailable
     entries = [entry for entry in result["entries"]
                if entry["view_state"] in {"foreground", "retained", "warm_view"}
-               and (entry["scenario_id"], entry["application_id"], entry["release_digest"]) in eligible
-               and permits(entry["application_id"], entry["release_digest"])]
+               and (entry["scenario_id"], entry["application_id"], entry["release_digest"]) in eligible]
+    started = time.perf_counter()
+    if entries:
+        _, current_releases = observe_desktop_navigation_applications(
+            webspace_id, principal, ((entry["application_id"], entry["release_digest"]) for entry in entries), bound=bound,
+        )
+        entries = [entry for entry in entries if (entry["application_id"], entry["release_digest"]) in current_releases]
     require_desktop_navigation_policy(webspace_id, principal, bound=bound)
+    timing_sink["delegated_access_disclosure"] = round((time.perf_counter() - started) * 1000, 3)
     return _ready_application_switches(webspace_id, entries, truncated=False) if entries else unavailable
 
 
