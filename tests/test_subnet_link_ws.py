@@ -148,15 +148,15 @@ async def test_subnet_ws_sends_hello_ack_before_member_registration(monkeypatch,
         ),
     )
     monkeypatch.setattr(link_ws, "get_hub_link_manager", lambda: manager)
-    def authorize_link(kind, node_id):  # noqa: ANN001, ANN202, ARG001
+    def authorize_link(node_id, subnet_id, bearer):  # noqa: ANN001, ANN202, ARG001
         access_threads.append(threading.get_ident())
-        return True, ""
+        return None, None
 
     def touch_member_link(node_id, **kwargs):  # noqa: ANN001, ANN202
         access_threads.append(threading.get_ident())
         events.append(f"touch:{node_id}:{kwargs.get('connection_state')}")
 
-    monkeypatch.setattr(access_links, "authorize_link", authorize_link)
+    monkeypatch.setattr(link_ws, "authorize_member_connection", authorize_link)
     monkeypatch.setattr(
         access_links,
         "touch_member_link",
@@ -227,7 +227,7 @@ async def test_subnet_ws_binds_bus_event_to_authorized_member_identity(monkeypat
     websocket._messages.append({"t": "bus.emit", "event": event})
     events: list[object] = []
     manager = _FakeManager(websocket, events)  # type: ignore[arg-type]
-    authorization: list[tuple[str, str]] = []
+    authorization: list[tuple[str, str, str | None]] = []
 
     monkeypatch.setattr(
         link_ws,
@@ -244,16 +244,16 @@ async def test_subnet_ws_binds_bus_event_to_authorized_member_identity(monkeypat
     )
     monkeypatch.setattr(link_ws, "get_hub_link_manager", lambda: manager)
     monkeypatch.setattr(
-        access_links,
-        "authorize_link",
-        lambda kind, node_id: authorization.append((kind, node_id)) or (True, ""),
+        link_ws,
+        "authorize_member_connection",
+        lambda node_id, subnet_id, bearer: authorization.append((node_id, subnet_id, bearer)) or (None, None),
     )
     monkeypatch.setattr(access_links, "touch_member_link", lambda *args, **kwargs: None)
 
     await link_ws.subnet_ws(websocket)  # type: ignore[arg-type]
 
     ingested = next(item for item in events if isinstance(item, dict))
-    assert authorization == [("member", "member-1")]
+    assert authorization == [("member-1", "subnet-1", None)]
     assert ingested == {"ingest_node_id": "member-1", "event": event}
 
 
@@ -278,7 +278,7 @@ async def test_subnet_ws_stops_after_closed_websocket_runtime_error(monkeypatch)
         ),
     )
     monkeypatch.setattr(link_ws, "get_hub_link_manager", lambda: manager)
-    monkeypatch.setattr(access_links, "authorize_link", lambda kind, node_id: (True, ""))  # noqa: ARG005
+    monkeypatch.setattr(link_ws, "authorize_member_connection", lambda *args: (None, None))  # noqa: ARG005
     monkeypatch.setattr(access_links, "touch_member_link", lambda *args, **kwargs: None)
 
     await link_ws.subnet_ws(websocket)  # type: ignore[arg-type]
@@ -348,13 +348,15 @@ def test_member_rpc_rejects_non_allowlisted_tools_before_context_access() -> Non
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("replace_during_check", [False, True])
-async def test_member_authorization_replies_only_on_the_original_physical_link(monkeypatch, replace_during_check):
+@pytest.mark.parametrize("change", [None, "link_replaced", "key_rotated"])
+async def test_member_authorization_replies_only_on_the_original_physical_link(monkeypatch, change):
     from adaos.services.applications import member_invocation
 
     websocket = _FakeWebSocket()
-    link = SimpleNamespace(invocation_link_ref="member-link:" + "a" * 32, send_json=websocket.send_json)
+    link = SimpleNamespace(invocation_link_ref="member-link:" + "a" * 32, send_json=websocket.send_json,
+                           identity_verifier="fixture-verifier")
     current_link = link
+    identity_current = True
     observed = []
 
     async def current(node_id):
@@ -362,13 +364,17 @@ async def test_member_authorization_replies_only_on_the_original_physical_link(m
         return current_link
 
     def authorize(_ctx, request, **authority):
-        nonlocal current_link
+        nonlocal current_link, identity_current
         observed.append((request, authority))
-        if replace_during_check:
+        if change == "link_replaced":
             current_link = SimpleNamespace(invocation_link_ref="member-link:" + "b" * 32)
+        elif change == "key_rotated":
+            identity_current = False
         return {"schema": member_invocation.MEMBER_AUTHORIZATION_RESULT_SCHEMA}
 
     monkeypatch.setattr(link_ws, "get_hub_link_manager", lambda: SimpleNamespace(_get_link=current))
+    monkeypatch.setattr(link_ws, "get_ctx", lambda: SimpleNamespace(config=SimpleNamespace(subnet_id="subnet-1")))
+    monkeypatch.setattr(link_ws, "member_connection_identity_current", lambda *_: identity_current)
     monkeypatch.setattr(member_invocation, "authorize_member_dispatch", authorize)
     request = member_invocation.MemberAuthorizationRequest(
         "inv:" + "1" * 32, "attempt:" + "2" * 32, "sha256:" + "3" * 64,
@@ -379,8 +385,11 @@ async def test_member_authorization_replies_only_on_the_original_physical_link(m
     })
     assert observed == [(request, {"authenticated_member_id": "member-1",
                                    "member_link_ref": link.invocation_link_ref, "request_id": request_id})]
-    if replace_during_check:
+    if change == "link_replaced":
         assert websocket.sent == []
+    elif change == "key_rotated":
+        assert websocket.sent[0]["ok"] is False
+        assert websocket.sent[0]["error"]["reason"] == "member_connection_identity_changed"
     else:
         assert websocket.sent == [{"t": "rpc.res", "id": request_id, "ok": True,
                                    "result": {"schema": member_invocation.MEMBER_AUTHORIZATION_RESULT_SCHEMA}}]

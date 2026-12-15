@@ -1490,7 +1490,8 @@ async def subnet_join_code_create(
         deprecated_fields.append("hub_url")
     if payload.token:
         deprecated_fields.append("token")
-    info = create_join_code(
+    info = await asyncio.to_thread(
+        create_join_code,
         subnet_id=str(payload.subnet_id).strip(),
         ttl_seconds=int(payload.ttl_minutes) * 60,
         length=int(payload.length),
@@ -1535,7 +1536,7 @@ async def subnet_join_consume(req: Request, payload: RootSubnetJoinRequest) -> R
         raise HTTPException(status_code=422, detail="code is required")
 
     try:
-        rec = consume_join_code_any(code=code, ctx=get_ctx())
+        rec = await asyncio.to_thread(consume_join_code_any, code=code, ctx=get_ctx())
     except JoinCodeNotFound:
         raise HTTPException(status_code=404, detail="join-code not found") from None
     except JoinCodeExpired:

@@ -10,6 +10,11 @@ from typing import Any
 from fastapi import APIRouter, WebSocket
 from fastapi.websockets import WebSocketDisconnect
 
+from adaos.services.access_links import (
+    MEMBER_LINK_BEARER_PREFIX,
+    authorize_member_connection,
+    member_connection_identity_current,
+)
 from adaos.services.agent_context import get_ctx
 from adaos.services.applications.member_invocation import MEMBER_AUTHORIZATION_METHOD
 from adaos.services.subnet.link_manager import get_hub_link_manager
@@ -47,10 +52,20 @@ async def _handle_member_rpc_request(
         if await manager._get_link(node_id) is not link:
             return
         try:
+            ctx = get_ctx()
+            verifier = getattr(link, "identity_verifier", None)
+            if verifier and not await asyncio.to_thread(
+                member_connection_identity_current, node_id, ctx.config.subnet_id, verifier,
+            ):
+                raise InvocationAdmissionError("not_authorized", "member_connection_identity_changed")
             result = await asyncio.to_thread(
-                authorize_member_dispatch, get_ctx(), MemberAuthorizationRequest.from_mapping(params),
+                authorize_member_dispatch, ctx, MemberAuthorizationRequest.from_mapping(params),
                 authenticated_member_id=node_id, member_link_ref=link.invocation_link_ref, request_id=request_id,
             )
+            if verifier and not await asyncio.to_thread(
+                member_connection_identity_current, node_id, ctx.config.subnet_id, verifier,
+            ):
+                raise InvocationAdmissionError("not_authorized", "member_connection_identity_changed")
             reply = {"ok": True, "result": result}
         except InvocationAdmissionError as exc:
             reply = {"ok": False, "error": exc.to_dict()}
@@ -160,7 +175,13 @@ async def subnet_ws(websocket: WebSocket) -> None:
 
     token = _extract_token(websocket)
     expected = conf.token or "dev-local-token"
-    if token != expected:
+    paired = bool(token and token.startswith(MEMBER_LINK_BEARER_PREFIX))
+    if paired:
+        protected = (websocket.scope.get("scheme") == "wss"
+                     and websocket.headers.get("authorization", "").lower().startswith("bearer "))
+    else:
+        protected = token == expected
+    if not protected:
         await websocket.send_json({"t": "hello.ack", "ok": False, "error": "invalid_token"})
         await websocket.close(code=1008)
         return
@@ -176,7 +197,10 @@ async def subnet_ws(websocket: WebSocket) -> None:
     member_rpc_tasks: set[asyncio.Task[Any]] = set()
     try:
         try:
-            raw = await websocket.receive_json()
+            raw = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
+        except TimeoutError:
+            await websocket.close(code=1008, reason="hello_timeout")
+            return
         except Exception as exc:
             if _is_websocket_disconnect(exc):
                 return
@@ -199,11 +223,9 @@ async def subnet_ws(websocket: WebSocket) -> None:
         roles = raw.get("roles") or []
         node_names = raw.get("node_names") or []
         try:
-            from adaos.services.access_links import authorize_link
-
-            allowed, reason = await asyncio.to_thread(authorize_link, "member", node_id)
-            if not allowed:
-                response = {"t": "hello.ack", "ok": False, "error": f"device_{reason or 'denied'}"}
+            reason, verifier = await asyncio.to_thread(authorize_member_connection, node_id, subnet_id, token if paired else None)
+            if reason:
+                response = {"t": "hello.ack", "ok": False, "error": f"device_{reason}"}
                 # A lost departure ACK may be recovered without readmitting
                 # the node. The original operation must match the tombstone.
                 operation_id = str(raw.get("departure_operation_id") or "")
@@ -229,6 +251,7 @@ async def subnet_ws(websocket: WebSocket) -> None:
                 "t": "hello.ack",
                 "ok": True,
                 "hub_node_id": conf.node_id,
+                **({"member_identity_version": 1} if verifier else {}),
                 **({"operation_exchange_version": 1} if raw.get("operation_exchange_version") == 1 else {}),
                 "subnet_id": conf.subnet_id,
                 "server_time": time.time(),
@@ -242,6 +265,7 @@ async def subnet_ws(websocket: WebSocket) -> None:
                 hostname=str(hostname) if hostname else None,
                 roles=list(roles) if isinstance(roles, list) else [],
                 node_names=list(node_names) if isinstance(node_names, list) else [],
+                identity_verifier=verifier,
             )
             registered = True
         except Exception:

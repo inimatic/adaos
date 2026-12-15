@@ -6,6 +6,7 @@ import contextlib
 import json
 import logging
 import os
+import ssl
 import sys
 import time
 import urllib.parse
@@ -21,6 +22,7 @@ from adaos.build_info import BUILD_INFO
 from adaos.domain import Event as DomainEvent
 from adaos.domain.node_identity import node_identities_match
 from adaos.adapters.db import SqliteSkillRegistry
+from adaos.services.access_links import MEMBER_LINK_BEARER_PREFIX
 from adaos.services.agent_context import get_ctx
 from adaos.services.applications.member_invocation import MEMBER_AUTHORIZATION_METHOD, MEMBER_DISPATCH_CHECK_METHOD
 from adaos.services.core_slots import active_slot_manifest, slot_status
@@ -29,8 +31,7 @@ from adaos.services.core_update import read_status as read_core_update_status
 from adaos.services.core_update_policy import core_update_reactions_disabled_reason
 from adaos.services.env_policy import env_bool
 from adaos.services.node_config import load_config, normalize_node_names, set_node_names as persist_node_names
-from adaos.services.node_runtime_state import save_node_runtime_state
-from adaos.services.node_runtime_state import load_member_hub_token
+from adaos.services.node_runtime_state import load_member_hub_token, load_member_link_pairing, save_node_runtime_state
 from adaos.services.capacity import get_local_capacity
 from adaos.services.runtime_lifecycle import is_accepting_new_work, runtime_lifecycle_snapshot
 from adaos.services.subnet.rpc_errors import member_rpc_error_payload, rpc_error_code
@@ -175,6 +176,21 @@ def _to_ws_url(http_base: str, path: str) -> str:
         base_path = ""
     full_path = (base_path.rstrip("/") + "/" + path.lstrip("/")).rstrip("/")
     return urllib.parse.urlunparse((scheme, netloc, full_path, "", "", ""))
+
+
+def _connect_paired_member(ws_url: str, **kwargs: Any):
+    from websockets.asyncio.client import connect
+
+    class MemberTransportLogger(logging.LoggerAdapter):
+        def isEnabledFor(self, level: int) -> bool:
+            # The WebSocket library traces handshake headers at DEBUG.
+            return level >= logging.INFO and super().isEnabledFor(level)
+
+    class DirectMemberConnect(connect):
+        def process_redirect(self, exc: Exception) -> Exception:
+            return exc  # A node credential belongs only to the Hub selected during pairing.
+
+    return DirectMemberConnect(ws_url, proxy=None, logger=MemberTransportLogger(_log, {}), **kwargs)
 
 
 def _env_flag_default_enabled(name: str) -> bool:
@@ -380,6 +396,7 @@ class MemberLinkClient:
         self._last_message_at = 0.0
         self._last_pong_at = 0.0
         self._hello_ack_ok = False
+        self._member_identity_version: int | None = None
         self._hello_ack_at = 0.0
         self._last_hello_ack_error = ""
         self._ws_url = ""
@@ -784,6 +801,7 @@ class MemberLinkClient:
             "hub_node_id": self._hub_node_id,
             "connected_ago_s": round(max(0.0, now - self._connected_at), 3) if self._connected_at else None,
             "hello_ack_ok": bool(self._hello_ack_ok),
+            "member_identity_version": self._member_identity_version,
             "hello_ack_ago_s": round(max(0.0, now - self._hello_ack_at), 3) if self._hello_ack_at else None,
             "last_hello_ack_error": self._last_hello_ack_error or None,
             "last_message_ago_s": round(max(0.0, now - self._last_message_at), 3) if self._last_message_at else None,
@@ -1279,6 +1297,7 @@ class MemberLinkClient:
         self._connected.clear()
         self._connected_at = 0.0
         self._hello_ack_ok = False
+        self._member_identity_version = None
         self._hello_ack_at = 0.0
         self._loop = None
         if self._snapshot_task and not self._snapshot_task.done():
@@ -1651,8 +1670,24 @@ class MemberLinkClient:
             status_t: asyncio.Task | None = None
             snapshot_t: asyncio.Task | None = None
             try:
-                await self._maybe_refresh_member_session(conf)
-                headers = [("X-AdaOS-Token", _resolve_member_hub_token(conf))]
+                pairing = load_member_link_pairing()
+                connect = websockets.connect
+                connect_options: dict[str, Any] = {}
+                if pairing is not None:
+                    if (pairing.hub_url != conf.hub_url.rstrip("/") or not ws_url.startswith("wss://")
+                            or not pairing.bearer.startswith(MEMBER_LINK_BEARER_PREFIX)):
+                        self._last_hello_ack_error = "member_link_pairing_endpoint_mismatch"
+                        raise RuntimeError(self._last_hello_ack_error)
+                    tls = ssl.create_default_context()
+                    ca_path = conf.ca_cert_path()
+                    if ca_path.is_file():
+                        tls.load_verify_locations(cafile=str(ca_path))
+                    connect = _connect_paired_member
+                    connect_options["ssl"] = tls
+                    headers = [("Authorization", f"Bearer {pairing.bearer}")]
+                else:
+                    await self._maybe_refresh_member_session(conf)
+                    headers = [("X-AdaOS-Token", _resolve_member_hub_token(conf))]
                 ws_ping_interval_s = self._ws_control_ping_interval_s()
                 ws_ping_timeout_s = self._ws_control_ping_timeout_s(ws_ping_interval_s)
                 ws_compression = _member_link_ws_compression()
@@ -1665,13 +1700,14 @@ class MemberLinkClient:
                 self._hello_ack_ok = False
                 self._hello_ack_at = 0.0
                 self._hub_node_id = ""
-                async with websockets.connect(
+                async with connect(
                     ws_url,
                     additional_headers=headers,
                     max_size=None,
                     ping_interval=ws_ping_interval_s,
                     ping_timeout=ws_ping_timeout_s,
                     compression=ws_compression,
+                    **connect_options,
                 ) as ws:
                     hello = {
                         "t": "hello",
@@ -1719,7 +1755,14 @@ class MemberLinkClient:
                         with contextlib.suppress(Exception):
                             await ws.close(code=1011, reason=error[:120])
                         raise RuntimeError(error)
-                    self._hub_node_id = str(ack.get("hub_node_id") or "").strip()
+                    hub_node_id = str(ack.get("hub_node_id") or "").strip()
+                    if pairing and (hub_node_id != pairing.hub_node_id or ack.get("subnet_id") != conf.subnet_id
+                                    or ack.get("member_identity_version") != 1):
+                        self._last_hello_ack_error = "member_link_pairing_hub_mismatch"
+                        self._last_ws_close_reason = self._last_hello_ack_error
+                        await ws.close(code=1008, reason=self._last_hello_ack_error)
+                        raise RuntimeError(self._last_hello_ack_error)
+                    self._hub_node_id = hub_node_id
                     operation_exchange = bool(self._hub_node_id and ack.get("operation_exchange_version") == 1)
                     operation_acks = asyncio.Queue(maxsize=1)
                     if isinstance(ack.get("source_policy"), dict):
@@ -1729,6 +1772,7 @@ class MemberLinkClient:
                         except SourcePolicyError as exc:
                             _log.warning("Hub source policy rejected during connect: %s", exc)
                     self._hello_ack_ok = True
+                    self._member_identity_version = 1 if pairing else None
                     self._hello_ack_at = time.time()
                     self._last_hello_ack_error = ""
                     self._connected.set()
@@ -1881,7 +1925,8 @@ class MemberLinkClient:
                             interval = 20.0
                         while True:
                             await asyncio.sleep(interval)
-                            await self._maybe_refresh_member_session(conf)
+                            if pairing is None:
+                                await self._maybe_refresh_member_session(conf)
                             self._queue_node_status(include_capacity=False)
 
                     sender_t = asyncio.create_task(_sender(), name="subnet-link-sender")
@@ -1983,6 +2028,7 @@ class MemberLinkClient:
                 self._rpc_tasks.clear()
                 self._connected_at = 0.0
                 self._hello_ack_ok = False
+                self._member_identity_version = None
                 self._hello_ack_at = 0.0
                 if had_session:
                     self._maybe_trim_allocator_after_link_cycle(reason="session_end")

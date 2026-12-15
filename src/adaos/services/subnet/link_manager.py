@@ -590,6 +590,7 @@ class HubMemberLink:
     node_names: list[str] = field(default_factory=list)
     connected_at: float = field(default_factory=lambda: time.time())
     invocation_link_ref: str = field(default_factory=lambda: "member-link:" + uuid.uuid4().hex, init=False)
+    identity_verifier: str | None = field(default=None, repr=False, kw_only=True)
     last_message_at: float = field(default_factory=lambda: time.time())
     last_hub_event_at: float | None = None
     last_hub_event_type: str | None = None
@@ -1002,6 +1003,7 @@ class HubLinkManager:
         hostname: str | None,
         roles: list[str] | None,
         node_names: list[str] | None = None,
+        identity_verifier: str | None = None,
     ) -> HubMemberLink:
         self._owner_loop = asyncio.get_running_loop()
         link = HubMemberLink(
@@ -1010,10 +1012,13 @@ class HubLinkManager:
             hostname=hostname,
             roles=list(roles or []),
             node_names=list(node_names or []),
+            identity_verifier=identity_verifier,
         )
         async with self._lock:
             # replace existing link if reconnecting
             prev = self._links.get(node_id)
+            if prev is not None and prev.identity_verifier and not identity_verifier:
+                raise PermissionError("member_link_identity_required")
             self._links[node_id] = link
         if prev is not None:
             try:
@@ -1406,6 +1411,7 @@ class HubLinkManager:
                     "roles": list(link.roles),
                     "node_names": list(link.node_names),
                     "connected_at": link.connected_at,
+                    "member_identity_version": 1 if link.identity_verifier else None,
                     "connected_ago_s": round(max(0.0, now - float(link.connected_at or now)), 3),
                     "last_message_ago_s": round(max(0.0, now - float(link.last_message_at or now)), 3),
                     "last_hub_event_ago_s": (

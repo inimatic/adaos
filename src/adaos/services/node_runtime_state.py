@@ -5,6 +5,7 @@ import json
 import os
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from collections.abc import Callable
@@ -15,6 +16,13 @@ from adaos.services.runtime_paths import current_state_dir
 _UNSET = object()
 _INVALID_LOCK_GRACE_SEC = 1.0
 _RUNTIME_STATE_THREAD_LOCK = threading.RLock()
+
+
+@dataclass(frozen=True, slots=True)
+class MemberLinkPairing:
+    hub_url: str
+    hub_node_id: str
+    bearer: str = field(repr=False)
 
 
 def _state_path() -> Path:
@@ -219,6 +227,7 @@ def save_node_runtime_state(
     role: str | None | object = _UNSET,
     token: str | None | object = _UNSET,
     member_hub_token: str | None | object = _UNSET,
+    member_link_pairing: MemberLinkPairing | None | object = _UNSET,
     nats: dict[str, Any] | None | object = _UNSET,
     node_display: dict[str, Any] | None | object = _UNSET,
 ) -> dict[str, Any]:
@@ -243,6 +252,14 @@ def save_node_runtime_state(
                 payload["member_hub_token"] = value
             else:
                 payload.pop("member_hub_token", None)
+        if isinstance(member_link_pairing, MemberLinkPairing):
+            payload["member_link_pairing"] = {
+                "hub_url": member_link_pairing.hub_url,
+                "hub_node_id": member_link_pairing.hub_node_id,
+                "bearer": member_link_pairing.bearer,
+            }
+        elif member_link_pairing is None or (role is not _UNSET and role != "member"):
+            payload.pop("member_link_pairing", None)
         if role is not _UNSET:
             value = str(role or "").strip().lower()
             if value in {"hub", "member"}:
@@ -271,6 +288,16 @@ def load_node_display_runtime_state() -> dict[str, Any]:
     payload = load_node_runtime_state()
     node_display = payload.get("node_display")
     return dict(node_display) if isinstance(node_display, dict) else {}
+
+
+def load_member_link_pairing() -> MemberLinkPairing | None:
+    pairing = load_node_runtime_state().get("member_link_pairing")
+    if pairing is None:
+        return None
+    if not isinstance(pairing, dict) or not all(isinstance(pairing.get(key), str) and pairing[key]
+                                                for key in ("hub_url", "hub_node_id", "bearer")):
+        raise ValueError("member_link_pairing_invalid")
+    return MemberLinkPairing(pairing["hub_url"], pairing["hub_node_id"], pairing["bearer"])
 
 
 def load_member_hub_token() -> str | None:

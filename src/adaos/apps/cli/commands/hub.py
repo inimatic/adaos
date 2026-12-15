@@ -5,7 +5,7 @@ import os
 import re
 import ssl
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import requests
 import typer
@@ -1149,6 +1149,7 @@ def join_code_create(
     root: str | None = typer.Option(None, "--root", help="Root server base URL (default: node.yaml root.base_url)"),
     local: bool = typer.Option(False, "--local", help="Create join-code locally on the hub (offline mode; member must join via hub URL)"),
     json_output: bool = typer.Option(False, "--json", help="JSON output"),
+    node_id: Annotated[str | None, typer.Option("--node-id", help="Pair this member through the Hub HTTPS endpoint (requires --local)")] = None,
 ):
     """
     Create a short one-time join-code for adding member nodes to this hub's subnet.
@@ -1160,15 +1161,20 @@ def join_code_create(
     conf = ctx.config
     if conf.role != "hub":
         raise typer.BadParameter("join-code creation is available only on a hub node (role=hub)")
+    member_node_id = node_id.strip() if node_id is not None else None
+    if node_id is not None and (not local or not member_node_id or member_node_id == conf.node_id):
+        raise typer.BadParameter("--node-id requires --local and a distinct member node ID")
 
     if local:
-        info = create_join_code(subnet_id=conf.subnet_id, ttl_seconds=int(ttl_minutes) * 60, length=int(length), ctx=ctx)
+        info = create_join_code(subnet_id=conf.subnet_id, ttl_seconds=int(ttl_minutes) * 60, length=int(length),
+                                member_node_id=member_node_id, ctx=ctx)
         out = {
             "ok": True,
             "mode": "local",
             "code": info.code,
             "subnet_id": conf.subnet_id,
             "expires_at": info.expires_at,
+            **({"member_node_id": member_node_id, "member_identity_version": 1} if member_node_id else {}),
         }
         _print(out, json_output=json_output)
         return

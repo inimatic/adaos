@@ -7,6 +7,7 @@ import pytest
 from adaos.adapters.db import sqlite as sqlite_db
 from adaos.adapters.db.access_link_store import (
     ACCESS_LINK_FORMAT_ENV,
+    MEMBER_LINK_CREDENTIAL_FIELD,
     AccessLinkTransaction,
     access_link_transaction,
     export_legacy_registry_for_offline_rollback,
@@ -61,6 +62,35 @@ def test_failed_migration_does_not_replace_existing_facts():
         initialize_access_link_store()
     assert not indexed_access_link_store_active(get_ctx().sql)
     assert sqlite_db.durable_state_get("access_links", "registry")["browsers"] == payload["browsers"]
+
+
+def test_paired_member_credential_is_private_scoped_and_fenced_by_current_policy():
+    authorize = access_links.authorize_member_connection
+    assert authorize("legacy", "subnet-1", None) == (None, None)
+    bearer = access_links.issue_member_link_bearer("member", "subnet-1")
+    access_links.touch_member_link("member", hostname="fixture-host", online=True)
+    assert authorize("member", "subnet-1", None) == ("member_identity_required", None)
+    assert authorize("other", "subnet-1", bearer) == ("invalid_member_credential", None)
+    assert authorize("member", "subnet-2", bearer) == ("invalid_member_credential", None)
+    denial, verifier = authorize("member", "subnet-1", bearer)
+    assert denial is None and verifier
+    assert access_links.member_connection_identity_current("member", "subnet-1", verifier)
+    assert MEMBER_LINK_CREDENTIAL_FIELD not in access_links.get_link("member", "member")
+    assert MEMBER_LINK_CREDENTIAL_FIELD not in access_links.list_links("member")[0]
+    with access_link_transaction() as tx:
+        assert bearer not in json.dumps(tx.facts("member", "member"))
+
+    renewed = access_links.issue_member_link_bearer("member", "subnet-1")
+    assert not access_links.member_connection_identity_current("member", "subnet-1", verifier)
+    denial, verifier = authorize("member", "subnet-1", renewed)
+    assert denial is None and verifier
+    access_links.deny_link("member", "member")
+    assert not access_links.member_connection_identity_current("member", "subnet-1", verifier)
+    with pytest.raises(access_links.MemberLinkPairingDenied, match="member_link_denied"):
+        access_links.issue_member_link_bearer("member", "subnet-1")
+    access_links.set_link_lifetime("member", "member", "permanent")
+    assert authorize("member", "subnet-1", renewed) == ("invalid_member_credential", None)
+    assert authorize("member", "subnet-1", None) == ("member_identity_required", None)
 
 
 def test_passive_and_unqualified_supervisor_cannot_migrate_policy(monkeypatch):

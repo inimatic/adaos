@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from adaos.services.agent_context import AgentContext, get_ctx
+from adaos.services.mutation_lock import mutation_lock
 
 
 _ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -27,6 +28,10 @@ class JoinCodeExpired(JoinCodeError):
 
 
 class JoinCodeConsumed(JoinCodeError):
+    pass
+
+
+class JoinCodeTransportRequired(JoinCodeError):
     pass
 
 
@@ -88,11 +93,16 @@ def _save(data: dict[str, Any], ctx: AgentContext | None = None) -> None:
 
 
 def cleanup_expired(*, ctx: AgentContext | None = None) -> int:
-    data = _load(ctx)
+    with mutation_lock(_store_path(ctx).with_suffix(".lock")):
+        data = _load(ctx)
+        removed = _remove_expired(data["codes"])
+        if removed:
+            _save(data, ctx)
+        return removed
+
+
+def _remove_expired(codes: dict[str, Any]) -> int:
     now = time.time()
-    codes = data.get("codes") or {}
-    if not isinstance(codes, dict):
-        return 0
     removed = 0
     for k in list(codes.keys()):
         rec = codes.get(k)
@@ -107,9 +117,6 @@ def cleanup_expired(*, ctx: AgentContext | None = None) -> int:
         if exp and exp < now:
             codes.pop(k, None)
             removed += 1
-    if removed:
-        data["codes"] = codes
-        _save(data, ctx)
     return removed
 
 
@@ -119,6 +126,7 @@ def create(
     ttl_seconds: int = 15 * 60,
     length: int = 8,
     meta: dict[str, Any] | None = None,
+    member_node_id: str | None = None,
     ctx: AgentContext | None = None,
 ) -> JoinCodeInfo:
     if ttl_seconds < 60 or ttl_seconds > 60 * 60:
@@ -127,66 +135,42 @@ def create(
     if not subnet_id:
         raise ValueError("subnet_id is required")
 
-    cleanup_expired(ctx=ctx)
-    data = _load(ctx)
-    codes = data.get("codes") or {}
-    if not isinstance(codes, dict):
-        codes = {}
-
-    code = generate_code(length=length)
-    code_hash = _hash(code)
-    now = time.time()
-    expires_at = now + int(ttl_seconds)
-
-    codes[code_hash] = {
-        "created_at": now,
-        "expires_at": expires_at,
-        "consumed_at": None,
-        "subnet_id": subnet_id,
-        "meta": meta or {},
-    }
-    data["codes"] = codes
-    _save(data, ctx)
-    return JoinCodeInfo(code=code, expires_at=expires_at)
+    target = str(member_node_id or "").strip()
+    if member_node_id is not None and not target:
+        raise ValueError("member_node_id is required")
+    with mutation_lock(_store_path(ctx).with_suffix(".lock")):
+        data = _load(ctx)
+        codes = data["codes"]
+        _remove_expired(codes)
+        code = generate_code(length=12 if target else length)
+        now = time.time()
+        expires_at = now + int(ttl_seconds)
+        codes[_hash(code)] = {
+            "created_at": now,
+            "expires_at": expires_at,
+            "consumed_at": None,
+            "subnet_id": subnet_id,
+            "meta": meta or {},
+            **({"member_node_id": target} if target else {}),
+        }
+        _save(data, ctx)
+        return JoinCodeInfo(code=code, expires_at=expires_at)
 
 
 def consume(
     *,
     code: str,
     subnet_id: str,
+    member_node_id: str | None = None,
+    protected_transport: bool = False,
     ctx: AgentContext | None = None,
 ) -> dict[str, Any]:
     subnet_id = str(subnet_id or "").strip()
     if not subnet_id:
         raise ValueError("subnet_id is required")
 
-    code_hash = _hash(code)
-    data = _load(ctx)
-    codes = data.get("codes") or {}
-    if not isinstance(codes, dict):
-        raise JoinCodeNotFound("join-code not found")
-
-    rec = codes.get(code_hash)
-    if not isinstance(rec, dict):
-        raise JoinCodeNotFound("join-code not found")
-    if str(rec.get("subnet_id") or "").strip() != subnet_id:
-        raise JoinCodeNotFound("join-code not found")
-
-    now = time.time()
-    exp = float(rec.get("expires_at") or 0.0)
-    if exp and exp < now:
-        codes.pop(code_hash, None)
-        data["codes"] = codes
-        _save(data, ctx)
-        raise JoinCodeExpired("join-code expired")
-    if rec.get("consumed_at") is not None:
-        raise JoinCodeConsumed("join-code already consumed")
-
-    rec["consumed_at"] = now
-    codes[code_hash] = rec
-    data["codes"] = codes
-    _save(data, ctx)
-    return rec
+    return _consume(code=code, subnet_id=subnet_id, member_node_id=member_node_id,
+                    protected_transport=protected_transport, ctx=ctx)
 
 
 def consume_any(
@@ -201,28 +185,33 @@ def consume_any(
     which subnet it is joining, and the Root stores `subnet_id` inside the code
     record.
     """
+    return _consume(code=code, subnet_id=None, member_node_id=None, protected_transport=False, ctx=ctx)
+
+
+def _consume(
+    *, code: str, subnet_id: str | None, member_node_id: str | None,
+    protected_transport: bool, ctx: AgentContext | None,
+) -> dict[str, Any]:
     code_hash = _hash(code)
-    data = _load(ctx)
-    codes = data.get("codes") or {}
-    if not isinstance(codes, dict):
-        raise JoinCodeNotFound("join-code not found")
-
-    rec = codes.get(code_hash)
-    if not isinstance(rec, dict):
-        raise JoinCodeNotFound("join-code not found")
-
-    now = time.time()
-    exp = float(rec.get("expires_at") or 0.0)
-    if exp and exp < now:
-        codes.pop(code_hash, None)
-        data["codes"] = codes
+    with mutation_lock(_store_path(ctx).with_suffix(".lock")):
+        data = _load(ctx)
+        codes = data["codes"]
+        rec = codes.get(code_hash)
+        if not isinstance(rec, dict) or (subnet_id is not None and str(rec.get("subnet_id") or "").strip() != subnet_id):
+            raise JoinCodeNotFound("join-code not found")
+        target = rec.get("member_node_id")
+        if target and target != str(member_node_id or "").strip():
+            raise JoinCodeNotFound("join-code not found")
+        if target and not protected_transport:
+            raise JoinCodeTransportRequired("member pairing requires HTTPS")
+        now = time.time()
+        exp = float(rec.get("expires_at") or 0.0)
+        if exp and exp < now:
+            del codes[code_hash]
+            _save(data, ctx)
+            raise JoinCodeExpired("join-code expired")
+        if rec.get("consumed_at") is not None:
+            raise JoinCodeConsumed("join-code already consumed")
+        rec["consumed_at"] = now
         _save(data, ctx)
-        raise JoinCodeExpired("join-code expired")
-    if rec.get("consumed_at") is not None:
-        raise JoinCodeConsumed("join-code already consumed")
-
-    rec["consumed_at"] = now
-    codes[code_hash] = rec
-    data["codes"] = codes
-    _save(data, ctx)
-    return rec
+        return rec
