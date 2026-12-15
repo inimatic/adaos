@@ -11,6 +11,7 @@ from fastapi import APIRouter, WebSocket
 from fastapi.websockets import WebSocketDisconnect
 
 from adaos.services.agent_context import get_ctx
+from adaos.services.applications.member_invocation import MEMBER_AUTHORIZATION_METHOD
 from adaos.services.subnet.link_manager import get_hub_link_manager
 from adaos.services.storage.owner_protocol import StorageOwnerUnavailable
 
@@ -29,7 +30,7 @@ async def _handle_member_rpc_request(
         return
     method = str(message.get("method") or "").strip()
     params = message.get("params")
-    if method not in {"tools.call", "distributed.application.authorize"} or not isinstance(params, dict):
+    if method not in {"tools.call", MEMBER_AUTHORIZATION_METHOD} or not isinstance(params, dict):
         await link.send_json(
             {"t": "rpc.res", "id": request_id, "ok": False, "error": "unknown_method"}
         )
@@ -38,29 +39,37 @@ async def _handle_member_rpc_request(
     arguments = params.get("arguments")
     if not isinstance(arguments, dict):
         arguments = {}
-    try:
-        if method == "distributed.application.authorize":
-            from adaos.services.applications.member_invocation import MemberAuthorizationRequest, authorize_member_dispatch
+    if method == MEMBER_AUTHORIZATION_METHOD:
+        from adaos.domain.invocation import InvocationAdmissionError
+        from adaos.services.applications.member_invocation import MemberAuthorizationRequest, authorize_member_dispatch
 
-            manager = get_hub_link_manager()
-            if await manager._get_link(node_id) is not link:
-                return
+        manager = get_hub_link_manager()
+        if await manager._get_link(node_id) is not link:
+            return
+        try:
             result = await asyncio.to_thread(
                 authorize_member_dispatch, get_ctx(), MemberAuthorizationRequest.from_mapping(params),
                 authenticated_member_id=node_id, member_link_ref=link.invocation_link_ref, request_id=request_id,
             )
-            if await manager._get_link(node_id) is not link:
-                return
-        else:
-            from adaos.services.subnet.member_rpc import run_member_tool
+            reply = {"ok": True, "result": result}
+        except InvocationAdmissionError as exc:
+            reply = {"ok": False, "error": exc.to_dict()}
+        except Exception as exc:
+            _log.warning("member Application authorization unavailable error_type=%s", type(exc).__name__)
+            reply = {"ok": False, "error": {"code": "authority_invalid", "reason": "member_authorization_unavailable"}}
+        if await manager._get_link(node_id) is link:
+            await link.send_json({"t": "rpc.res", "id": request_id, **reply})
+        return
+    try:
+        from adaos.services.subnet.member_rpc import run_member_tool
 
-            result = await asyncio.to_thread(
-                run_member_tool,
-                node_id=node_id,
-                tool=tool,
-                arguments=arguments,
-                timeout=params.get("timeout"),
-            )
+        result = await asyncio.to_thread(
+            run_member_tool,
+            node_id=node_id,
+            tool=tool,
+            arguments=arguments,
+            timeout=params.get("timeout"),
+        )
         await link.send_json(
             {"t": "rpc.res", "id": request_id, "ok": True, "result": result}
         )

@@ -550,13 +550,19 @@ def test_revocation_during_current_route_read_is_not_a_reusable_grant(logical_ex
     assert not count_path(f).exists()
 
 
-def test_member_authorization_binds_live_grant_route_and_connection(logical_executor, monkeypatch):
+def test_member_authorization_binds_live_grant_route_and_connection(logical_executor, monkeypatch, tmp_path):
+    import asyncio
     from uuid import uuid4
 
     from adaos.domain.invocation import InvocationAdmissionError, InvocationAttempt
     from adaos.services.applications.logical_invocation import observe_member_logical_target
-    from adaos.services.applications.member_invocation import MemberAuthorizationRequest, authorize_member_dispatch
+    from adaos.services.applications.member_invocation import (
+        MEMBER_AUTHORIZATION_METHOD, MemberAuthorizationRequest, authorize_member_dispatch,
+    )
+    from adaos.services.distributed_runtime import service_invocation
+    from adaos.services.distributed_runtime.executor_observation import observe_local_executor
     from adaos.services.policy.invocation import current_envelope
+    from adaos.services.subnet import link_client
 
     f = logical_executor
     original = f.manager.run_tool
@@ -597,6 +603,68 @@ def test_member_authorization_binds_live_grant_route_and_connection(logical_exec
     assert current["envelope_digest"] == envelope.digest
     assert (current["admitted_by"], current["executor_node_ref"]) == ("node:local", "node:member")
     assert journal.current(invocation_id).attempt.accepted_at is None
+
+    receiver_state = tmp_path / "member-state"
+    receiver_store = ProjectDeploymentStore(state_dir=receiver_state)
+    activation = f.runtime.deployment_store.get_activation(member_target.activation_id)
+    receiver_store.put_activation(activation)
+    ActivationObservationIndex(receiver_store).rebuild()
+    receiver = SimpleNamespace(config=SimpleNamespace(role="member", node_id="member"))
+    monkeypatch.setattr(link_client, "get_ctx", lambda: receiver)
+
+    def observe_receiver(probe, issuer):
+        return observe_local_executor(probe, local_node_id="member", authenticated_issuer_node_id=issuer,
+                                      store=receiver_store, manager=f.manager)
+
+    monkeypatch.setattr(service_invocation, "_receiver_node_id", "member")
+    monkeypatch.setattr(service_invocation, "_receiver_observer", observe_receiver)
+    member = link_client.MemberLinkClient()
+    member._hub_node_id = "local"
+    member._hello_ack_at = member._connected_at = time.time()
+    member._hello_ack_ok = True
+    member._connected.set()
+    witness = ("local", member._hello_ack_at, member._connected_at)
+    socket = object()
+    invalid_receipt = False
+    replace_connection = False
+
+    async def send(ws, message, *, lane):
+        assert ws is socket and lane == "rpc_authorization"
+        assert message["method"] == MEMBER_AUTHORIZATION_METHOD and message["params"] == request.to_dict()
+        request_id = message["id"]
+        result = authorize_member_dispatch(f.ctx, request, authenticated_member_id="member",
+                                           member_link_ref=link_ref, request_id=request_id)
+        replay = {**result, "request_id": "rpc_" + "f" * 32}
+        member._receive_application_authorization(object(), {"id": request_id, "ok": True, "result": replay})
+        assert not member._application_authorizations[request_id][1].done()
+        if replace_connection:
+            member._connected_at += 1
+        member._receive_application_authorization(ws, {
+            "id": request_id, "ok": True, "result": replay if invalid_receipt else result,
+        })
+
+    monkeypatch.setattr(member, "_send_ws_message", send)
+    def check_dispatch():
+        try:
+            return asyncio.run(member._check_application_dispatch(socket, request.to_dict(), witness))
+        finally:
+            assert not member._application_authorizations
+
+    checked = check_dispatch()
+    assert checked["envelope_digest"] == envelope.digest and checked["execution_authority"] is False
+    assert journal.current(invocation_id).attempt.accepted_at is None
+    invalid_receipt = True
+    with pytest.raises(InvocationAdmissionError, match="member_authorization_mismatch"):
+        check_dispatch()
+    invalid_receipt = False
+    receiver_store.put_activation(replace(activation, status="draining"))
+    with pytest.raises(InvocationAdmissionError, match="executor_activation_changed"):
+        check_dispatch()
+    receiver_store.put_activation(activation)
+    replace_connection = True
+    with pytest.raises(InvocationAdmissionError, match="member_dispatch_link_changed"):
+        check_dispatch()
+
     with pytest.raises(InvocationAdmissionError, match="current_member_dispatch_required"):
         authorize(node="other")
     with pytest.raises(InvocationAdmissionError, match="current_member_dispatch_required"):

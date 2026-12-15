@@ -18,7 +18,7 @@ from adaos.domain.invocation import (
 )
 from adaos.domain.node_identity import node_identity_token
 from adaos.services.distributed_runtime.logical_service import (
-    LogicalServiceRouteUnavailable, _observe_logical_service_owner,
+    LogicalServiceRouteObservation, LogicalServiceRouteUnavailable, _observe_logical_service_owner,
 )
 from adaos.services.distributed_runtime.runtime import get_distributed_runtime
 from .cbs_activation import ActiveApplicationBindingObservation, CurrentCBSBindingUnavailable
@@ -93,8 +93,9 @@ def observe_local_logical_target(
     acquire a different caller. It remains unavailable until remote IIA is
     qualified. No route record or bearer token is created.
     """
-    return _observe_logical_target(ctx, application, address, binding,
-                                   expected_binding_digest=expected_binding_digest, transport="local")
+    target, _ = _observe_logical_target(ctx, application, address, binding,
+                                       expected_binding_digest=expected_binding_digest, transport="local")
+    return target
 
 
 def observe_member_logical_target(
@@ -102,15 +103,16 @@ def observe_member_logical_target(
     binding: ComponentBinding | ActiveApplicationBindingObservation, *, expected_binding_digest: str,
 ) -> LogicalInvocationTarget:
     """Resolve the same operation at the current addressed member."""
-    return _observe_logical_target(ctx, application, address, binding,
-                                   expected_binding_digest=expected_binding_digest, transport="member")
+    target, _ = _observe_logical_target(ctx, application, address, binding,
+                                       expected_binding_digest=expected_binding_digest, transport="member")
+    return target
 
 
 def _observe_logical_target(
     ctx: Any, application: ApplicationExecutionIdentity, address: LogicalOperationAddress,
     binding: ComponentBinding | ActiveApplicationBindingObservation, *, expected_binding_digest: str,
     transport: Literal["local", "member"],
-) -> LogicalInvocationTarget:
+) -> tuple[LogicalInvocationTarget, LogicalServiceRouteObservation]:
     runtime = _runtime(ctx, application)
     try:
         observation = _observe_logical_service_owner(
@@ -169,31 +171,33 @@ def _observe_logical_target(
         "topology_generation": observation.topology_generation,
         "candidate": candidate.to_dict(),
     })
-    return LogicalInvocationTarget(
+    target = LogicalInvocationTarget(
         exact_address, observation.binding_digest, route_digest, "node:" + node_identity_token(candidate.node_id),
         candidate.instance_id, candidate.activation_id, observation.group_revision,
         observation.topology_generation, candidate.runtime_generation,
         group_resolution="unique_binding" if address.group_id is None else None,
     )
+    return target, observation
 
 
 def verify_current_logical_invocation(ctx: Any, envelope: InvocationEnvelope) -> None:
     """Recheck at the current executor/replay access fence, never re-dispatch."""
-    _verify_current_logical_target(ctx, envelope, transport="local")
+    if envelope.logical_target is not None:
+        _verify_current_logical_target(ctx, envelope, transport="local")
 
 
-def verify_current_member_logical_invocation(ctx: Any, envelope: InvocationEnvelope) -> None:
-    if envelope.executor_node_ref == envelope.admitted_by:
+def verify_current_member_logical_invocation(ctx: Any, envelope: InvocationEnvelope) -> LogicalServiceRouteObservation:
+    if envelope.logical_target is None or envelope.executor_node_ref == envelope.admitted_by:
         raise InvocationAdmissionError("binding_unavailable", "member_execution_required")
-    _verify_current_logical_target(ctx, envelope, transport="member")
+    return _verify_current_logical_target(ctx, envelope, transport="member")
 
 
 def _verify_current_logical_target(ctx: Any, envelope: InvocationEnvelope, *,
-                                   transport: Literal["local", "member"]) -> None:
+                                   transport: Literal["local", "member"]) -> LogicalServiceRouteObservation:
     target = envelope.logical_target
     if target is None:
-        return
-    current = _observe_logical_target(
+        raise InvocationAdmissionError("authority_invalid", "logical_operation_witness_missing")
+    current, observation = _observe_logical_target(
         ctx, envelope.application,
         replace(target.address, group_id=None) if target.group_resolution == "unique_binding" else target.address,
         envelope.binding,
@@ -202,3 +206,4 @@ def _verify_current_logical_target(ctx: Any, envelope: InvocationEnvelope, *,
     )
     if current != target:
         raise InvocationAdmissionError("binding_mismatch", "logical_route_changed_before_acceptance")
+    return observation
