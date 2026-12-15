@@ -81,6 +81,20 @@ def test_all_local_invocation_abi_examples_are_strict_and_canonical():
                                 "reason": None, "observation": result})
 
 
+def test_sdk_discovery_uses_the_same_invocation_result_abi():
+    from adaos.sdk.core.exporter import _public_facade_symbols
+
+    symbol = next(row for row in _public_facade_symbols("compact")
+                  if row["name"] == "adaos.sdk.web.webspace_invocation_observe")
+    assert symbol["output_schema"]["$ref"] == SCHEMAS["result"]["$id"]
+    assert symbol["meta"]["runtime_support"]["sdk_ingress"] == "verified_local_desktop_subnet"
+    assert symbol["meta"]["runtime_support"]["execution_or_mutation_authority"] is False
+    validator = jsonschema.Draft202012Validator(symbol["output_schema"], registry=REGISTRY)
+    validator.validate(EXAMPLES["result"])
+    with pytest.raises(jsonschema.ValidationError):
+        validator.validate({**EXAMPLES["result"], "result": "private body"})
+
+
 def test_scoped_placement_generation_roundtrips_with_private_envelope():
     record = deepcopy(EXAMPLES["envelopes"][0]["record"])
     record["authority"]["placement_generation"] = 20

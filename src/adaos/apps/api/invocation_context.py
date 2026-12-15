@@ -115,7 +115,7 @@ def verified_browser_invocation_principal(
             finally:
                 observe("principal-desktop", started)
             started = time.perf_counter()
-            subject, session_ref = desktop.invocation_subject(principal)
+            invocation_principal = desktop.invocation_principal(principal)
             observe("principal-subject", started)
     except (CallerAccessDenied, ValueError) as exc:
         raise InvocationAdmissionError("not_authorized", "desktop_authority_unavailable") from exc
@@ -129,7 +129,7 @@ def verified_browser_invocation_principal(
             raise InvocationAdmissionError("authority_invalid", "workspace_authority_unavailable") from exc
         if not workspace_kind or str(workspace_kind).lower() == "dev":
             raise InvocationAdmissionError("authority_invalid", "launch_cannot_execute_dev")
-    return InvocationPrincipal(actor, subject, session_ref, session_ref or actor.ref()), principal
+    return invocation_principal, principal
 
 
 async def issue_browser_invocation_context(
@@ -195,7 +195,7 @@ async def observe_browser_invocation(
     cancel_unaccepted: bool = False,
 ) -> dict[str, Any]:
     """Observe a human's own redacted durable receipt, not an execution grant."""
-    from adaos.services.invocation_journal import InvocationJournal, invocation_responses
+    from adaos.services.invocation_journal import InvocationJournal
 
     def observe():
         principal, _ = verified_browser_invocation_principal(request, ctx, webspace_id)
@@ -213,9 +213,7 @@ async def observe_browser_invocation(
         if observed is None:
             # Unknown and someone else's invocation are indistinguishable.
             raise HTTPException(status_code=404, detail={"code": "invocation_not_found"})
-        result = observed.projection(response_retained=invocation_responses.retains(
-            journal, observed.attempt.invocation_id,
-        ))
+        result = journal.project_result(observed)
         if cancel_unaccepted:
             result["cancel_applied"] = observed.attempt.outcome == "cancelled" and observed.attempt.accepted_at is None
         return result
@@ -233,7 +231,7 @@ async def reconcile_browser_invocation(
 ) -> dict[str, Any]:
     """Resolve one actor-scoped outcome using the original executor's journal."""
     from adaos.services.applications.member_execution import probe_member_outcome
-    from adaos.services.invocation_journal import InvocationJournal, InvocationObservation, invocation_responses
+    from adaos.services.invocation_journal import InvocationJournal, InvocationObservation
 
     scope = ScopeRef("webspace", webspace_id)
     journal = InvocationJournal(Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir()))
@@ -249,9 +247,8 @@ async def reconcile_browser_invocation(
         return principal, target
 
     def reply(observed: InvocationObservation, *, state: str, reason: str | None = None):
-        retained = invocation_responses.retains(journal, observed.attempt.invocation_id)
         return {"schema": "adaos.invocation.reconciliation.v1", "state": state, "reason": reason,
-                "observation": observed.projection(response_retained=retained)}
+                "observation": journal.project_result(observed)}
 
     try:
         principal, target = await run_runtime_browser_control(authorize)

@@ -438,7 +438,11 @@ def test_idempotent_result_cannot_bypass_current_revoked_grant(executor):
 
 
 def test_durable_completion_and_redacted_status_survive_response_buffer_loss(executor, monkeypatch):
-    from adaos.services import invocation_journal
+    from adaos.domain.personalization_access import ScopeRef
+    from adaos.sdk.web import webspace_invocation_observe
+    from adaos.services import invocation_journal, node_config
+    from adaos.services.personalization_runtime import current_subnet_id
+    from adaos.services.policy.caller import CallerAccessDenied, verified_caller
 
     ref = issue_modal(executor.world).ref
     first = call(executor, ref, tool="write", args={"value": "private fixture value"}, request_id="durable-write")
@@ -485,6 +489,26 @@ def test_durable_completion_and_redacted_status_survive_response_buffer_loss(exe
     assert same_human.json()["detail"]["code"] == "result_unavailable"
     assert same_human.json()["detail"]["invocation_id"] == identity
     assert (executor.ctx.paths.state_dir() / "fixture-write-count.txt").read_text() == "1"
+
+    monkeypatch.setattr(node_config, "load_config", lambda: executor.ctx.config)
+    scope = ScopeRef("subnet", current_subnet_id(executor.ctx))
+    with verified_caller(owner, scope):
+        assert webspace_invocation_observe("desktop", idempotency_key="durable-write") == observation
+        assert webspace_invocation_observe("desktop", invocation_id=identity) == observation
+        with pytest.raises(ValueError, match="invalid_invocation_address"):
+            webspace_invocation_observe("desktop", invocation_id=identity, idempotency_key="durable-write")
+    with verified_caller(guest, scope):
+        with pytest.raises(LookupError, match="invocation_not_found"):
+            webspace_invocation_observe("desktop", invocation_id=identity)
+    with verified_caller(owner, ScopeRef("webspace", "desktop")):
+        with pytest.raises(CallerAccessDenied):
+            webspace_invocation_observe("desktop", invocation_id=identity)
+    session = SubjectRef("session", "session-owner")
+    with verified_caller(session, scope):
+        assert webspace_invocation_observe("desktop", invocation_id=identity) == renewed.json()
+        executor.desktop_authority.access.store.update_session(session.id, {"expires_at": time.time() - 1})
+        with pytest.raises(CallerAccessDenied):
+            webspace_invocation_observe("desktop", invocation_id=identity)
 
 
 def test_concurrent_exact_mutation_delivery_reuses_one_durable_acceptance(executor):

@@ -487,6 +487,10 @@ class InvocationJournal:
             row = self._scoped_row(db, principal, scope, invocation_id, key) if db is not None else None
             return self._observation(row) if row is not None else None
 
+    def project_result(self, observation: InvocationObservation) -> dict[str, Any]:
+        retained = invocation_responses.retains(self, observation.attempt.invocation_id)
+        return observation.projection(response_retained=retained)
+
     def member_reconciliation_target(
         self, principal: InvocationPrincipal, scope: ScopeRef, *, invocation_id: str | None = None, key: str | None = None,
     ) -> MemberReconciliationTarget | None:

@@ -16,6 +16,7 @@ import threading
 import time
 from typing import Any, Iterable, Mapping, TYPE_CHECKING
 
+from adaos.domain.invocation import InvocationPrincipal
 from adaos.domain.personalization_access import Grant, GrantConstraint, ScopeRef, SubjectRef
 from adaos.services.application_launcher_events import APPLICATION_LAUNCHER_ACCESS_CHANGED_TOPIC
 from adaos.services.application_operation_projection import APPLICATION_DASHBOARD_CHANGED_TOPIC
@@ -200,6 +201,10 @@ class DesktopAccessService:
         subjects = self._subjects(principal)
         session_id = principal.session_id or (principal.actor.id if principal.actor.kind == "session" else None)
         return subjects[-1], f"session:{session_id}" if session_id else None
+
+    def invocation_principal(self, principal: DesktopPrincipal) -> InvocationPrincipal:
+        subject, session_ref = self.invocation_subject(principal)
+        return InvocationPrincipal(principal.actor, subject, session_ref, session_ref or principal.actor.ref())
 
     def _records(self, subjects: tuple[SubjectRef, ...], desktop_id: str | None, *, catalog: bool = False):
         workspace_ids = (desktop_id,) if desktop_id else ()
