@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from typing import Any
 from packaging.version import InvalidVersion, Version
 from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.services.application_operation_projection import DASHBOARD_OPERATION_KINDS
 from .release_contract import installation_plan_kind
 from .release_links import share_candidate
 from .transition_observation import operation_task, operation_task_action_fields, runtime_transition_task
@@ -342,6 +343,9 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
     historical_terminal = (operation.get('status') in {'succeeded', 'failed', 'cancelled'}
         and operation.get('release_digest') and selected and operation['release_digest'] != selected and not transition)
     transition_id = transition.get("operation_id")
+    operation_id = operation.get("operation_id")
+    removing = operation.get("kind") == "remove"
+    removal_transition = removing and bool(operation_id) and transition_id == f"application-remove:{operation_id}"
     review_operation_id = transition.get("review_operation_id")
     matches_transition = not transition_id or (
         review_operation_id == display_operation.get("operation_id") if review_operation_id else
@@ -366,19 +370,21 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
                 progress[key] = display_operation[key]
         if "next_action" not in progress:
             progress.update(operation_task_action_fields(display_operation))
-    elif transition_id:
+    elif transition_id and not removal_transition:
         progress = {"operation_id": transition_id, "action": "finalize"
                     if transition_id.startswith("application-stable:") else "prepare_beta"
                     if transition_id.startswith("application-beta:") else "select_runtime",
                     "status": transition.get("status"), "target_version": transition.get("target_version"),
                     "phase": transition.get("phase"), "task": runtime_transition_task(transition)}
-    elif operation.get("kind") in {"install", "update"} and operation.get("operation_id"):
+    elif operation.get("kind") in DASHBOARD_OPERATION_KINDS and operation_id:
         status = operation.get("status")
         target = operation.get("release_digest")
+        effect_is_current = (not (usage["installed_release_digest"] or selected) if removing
+                             else bool(target and target == usage["installed_release_digest"]))
         if (status in {"applying", "reconciling", "unknown", "failed", "cancelled", "succeeded"}
                 and not operation.get("superseded_by_runtime")
-                and (status != "succeeded" or (target and target == usage["installed_release_digest"]))):
-            task = operation_task(operation)
+                and (status != "succeeded" or effect_is_current)):
+            task = operation_task(operation, transition if removal_transition else None)
             error = operation.get("error") or {}
             reason_code = None
             if status == "unknown":
@@ -386,9 +392,11 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
             elif status == "failed":
                 reason_code = {"review": error.get("code"), "admission": "release_admission_failed"}.get(
                     error.get("phase")) or "operation_failed"
-            phase = operation.get("phase")
+            phase = transition.get("phase") if removal_transition else operation.get("phase")
+            if removing and phase == "committed_refresh_pending":
+                phase = "desktop_refresh_pending"
             progress = {
-                "operation_id": operation["operation_id"], "action": operation["kind"], "status": status,
+                "operation_id": operation_id, "action": operation["kind"], "status": status,
                 "release_digest": target, "source_version": operation.get("source_version"),
                 "target_version": operation.get("target_version"),
                 "phase": phase if phase != status else None, "reason_code": reason_code, "task": task,

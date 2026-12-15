@@ -743,13 +743,13 @@ def _publisher(ctx: AgentContext, topic: str):
 
 
 def _application_operation_publisher(ctx: AgentContext):
-    from adaos.services.application_operation_projection import APPLICATION_DASHBOARD_CHANGED_TOPIC
+    from adaos.services.application_operation_projection import APPLICATION_DASHBOARD_CHANGED_TOPIC, DASHBOARD_OPERATION_KINDS
 
     def publish(payload: Mapping[str, Any]) -> None:
         operation = payload["operation"]
         try:
             bus_emit(ctx.bus, "application.operation.changed", dict(payload), "distributed.runtime", actor="system")
-            if operation["kind"] in {"install", "update"} and operation["status"] != "planned":
+            if operation["kind"] in DASHBOARD_OPERATION_KINDS and operation["status"] != "planned":
                 # The browser needs the address of the current read. The new
                 # context prevents inheriting the invocation's private fields.
                 Context().run(bus_emit, ctx.bus, APPLICATION_DASHBOARD_CHANGED_TOPIC,

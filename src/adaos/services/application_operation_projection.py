@@ -12,6 +12,7 @@ from adaos.services.operation_registry import _DIGEST, _STAGES, _identifier
 
 
 APPLICATION_DASHBOARD_CHANGED_TOPIC = "core.application.dashboard.changed"
+DASHBOARD_OPERATION_KINDS = frozenset({"install", "update", "remove"})
 
 
 def automatic_update_blockers(plan: Mapping[str, Any]) -> list[str]:

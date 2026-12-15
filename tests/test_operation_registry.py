@@ -120,8 +120,9 @@ def test_native_operation_publisher_emits_an_address_only_dashboard_notification
     publish({"operation": operation})
     assert len(operations) == 1 and not dashboard
     publish({"operation": {**operation, "status": "succeeded"}})
-    assert len(operations) == 2
-    assert [event.payload for event in dashboard] == [{"application_id": "calendar"}]
+    publish({"operation": {**operation, "kind": "remove", "status": "succeeded"}})
+    assert len(operations) == 3
+    assert [event.payload for event in dashboard] == [{"application_id": "calendar"}] * 2
 
 
 def test_frozen_trials_catch_up_after_upgrade_and_share_only_operation_metadata(tmp_path):

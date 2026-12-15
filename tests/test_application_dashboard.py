@@ -100,6 +100,28 @@ def test_paired_dashboard_publishes_review_failure_code_without_internal_details
     assert project_application_dashboard(model, local_subnet_ref="subnet:owner")["operation"] is None
 
 
+def test_removal_progress_follows_its_exact_transition_and_current_installation():
+    from adaos.services.applications.dashboard_browser import browser_application_dashboard
+
+    model = dashboard_model()
+    lifecycle = model["lifecycle"]
+    lifecycle["transition"] = {"operation_id": "application-remove:appop.removal", "phase": "remove_packages"}
+    operation = lifecycle["operation"] = {"operation_id": "appop.removal", "kind": "remove", "status": "applying"}
+    projection = project_application_dashboard(model, local_subnet_ref="subnet:owner")
+    assert projection["operation"]["action"] == "remove"
+    assert projection["operation"]["phase"] == "remove_packages" and projection["busy"]
+    assert projection["operation"]["task"]["status"] == "running"
+
+    lifecycle.pop("transition")
+    operation.update(status="succeeded", phase="committed_refresh_pending")
+    assert project_application_dashboard(model, local_subnet_ref="subnet:owner")["operation"] is None
+    lifecycle["runtime"] = {}
+    model["dashboard"] = project_application_dashboard(model, local_subnet_ref="subnet:owner")
+    progress = browser_application_dashboard(model)["dashboard"]["operation"]
+    assert progress["action"] == "remove" and progress["task"]["status"] == "completed"
+    assert progress["phase"] == "desktop_refresh_pending" and "operation_id" not in progress
+
+
 @pytest.mark.parametrize("published_version,behind", [
     ("0.3.51", True), ("0.3.49", False), ("0.3.9", False), ("unknown", False),
 ])
