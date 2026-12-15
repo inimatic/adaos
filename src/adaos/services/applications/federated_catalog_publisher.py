@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from adaos.domain.application import Application
-from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.domain.artifact_release import canonical_json_bytes, canonical_payload_digest
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
 from adaos.services.artifact_pipeline.channels import ChannelPointer
 from adaos.services.artifact_pipeline.packages import verify_artifact_package
@@ -17,6 +17,7 @@ from adaos.services.root.client import RootHttpError
 from .distribution import ApplicationDistributionError, ApplicationDistributionService
 from .distribution_journal import DistributionOperationJournal
 from .trusted_metadata import TrustedMetadataAuthority, TrustedMetadataError
+from .trusted_metadata_delta import build_catalog_delta
 
 
 _CHANNELS = ("stable", "prerelease")
@@ -84,9 +85,9 @@ def _release_target(
 
 def export_federated_catalog(
     distribution: ApplicationDistributionService, *, publisher_ref: str, bundle_path: Path,
-    now: datetime | None = None,
+    now: datetime | None = None, delta_from_generation: int | None = None,
 ) -> dict[str, Any]:
-    """Sign a complete current public catalog for the local publisher."""
+    """Sign the local publisher's public catalog and export a complete bundle or delta."""
     store = distribution.applications.store
     journal = DistributionOperationJournal(store.state_dir)
     projection = ApplicationRegistryProjection(store.state_dir).navigation
@@ -124,9 +125,19 @@ def export_federated_catalog(
                     any(canonical_payload_digest(journal.get(candidate_id)) != receipt for candidate_id, receipt in receipts.items())):
                 raise ApplicationDistributionError("publisher catalog changed during export")
             authority = TrustedMetadataAuthority(authority_path, publisher_ref=publisher_ref)
+            previous = authority.published_generation(delta_from_generation) if delta_from_generation is not None else None
             bundle = authority.publish(targets, now=started)
-        atomic_write_json(destination, bundle)
-        return {"status": "exported", "publisher_ref": publisher_ref,
-                "metadata_root_key_id": authority.signers["root"].key_id,
-                "bundle_digest": canonical_payload_digest(bundle), "generation": bundle["generation"],
-                "public_release_count": len(targets)}
+        contents = bundle
+        receipt = {"status": "exported", "publisher_ref": publisher_ref,
+                   "metadata_root_key_id": authority.signers["root"].key_id,
+                   "bundle_digest": canonical_payload_digest(bundle), "generation": bundle["generation"],
+                   "public_release_count": len(targets)}
+        if previous is not None:
+            delta = build_catalog_delta(previous, bundle)
+            if len(canonical_json_bytes(delta)) < len(canonical_json_bytes(bundle)):
+                contents = delta
+                receipt.update(exchange_format="delta", exchange_base_bundle_digest=delta["base_bundle_digest"])
+            else:
+                receipt["exchange_format"] = "full"
+        atomic_write_json(destination, contents)
+        return receipt

@@ -323,6 +323,20 @@ class TrustedMetadataAuthority:
             raise TrustedMetadataError("current metadata bundle digest mismatch")
         return payload
 
+    def published_generation(self, generation: int) -> dict[str, Any]:
+        """Read an already published generation for exact-base exchange."""
+        with mutation_lock(self.lock_path, timeout_s=30.0):
+            index = self._index()
+            current = int(index.get("generation") or 0)
+            if type(generation) is not int or not 1 <= generation <= current:
+                raise TrustedMetadataError("requested Application metadata generation is not published")
+            payload = json.loads((self.root / "generations" / str(generation) / "bundle.json").read_text(encoding="utf-8"))
+            if not isinstance(payload, dict) or payload.get("generation") != generation:
+                raise TrustedMetadataError("published Application metadata generation does not match its address")
+            if generation == current and canonical_payload_digest(payload) != index.get("bundle_digest"):
+                raise TrustedMetadataError("current metadata bundle digest mismatch")
+            return payload
+
 
 @dataclass(frozen=True, slots=True)
 class VerifiedApplicationTargets:

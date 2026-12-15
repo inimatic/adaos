@@ -407,7 +407,6 @@ def test_link_trial_bootstraps_first_stable_without_rebuild(tmp_path: Path) -> N
 
 def test_export_federated_catalog_signs_only_committed_root_channels(tmp_path: Path, monkeypatch):
     from dataclasses import replace
-    from datetime import UTC, datetime, timedelta
     import json
     from types import SimpleNamespace
 
@@ -466,10 +465,15 @@ def test_export_federated_catalog_signs_only_committed_root_channels(tmp_path: P
     assert json.loads(bundle_path.read_bytes()) == bundle
 
     remote.clear_channel(stable_plan.release.project_id, "prerelease", expected_release_digest=beta.release_digest)
-    replacement = export_federated_catalog(distribution, publisher_ref=publisher, bundle_path=bundle_path,
-                                           now=datetime.now(UTC) + timedelta(seconds=1))
+    result = CliRunner().invoke(cli.app, ["export-federated-catalog", "--bundle", str(bundle_path),
+                                          "--delta-from-generation", str(receipt["generation"])])
+    assert result.exit_code == 0, result.output
+    replacement = json.loads(result.output)
     assert replacement["generation"] == receipt["generation"] + 1 and replacement["public_release_count"] == 1
-    assert receiver.import_catalog(pin, json.loads(bundle_path.read_bytes()), publisher_ref=publisher) == 1
+    assert replacement["exchange_format"] == "delta"
+    assert receiver.import_catalog_exchange(pin, json.loads(bundle_path.read_bytes()), publisher_ref=publisher) == (
+        replacement["bundle_digest"], 1,
+    )
     assert receiver.observe_release(pin, "app_recipes", beta.release_digest) == {"state": "not_observed"}
     with pytest.raises(TrustedMetadataError, match="rollback"):
         receiver.import_catalog(pin, bundle, publisher_ref=publisher)

@@ -118,14 +118,14 @@ def _federation():
 def import_federated_catalog(
     metadata_root_key_id: str = typer.Option(..., "--metadata-root-key-id", help="Pinned metadata authority key digest."),
     bundle_path: Optional[Path] = typer.Option(None, "--bundle", exists=True, dir_okay=False, readable=True,
-                                              help="Signed catalog bundle from this metadata authority."),
+                                              help="Signed catalog bundle or exact-base delta from this metadata authority."),
     publisher_ref: Optional[str] = typer.Option(None, "--publisher-ref", help="Expected publisher scope of this metadata authority."),
     repair: bool = typer.Option(False, "--repair", help="Rebuild the projection from a supplied bundle or the retained accepted input."),
 ):
     """Admit public release observations from a pinned metadata authority."""
-    from adaos.domain.artifact_release import canonical_payload_digest
     from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.applications.trusted_metadata import TrustedMetadataError
+    from adaos.services.applications.trusted_metadata_delta import CatalogDeltaBaseUnavailable
     from adaos.services.runtime_identity import runtime_shared_state_write_authorized
 
     if not runtime_shared_state_write_authorized():
@@ -142,9 +142,13 @@ def import_federated_catalog(
                 bundle = json.load(stream)
             if not isinstance(bundle, dict):
                 raise ValueError("The signed catalog bundle must contain an object.")
-            count = federation.import_catalog(metadata_root_key_id, bundle, repair=repair, publisher_ref=publisher_ref)
-            submitted = canonical_payload_digest(bundle)
+            submitted, count = federation.import_catalog_exchange(
+                metadata_root_key_id, bundle, repair=repair, publisher_ref=publisher_ref,
+            )
         diagnostic = federation.catalog_diagnostics(metadata_root_key_id)
+    except CatalogDeltaBaseUnavailable as exc:
+        _print({"status": "resync_required", "reason_code": "federated_catalog_base_unavailable"})
+        raise typer.Exit(1) from exc
     except (OSError, ValueError, TrustedMetadataError, NavigationProjectionUnavailable) as exc:
         _print({"status": "rejected", "detail": str(exc)[:280]})
         raise typer.Exit(1) from exc
@@ -156,6 +160,8 @@ def import_federated_catalog(
 @app.command("export-federated-catalog")
 def export_federated_catalog(
     bundle_path: Path = typer.Option(..., "--bundle", dir_okay=False, help="Destination for the signed publisher catalog."),
+    delta_from_generation: Optional[int] = typer.Option(None, "--delta-from-generation", min=1,
+                                                       help="Use this published generation as a base for compact exchange."),
 ):
     """Export the local publisher's verified public Root channels."""
     from adaos.services.applications.federated_catalog_publisher import export_federated_catalog as export
@@ -168,7 +174,8 @@ def export_federated_catalog(
     try:
         publisher_ref = _authority("applications.publish")["subnet_ref"]
         distribution = resolve_application_distribution_service(_owner())
-        receipt = export(distribution, publisher_ref=publisher_ref, bundle_path=bundle_path)
+        receipt = export(distribution, publisher_ref=publisher_ref, bundle_path=bundle_path,
+                         delta_from_generation=delta_from_generation)
     except (OSError, RuntimeError, ValueError) as exc:
         _print({"status": "rejected", "detail": str(exc)[:280]})
         raise typer.Exit(1) from exc

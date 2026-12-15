@@ -399,6 +399,46 @@ def test_federated_public_facts_require_the_pinned_root_and_an_unambiguous_targe
     assert observed["bundle_digest"] == accepted["accepted_bundle_digest"]
 
 
+def test_catalog_delta_requires_exact_retained_base_and_authentic_reconstruction(tmp_path: Path) -> None:
+    from adaos.domain.artifact_release import canonical_json_bytes, canonical_payload_digest
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.trusted_metadata_delta import CatalogDeltaBaseUnavailable, build_catalog_delta, expand_catalog_delta
+
+    authority = _authority(tmp_path)
+    origin = authority.signers["root"].key_id
+    public = _target(authority)
+    targets = [{**public, "application_id": f"app_{number:04d}"} for number in range(256)]
+    before = authority.publish(targets, now=NOW)
+    later = NOW + timedelta(minutes=1)
+    after = authority.publish([{**targets[0], "status": "yanked"}, *targets[2:]], now=later)
+    delta = build_catalog_delta(before, after)
+    assert canonical_json_bytes(expand_catalog_delta(before, delta)) == canonical_json_bytes(after)
+    assert len(canonical_json_bytes(delta)) < len(canonical_json_bytes(after)) // 20
+    receiver = ApplicationRegistryProjection(tmp_path / "receiver").federation
+    with pytest.raises(CatalogDeltaBaseUnavailable):
+        receiver.import_catalog_exchange(origin, delta, now=later)
+    assert receiver.import_catalog_exchange(origin, before, now=NOW) == (canonical_payload_digest(before), 256)
+
+    new_freshness = {**after["freshness"], "signed": {**after["freshness"]["signed"], "expires_at": "2099-01-01T00:00:00Z"}}
+    tampered = build_catalog_delta(before, {**after, "freshness": new_freshness})
+    with pytest.raises(TrustedMetadataError, match="freshness metadata signature"):
+        receiver.import_catalog_exchange(origin, tampered, now=later)
+    assert receiver.catalog_diagnostics(origin, now=later)["accepted_bundle_digest"] == canonical_payload_digest(before)
+
+    accepted = canonical_payload_digest(after)
+    assert receiver.import_catalog_exchange(origin, delta, now=later) == (accepted, 255)
+    assert receiver.import_catalog_exchange(origin, delta, now=later) == (accepted, 255)
+    release_digest = public["release_digest"]
+    assert receiver.observe_release(origin, targets[0]["application_id"], release_digest, now=later)["release"]["status"] == "yanked"
+    assert receiver.observe_release(origin, targets[1]["application_id"], release_digest, now=later) == {"state": "not_observed"}
+    assert receiver.repair_catalog(origin, now=later) == (accepted, 255)
+    latest = authority.publish(targets[2:], now=later)
+    assert receiver.import_catalog(origin, latest, now=later) == 254
+    with pytest.raises(CatalogDeltaBaseUnavailable):
+        receiver.import_catalog_exchange(origin, delta, now=later)
+    assert receiver.catalog_diagnostics(origin, now=later)["accepted_bundle_digest"] == canonical_payload_digest(latest)
+
+
 def test_failed_catalog_trust_write_keeps_the_accepted_repair_input(tmp_path: Path, monkeypatch) -> None:
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
 

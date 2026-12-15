@@ -15,6 +15,7 @@ from adaos.ports.resource_registry import MAX_REGISTRY_RESOURCE_REF_LENGTH
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, mutation_lock, read_atomic_json
 
 from .trusted_metadata import TrustedMetadataClient, TrustedMetadataError, VerifiedApplicationTargets
+from .trusted_metadata_delta import CATALOG_DELTA_SCHEMA, CatalogDeltaBaseUnavailable, expand_catalog_delta
 
 if TYPE_CHECKING:
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
@@ -147,6 +148,13 @@ class ApplicationFederationProjection:
             return None
         return bundle if isinstance(bundle, dict) and canonical_payload_digest(bundle) == digest else None
 
+    def _catalog_input(self, client: TrustedMetadataClient, digest: str) -> dict[str, Any] | None:
+        for path in self._catalog_input_slots(client):
+            bundle = self._accepted_catalog_input(path, digest)
+            if bundle is not None:
+                return bundle
+        return None
+
     def _retain_catalog_input(self, client: TrustedMetadataClient, candidate: VerifiedApplicationTargets,
                               bundle: Mapping[str, Any]) -> None:
         first, second = self._catalog_input_slots(client)
@@ -166,14 +174,35 @@ class ApplicationFederationProjection:
         with mutation_lock(client.lock_path, timeout_s=30.0):
             digest = client.accepted_bundle_digest()
             if digest is not None:
-                for path in self._catalog_input_slots(client):
-                    bundle = self._accepted_catalog_input(path, digest)
-                    if bundle is not None:
-                        count = self.import_catalog(
-                            pinned_root_key_id, bundle, now=now, repair=True, publisher_ref=publisher_ref,
-                        )
-                        return digest, count
+                bundle = self._catalog_input(client, digest)
+                if bundle is not None:
+                    count = self.import_catalog(pinned_root_key_id, bundle, now=now, repair=True, publisher_ref=publisher_ref)
+                    return digest, count
         raise TrustedMetadataError("accepted signed Application catalog input is unavailable")
+
+    def import_catalog_exchange(
+        self, pinned_root_key_id: str, payload: Mapping[str, Any], *, now: datetime | None = None,
+        repair: bool = False, publisher_ref: str | None = None,
+    ) -> tuple[str, int]:
+        """Accept a complete bundle or reconstruct it from a retained signed base."""
+        if payload.get("schema") != CATALOG_DELTA_SCHEMA:
+            count = self.import_catalog(pinned_root_key_id, payload, now=now, repair=repair, publisher_ref=publisher_ref)
+            return canonical_payload_digest(payload), count
+
+        client = self.metadata_client(pinned_root_key_id, publisher_ref=publisher_ref)
+        with mutation_lock(client.lock_path, timeout_s=30.0):
+            accepted = client.accepted_bundle_digest()
+            base, target = payload.get("base_bundle_digest"), payload.get("bundle_digest")
+            if not _field(_DIGEST, base) or not _field(_DIGEST, target) or base == target:
+                raise TrustedMetadataError("invalid Application catalog delta identity")
+            if accepted not in (base, target):
+                raise CatalogDeltaBaseUnavailable("accepted Application catalog delta base is unavailable")
+            previous = self._catalog_input(client, base)
+            if previous is None:
+                raise CatalogDeltaBaseUnavailable("accepted Application catalog delta base is unavailable")
+            bundle = expand_catalog_delta(previous, payload)
+            count = self.import_catalog(pinned_root_key_id, bundle, now=now, repair=repair, publisher_ref=publisher_ref)
+            return target, count
 
     def import_catalog(
         self, pinned_root_key_id: str, bundle: Mapping[str, Any], *, now: datetime | None = None,
