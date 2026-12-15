@@ -166,6 +166,29 @@ class FederatedApplicationChannelPointer(TypedDict):
     published_at: Annotated[str, {"format": "date-time"}]
 
 
+class FederatedDeclarationIds(TypedDict):
+    ids: Annotated[list[Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}]],
+                   {"maxItems": MAX_REGISTRY_PAGE_ITEMS, "uniqueItems": True}]
+    count: Annotated[int, {"minimum": 0}]
+
+
+class FederatedPublicPrivacyLabels(TypedDict):
+    collected: bool
+    linked_to_user: bool
+    sent_off_device: bool
+    tracking: bool
+
+
+class FederatedPermissionProfileSummary(TypedDict):
+    profile_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    role_set_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    required_permissions: FederatedDeclarationIds
+    optional_permissions: FederatedDeclarationIds
+    application_roles: FederatedDeclarationIds
+    sensitive_role_count: Annotated[int, {"minimum": 0}]
+    privacy_labels: FederatedPublicPrivacyLabels
+
+
 class FederatedApplicationRelease(TypedDict):
     application_id: str
     release_digest: str
@@ -173,6 +196,7 @@ class FederatedApplicationRelease(TypedDict):
     version: str
     declared_channels: Annotated[list[str], {"maxItems": 16}]
     channel_pointers: NotRequired[Annotated[list[FederatedApplicationChannelPointer], {"minItems": 1, "maxItems": 2}]]
+    permission_profile_summary: NotRequired[FederatedPermissionProfileSummary]
     status: Annotated[str, {"enum": list(FEDERATED_RELEASE_STATUSES)}]
 
 

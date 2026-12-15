@@ -16,6 +16,7 @@ from adaos.services.root.client import RootHttpError
 
 from .distribution import ApplicationDistributionError, ApplicationDistributionService
 from .distribution_journal import DistributionOperationJournal
+from .federated_permission_profile import public_permission_profile_summary
 from .trusted_metadata import PUBLIC_CATALOG_CHANNELS, TrustedMetadataAuthority, TrustedMetadataError
 from .trusted_metadata_delta import build_catalog_delta
 
@@ -81,6 +82,9 @@ def _release_target(
     )
     target["provenance_refs"] = [attestation_digest]
     target["channel_pointers"] = [pointer.to_dict() for pointer in sorted(pointers, key=lambda value: value.channel)]
+    permission_summary = public_permission_profile_summary(release)
+    if permission_summary is not None:
+        target["permission_profile_summary"] = permission_summary
     return target, candidate_id, canonical_payload_digest(operation)
 
 

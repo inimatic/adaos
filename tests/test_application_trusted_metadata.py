@@ -105,6 +105,88 @@ def _target_with_confirmed_stable(authority: TrustedMetadataAuthority):
     return target
 
 
+def _permission_disclosure():
+    return {
+        "profile_digest": "sha256:" + "2" * 64,
+        "role_set_digest": "sha256:" + "3" * 64,
+        "required_permissions": {"ids": ["workspace.read"], "count": 1},
+        "optional_permissions": {"ids": ["network.connect"], "count": 1},
+        "application_roles": {"ids": ["editor", "viewer"], "count": 2},
+        "sensitive_role_count": 1,
+        "privacy_labels": {"collected": True, "linked_to_user": False, "sent_off_device": True, "tracking": False},
+    }
+
+
+def test_public_permission_summary_is_bounded_and_exposes_only_fixed_fields() -> None:
+    from dataclasses import replace
+
+    from adaos.domain.application_access import ApplicationPermissionProfile, PermissionDeclaration
+    from adaos.ports.resource_registry import MAX_REGISTRY_PAGE_ITEMS
+    from adaos.services.applications.federated_permission_profile import (
+        public_permission_profile_summary, valid_public_permission_profile_summary,
+    )
+    from test_application_registry_navigation import application, release
+
+    base = release(application())
+    profile = ApplicationPermissionProfile(
+        required=tuple(PermissionDeclaration(f"feature.read-{index:03}", "Fixture confidential purpose")
+                       for index in range(MAX_REGISTRY_PAGE_ITEMS + 1)),
+        privacy_labels={"collected": ["fixture-account-name"], "raw_endpoint": "https://private.example/service"},
+    )
+    composition = replace(base.project_release.composition_lock, permission_profile=profile.to_dict())
+    project = replace(base.project_release, composition_lock=composition, permissions=profile.flat_permissions,
+                      release_digest=None)
+    current = replace(base, project_release=project, permission_profile=None)
+    summary = public_permission_profile_summary(current)
+    assert valid_public_permission_profile_summary(summary)
+    assert summary["profile_digest"] == profile.digest
+    assert summary["required_permissions"] == {
+        "count": MAX_REGISTRY_PAGE_ITEMS + 1,
+        "ids": list(profile.flat_permissions[:MAX_REGISTRY_PAGE_ITEMS]),
+    }
+    assert summary["privacy_labels"] == {
+        "collected": True, "linked_to_user": False, "sent_off_device": False, "tracking": False,
+    }
+    text = json.dumps(summary)
+    assert all(value not in text for value in ("Fixture confidential purpose", "fixture-account-name", "private.example"))
+    assert public_permission_profile_summary(base) is None
+    assert public_permission_profile_summary(replace(current, permission_profile=replace(profile, privacy_labels={}))) is None
+    old_lock = replace(composition, permission_profile={"schema": "unsupported-legacy-declaration"})
+    old_project = replace(project, composition_lock=old_lock, release_digest=None)
+    assert public_permission_profile_summary(replace(current, project_release=old_project)) is None
+
+
+def test_signed_permission_summary_is_public_bounded_and_verified_before_trust_head(tmp_path, monkeypatch):
+    from adaos.services.applications import trusted_metadata
+
+    authority = _authority(tmp_path / "publisher", publisher_ref="subnet:publisher")
+    client = _client(tmp_path, authority)
+    summary = _permission_disclosure()
+    target = _target_with_confirmed_stable(authority) | {"permission_profile_summary": summary}
+    first = authority.publish((target,), now=NOW)
+    observed = client.verify_catalog(first, now=NOW)
+    assert observed.targets[0]["permission_profile_summary"] == summary
+
+    private = _target(authority) | {"visibility": "private", "permission_profile_summary": summary}
+    with pytest.raises(TrustedMetadataError, match="public permission profile summary"):
+        authority.publish((private,), now=NOW)
+    unscoped = _authority(tmp_path / "unscoped")
+    unscoped_target = _target(unscoped) | {"permission_profile_summary": summary}
+    with pytest.raises(TrustedMetadataError, match="public permission profile summary"):
+        unscoped.publish((unscoped_target,), now=NOW)
+    invalid = dict(target, permission_profile_summary={**summary, "privacy_labels": {
+        **summary["privacy_labels"], "private_account": "not-for-the-receiver",
+    }})
+    with pytest.raises(TrustedMetadataError, match="public permission profile summary"):
+        authority.publish((invalid,), now=NOW)
+    with monkeypatch.context() as signer:
+        signer.setattr(trusted_metadata, "_validate_public_permission_summaries", lambda *_: None)
+        bundle = authority.publish((invalid,), now=NOW)
+    with pytest.raises(TrustedMetadataError, match="public permission profile summary"):
+        client.verify_catalog(bundle, now=NOW)
+    assert client.accepted_bundle_digest() == observed.bundle_digest
+
+
 def _client(tmp_path: Path, authority: TrustedMetadataAuthority) -> TrustedMetadataClient:
     return TrustedMetadataClient(
         tmp_path / "client" / "trusted-metadata.json",

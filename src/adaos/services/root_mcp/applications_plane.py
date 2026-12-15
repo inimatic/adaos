@@ -12,6 +12,7 @@ from adaos.ports.resource_registry import (
     DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
     DEFAULT_REGISTRY_PAGE_ITEMS,
 )
+from adaos.services.applications.federated_permission_profile import PUBLIC_PRIVACY_LABELS, PUBLIC_PROFILE_GROUPS
 from adaos.services.applications.registry_cbs_dependencies import CBS_IMPACT_KINDS
 from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
 from adaos.services.applications.registry_read import (
@@ -107,6 +108,19 @@ def _federated_release_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
                "published_at": {"type": "string", "format": "date-time"}}
     release["channel_pointers"] = {"type": "array", "minItems": 1, "maxItems": len(PUBLIC_CATALOG_CHANNELS),
                                    "items": schema_object(properties=pointer, required=list(pointer))}
+    declaration_ids = schema_object(properties={
+        "ids": {"type": "array", "items": application_id, "maxItems": MAX_REGISTRY_PAGE_ITEMS, "uniqueItems": True},
+        "count": {"type": "integer", "minimum": 0},
+    }, required=["ids", "count"])
+    public_profile = {
+        "profile_digest": digest,
+        "role_set_digest": digest,
+        **dict.fromkeys(PUBLIC_PROFILE_GROUPS, declaration_ids),
+        "sensitive_role_count": {"type": "integer", "minimum": 0},
+        "privacy_labels": schema_object(properties={name: {"type": "boolean"} for name in PUBLIC_PRIVACY_LABELS},
+                                        required=list(PUBLIC_PRIVACY_LABELS)),
+    }
+    release["permission_profile_summary"] = schema_object(properties=public_profile, required=list(public_profile))
     observation = {
         "state": {"const": "current"},
         "authority_ref": {"type": "string", "pattern": "^metadata-root:sha256:[0-9a-f]{64}$"},
@@ -121,7 +135,7 @@ def _federated_release_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
         surface=RootMcpSurface.OPERATIONS, stability="experimental", required_capability="applications.read",
         summary=("Read one public release from a metadata root already admitted by this Core. "
                  "Supports current reads and exact reads at a still-current cut. Reports signed availability "
-                 "and declared channels. Publisher exports may include verified pointers for that generation. "
+                 "and declared channels, with verified public channel pointers and a bounded permission disclosure when present. "
                  "Installation, selection and access use their own authority."),
         input_schema=schema_object(properties={
             "application_id": application_id, "release_digest": digest, "metadata_root_key_id": digest,

@@ -425,7 +425,8 @@ def test_export_federated_catalog_signs_only_committed_root_channels(tmp_path: P
     distribution.publish_trial("app_recipes", stable.candidate_id, publisher_ref=publisher, mode="link_only")
     distribution.promote_stable("app_recipes", stable.candidate_id, publisher_ref=publisher, expected_stable_digest=None)
     beta, _ = _accepted_candidate(tmp_path, version="1.1.0", base=stable_plan,
-        candidates=candidates, releases=releases, packages=packages, admission=admission)
+        candidates=candidates, releases=releases, packages=packages, admission=admission, access_aware=True)
+    _verify_access_release(distribution, beta, scope="publication")
     distribution.publish_trial("app_recipes", beta.candidate_id, publisher_ref=publisher, mode="prerelease")
     store = distribution.applications.store
     private = replace(_application(), application_id="private_recipes", slug="private-recipes",
@@ -451,6 +452,18 @@ def test_export_federated_catalog_signs_only_committed_root_channels(tmp_path: P
     native_beta_pointer = remote.get_channel("recipes", "prerelease").to_dict()
     assert targets[beta.release_digest]["channel_pointers"] == [native_beta_pointer]
     assert targets[stable.release_digest]["channel_pointers"] == [remote.get_channel("recipes", "stable").to_dict()]
+    beta_release = store.get_release("app_recipes", beta.release_digest)
+    disclosure = {
+        "profile_digest": beta_release.permission_profile.digest,
+        "role_set_digest": canonical_payload_digest([role.to_dict() for role in beta_release.application_roles]),
+        "required_permissions": {"ids": ["workspace.read"], "count": 1},
+        "optional_permissions": {"ids": [], "count": 0},
+        "application_roles": {"ids": ["viewer"], "count": 1},
+        "sensitive_role_count": 0,
+        "privacy_labels": {"collected": False, "linked_to_user": False, "sent_off_device": False, "tracking": False},
+    }
+    assert targets[beta.release_digest]["permission_profile_summary"] == disclosure
+    assert "permission_profile_summary" not in targets[stable.release_digest]
     assert all(target["application_id"] == "app_recipes" and target["addressed_report_ids"] == []
                and target["provenance_refs"] == [target["attestation_set_digest"]] for target in targets.values())
     assert (remote.upload_writes, remote.channel_writes) == writes_before and store.list_installations() == installs_before
@@ -462,6 +475,7 @@ def test_export_federated_catalog_signs_only_committed_root_channels(tmp_path: P
     assert beta_observation["declared_channels"] == ["prerelease"]
     assert beta_observation["channel_pointers"] == [{"channel": "prerelease",
         "pointer_digest": canonical_payload_digest(native_beta_pointer), "published_at": native_beta_pointer["updated_at"]}]
+    assert beta_observation["permission_profile_summary"] == disclosure
 
     previous_channel = remote.get_channel
     with monkeypatch.context() as mismatch:

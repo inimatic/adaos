@@ -18,6 +18,8 @@ from adaos.domain.artifact_release import canonical_json_bytes, canonical_payloa
 from adaos.services.artifact_pipeline.channels import ChannelError, ChannelPointer
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
 
+from .federated_permission_profile import valid_public_permission_profile_summary
+
 
 METADATA_SCHEMA = "adaos.application.trusted_metadata.v1"
 PUBLIC_CATALOG_CHANNELS = ("stable", "prerelease")
@@ -91,6 +93,15 @@ def _confirmed_channel_pointers(
             raise TrustedMetadataError("signed catalog has multiple pointer targets for one Application release")
         indexed[application_id, digest] = ordered
     return MappingProxyType(indexed)
+
+
+def _validate_public_permission_summaries(targets: Iterable[Mapping[str, Any]], publisher_ref: str | None) -> None:
+    for target in targets:
+        if "permission_profile_summary" in target and (
+            publisher_ref is None or target.get("publisher_ref") != publisher_ref or target.get("visibility") != "public"
+            or not valid_public_permission_profile_summary(target["permission_profile_summary"])
+        ):
+            raise TrustedMetadataError("invalid publisher-scoped public permission profile summary")
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,6 +323,7 @@ class TrustedMetadataAuthority:
             if self.publisher_ref is not None and any(item.get("publisher_ref") != self.publisher_ref for item in ordered_targets):
                 raise TrustedMetadataError("metadata target belongs to another publisher scope")
             _confirmed_channel_pointers(ordered_targets, self.publisher_ref)
+            _validate_public_permission_summaries(ordered_targets, self.publisher_ref)
             targets_signed = {
                 "version": versions["targets"],
                 "expires_at": _iso(observed + timedelta(days=targets_days)),
@@ -580,6 +592,7 @@ class TrustedMetadataClient:
         if publisher_ref is not None and any(item.get("publisher_ref") != publisher_ref for item in targets):
             raise TrustedMetadataError("metadata target belongs to another publisher scope")
         channel_pointers = _confirmed_channel_pointers(targets, publisher_ref)
+        _validate_public_permission_summaries(targets, publisher_ref)
         return _VerifiedGeneration(
             state={
                 "schema": "adaos.application.metadata_client_state.v1",
