@@ -75,6 +75,7 @@ def invocation_context_service(ctx: Any) -> InvocationContextService:
 
 def verified_browser_invocation_principal(
     request: Request, ctx: Any, webspace_id: str, *, production_workspace: bool = False,
+    timings: dict[str, float] | None = None,
 ) -> tuple[InvocationPrincipal, DesktopPrincipal]:
     """Use only the actual authenticated transport principal.
 
@@ -90,17 +91,32 @@ def verified_browser_invocation_principal(
         principal = DesktopPrincipal(actor)
     if not isinstance(principal, DesktopPrincipal) or principal.actor != actor:
         raise InvocationAdmissionError("not_authorized", "verified_browser_principal_required")
+
+    def observe(phase: str, started: float) -> None:
+        if timings is not None:
+            timings[phase] = timings.get(phase, 0.0) + (time.perf_counter() - started) * 1000
+
     try:
         from adaos.services.personalization_runtime import personalization_access_service
 
+        started = time.perf_counter()
         access = personalization_access_service(ctx)
         desktop = DesktopAccessService(access=access)
+        observe("principal-store", started)
+        started = time.perf_counter()
         with access.read_batch():
-            if production_workspace:
-                desktop.require(principal, webspace_id)
-            else:
-                desktop.require_attachment(principal, webspace_id)
+            observe("principal-facts", started)
+            started = time.perf_counter()
+            try:
+                if production_workspace:
+                    desktop.require(principal, webspace_id)
+                else:
+                    desktop.require_attachment(principal, webspace_id)
+            finally:
+                observe("principal-desktop", started)
+            started = time.perf_counter()
             subject, session_ref = desktop.invocation_subject(principal)
+            observe("principal-subject", started)
     except (CallerAccessDenied, ValueError) as exc:
         raise InvocationAdmissionError("not_authorized", "desktop_authority_unavailable") from exc
     if production_workspace:
@@ -130,7 +146,7 @@ async def issue_browser_invocation_context(
         nonlocal original_principal
         started = time.perf_counter()
         try:
-            principal, desktop = verified_browser_invocation_principal(request, ctx, webspace_id)
+            principal, desktop = verified_browser_invocation_principal(request, ctx, webspace_id, timings=timings)
         finally:
             observe("principal", started)
         if original_principal is not None and principal != original_principal:

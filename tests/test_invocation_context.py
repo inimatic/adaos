@@ -921,6 +921,7 @@ def test_authenticated_context_http_is_not_shared_snapshot_cache(
     assert {item.split(";")[0] for item in result.headers["server-timing"].split(", ")} == {
         "ingress", "authentication-queue", "authentication",
         "control-queue", "principal", "authority", "total",
+        "principal-store", "principal-facts", "principal-desktop", "principal-subject",
     }
     assert attachments == ["desktop", "desktop"]
     assert result.json()["application_id"] == "modal-app"
