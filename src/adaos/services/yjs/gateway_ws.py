@@ -10161,6 +10161,8 @@ async def _ensure_room_effective_materialized(
         )
         resolve_wall_ms = round((time.perf_counter() - resolve_started) * 1000, 3)
         worker = getattr(runtime, "_last_worker_diagnostics", None) or {}
+        worker_elapsed_ms = worker.get("elapsed_ms")
+        worker_init_ms = worker.get("init_ms")
         payload = getattr(runtime, "_last_materialized_payload", None)
         if not isinstance(payload, Mapping) or not payload:
             raise RuntimeError("room_bootstrap_resolver_missing_payload")
@@ -10198,6 +10200,14 @@ async def _ensure_room_effective_materialized(
         )
         finalize_wall_ms = round((time.perf_counter() - finalize_started) * 1000, 3)
         if seed_result is not None:
+            resolver_timings = dict(runtime._last_rebuild_timings_ms or {})
+            resolver_timings["resolve_wall"] = resolve_wall_ms
+            if worker_elapsed_ms is not None:
+                resolver_timings["worker_elapsed"] = worker_elapsed_ms
+            if worker_init_ms is not None:
+                resolver_timings["worker_init"] = worker_init_ms
+            apply_timings = dict(apply_result.get("phase_timings_ms") or {})
+            apply_timings["bootstrap_finalize_wall"] = finalize_wall_ms
             seed_result.update(
                 {
                     "mode": "resolved_payload",
@@ -10209,12 +10219,8 @@ async def _ensure_room_effective_materialized(
                     ),
                     "room_effective_materialized_bytes": len(update or b""),
                     "room_bootstrap_marker_persisted": bool(ready_result.get("persisted")),
-                    "room_resolver_wall_ms": resolve_wall_ms,
-                    "room_resolver_worker_elapsed_ms": worker.get("elapsed_ms"),
-                    "room_resolver_worker_init_ms": worker.get("init_ms"),
-                    "room_bootstrap_finalize_wall_ms": finalize_wall_ms,
-                    "room_resolver_timings_ms": dict(runtime._last_rebuild_timings_ms or {}),
-                    "room_payload_apply_timings_ms": dict(apply_result.get("phase_timings_ms") or {}),
+                    "room_resolver_timings_ms": resolver_timings,
+                    "room_payload_apply_timings_ms": apply_timings,
                 }
             )
         try:
@@ -10230,8 +10236,8 @@ async def _ensure_room_effective_materialized(
             bool(update),
             len(update or b""),
             resolve_wall_ms,
-            worker.get("elapsed_ms"),
-            worker.get("init_ms"),
+            worker_elapsed_ms,
+            worker_init_ms,
             finalize_wall_ms,
             json.dumps(dict(runtime._last_rebuild_timings_ms or {}), ensure_ascii=True, sort_keys=True),
             json.dumps(dict(apply_result.get("phase_timings_ms") or {}), ensure_ascii=True, sort_keys=True),

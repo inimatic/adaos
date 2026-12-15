@@ -4630,6 +4630,7 @@ def test_room_bootstrap_selects_current_owner_after_seed(monkeypatch, space, own
             return True
 
     seen_current: list[str] = []
+    expected_isolation = space != "workspace" or expected != "web_desktop"
 
     async def _fake_resolve(
         self,
@@ -4641,7 +4642,7 @@ def test_room_bootstrap_selects_current_owner_after_seed(monkeypatch, space, own
         **_kwargs,
     ) -> None:
         assert operational_ydoc is ydoc
-        assert isolate_process is (space != "workspace" or expected != "web_desktop")
+        assert isolate_process is expected_isolation
         current = str(scenario_id or "")
         seen_current.append(current)
         self._last_materialized_payload = {
@@ -4660,6 +4661,7 @@ def test_room_bootstrap_selects_current_owner_after_seed(monkeypatch, space, own
             "skill_decls": [],
         }
         self._last_rebuild_timings_ms = {"total": 1.0}
+        self._last_worker_diagnostics = {"elapsed_ms": 4.0, "init_ms": 2.0} if isolate_process else None
 
     monkeypatch.setattr(
         webspace_runtime_module.WebspaceScenarioRuntime,
@@ -4669,18 +4671,15 @@ def test_room_bootstrap_selects_current_owner_after_seed(monkeypatch, space, own
 
     room = SimpleNamespace(ydoc=ydoc)
     store = _FakeStore()
+    seed = {"scenario_id": seed_scenario, "current_scenario_overridden": True,
+            "mode": "projected_seed_reuse", "space": space}
 
     result = asyncio.run(
         gateway_module._ensure_room_effective_materialized(
             webspace_id,
             store,
             room,
-            seed_result={
-                "scenario_id": seed_scenario,
-                "current_scenario_overridden": True,
-                "mode": "projected_seed_reuse",
-                "space": space,
-            },
+            seed_result=seed,
         )
     )
 
@@ -4689,6 +4688,9 @@ def test_room_bootstrap_selects_current_owner_after_seed(monkeypatch, space, own
     assert gateway_module._authoritative_current_scenario(webspace_id) == expected
     assert room._diag_effective_branch_snapshot["ready"] is True
     assert store.writes
+    assert seed["room_resolver_timings_ms"]["resolve_wall"] >= 0
+    assert seed["room_payload_apply_timings_ms"]["bootstrap_finalize_wall"] >= 0
+    assert seed["room_resolver_timings_ms"].get("worker_init") == (2.0 if expected_isolation else None)
     gateway_module._AUTHORITATIVE_SCENARIO_LEASES.clear()
 
 
