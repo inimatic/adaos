@@ -1,6 +1,7 @@
 # src\adaos\api\tool_bridge.py
 import asyncio
 import copy
+from dataclasses import replace
 import hashlib
 import json
 import logging
@@ -28,7 +29,7 @@ from adaos.apps.api.invocation_context import (
 )
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.invocation import (
-    ApplicationEditionExecutionIdentity, ApplicationExecutionIdentity, InvocationAdmissionError, InvocationContractError, InvocationControl, InvocationEnvelope,
+    ApplicationEditionExecutionIdentity, ApplicationExecutionIdentity, InvocationAdmissionError, InvocationAttempt, InvocationContractError, InvocationControl, InvocationEnvelope,
     InvocationPrincipal, InvocationRequest, LogicalOperationAddress, RuntimeClosureProviderIdentity, normalize_idempotency_key,
     valid_invocation_context_ref,
 )
@@ -39,6 +40,7 @@ from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.applications.invocation_execution import (
     PreparedInvocation, prepare_component_binding, prepare_semantic_operation_contract, verify_component_binding,
 )
+from adaos.services.applications.invocation_execution import workspace_execution_lock as _workspace_runtime_lock
 from adaos.services.eventbus import emit
 from adaos.services.pending_actions import list_pending_actions_async, publish_pending_action_async
 from adaos.services.policy.caller import CallerAccessDenied, current_caller, current_caller_scope
@@ -181,8 +183,6 @@ _WORKSPACE_RUNTIME_SYNC_MIN_INTERVAL_S = max(
     0.0,
     float(os.getenv("ADAOS_TOOL_BRIDGE_WORKSPACE_AUTOSYNC_MIN_INTERVAL_S") or "10"),
 )
-_WORKSPACE_RUNTIME_LOCKS_LOCK = threading.RLock()
-_WORKSPACE_RUNTIME_LOCKS: dict[str, threading.RLock] = {}
 _WORKSPACE_RUNTIME_LAST_SYNC_AT: dict[str, float] = {}
 _TOOL_CALL_IDEMPOTENCY_TTL_S = max(
     1.0,
@@ -1502,16 +1502,6 @@ def _should_autosync_workspace_runtime(
     if _looks_readonly_tool(public_tool) or _looks_ui_navigation_tool(full_name, public_tool):
         return False
     return True
-
-
-def _workspace_runtime_lock(skill_name: str) -> threading.RLock:
-    key = str(skill_name or "").strip()
-    with _WORKSPACE_RUNTIME_LOCKS_LOCK:
-        lock = _WORKSPACE_RUNTIME_LOCKS.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _WORKSPACE_RUNTIME_LOCKS[key] = lock
-        return lock
 
 
 def _workspace_runtime_guard_required(
@@ -4408,7 +4398,7 @@ async def _durable_invocation_replay(journal, observation, response: Response, *
     raise error
 
 
-async def _execute_exact_local_invocation(
+async def _execute_exact_invocation(
     body: ToolCall, request: Request, response: Response, ctx: AgentContext,
     manager: Any, prepared: PreparedInvocation, *,
     payload: dict[str, Any], action_risk: Mapping[str, Any],
@@ -4417,7 +4407,11 @@ async def _execute_exact_local_invocation(
 ):
     from adaos.services.agent_context import use_ctx
     from adaos.services.applications.invocation_attempt import LocalInvocationAttempt
-    from adaos.services.applications.invocation_execution import validate_operation_input, verify_current_invocation_access
+    from adaos.services.applications.invocation_execution import (
+        validate_logical_output, validate_operation_input, verify_current_invocation_access,
+    )
+    from adaos.services.applications.member_execution import dispatch_member_execution, prepare_member_executor
+    from adaos.services.applications.member_invocation import MemberExecutionRequest, verify_member_invocation_origin
     from adaos.services.applications.runtime_selection import application_execution
     from adaos.services.invocation_journal import InvocationJournal, invocation_responses
     from adaos.apps.api.response_work import run_response_work
@@ -4449,8 +4443,9 @@ async def _execute_exact_local_invocation(
     binding = prepared.binding
     executor_binding_ms = 0.0
     logical_target = None
+    member_executor = None
     if prepared.logical_address is not None:
-        from adaos.services.applications.logical_invocation import observe_local_logical_target
+        from adaos.services.applications.logical_invocation import observe_logical_execution_target
 
         if prepared.logical_binding is None:
             raise InvocationAdmissionError("authority_invalid", "logical_operation_witness_missing")
@@ -4460,15 +4455,22 @@ async def _execute_exact_local_invocation(
             await run_response_work(
                 validate_operation_input, prepared.logical_binding.operation_contract["input_schema"], payload,
             )
-        # Current Application/access and action gates have completed. Only
-        # now consult topology and select a local target; no operator principal
-        # is manufactured and no remote/compatibility fallback is permitted.
-        logical_target = await anyio.to_thread.run_sync(lambda: observe_local_logical_target(
+        # Placement follows the original Application and action admission.
+        logical_target, route = await anyio.to_thread.run_sync(lambda: observe_logical_execution_target(
             ctx, prepared.launch.application, prepared.logical_address,
             binding if binding is not None else prepared.logical_binding,
             expected_binding_digest=prepared.logical_binding.binding_digest,
         ))
-        if binding is None:
+        if route.selected is not None and route.selected.transport == "member":
+            if binding is not None:
+                await run_response_work(
+                    validate_operation_input, prepared.logical_binding.operation_contract["input_schema"], payload,
+                )
+            phase_started = time.perf_counter()
+            member_executor = await anyio.to_thread.run_sync(prepare_member_executor, ctx, prepared, route)
+            binding = member_executor.binding
+            executor_binding_ms = (time.perf_counter() - phase_started) * 1000.0
+        elif binding is None:
             if prepared.deadline_at is not None and time.time() >= prepared.deadline_at:
                 raise InvocationAdmissionError("deadline_exceeded", "deadline_before_admission")
             phase_started = time.perf_counter()
@@ -4483,8 +4485,10 @@ async def _execute_exact_local_invocation(
             if binding.contract_digest != canonical_payload_digest(prepared.contract):
                 raise InvocationAdmissionError("binding_mismatch", "logical_operation_policy_changed")
             executor_binding_ms = (time.perf_counter() - phase_started) * 1000.0
-    if binding is None or manager is None:
+    if binding is None or (manager is None and member_executor is None):
         raise InvocationAdmissionError("authority_invalid", "local_executor_witness_missing")
+    if member_executor is not None:
+        _reject_obsolete_projection_read(body, mutating=mutating)
     now = time.time()
     if prepared.deadline_at is not None and now >= prepared.deadline_at:
         raise InvocationAdmissionError("deadline_exceeded", "deadline_before_admission")
@@ -4514,14 +4518,22 @@ async def _execute_exact_local_invocation(
     )
     fingerprint = await run_response_work(_exact_idempotency_fingerprint, envelope, payload)
     journal = InvocationJournal(Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir()))
-    durable = journal if mutating else None
-    attempt = LocalInvocationAttempt(envelope, journal=durable)
+    durable = journal if mutating or member_executor is not None or (logical_target is not None and key) else None
+    attempt = LocalInvocationAttempt(envelope, journal=durable) if member_executor is None else None
+    reserved_attempt = attempt.snapshot() if attempt is not None else InvocationAttempt(
+        attempt_id="attempt:" + uuid4().hex, invocation_id=envelope.invocation_id,
+        ordinal=1, node_ref=envelope.executor_node_ref,
+        runtime_root_ref=envelope.binding.provider.runtime_root_ref, started_at=time.time(),
+    )
 
     def remaining() -> float | None:
         deadline = envelope.control.deadline_at
         return None if deadline is None else deadline - time.time()
 
     def fence_replay():
+        if member_executor is not None:
+            verify_member_invocation_origin(ctx, envelope)
+            return
         with use_ctx(manager.ctx), application_execution(manager.ctx, skill):
             verify_component_binding(manager, envelope.binding)
             verify_current_invocation_access(manager.ctx, envelope)
@@ -4534,8 +4546,19 @@ async def _execute_exact_local_invocation(
             _tool_call_idempotency_cleanup(time.time())
             if (principal.actor.ref(), envelope.effective_scope.ref(), key) in _TOOL_CALL_IDEMPOTENCY_CACHE:
                 raise InvocationAdmissionError("idempotency_conflict", "ephemeral_intent_already_exists")
+
+        def fingerprint_on_previous_executor(original: InvocationEnvelope) -> str:
+            # Leave the current actor, release and operation contract in the
+            # fingerprint. A recorded result can survive a new physical slot.
+            previous_slot = replace(binding, runtime_slot_ref=original.binding.runtime_slot_ref,
+                                    resolved_manifest_digest=original.binding.resolved_manifest_digest)
+            return _exact_idempotency_fingerprint(replace(envelope, binding=previous_slot), payload)
+
         def reserve():
-            reservation = durable.reserve(envelope, attempt.snapshot(), fingerprint)
+            reservation = durable.reserve(
+                envelope, reserved_attempt, fingerprint,
+                fingerprint_on_previous_executor=fingerprint_on_previous_executor if logical_target is not None else None,
+            )
             if reservation.owner:
                 invocation_responses.active(durable, envelope.invocation_id, True)
             return reservation
@@ -4548,7 +4571,8 @@ async def _execute_exact_local_invocation(
                 await anyio.to_thread.run_sync(fence_replay)
             if idempotency_key:
                 response.headers["X-AdaOS-Idempotency-Key"] = idempotency_key
-            _remember_exact_execution(request, response, envelope, manager, result)
+            same_local_executor = member_executor is None and reservation.observation.attempt.node_ref == envelope.executor_node_ref
+            _remember_exact_execution(request, response, envelope, manager if same_local_executor else None, result)
             return result
     else:
         if key and await anyio.to_thread.run_sync(journal.has_intent, principal, envelope.effective_scope, key):
@@ -4572,6 +4596,32 @@ async def _execute_exact_local_invocation(
         return result
 
     dispatch_started = time.perf_counter()
+
+    if member_executor is not None:
+        dispatch = MemberExecutionRequest(envelope, reserved_attempt.attempt_id, payload, mutating)
+        try:
+            with admitted_invocation(envelope):
+                report, value, failure = await anyio.to_thread.run_sync(lambda: dispatch_member_execution(
+                    ctx, member_executor, dispatch, journal,
+                    validate_result=lambda result: validate_logical_output(prepared.logical_binding, result),
+                ))
+                if failure is not None:
+                    error = invocation_failure_http(failure)
+                    error.detail = {**error.detail, "invocation_id": envelope.invocation_id, "attempt": report.projection()}
+                    if idempotency_key:
+                        error.headers = {"X-AdaOS-Idempotency-Key": idempotency_key}
+                    raise error
+                await anyio.to_thread.run_sync(fence_replay)
+            _reject_obsolete_projection_read(body, mutating=mutating)
+            result = {"ok": True, "result": value, "trace_id": trace,
+                      "invocation": envelope.projection(), "attempt": report.projection()}
+            with anyio.CancelScope(shield=True):
+                await run_response_work(invocation_responses.put, journal, envelope.invocation_id, result)
+            _remember_exact_execution(request, response, envelope, None, result)
+            response.headers["Server-Timing"] = f"member_dispatch;dur={(time.perf_counter()-dispatch_started)*1000.0:.3f}"
+            return result
+        finally:
+            invocation_responses.active(journal, envelope.invocation_id, False)
 
     def run_local(on_read_execution_deadline=None):
         admitted_body = body.model_copy(update={"arguments": payload, "invocation_context_ref": None})
@@ -4633,8 +4683,6 @@ async def _execute_exact_local_invocation(
             from fastapi.encoders import jsonable_encoder
             plain = jsonable_encoder(value)
             if prepared.logical_binding is not None:
-                from adaos.services.applications.invocation_execution import validate_logical_output
-
                 validate_logical_output(prepared.logical_binding, plain)
             return plain, canonical_payload_digest({"result": plain})
 
@@ -5093,7 +5141,7 @@ async def _call_tool_impl(
                 application_contract=declared_application_access,
                 prepared_invocation=prepared_invocation,
             )
-        return await _execute_exact_local_invocation(
+        return await _execute_exact_invocation(
             body, request, response, ctx, mgr, prepared_invocation,
             payload=payload, action_risk=action_risk, application_access=application_access,
             trace=trace, call_started_at=call_started_at, phase_timings=phase_timings,

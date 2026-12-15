@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import pytest
 
+from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.invocation import (
     InvocationAdmissionError, InvocationAttempt, InvocationContractError, InvocationEnvelope, InvocationPrincipal,
     LogicalInvocationTarget, LogicalOperationAddress,
@@ -16,6 +17,9 @@ from adaos.domain.invocation import (
 from adaos.domain.personalization_access import ScopeRef, SubjectRef
 from adaos.services.applications.invocation_attempt import LocalInvocationAttempt
 from adaos.services.applications.invocation_execution import verify_current_invocation_access
+from adaos.services.applications.member_invocation import (
+    MemberExecutionRequest, member_execution_receipt, read_member_execution_receipt,
+)
 from adaos.services.invocation_journal import InvocationJournal, InvocationResponseBuffer, intent_address
 from test_application_invocation_authority import graph, envelope_for
 from test_application_registry_navigation import digest
@@ -41,6 +45,45 @@ def member_envelope(graph):
 def member_attempt(envelope):
     return InvocationAttempt("attempt:" + uuid4().hex, envelope.invocation_id, 1, envelope.executor_node_ref,
                              envelope.binding.provider.runtime_root_ref, time.time())
+
+
+def test_keyless_member_attempt_is_settled_only_on_its_accepted_connection(graph, tmp_path):
+    envelope = member_envelope(graph)
+    envelope = replace(envelope, control=replace(envelope.control, idempotency_key=None))
+    journal = InvocationJournal(tmp_path)
+    attempt = member_attempt(envelope)
+    assert journal.reserve(envelope, attempt, envelope.digest).owner
+    assert journal.current(envelope.invocation_id).attempt == attempt
+    journal.record_member_dispatch(envelope, attempt.attempt_id, member_link_ref=MEMBER_LINK_REF)
+    with pytest.raises(InvocationAdmissionError, match="current_member_dispatch_required"):
+        journal.accept_member_dispatch(envelope, attempt.attempt_id, member_link_ref="member-link:" + "b" * 32)
+    result_digest = digest("member-result")
+    with pytest.raises(InvocationAdmissionError, match="attempt_acceptance_missing"):
+        journal.settle_member_dispatch(envelope, attempt.attempt_id, member_link_ref=MEMBER_LINK_REF,
+                                       outcome="completed", result_digest=result_digest)
+    journal.accept_member_dispatch(envelope, attempt.attempt_id, member_link_ref=MEMBER_LINK_REF)
+    finished = journal.settle_member_dispatch(envelope, attempt.attempt_id, member_link_ref=MEMBER_LINK_REF,
+                                              outcome="completed", result_digest=result_digest)
+    assert finished.dispatched_at <= finished.accepted_at <= finished.finished_at
+    assert journal.current(envelope.invocation_id).attempt == finished
+    assert not journal.reserve(envelope, member_attempt(envelope), envelope.digest).owner
+
+
+def test_member_execution_wire_binds_arguments_and_terminal_result_to_the_attempt(graph):
+    arguments = {"value": "fixture"}
+    envelope = replace(member_envelope(graph), input_digest=canonical_payload_digest(arguments))
+    attempt = member_attempt(envelope)
+    request = MemberExecutionRequest(envelope, attempt.attempt_id, arguments, mutating=True)
+    assert MemberExecutionRequest.from_mapping(request.to_dict()) == request
+    with pytest.raises(InvocationAdmissionError, match="invalid_member_execution_binding"):
+        MemberExecutionRequest.from_mapping({**request.to_dict(), "arguments": {"value": "different"}})
+    result = {"value": "fixture"}
+    completed = replace(attempt, outcome="completed", accepted_at=attempt.started_at, finished_at=time.time(),
+                        result_digest=canonical_payload_digest({"result": result}))
+    receipt = member_execution_receipt(request, completed, result=result)
+    assert read_member_execution_receipt(receipt, request) == (completed, result, None)
+    with pytest.raises(InvocationAdmissionError, match="member_execution_receipt_mismatch"):
+        read_member_execution_receipt({**receipt, "result": {"value": "different"}}, request)
 
 
 def reserve(journal, envelope, fingerprint=None):

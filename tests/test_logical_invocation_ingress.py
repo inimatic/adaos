@@ -477,7 +477,7 @@ def test_prepared_actor_effect_then_route_then_physical_slot_and_worker(logical_
     f = logical_executor
     phases = []
     actual_gate = tool_bridge._enforce_runtime_action_gate
-    actual_select = logical_invocation.observe_local_logical_target
+    actual_select = logical_invocation.observe_logical_execution_target
     actual_manager = tool_bridge._skill_manager_for_context
     actual_run = f.manager.run_tool
 
@@ -504,7 +504,7 @@ def test_prepared_actor_effect_then_route_then_physical_slot_and_worker(logical_
         return actual_run(*args, **kwargs)
 
     monkeypatch.setattr(tool_bridge, "_enforce_runtime_action_gate", action_gate)
-    monkeypatch.setattr(logical_invocation, "observe_local_logical_target", select)
+    monkeypatch.setattr(logical_invocation, "observe_logical_execution_target", select)
     monkeypatch.setattr(tool_bridge, "_skill_manager_for_context", local_manager)
     monkeypatch.setattr(f.manager, "run_tool", run)
     response = logical_call(f, issue_modal(f.world).ref, operation="value.write", key="semantic-then-local")

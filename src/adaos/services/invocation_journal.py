@@ -16,13 +16,14 @@ import re
 import sqlite3
 import threading
 import time
-from typing import Any, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping
 from uuid import uuid4
 
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.invocation import InvocationAdmissionError, InvocationAttempt, InvocationEnvelope, InvocationPrincipal
 from adaos.domain.personalization_access import ScopeRef
 from adaos.services.artifact_pipeline.storage import atomic_write_json
+from adaos.services.skill.tool_contract import side_effects_are_read_only
 
 
 JOURNAL_SCHEMA = "adaos.invocation.local_journal.v1"
@@ -54,6 +55,15 @@ def intent_address(principal: InvocationPrincipal, scope: ScopeRef, key: str) ->
         "actor": intent_actor(principal), "subject": principal.subject.ref(),
         "scope": scope.to_dict(), "key": key,
     })
+
+
+def _envelope_intent_address(envelope: InvocationEnvelope) -> str:
+    key = envelope.control.idempotency_key
+    if key:
+        return intent_address(envelope.principal, envelope.effective_scope, key)
+    if envelope.executor_node_ref == envelope.admitted_by or not side_effects_are_read_only(envelope.effect):
+        raise InvocationAdmissionError("authority_invalid", "durable_reservation_invalid")
+    return canonical_payload_digest({"schema": "adaos.invocation.member_intent.v1", "id": envelope.invocation_id})
 
 
 def _attempt(raw: str) -> InvocationAttempt:
@@ -226,13 +236,10 @@ class InvocationJournal:
             or not _attempt_matches(envelope, attempt)
             or json.loads(row["projection_json"]) != projection
             or envelope.control.deadline_at != row["deadline_at"]
-            or not envelope.control.idempotency_key
             or row["actor_ref"] != intent_actor(envelope.principal)
             or row["subject_ref"] != envelope.principal.subject.ref()
             or row["scope_ref"] != envelope.effective_scope.ref()
-            or row["intent_address"] != intent_address(
-                envelope.principal, envelope.effective_scope, envelope.control.idempotency_key,
-            )
+            or row["intent_address"] != _envelope_intent_address(envelope)
         ):
             raise InvocationAdmissionError("authority_invalid", "invocation_journal_inconsistent")
         reason = row["failure_reason"]
@@ -256,12 +263,15 @@ class InvocationJournal:
                    (_json(attempt.to_dict()), reason, attempt.invocation_id))
         cls._event(db, attempt, phase, reason)
 
-    def reserve(self, envelope: InvocationEnvelope, attempt: InvocationAttempt, fingerprint: str) -> InvocationReservation:
-        key, deadline = envelope.control.idempotency_key, envelope.control.deadline_at
-        if (not key or deadline is None or not _attempt_matches(envelope, attempt)
+    def reserve(
+        self, envelope: InvocationEnvelope, attempt: InvocationAttempt, fingerprint: str, *,
+        fingerprint_on_previous_executor: Callable[[InvocationEnvelope], str] | None = None,
+    ) -> InvocationReservation:
+        deadline = envelope.control.deadline_at
+        if (deadline is None or not _attempt_matches(envelope, attempt)
                 or attempt.outcome != "started" or attempt.dispatched_at is not None):
             raise InvocationAdmissionError("authority_invalid", "durable_reservation_invalid")
-        address = intent_address(envelope.principal, envelope.effective_scope, key)
+        address = _envelope_intent_address(envelope)
         encoded = _json(envelope.to_dict())
         if len(encoded.encode("utf-8")) > _MAX_ENVELOPE_BYTES:
             raise InvocationAdmissionError("authority_invalid", "invocation_envelope_bounds")
@@ -269,12 +279,16 @@ class InvocationJournal:
             current = db.execute("SELECT fingerprint,invocation_id FROM invocation_intents WHERE address=?", (address,)).fetchone()
             supersedes = None
             if current is not None:
-                if current["fingerprint"] != fingerprint:
-                    raise InvocationAdmissionError("idempotency_conflict", "admitted_operation_changed")
                 row = self._row(db, current["invocation_id"])
                 if row is None:
                     raise InvocationAdmissionError("authority_invalid", "invocation_journal_inconsistent")
-                observation = self._observation(row)
+                original = InvocationEnvelope.from_mapping(json.loads(row["envelope_json"]))
+                observation = self._observation(row, original)
+                if current["fingerprint"] != fingerprint and (
+                    fingerprint_on_previous_executor is None or envelope.logical_target is None or original.logical_target is None
+                    or current["fingerprint"] != fingerprint_on_previous_executor(original)
+                ):
+                    raise InvocationAdmissionError("idempotency_conflict", "admitted_operation_changed")
                 previous = observation.attempt
                 # The dispatch record preserves ambiguous delivery across
                 # waiters, deadlines and Core restarts.
@@ -283,7 +297,8 @@ class InvocationJournal:
                     previous = replace(previous, outcome="cancelled",
                                        finished_at=max(self.now(), previous.started_at), failure_code="deadline_exceeded")
                     self._update(db, previous, "terminal", "reservation_expired_before_acceptance")
-                if (previous.accepted_at is not None or previous.dispatched_at is not None
+                if (previous.invocation_id == envelope.invocation_id
+                        or previous.accepted_at is not None or previous.dispatched_at is not None
                         or previous.outcome not in _TERMINAL):
                     return InvocationReservation(False, observation)
                 supersedes = previous.invocation_id
@@ -361,6 +376,39 @@ class InvocationJournal:
                     or replace(attempt, accepted_at=None, outcome="started") != prior):
                 raise InvocationAdmissionError("authority_invalid", "invocation_acceptance_invalid")
             self._update(db, attempt, "accepted")
+
+    def accept_member_dispatch(self, envelope: InvocationEnvelope, attempt_id: str, *, member_link_ref: str) -> None:
+        """Record the receiver's acceptance on the exact dispatched connection."""
+        with self._write() as db:
+            prior = self._unaccepted_reservation(db, envelope, attempt_id)
+            if prior.dispatched_at is None or prior.member_link_ref != member_link_ref:
+                raise InvocationAdmissionError("not_authorized", "current_member_dispatch_required")
+            now = max(self.now(), prior.dispatched_at)
+            if envelope.control.deadline_at is None or now >= envelope.control.deadline_at:
+                raise InvocationAdmissionError("deadline_exceeded", "deadline_before_acceptance")
+            self._update(db, replace(prior, accepted_at=now, outcome="accepted"), "accepted")
+
+    def settle_member_dispatch(
+        self, envelope: InvocationEnvelope, attempt_id: str, *, member_link_ref: str,
+        outcome: str, failure_code: str | None = None, result_digest: str | None = None, reason: str | None = None,
+    ) -> InvocationAttempt:
+        """Apply a bound receiver's terminal reply or record uncertain delivery."""
+        with self._write() as db:
+            row = self._row(db, envelope.invocation_id)
+            if row is None or row["envelope_digest"] != envelope.digest:
+                raise InvocationAdmissionError("authority_invalid", "invocation_reservation_missing")
+            prior = self._observation(row).attempt
+            if (prior.attempt_id != attempt_id or prior.dispatched_at is None
+                    or prior.member_link_ref != member_link_ref or outcome not in _TERMINAL):
+                raise InvocationAdmissionError("authority_invalid", "member_dispatch_settlement_invalid")
+            if prior.outcome in _TERMINAL:
+                return prior
+            if outcome == "completed" and prior.accepted_at is None:
+                raise InvocationAdmissionError("authority_invalid", "attempt_acceptance_missing")
+            finished = replace(prior, finished_at=max(self.now(), prior.accepted_at or prior.dispatched_at),
+                               outcome=outcome, failure_code=failure_code, result_digest=result_digest)
+            self._update(db, finished, "terminal", reason)
+            return finished
 
     def finish(self, envelope: InvocationEnvelope, attempt: InvocationAttempt, *, reason: str | None = None) -> InvocationAttempt:
         with self._write() as db:

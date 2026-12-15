@@ -1,4 +1,4 @@
-"""The local stateless CBS/IIA adapter over the existing owner and executor.
+"""The stateless CBS/IIA adapter over the existing owner and executor.
 
 The browser supplies only a logical address and a Core launch reference. A
 semantic delivery does not imply a current actor grant, and an eligible
@@ -108,10 +108,18 @@ def observe_member_logical_target(
     return target
 
 
+def observe_logical_execution_target(
+    ctx: Any, application: ApplicationExecutionIdentity, address: LogicalOperationAddress,
+    binding: ComponentBinding | ActiveApplicationBindingObservation, *, expected_binding_digest: str,
+) -> tuple[LogicalInvocationTarget, LogicalServiceRouteObservation]:
+    return _observe_logical_target(ctx, application, address, binding,
+                                   expected_binding_digest=expected_binding_digest, transport=None)
+
+
 def _observe_logical_target(
     ctx: Any, application: ApplicationExecutionIdentity, address: LogicalOperationAddress,
     binding: ComponentBinding | ActiveApplicationBindingObservation, *, expected_binding_digest: str,
-    transport: Literal["local", "member"],
+    transport: Literal["local", "member"] | None,
 ) -> tuple[LogicalInvocationTarget, LogicalServiceRouteObservation]:
     runtime = _runtime(ctx, application)
     try:
@@ -126,6 +134,8 @@ def _observe_logical_target(
         raise InvocationAdmissionError("binding_unavailable", reason) from exc
     current = observation.active_binding
     _require_operation(current)
+    candidate = observation.selected
+    selected_transport = transport or (candidate.transport if candidate else None)
     if isinstance(binding, ComponentBinding):
         matches = (
             current.package.key == binding.component_ref
@@ -135,7 +145,7 @@ def _observe_logical_target(
             and current.operation_entry_point == binding.entry_point
             and binding.provider.runtime_root_ref == "workspace"
         )
-        if transport == "member":
+        if selected_transport == "member":
             matches = (matches and current.operation_policy is not None
                        and canonical_payload_digest(current.operation_policy.runtime_contract()) == binding.contract_digest)
     else:
@@ -150,18 +160,18 @@ def _observe_logical_target(
         )
     if observation.binding_digest != expected_binding_digest or not matches:
         raise InvocationAdmissionError("binding_mismatch", "logical_operation_binding_changed")
-    candidate = observation.selected
     if candidate is None:
         raise InvocationAdmissionError("binding_unavailable", "logical_service_unavailable")
     selected_locally = candidate.node_id == runtime.local_node_id
-    if candidate.transport != transport or selected_locally != (transport == "local"):
+    if (selected_transport not in {"local", "member"} or candidate.transport != selected_transport
+            or selected_locally != (selected_transport == "local")):
         reason = "logical_remote_invocation_not_qualified" if transport == "local" else "logical_member_route_changed"
         raise InvocationAdmissionError("binding_unavailable", reason)
     exact_address = LogicalOperationAddress(
         observation.group_id, address.capability_ref, address.operation_id, observation.requirement_ref,
     )
     route_digest = canonical_payload_digest({
-        "schema": f"adaos.invocation.{transport}_logical_route.v1",
+        "schema": f"adaos.invocation.{selected_transport}_logical_route.v1",
         "address": {
             "group_id": exact_address.group_id, "capability_ref": exact_address.capability_ref,
             "operation_id": exact_address.operation_id, "requirement_ref": exact_address.requirement_ref,

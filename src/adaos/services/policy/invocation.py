@@ -131,6 +131,11 @@ def invocation_is_accepted() -> bool:
     return bool(value and value.executing and value.attempt is not None and value.attempt.accepted())
 
 
+def current_invocation_attempt() -> Any:
+    value = _INVOCATION.get()
+    return value.attempt if value is not None else None
+
+
 @contextmanager
 def invocation_execution_scope() -> Iterator[None]:
     """Mark the actual executor hop; a nested operation needs child admission."""

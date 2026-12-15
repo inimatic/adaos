@@ -1368,7 +1368,7 @@ def application_execution(ctx: AgentContext, skill_name: str, *, timings: dict[s
         phase_started = now
 
     state_dir = Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir())
-    from adaos.services.policy.invocation import current_envelope
+    from adaos.services.policy.invocation import current_envelope, current_invocation_attempt
 
     envelope = current_envelope()
     if envelope is not None:
@@ -1386,6 +1386,33 @@ def application_execution(ctx: AgentContext, skill_name: str, *, timings: dict[s
             or str(getattr(ctx.paths, "runtime_channel_ref", "workspace")) != binding.provider.runtime_root_ref
         ):
             raise InvocationAdmissionError("binding_mismatch", "executor_identity_mismatch")
+        member_execution = envelope.executor_node_ref != envelope.admitted_by
+        if member_execution:
+            from adaos.domain.node_identity import node_identity_token
+            from .invocation_attempt import MemberInvocationAttempt
+
+            config = getattr(ctx, "config", None)
+            node_ref = "node:" + node_identity_token(getattr(config, "node_id", ""))
+            if node_ref == envelope.executor_node_ref:
+                attempt = current_invocation_attempt()
+                if (getattr(config, "role", None) != "member" or not isinstance(attempt, MemberInvocationAttempt)
+                        or attempt.envelope != envelope):
+                    raise InvocationAdmissionError("not_authorized", "member_execution_identity_required")
+                # The Hub leases the consumer/edition channels. The executor
+                # holds the actual local slot while checking live authority.
+                remaining = envelope.control.deadline_at - time.time()
+                if remaining <= 0:
+                    raise InvocationAdmissionError("deadline_exceeded", "deadline_before_execution")
+                try:
+                    with mutation_lock(runtime_mutation_lock_path(Path(ctx.paths.skills_dir()), skill_name),
+                                       timeout_s=min(1.0, remaining)):
+                        mark_phase("member_slot_lease_ms")
+                        yield
+                except MutationLockTimeout as exc:
+                    raise InvocationAdmissionError("binding_unavailable", "runtime_slot_busy") from exc
+                return
+            if node_ref != envelope.admitted_by or getattr(config, "role", None) != "hub":
+                raise InvocationAdmissionError("not_authorized", "member_execution_issuer_mismatch")
         # Acquire the actual host and provider read leases, in stable order.
         # The caller retains its exact scoped placement; a logical provider
         # carries the selected-edition revision, no synthetic room.
@@ -1420,7 +1447,7 @@ def application_execution(ctx: AgentContext, skill_name: str, *, timings: dict[s
                 mark_phase("application_release_authority_ms")
                 if timings is not None:
                     timings["application_channel_fence_ms"] = (phase_started - fence_started) * 1000.0
-                if isinstance(provider, RuntimeClosureProviderIdentity):
+                if isinstance(provider, RuntimeClosureProviderIdentity) and not member_execution:
                     # This dependency belongs to the committed physical
                     # closure, not to another selected Application channel.
                     # Fence the actual slot using the existing SkillManager

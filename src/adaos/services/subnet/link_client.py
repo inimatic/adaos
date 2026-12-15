@@ -20,11 +20,14 @@ import y_py as Y
 from adaos.apps.cli.active_control import resolve_control_token
 from adaos.build_info import BUILD_INFO
 from adaos.domain import Event as DomainEvent
-from adaos.domain.node_identity import node_identities_match
+from adaos.domain.node_identity import node_identities_match, node_identity_token
 from adaos.adapters.db import SqliteSkillRegistry
 from adaos.services.access_links import MEMBER_LINK_BEARER_PREFIX
 from adaos.services.agent_context import get_ctx
-from adaos.services.applications.member_invocation import MEMBER_AUTHORIZATION_METHOD, MEMBER_DISPATCH_CHECK_METHOD
+from adaos.services.applications.member_invocation import (
+    MEMBER_AUTHORIZATION_METHOD, MEMBER_DISPATCH_CHECK_METHOD, MEMBER_EXECUTION_AUTHORIZATION_METHOD,
+    MEMBER_EXECUTION_METHOD, MEMBER_EXECUTION_VERSION,
+)
 from adaos.services.core_slots import active_slot_manifest, slot_status
 from adaos.services.core_update import read_last_result as read_core_update_last_result
 from adaos.services.core_update import read_status as read_core_update_status
@@ -397,6 +400,7 @@ class MemberLinkClient:
         self._last_pong_at = 0.0
         self._hello_ack_ok = False
         self._member_identity_version: int | None = None
+        self._application_execution_version: int | None = None
         self._hello_ack_at = 0.0
         self._last_hello_ack_error = ""
         self._ws_url = ""
@@ -802,6 +806,7 @@ class MemberLinkClient:
             "connected_ago_s": round(max(0.0, now - self._connected_at), 3) if self._connected_at else None,
             "hello_ack_ok": bool(self._hello_ack_ok),
             "member_identity_version": self._member_identity_version,
+            "application_execution_version": self._application_execution_version,
             "hello_ack_ago_s": round(max(0.0, now - self._hello_ack_at), 3) if self._hello_ack_at else None,
             "last_hello_ack_error": self._last_hello_ack_error or None,
             "last_message_ago_s": round(max(0.0, now - self._last_message_at), 3) if self._last_message_at else None,
@@ -1298,6 +1303,7 @@ class MemberLinkClient:
         self._connected_at = 0.0
         self._hello_ack_ok = False
         self._member_identity_version = None
+        self._application_execution_version = None
         self._hello_ack_at = 0.0
         self._loop = None
         if self._snapshot_task and not self._snapshot_task.done():
@@ -1719,6 +1725,7 @@ class MemberLinkClient:
                         "node_names": normalize_node_names(getattr(getattr(conf, "node_settings", None), "node_names", [])),
                         "base_url": None,
                         "capacity": get_local_capacity(),
+                        **({"application_execution_version": MEMBER_EXECUTION_VERSION} if pairing else {}),
                     }
                     if self._departure_operation_id:
                         hello["departure_operation_id"] = self._departure_operation_id
@@ -1773,6 +1780,9 @@ class MemberLinkClient:
                             _log.warning("Hub source policy rejected during connect: %s", exc)
                     self._hello_ack_ok = True
                     self._member_identity_version = 1 if pairing else None
+                    self._application_execution_version = (
+                        MEMBER_EXECUTION_VERSION if pairing and ack.get("application_execution_version") == MEMBER_EXECUTION_VERSION else None
+                    )
                     self._hello_ack_at = time.time()
                     self._last_hello_ack_error = ""
                     self._connected.set()
@@ -2029,6 +2039,7 @@ class MemberLinkClient:
                 self._connected_at = 0.0
                 self._hello_ack_ok = False
                 self._member_identity_version = None
+                self._application_execution_version = None
                 self._hello_ack_at = 0.0
                 if had_session:
                     self._maybe_trim_allocator_after_link_cycle(reason="session_end")
@@ -2138,7 +2149,7 @@ class MemberLinkClient:
         if waiting is not None and waiting[0] is ws and not waiting[1].done():
             waiting[1].set_result(message)
 
-    async def _check_application_dispatch(self, ws: Any, params: Any, witness) -> dict[str, Any]:
+    async def _check_application_dispatch(self, ws: Any, params: Any, witness, *, execution_phase: str | None = None) -> dict[str, Any]:
         from adaos.domain.invocation import FAILURE_CODES, InvocationAdmissionError
         from adaos.services.applications.member_invocation import MemberAuthorizationRequest, verify_member_dispatch
 
@@ -2153,8 +2164,11 @@ class MemberLinkClient:
         self._application_authorizations[request_id] = (ws, reply)
         try:
             async with asyncio.timeout(5.0):
+                proof = authorization.to_dict()
                 await self._send_ws_message(ws, {"t": "rpc.req", "id": request_id,
-                    "method": MEMBER_AUTHORIZATION_METHOD, "params": authorization.to_dict()}, lane="rpc_authorization")
+                    "method": MEMBER_EXECUTION_AUTHORIZATION_METHOD if execution_phase else MEMBER_AUTHORIZATION_METHOD,
+                    "params": {"authorization": proof, "phase": execution_phase} if execution_phase else proof,
+                }, lane="rpc_authorization")
                 message = await reply
         finally:
             self._application_authorizations.pop(request_id, None)
@@ -2169,12 +2183,55 @@ class MemberLinkClient:
                 raise InvocationAdmissionError(code, reason)
             raise InvocationAdmissionError("not_authorized", "member_authorization_denied")
         receipt = await asyncio.to_thread(verify_member_dispatch, message.get("result"), authorization,
-            request_id=request_id, local_node_id=config.node_id, authenticated_issuer_node_id=witness[0])
+            request_id=request_id, local_node_id=config.node_id, authenticated_issuer_node_id=witness[0],
+            **({"execution_phase": execution_phase} if execution_phase else {}))
         if not self._current_executor_link(witness):
             raise InvocationAdmissionError("not_authorized", "member_dispatch_link_changed")
         if time.time() >= receipt["deadline_at"]:
             raise InvocationAdmissionError("deadline_exceeded", "member_dispatch_expired")
         return receipt
+
+    async def _execute_application_dispatch(self, ws, params: dict[str, Any], witness) -> dict[str, Any]:
+        from adaos.domain.invocation import InvocationAdmissionError
+        from adaos.services.applications.member_execution import execute_member_application
+        from adaos.services.applications.member_invocation import MemberExecutionRequest
+
+        if self._application_execution_version != MEMBER_EXECUTION_VERSION or not self._current_executor_link(witness):
+            raise InvocationAdmissionError("not_authorized", "member_execution_identity_required")
+        request = await asyncio.to_thread(MemberExecutionRequest.from_mapping, params)
+        envelope = request.envelope
+        if envelope.admitted_by != "node:" + node_identity_token(witness[0]):
+            raise InvocationAdmissionError("not_authorized", "member_execution_issuer_mismatch")
+        loop = asyncio.get_running_loop()
+
+        async def authorize(accepted: bool):
+            if self._application_execution_version != MEMBER_EXECUTION_VERSION or not self._current_executor_link(witness):
+                raise InvocationAdmissionError("not_authorized", "member_dispatch_link_changed")
+            receipt = await self._check_application_dispatch(ws, request.authorization.to_dict(), witness,
+                                                              execution_phase="accept" if accepted else "verify")
+            grant = receipt["grant"]
+            if (receipt["deadline_at"] != envelope.control.deadline_at or grant.grant_id != envelope.grant_ref
+                    or grant.revision != envelope.grant_revision or grant.application_id != envelope.application.application_id
+                    or grant.subject_ref != envelope.principal.subject.ref() or grant.status != "active"
+                    or grant.reviewed_permission_profile_digest != envelope.application.permission_profile_digest):
+                raise InvocationAdmissionError("not_authorized", "member_execution_grant_mismatch")
+            return grant
+
+        def verify_authority(accepted: bool):
+            budget = envelope.control.deadline_at - time.time()
+            if budget <= 0:
+                raise InvocationAdmissionError("deadline_exceeded", "member_dispatch_expired")
+            future = asyncio.run_coroutine_threadsafe(authorize(accepted), loop)
+            try:
+                return future.result(timeout=budget)
+            except TimeoutError as exc:
+                future.cancel()
+                raise InvocationAdmissionError("deadline_exceeded", "member_execution_authorization_timeout") from exc
+
+        def execute():
+            return execute_member_application(get_ctx(), self._skill_manager(), request, verify_authority=verify_authority)
+
+        return await asyncio.to_thread(execute)
 
     async def _on_rpc(self, ws, msg: dict[str, Any], *, executor_link_witness=None) -> None:
         rid = msg.get("id")
@@ -2196,6 +2253,7 @@ class MemberLinkClient:
             "distributed.service.invoke",
             "distributed.service.observe_executor",
             MEMBER_DISPATCH_CHECK_METHOD,
+            MEMBER_EXECUTION_METHOD,
         }
         if method not in allowed_methods:
             await self._send_ws_message(
@@ -2224,6 +2282,8 @@ class MemberLinkClient:
         try:
             if method == MEMBER_DISPATCH_CHECK_METHOD:
                 result = await self._check_application_dispatch(ws, params, executor_link_witness)
+            elif method == MEMBER_EXECUTION_METHOD:
+                result = await self._execute_application_dispatch(ws, params, executor_link_witness)
             elif method == "distributed.service.observe_executor":
                 from adaos.services.distributed_runtime.service_invocation import observe_registered_service_executor
 
@@ -2330,7 +2390,7 @@ class MemberLinkClient:
         params = (msg.get("params") or {}) if isinstance(msg.get("params"), dict) else {}
         rpc_name = str(params.get("tool") or msg.get("method") or "unknown")
         witness_args = ({"executor_link_witness": (self._hub_node_id, self._hello_ack_at, self._connected_at)}
-                        if msg.get("method") in ("distributed.service.observe_executor", MEMBER_DISPATCH_CHECK_METHOD)
+                        if msg.get("method") in ("distributed.service.observe_executor", MEMBER_DISPATCH_CHECK_METHOD, MEMBER_EXECUTION_METHOD)
                         else {})
         task = asyncio.create_task(
             self._on_rpc(ws, msg, **witness_args),

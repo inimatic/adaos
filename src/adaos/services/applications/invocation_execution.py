@@ -1,4 +1,4 @@
-"""Exact local executor declaration and binding checks.
+"""Exact executor declaration and binding checks.
 
 The Application authority is independent of the selected provider. These
 checks consume the provider's *actual active slot* and the same resolved
@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 import json
 from pathlib import Path
+import threading
 from typing import Any, Mapping, TYPE_CHECKING
 
 from adaos.domain.application_access import ApplicationAccessGrant
@@ -36,6 +37,18 @@ _TRANSPORT_INPUT_FIELDS = frozenset({
     "controller_surface_instance_id", "controller_device_ref",
     "controller_playback_target_id",
 })
+_WORKSPACE_LOCKS_GUARD = threading.RLock()
+_WORKSPACE_LOCKS: dict[str, threading.RLock] = {}
+
+
+def workspace_execution_lock(skill_name: str) -> threading.RLock:
+    key = str(skill_name or "").strip()
+    with _WORKSPACE_LOCKS_GUARD:
+        lock = _WORKSPACE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _WORKSPACE_LOCKS[key] = lock
+        return lock
 
 
 def _input_validation_reason(error: Any) -> str:
@@ -366,7 +379,17 @@ def verify_component_binding(
 def verify_current_invocation_access(ctx: Any, envelope: InvocationEnvelope) -> ApplicationAccessGrant:
     """The existing actor fence also brackets any current logical route read."""
     if envelope.executor_node_ref != envelope.admitted_by:
-        raise InvocationAdmissionError("binding_unavailable", "member_execution_required")
+        from .invocation_attempt import MemberInvocationAttempt
+        from adaos.domain.node_identity import node_identity_token
+        from adaos.services.policy.invocation import current_invocation_attempt, invocation_is_executing
+
+        attempt = current_invocation_attempt()
+        config = getattr(ctx, "config", None)
+        if (not invocation_is_executing() or not isinstance(attempt, MemberInvocationAttempt) or attempt.envelope != envelope
+                or getattr(config, "role", None) != "member"
+                or envelope.executor_node_ref != "node:" + node_identity_token(getattr(config, "node_id", ""))):
+            raise InvocationAdmissionError("binding_unavailable", "member_execution_required")
+        return attempt.verify_access()
     grant = _verify_current_application_access(ctx, envelope)
     if envelope.logical_target is not None:
         from .logical_invocation import verify_current_logical_invocation

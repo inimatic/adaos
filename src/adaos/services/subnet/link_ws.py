@@ -16,7 +16,9 @@ from adaos.services.access_links import (
     member_connection_identity_current,
 )
 from adaos.services.agent_context import get_ctx
-from adaos.services.applications.member_invocation import MEMBER_AUTHORIZATION_METHOD
+from adaos.services.applications.member_invocation import (
+    MEMBER_AUTHORIZATION_METHOD, MEMBER_EXECUTION_AUTHORIZATION_METHOD, MEMBER_EXECUTION_VERSION,
+)
 from adaos.services.subnet.link_manager import get_hub_link_manager
 from adaos.services.storage.owner_protocol import StorageOwnerUnavailable
 
@@ -35,7 +37,7 @@ async def _handle_member_rpc_request(
         return
     method = str(message.get("method") or "").strip()
     params = message.get("params")
-    if method not in {"tools.call", MEMBER_AUTHORIZATION_METHOD} or not isinstance(params, dict):
+    if method not in {"tools.call", MEMBER_AUTHORIZATION_METHOD, MEMBER_EXECUTION_AUTHORIZATION_METHOD} or not isinstance(params, dict):
         await link.send_json(
             {"t": "rpc.res", "id": request_id, "ok": False, "error": "unknown_method"}
         )
@@ -44,7 +46,7 @@ async def _handle_member_rpc_request(
     arguments = params.get("arguments")
     if not isinstance(arguments, dict):
         arguments = {}
-    if method == MEMBER_AUTHORIZATION_METHOD:
+    if method in {MEMBER_AUTHORIZATION_METHOD, MEMBER_EXECUTION_AUTHORIZATION_METHOD}:
         from adaos.domain.invocation import InvocationAdmissionError
         from adaos.services.applications.member_invocation import MemberAuthorizationRequest, authorize_member_dispatch
 
@@ -54,6 +56,14 @@ async def _handle_member_rpc_request(
         try:
             ctx = get_ctx()
             verifier = getattr(link, "identity_verifier", None)
+            execution_options: dict[str, str] = {}
+            if method == MEMBER_EXECUTION_AUTHORIZATION_METHOD:
+                if not verifier or link.application_execution_version != MEMBER_EXECUTION_VERSION:
+                    raise InvocationAdmissionError("not_authorized", "member_execution_identity_required")
+                if set(params) != {"phase", "authorization"} or params["phase"] not in ("verify", "accept"):
+                    raise InvocationAdmissionError("authority_invalid", "invalid_member_execution_authorization")
+                execution_options["execution_phase"] = params["phase"]
+                params = params["authorization"]
             if verifier and not await asyncio.to_thread(
                 member_connection_identity_current, node_id, ctx.config.subnet_id, verifier,
             ):
@@ -61,6 +71,7 @@ async def _handle_member_rpc_request(
             result = await asyncio.to_thread(
                 authorize_member_dispatch, ctx, MemberAuthorizationRequest.from_mapping(params),
                 authenticated_member_id=node_id, member_link_ref=link.invocation_link_ref, request_id=request_id,
+                **execution_options,
             )
             if verifier and not await asyncio.to_thread(
                 member_connection_identity_current, node_id, ctx.config.subnet_id, verifier,
@@ -246,12 +257,14 @@ async def subnet_ws(websocket: WebSocket) -> None:
             return
         from adaos.services.source_policy import source_policy
         selected_source_policy = await asyncio.to_thread(source_policy, conf)
+        execution_negotiated = verifier and raw.get("application_execution_version") == MEMBER_EXECUTION_VERSION
         await websocket.send_json(
             {
                 "t": "hello.ack",
                 "ok": True,
                 "hub_node_id": conf.node_id,
                 **({"member_identity_version": 1} if verifier else {}),
+                **({"application_execution_version": MEMBER_EXECUTION_VERSION} if execution_negotiated else {}),
                 **({"operation_exchange_version": 1} if raw.get("operation_exchange_version") == 1 else {}),
                 "subnet_id": conf.subnet_id,
                 "server_time": time.time(),
@@ -266,6 +279,7 @@ async def subnet_ws(websocket: WebSocket) -> None:
                 roles=list(roles) if isinstance(roles, list) else [],
                 node_names=list(node_names) if isinstance(node_names, list) else [],
                 identity_verifier=verifier,
+                application_execution_version=MEMBER_EXECUTION_VERSION if execution_negotiated else None,
             )
             registered = True
         except Exception:
