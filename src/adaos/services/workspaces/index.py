@@ -1056,7 +1056,17 @@ def existing_workspace_ids(workspace_ids: Iterable[str]) -> set[str]:
 
 
 def workspace_exists(workspace_id: str) -> bool:
-    return bool(existing_workspace_ids((workspace_id,)))
+    sql = get_ctx().sql
+    read = getattr(sql, "fetch_readonly", None)
+    if not callable(read):
+        return bool(existing_workspace_ids((workspace_id,)))
+    normalized_id = _normalize_workspace_id(workspace_id)
+    try:
+        return bool(read("SELECT 1 FROM y_workspaces WHERE workspace_id=?", (normalized_id,)))
+    except sqlite3.OperationalError as exc:
+        if "no such table: y_workspaces" not in str(exc).lower():
+            raise
+        return False
 
 
 def observe_workspace_manifest(workspace_id: str) -> Optional[WebspaceManifest]:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import multiprocessing
 import sqlite3
 import threading
@@ -90,6 +91,66 @@ def test_sqlite_context_manager_closes_connection(tmp_path: Path) -> None:
         assert "closed" in str(exc).lower()
     else:
         raise AssertionError("SQLite connection remained usable after context exit")
+
+
+def test_addressed_read_reuses_only_idle_readonly_connections(tmp_path: Path, monkeypatch) -> None:
+    sql = SQLite(_FakePaths(tmp_path))
+    with sql.connect() as con:
+        con.execute("CREATE TABLE desktop_probe(id TEXT PRIMARY KEY)")
+        con.execute("INSERT INTO desktop_probe VALUES ('desktop')")
+        con.commit()
+
+    opened = []
+    connect = sql._connect_raw
+
+    def observe_open(*, read_only=False, reusable_reader=False):
+        reader = connect(read_only=read_only, reusable_reader=reusable_reader)
+        if read_only:
+            opened.append(reader)
+        return reader
+
+    monkeypatch.setattr(sql, "_connect_raw", observe_open)
+    statement = "SELECT id FROM desktop_probe WHERE id=?"
+    try:
+        assert sql.fetch_readonly(statement, ("desktop",)) == [("desktop",)]
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            opened[0].execute("DELETE FROM desktop_probe")
+        opened[0].rollback()
+        with sql.connect() as writer:
+            writer.execute("DELETE FROM desktop_probe")
+            writer.commit()
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            assert worker.submit(sql.fetch_readonly, statement, ("desktop",)).result(timeout=3) == []
+        with sql.connect() as writer:
+            writer.execute("INSERT INTO desktop_probe VALUES ('desktop')")
+            writer.commit()
+        assert sql.fetch_readonly(statement, ("desktop",)) == [("desktop",)]
+        assert len(opened) == 1
+        assert not opened[0].in_transaction
+    finally:
+        sql.close_cached_readers()
+
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened[0].execute(statement, ("desktop",))
+    assert sql.fetch_readonly(statement, ("desktop",)) == [("desktop",)]
+    assert len(opened) == 2
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened[1].execute(statement, ("desktop",))
+
+
+def test_addressed_read_discards_a_reader_for_a_previous_file(tmp_path: Path) -> None:
+    sql = SQLite(_FakePaths(tmp_path))
+    try:
+        assert sql.fetch_readonly("SELECT 1", ()) == [(1,)]
+        (identity, reader), = sql._idle_readers
+        sql._idle_readers[0] = ((identity[0], identity[1] + 1), reader)
+        assert sql.fetch_readonly("SELECT 1", ()) == [(1,)]
+        assert sql._idle_readers[0][1] is not reader
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            reader.execute("SELECT 1")
+    finally:
+        sql.close_cached_readers()
 
 
 def test_sqlite_diagnostics_attribute_active_write_transaction(tmp_path: Path) -> None:

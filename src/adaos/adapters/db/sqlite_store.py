@@ -2,6 +2,7 @@
 # соединение SQLite (SQLite) + простое KV (SQLiteKV)
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ from adaos.ports.paths import PathProvider
 from . import sqlite_metrology as metrology
 
 _DB_FILE = "adaos.db"
+_MAX_IDLE_READERS = 4
 _log = logging.getLogger("adaos.sqlite")
 _SQLITE_DIAGNOSTICS_LOCK = threading.RLock()
 _SQLITE_WRITE_GATES_LOCK = threading.RLock()
@@ -115,6 +117,7 @@ def _register_connection(con: sqlite3.Connection, *, caller: str) -> None:
             "write_gate_wait_started_at": None,
             "write_gate_acquired_at": None,
             "measurement": getattr(con, "_adaos_measurement", None),
+            "reusable_reader": getattr(con, "_adaos_reusable_reader", False),
         }
         _SQLITE_DIAGNOSTICS["connections_opened_total"] = int(
             _SQLITE_DIAGNOSTICS.get("connections_opened_total") or 0
@@ -536,7 +539,7 @@ def _record_connection_close(
             _SQLITE_DIAGNOSTICS.get("connections_closed_total") or 0
         ) + 1
         warn_s = _sqlite_connection_warn_s()
-        if duration_s >= warn_s:
+        if duration_s >= warn_s and (not row["reusable_reader"] or in_transaction_before_close):
             slow = {
                 "caller": str(row.get("caller") or "unknown"),
                 "duration_s": round(duration_s, 3),
@@ -583,6 +586,7 @@ def sqlite_connection_diagnostics_snapshot() -> dict[str, Any]:
                         else None
                     ),
                     "in_transaction": bool(row.get("in_transaction")),
+                    "reusable_reader": bool(row.get("reusable_reader")),
                     "write_transaction_age_s": (
                         round(max(0.0, now - float(write_started_at)), 3)
                         if write_started_at is not None
@@ -1019,6 +1023,9 @@ class SQLite(SQL):
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         # ленивое создание файла
         self._write_gate = _write_gate_for_path(self._db_path)
+        self._reader_lock = threading.Lock()
+        self._idle_readers: list[tuple[tuple[int, int], _ClosingConnection]] = []
+        self._reader_reuse_enabled = True
         self._metrology_enabled = metrology.enabled()
         self._metrology_iteration = self._metrology_enabled and metrology.iteration_enabled()
         self._database_id = metrology.database_identity(self._db_path) if self._metrology_enabled else ""
@@ -1048,10 +1055,60 @@ class SQLite(SQL):
         return self._connect_configured(read_only=read_only, foreign_keys=True,
                                         caller=caller, chain=chain)
 
+    def fetch_readonly(self, statement: str, parameters: tuple[Any, ...]) -> list[tuple[Any, ...]]:
+        """Complete one addressed read on a reusable engine-enforced reader."""
+        if _statement_kind(statement) != "SELECT":
+            raise ValueError("a reusable SQLite reader requires a SELECT")
+        caller = _connection_caller(2)
+        chain = _callsite_chain(2) if self._metrology_enabled else ()
+        for _attempt in range(2):
+            source = self._db_path.stat()
+            identity = (source.st_dev, source.st_ino)
+            with self._reader_lock:
+                cached = self._idle_readers.pop() if self._idle_readers else None
+                reuse = self._reader_reuse_enabled and bool(source.st_ino)
+            con = None
+            if cached is not None:
+                if cached[0] == identity and reuse:
+                    con = cached[1]
+                else:
+                    cached[1].close()
+            if con is None:
+                con = self._connect_configured(read_only=True, foreign_keys=True, caller=caller, chain=chain,
+                                               reusable_reader=reuse)
+            try:
+                with closing(con.execute(statement, parameters)) as cursor:
+                    rows = cursor.fetchall()
+                if con.in_transaction:
+                    raise sqlite3.OperationalError("reusable SQLite reader retained a transaction")
+                current = self._db_path.stat()
+                if (current.st_dev, current.st_ino) != identity:
+                    continue
+                with self._reader_lock:
+                    if reuse and self._reader_reuse_enabled and len(self._idle_readers) < _MAX_IDLE_READERS:
+                        self._idle_readers.append((identity, con))
+                        con = None
+                return rows
+            finally:
+                if con is not None:
+                    con.close()
+        raise sqlite3.OperationalError("SQLite database changed during addressed read")
+
+    def close_cached_readers(self) -> None:
+        """Retire the idle readers and let outstanding reads close on return."""
+        with self._reader_lock:
+            self._reader_reuse_enabled = False
+            readers, self._idle_readers = self._idle_readers, []
+        for _identity, con in readers:
+            try:
+                con.close()
+            except sqlite3.Error:
+                _log.warning("Could not close a reusable SQLite reader", exc_info=True)
+
     def _connect_configured(self, *, read_only: bool, foreign_keys: bool, caller: str,
-                            chain: tuple[str, ...]) -> _ClosingConnection:
+                            chain: tuple[str, ...], reusable_reader: bool = False) -> _ClosingConnection:
         if not self._metrology_enabled:
-            con = self._connect_raw(read_only=read_only)
+            con = self._connect_raw(read_only=read_only, reusable_reader=reusable_reader)
             _configure_connection(con, foreign_keys=foreign_keys)
             _register_connection(con, caller=caller)
             return con
@@ -1060,7 +1117,7 @@ class SQLite(SQL):
         connected_ns = None
         con = None
         try:
-            con = self._connect_raw(read_only=read_only)
+            con = self._connect_raw(read_only=read_only, reusable_reader=reusable_reader)
             connected_ns = time.perf_counter_ns()
             _configure_connection(con, foreign_keys=foreign_keys)
             configured_ns = time.perf_counter_ns()
@@ -1094,14 +1151,16 @@ class SQLite(SQL):
         _register_connection(con, caller=caller)
         return con
 
-    def _connect_raw(self, *, read_only: bool = False) -> _ClosingConnection:
+    def _connect_raw(self, *, read_only: bool = False, reusable_reader: bool = False) -> _ClosingConnection:
         con = sqlite3.connect(
             self._db_path.resolve().as_uri() + "?mode=ro" if read_only else self._db_path,
             timeout=_sqlite_timeout_s(),
             factory=_ClosingConnection,
             uri=read_only,
+            check_same_thread=not reusable_reader,
         )
         con._adaos_write_gate = None if read_only else self._write_gate
+        con._adaos_reusable_reader = reusable_reader
         return con
 
 

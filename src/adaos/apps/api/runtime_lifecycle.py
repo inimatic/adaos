@@ -6,6 +6,7 @@ import logging
 import time
 from typing import Any, Callable
 
+import anyio
 from fastapi import FastAPI
 
 from adaos.apps.api.router_registry import mount_runtime_routers
@@ -72,4 +73,10 @@ class RuntimeApplicationLifecycle:
             return
         self._runtime_context = None
         self._started = False
-        await runtime_context.__aexit__(None, None, None)
+        try:
+            await runtime_context.__aexit__(None, None, None)
+        finally:
+            ctx = getattr(self.app.state, "ctx", None)
+            close = getattr(getattr(ctx, "sql", None), "close_cached_readers", None)
+            if callable(close):
+                await anyio.to_thread.run_sync(close)

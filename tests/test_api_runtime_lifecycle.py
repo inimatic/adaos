@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 from fastapi import APIRouter, FastAPI
@@ -37,6 +38,7 @@ def test_application_cbs_and_distribution_exports_import_in_fresh_process() -> N
 async def test_runtime_application_lifecycle_mounts_then_starts_and_stops() -> None:
     events: list[str] = []
     app = FastAPI()
+    app.state.ctx = SimpleNamespace(sql=SimpleNamespace(close_cached_readers=lambda: events.append("readers.close")))
 
     def _mount(_app: FastAPI) -> None:
         events.append("routers.mount")
@@ -60,7 +62,7 @@ async def test_runtime_application_lifecycle_mounts_then_starts_and_stops() -> N
     await lifecycle.stop()
     await lifecycle.stop()
 
-    assert events == ["routers.mount", "runtime.start", "runtime.stop"]
+    assert events == ["routers.mount", "runtime.start", "runtime.stop", "readers.close"]
     assert lifecycle.started is False
 
 
