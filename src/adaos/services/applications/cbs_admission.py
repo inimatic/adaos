@@ -259,6 +259,14 @@ def _declares_logical_presentation(
     return presentation_ref in application_ids and presentation_ref in contribution_ids
 
 
+@dataclass(frozen=True, slots=True)
+class VerifiedApplicationCBSAdmission:
+    record: dict[str, Any]
+    requirements: tuple[ApplicationRequirement, ...] | None
+    resolutions: tuple[ApplicationResolution, ...]
+    operation_deliveries: tuple[AdmittedSkillOperationDelivery, ...]
+
+
 @dataclass(slots=True)
 class NativeApplicationCBSAdmissionService:
     state_dir: Path
@@ -358,6 +366,10 @@ class NativeApplicationCBSAdmissionService:
         current (for example the committed WorkspaceLock resolution member).
         Content identity alone is not activation or execution authority.
         """
+        return self.read_verified(application_ref, admission_digest).record
+
+    def read_verified(self, application_ref: str, admission_digest: str) -> VerifiedApplicationCBSAdmission:
+        """Return the exact admission and the models verified from those bytes."""
         digest = str(admission_digest or "")
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise NativeApplicationCBSAdmissionError("invalid CBS admission digest address")
@@ -366,8 +378,8 @@ class NativeApplicationCBSAdmissionService:
         record = json.loads(record_path.read_text(encoding="utf-8"))
         if not isinstance(record, Mapping):
             raise NativeApplicationCBSAdmissionError("CBS admission record is malformed")
-        verified = self._validate_record(record, application_ref=application_ref)
-        if verified["admission_digest"] != digest:
+        verified = self._verify_record(record, application_ref=application_ref)
+        if verified.record["admission_digest"] != digest:
             raise NativeApplicationCBSAdmissionError("CBS admission record address mismatch")
         return verified
 
@@ -942,6 +954,10 @@ class NativeApplicationCBSAdmissionService:
     def _validate_record(
         value: Mapping[str, Any], *, application_ref: str
     ) -> dict[str, Any]:
+        return NativeApplicationCBSAdmissionService._verify_record(value, application_ref=application_ref).record
+
+    @staticmethod
+    def _verify_record(value: Mapping[str, Any], *, application_ref: str) -> VerifiedApplicationCBSAdmission:
         record = dict(value)
         if record.get("schema") != CBS_ADMISSION_SCHEMA:
             raise NativeApplicationCBSAdmissionError("unsupported CBS admission schema")
@@ -959,11 +975,12 @@ class NativeApplicationCBSAdmissionService:
         if (record.get("status") == "admitted") != (resolved == total):
             raise NativeApplicationCBSAdmissionError("CBS admission status is inconsistent")
         raw_requirements = record.get("requirements")
+        requirements = None
         if "requirements" in record:
             if (not isinstance(raw_requirements, list) or len(raw_requirements) != total
                     or any(not isinstance(item, Mapping) for item in raw_requirements)):
                 raise NativeApplicationCBSAdmissionError("CBS admission requirements are malformed")
-            requirements = [ApplicationRequirement.from_mapping(item) for item in raw_requirements]
+            requirements = tuple(ApplicationRequirement.from_mapping(item) for item in raw_requirements)
             by_ref = {item.requirement_ref: item for item in requirements}
             resolutions = record.get("resolutions")
             if (len(by_ref) != total or not isinstance(resolutions, list)
@@ -1000,26 +1017,24 @@ class NativeApplicationCBSAdmissionService:
                 raise NativeApplicationCBSAdmissionError(
                     "CBS admission BindingInstance records differ from resolutions"
                 )
+        verified_resolutions = ()
+        verified_deliveries = []
         if "skill_operation_deliveries" in record:
             raw_deliveries = record["skill_operation_deliveries"]
             if not isinstance(raw_deliveries, list):
                 raise NativeApplicationCBSAdmissionError("CBS skill operation deliveries are malformed")
-            resolutions = {
-                resolution.digest: resolution
-                for resolution in (
-                    ApplicationResolution.from_mapping(item)
-                    for item in record.get("resolutions") or ()
-                )
-            }
+            verified_resolutions = tuple(ApplicationResolution.from_mapping(item) for item in record.get("resolutions") or ())
+            by_digest = {resolution.digest: resolution for resolution in verified_resolutions}
             seen: set[str] = set()
             for item in raw_deliveries:
                 delivery = AdmittedSkillOperationDelivery.from_mapping(item)
-                resolution = resolutions.get(delivery.resolution_digest)
+                resolution = by_digest.get(delivery.resolution_digest)
                 if resolution is None or delivery.resolution_digest in seen:
                     raise NativeApplicationCBSAdmissionError("CBS skill operation delivery is not uniquely selected")
                 delivery.verify_resolution(resolution)
                 seen.add(delivery.resolution_digest)
-        return record
+                verified_deliveries.append(delivery)
+        return VerifiedApplicationCBSAdmission(record, requirements, verified_resolutions, tuple(verified_deliveries))
 
 
 __all__ = [

@@ -1189,6 +1189,8 @@ def test_admitted_requirement_policy_cannot_change_its_realized_resolution(tmp_p
 
 
 def test_current_operation_delivery_uses_exact_verified_authored_alias(tmp_path, monkeypatch):
+    from collections import Counter
+    from adaos.domain.capability_binding_state import ApplicationResolution
     from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionError
 
     plan, packages = _release(tmp_path, provider_operation_id="messages.list")
@@ -1231,7 +1233,28 @@ def test_current_operation_delivery_uses_exact_verified_authored_alias(tmp_path,
     assert admissions.admit(**common) == admitted
     address = dict(application_ref="application:mail_client", project_release_digest=plan.release.release_digest,
         capability_ref="capability:mail.messages.manage", operation_id="messages.list")
-    observed = owner.observe_current_binding(**address)
+    parsed_resolutions, parsed_requirements, parsed_deliveries = Counter(), Counter(), Counter()
+
+    def observe_decode(model, field, observed_counts):
+        decode = model.from_mapping
+
+        def capture(payload):
+            observed_counts[payload[field]] += 1
+            return decode(payload)
+
+        return staticmethod(capture)
+
+    with monkeypatch.context() as observed_read:
+        observed_read.setattr(ApplicationResolution, "from_mapping",
+            observe_decode(ApplicationResolution, "resolution_digest", parsed_resolutions))
+        observed_read.setattr(ApplicationRequirement, "from_mapping",
+            observe_decode(ApplicationRequirement, "requirement_digest", parsed_requirements))
+        observed_read.setattr(AdmittedSkillOperationDelivery, "from_mapping",
+            observe_decode(AdmittedSkillOperationDelivery, "resolution_digest", parsed_deliveries))
+        observed = owner.observe_current_binding(**address)
+    assert parsed_resolutions == Counter(row["resolution_digest"] for row in admitted["resolutions"])
+    assert parsed_requirements == Counter(row["requirement_digest"] for row in admitted["requirements"])
+    assert parsed_deliveries == Counter(row["resolution_digest"] for row in maps)
     assert observed.operation_entry_point == "mail_provider.list_messages"
     assert observed.operation_policy.digest == policy_record["contract_digest"]
     assert observed.operation_policy.to_dict() == policy_record["contract"]
