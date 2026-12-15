@@ -901,8 +901,10 @@ class ApplicationRegistryReadProvider:
         state = observation["state"]
         if state == "changing":
             return self._failure("unavailable", "federated_catalog_changed_during_read")
+        if state == "pending":
+            return self._failure("unavailable", "federated_catalog_projection_pending")
         if state == "stale":
-            return self._failure("stale", "federated_release_expired")
+            return self._failure("stale", observation.get("reason_code", "federated_release_expired"))
         if state != "current":
             return self._failure("not_found", "federated_release_not_observed")
 

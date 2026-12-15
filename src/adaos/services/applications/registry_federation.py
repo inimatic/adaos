@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Mapping, TYPE_CHECKING
 
 from adaos.domain.artifact_release import canonical_json_bytes, canonical_payload_digest
-from adaos.ports.resource_registry import MAX_REGISTRY_RESOURCE_REF_LENGTH
+from adaos.ports.resource_registry import MAX_REGISTRY_PAGE_ITEMS, MAX_REGISTRY_RESOURCE_REF_LENGTH
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, mutation_lock, read_atomic_json
 
 from .trusted_metadata import TrustedMetadataClient, TrustedMetadataError, VerifiedApplicationTargets
@@ -128,10 +128,14 @@ class ApplicationFederationProjection:
     def __init__(self, registry: ApplicationRegistryProjection) -> None:
         self.registry = registry
 
+    @property
+    def _trust_state_directory(self) -> Path:
+        return self.registry.root / "trusted-metadata"
+
     def metadata_client(self, pinned_root_key_id: str, *, publisher_ref: str | None = None) -> TrustedMetadataClient:
         if not _field(_DIGEST, pinned_root_key_id):
             raise TrustedMetadataError("Application federation requires a pinned metadata root")
-        path = self.registry.root / "trusted-metadata" / (pinned_root_key_id.removeprefix("sha256:") + ".json")
+        path = self._trust_state_directory / (pinned_root_key_id.removeprefix("sha256:") + ".json")
         return TrustedMetadataClient(path, pinned_root_key_id=pinned_root_key_id, pinned_publisher_ref=publisher_ref)
 
     def _catalog_input_slots(self, client: TrustedMetadataClient) -> tuple[Path, Path]:
@@ -301,6 +305,31 @@ class ApplicationFederationProjection:
             "public_release_count": recorded["public_release_count"], "projected_public_release_count": count,
         }
 
+    def catalog_diagnostics_page(self, *, limit: int, after: str | None = None,
+                                 now: datetime | None = None) -> dict[str, Any]:
+        """List the receiver's persisted trust heads in stable root-key order."""
+        if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS:
+            raise ValueError("invalid Application catalog diagnostics limit")
+        if after is not None and not _field(_DIGEST, after):
+            raise ValueError("invalid Application catalog diagnostics continuation")
+        as_of = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        roots = []
+        try:
+            for entry in self._trust_state_directory.iterdir():
+                pin = "sha256:" + entry.stem
+                if (entry.suffix == ".json" and _field(_DIGEST, pin) and pin > (after or "")
+                        and not entry.is_symlink() and entry.is_file()):
+                    roots.append(pin)
+        except FileNotFoundError:
+            roots = []
+        roots.sort()
+        return {
+            "schema": "adaos.application.federated_catalog_diagnostics_page.v1",
+            "as_of": as_of.isoformat(),
+            "catalogs": [self.catalog_diagnostics(pin, now=as_of) for pin in roots[:limit]],
+            "next_after_metadata_root_key_id": roots[limit - 1] if len(roots) > limit else None,
+        }
+
     def observe_release(
         self, pinned_root_key_id: str, application_id: str, release_digest: str, *, now: datetime | None = None,
     ) -> dict[str, Any]:
@@ -309,6 +338,7 @@ class ApplicationFederationProjection:
         digest = client.accepted_bundle_digest()
         if digest is None:
             return {"state": "not_observed"}
+        receipt = None
         with self.registry.navigation._read() as con:
             row = con.execute("""
                 SELECT origin_ref,observed_at,expires_at,payload_digest,payload_json
@@ -316,11 +346,18 @@ class ApplicationFederationProjection:
                 WHERE fact_id=? AND authority_ref=? AND fact_family=? AND replay_key=? AND trust_status='verified'
                 """, (_fact_id(authority, application_id, release_digest), authority,
                       _RELEASE_FAMILY, digest)).fetchone() if con else None
+            if row is None and con is not None:
+                receipt = _catalog_receipt(self.registry._get_meta(con, _catalog_key(authority)))
         if client.accepted_bundle_digest() != digest:
             return {"state": "changing"}
+        observed_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         if row is None:
+            if receipt is None or receipt[0]["bundle_digest"] != digest:
+                return {"state": "pending"}
+            if observed_at >= receipt[1]:
+                return {"state": "stale", "reason_code": "federated_catalog_expired"}
             return {"state": "not_observed"}
-        if (now or datetime.now(timezone.utc)).astimezone(timezone.utc) >= datetime.fromisoformat(row["expires_at"]):
+        if observed_at >= datetime.fromisoformat(row["expires_at"]):
             return {"state": "stale"}
         record = json.loads(row["payload_json"])
         if (not isinstance(record, dict) or set(record) != _RELEASE_SUMMARY_FIELDS

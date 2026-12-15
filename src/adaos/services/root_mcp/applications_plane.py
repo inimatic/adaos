@@ -3811,7 +3811,8 @@ def _registry_read_error(status: str, reason: str | None) -> RootMcpToolError:
                                      "retryable": status == "unavailable" and reason in {
                                          "catalog_projection_pending", "catalog_changed_during_read",
                                          "registry_rebuilding", "registry_read_failed", "registry_profile_unprepared",
-                                         "federated_catalog_changed_during_read", "federated_release_read_failed",
+                                         "federated_catalog_projection_pending", "federated_catalog_changed_during_read",
+                                         "federated_release_read_failed",
                                          "cbs_summary_changed_during_read", "cbs_summary_read_failed",
                                          "cbs_requirements_changed_during_read", "cbs_requirements_read_failed",
                                          "cbs_workspace_lock_changed_during_read", "addressed_projection_pending",

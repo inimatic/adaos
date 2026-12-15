@@ -20,6 +20,7 @@ from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_
 METADATA_SCHEMA = "adaos.application.trusted_metadata.v1"
 _ROLES = ("root", "targets", "snapshot", "freshness")
 _PUBLISHER_REF = re.compile(r"subnet:[a-z0-9][a-z0-9_.-]{0,127}")
+_BUNDLE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 class TrustedMetadataError(RuntimeError):
@@ -555,7 +556,12 @@ class TrustedMetadataClient:
 
     def accepted_bundle_digest(self) -> str | None:
         state = self._state()
-        return state.get("last_bundle_digest") if state.get("pinned_root_key_id") == self.pinned_root_key_id else None
+        if state.get("pinned_root_key_id") != self.pinned_root_key_id:
+            return None
+        digest = state.get("last_bundle_digest")
+        if digest is not None and (not isinstance(digest, str) or not _BUNDLE_DIGEST.fullmatch(digest)):
+            raise TrustedMetadataError("metadata client bundle digest is invalid")
+        return digest
 
     def verify_catalog(
         self,

@@ -95,6 +95,62 @@ def test_federated_catalog_diagnostics_explain_an_unprojected_trust_cut(tmp_path
     assert federation.catalog_diagnostics(pin, now=expires)["status"] == "stale"
 
 
+def test_federated_diagnostics_pages_all_persisted_trust_heads(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from test_application_trusted_metadata import _authority, _target
+
+    projection = ApplicationRegistryProjection(tmp_path / "receiver")
+    federation = projection.federation
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: projection.state_dir))
+    api = FastAPI()
+    api.include_router(registry_api.router, prefix="/api/application-registry")
+    api.dependency_overrides[registry_api.get_ctx] = lambda: ctx
+    monkeypatch.setenv("ADAOS_TOKEN", "federation-diagnostics-token")
+    client = TestClient(api)
+    auth = {"X-AdaOS-Token": "federation-diagnostics-token"}
+    route = "/api/application-registry/diagnostics/federation/catalogs"
+    assert client.get(route).status_code == 401
+    assert client.get(route, params={"limit": 0}, headers=auth).status_code == 422
+    assert client.get(route, params={"after_metadata_root_key_id": "invalid"}, headers=auth).status_code == 422
+    assert client.get(route, headers=auth).json()["catalogs"] == []
+
+    as_of = datetime.now(timezone.utc)
+    issuers = {state: _authority(tmp_path / state) for state in ("current", "pending", "stale")}
+    pins = {state: issuer.signers["root"].key_id for state, issuer in issuers.items()}
+    for state, issuer in issuers.items():
+        published_at = as_of - timedelta(hours=2) if state == "stale" else as_of
+        bundle = issuer.publish((_target(issuer),), now=published_at, freshness_hours=1)
+        if state == "pending":
+            federation.metadata_client(pins[state]).verify_catalog(bundle, now=published_at)
+        else:
+            assert federation.import_catalog(pins[state], bundle, now=published_at) == 1
+
+    page = client.get(route, params={"limit": 2}, headers=auth).json()
+    assert page["schema"] == "adaos.application.federated_catalog_diagnostics_page.v1"
+    assert len(page["catalogs"]) == 2
+    assert page["next_after_metadata_root_key_id"] == page["catalogs"][-1]["metadata_root_key_id"]
+    following = client.get(route, params={"limit": 2, "after_metadata_root_key_id": page["next_after_metadata_root_key_id"]},
+                           headers=auth).json()
+    assert following["next_after_metadata_root_key_id"] is None
+    catalogs = page["catalogs"] + following["catalogs"]
+    assert [row["metadata_root_key_id"] for row in catalogs] == sorted(pins.values())
+    assert {row["status"]: row["metadata_root_key_id"] for row in catalogs} == pins
+    assert catalogs == [federation.catalog_diagnostics(pin, now=as_of) for pin in sorted(pins.values())]
+
+    stale = issuers["stale"]
+    assert federation.import_catalog(pins["stale"], stale.publish((_target(stale),), now=as_of), now=as_of) == 1
+    refreshed = {row["metadata_root_key_id"]: row for row in client.get(route, headers=auth).json()["catalogs"]}
+    assert refreshed[pins["stale"]]["status"] == "current"
+    assert all(refreshed[row["metadata_root_key_id"]] == row for row in catalogs if row["status"] != "stale")
+    assert ApplicationStore(projection.state_dir).list_installations() == ()
+
+    pending_path = federation.metadata_client(pins["pending"]).state_path
+    damaged = json.loads(pending_path.read_text(encoding="utf-8"))
+    pending_path.write_text(json.dumps({**damaged, "last_bundle_digest": []}), encoding="utf-8")
+    statuses = {row["metadata_root_key_id"]: row["status"] for row in client.get(route, headers=auth).json()["catalogs"]}
+    assert statuses == {pins["current"]: "current", pins["pending"]: "unavailable", pins["stale"]: "current"}
+
+
 def test_application_registry_diagnostics_api_surfaces_invalid_database(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     db_path = state_dir / "applications" / "registry.sqlite3"

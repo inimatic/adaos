@@ -1464,8 +1464,22 @@ def test_federated_release_read_uses_authenticated_mcp_and_sdk(catalog, tmp_path
         "reason_code": "federated_release_expired", "read_status": "stale", "retryable": False,
     }
     assert not expired["response"].get("result")
+    expired_absence = call_http(tool_id, arguments=arguments | {"metadata_root_key_id": expired_root,
+                        "application_id": "uncatalogued_application"},
+                        capability_profile="ApplicationsCatalogReader", actor="skill:mail_reader")
+    assert expired_absence["response"]["error"]["details"] == {
+        "reason_code": "federated_catalog_expired", "read_status": "stale", "retryable": False,
+    }
 
     updated = authority.publish((_target(authority, status="yanked"),), now=now)
+    projection.federation.metadata_client(root).verify_catalog(updated, now=now)
+    pending = call_http(tool_id, arguments=arguments, capability_profile="ApplicationsCatalogReader",
+                        actor="skill:mail_reader")["response"]
+    assert not pending["ok"] and pending["error"]["details"] == {
+        "reason_code": "federated_catalog_projection_pending", "read_status": "unavailable", "retryable": True,
+    }
+    sdk_pending = sdk.read_federated_application_release(application.application_id, release.release_digest, metadata_root_key_id=root)
+    assert sdk_pending["error"] == pending["error"]
     projection.federation.import_catalog(root, updated, now=now)
     changed = call_http(tool_id, arguments=arguments | {"read": {"mode": "exact", "cut": cut}},
                         capability_profile="ApplicationsCatalogReader", actor="skill:mail_reader")

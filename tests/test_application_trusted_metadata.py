@@ -333,6 +333,9 @@ def test_federated_catalog_keeps_only_signed_public_release_facts(tmp_path: Path
     assert registry.federation.observe_release(
         root, public["application_id"], public["release_digest"], now=NOW + timedelta(hours=1),
     ) == {"state": "stale"}
+    assert registry.federation.observe_release(
+        root, private["application_id"], private["release_digest"], now=NOW + timedelta(hours=1),
+    ) == {"state": "stale", "reason_code": "federated_catalog_expired"}
     assert registry.federation.import_catalog(root, bundle, now=NOW + timedelta(minutes=5)) == 1
     assert registry.federation.observe_release(
         root, public["application_id"], public["release_digest"], now=NOW + timedelta(minutes=5),
@@ -357,7 +360,7 @@ def test_federated_projection_cannot_outlive_the_receiving_cores_trust_cut(tmp_p
     with pytest.raises(TrustedMetadataError, match="yanked"):
         _verify(federation.metadata_client(root), removed, now=later)
     assert federation.observe_release(root, public["application_id"], public["release_digest"], now=later) == {
-        "state": "not_observed",
+        "state": "pending",
     }
     with pytest.raises(TrustedMetadataError, match="accepted signed Application catalog input is unavailable"):
         federation.repair_catalog(root, now=later)
@@ -369,7 +372,7 @@ def test_federated_projection_cannot_outlive_the_receiving_cores_trust_cut(tmp_p
     with pytest.raises(NavigationProjectionUnavailable, match="registry_write_failed"):
         federation.import_catalog(root, removed, now=later)
     assert federation.observe_release(root, public["application_id"], public["release_digest"], now=later) == {
-        "state": "not_observed",
+        "state": "pending",
     }
     with closing(registry._connect()) as con, con:
         con.execute("DROP TRIGGER reject_refresh")
