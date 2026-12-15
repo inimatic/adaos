@@ -2080,14 +2080,18 @@ class ApplicationStore:
         *,
         expected_revision: int,
     ) -> ApplicationAccessGrant:
+        from adaos.services.application_launcher_events import publish_application_launcher_access_changed
+
         self.get_application(value.application_id)
-        return self._save_revisioned(
+        saved = self._save_revisioned(
             "application_access_grants",
             value.grant_id,
             value,
             expected_revision=expected_revision,
             loader=ApplicationAccessGrant.from_mapping,
         )
+        publish_application_launcher_access_changed(saved.subject_ref)
+        return saved
 
     def append_application_access_audit(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return self.append_application_access_audits((payload,))[0]

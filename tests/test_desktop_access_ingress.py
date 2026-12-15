@@ -502,6 +502,28 @@ def test_operation_dashboard_change_reaches_only_the_current_desktop_owner(autho
     assert not desktop_event_allowed(paired, message)
 
 
+def test_launcher_change_reaches_the_current_subject_without_access_metadata(authority):
+    from adaos.services.application_launcher_events import APPLICATION_LAUNCHER_ACCESS_CHANGED_TOPIC
+    from adaos.services.desktop_access import desktop_event_message
+
+    owner = DesktopPrincipal(authority.access.owner)
+    visitor = SubjectRef("user", "visitor")
+    session = SubjectRef("session", "application-launcher-visitor")
+    authority.share(owner, "b", visitor)
+    authority.access.put_session(SessionKey(session_id=session.id, key_id="paired", subject=visitor))
+    paired = DesktopPrincipal(session, session.id)
+    message = {"kind": APPLICATION_LAUNCHER_ACCESS_CHANGED_TOPIC, "payload": {"subject_ref": visitor.ref()}}
+
+    assert desktop_event_message(paired, message) == {"kind": APPLICATION_LAUNCHER_ACCESS_CHANGED_TOPIC, "payload": {}}
+    alternate = {"type": APPLICATION_LAUNCHER_ACCESS_CHANGED_TOPIC, "payload": message["payload"]}
+    assert desktop_event_message(paired, alternate) == {"type": APPLICATION_LAUNCHER_ACCESS_CHANGED_TOPIC, "payload": {}}
+    assert desktop_event_message(owner, message) is None
+    assert desktop_event_message(DesktopPrincipal(SubjectRef("user", "unrelated")), message) is None
+    assert message["payload"] == {"subject_ref": visitor.ref()}
+    authority.access.revoke_session(session.id, actor=owner.actor)
+    assert desktop_event_message(paired, message) is None
+
+
 def test_raw_ws_p2p_commands_cannot_wrap_system_events_or_spoof_target(authority):
     visitor = DesktopPrincipal(SubjectRef('user', 'visitor'))
     authority.share(DesktopPrincipal(authority.access.owner), 'b', visitor.actor)

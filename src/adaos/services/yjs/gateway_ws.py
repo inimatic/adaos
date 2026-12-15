@@ -3877,11 +3877,15 @@ def _enqueue_ws_event_message(websocket: WebSocket, message: dict[str, Any]) -> 
 
 
 async def _send_ws_event_message(websocket: WebSocket, message: dict[str, Any]) -> None:
-    from adaos.services.desktop_access import desktop_event_allowed
-    if not await asyncio.to_thread(desktop_event_allowed, getattr(websocket, "scope", {}).get("adaos_desktop_principal"), message):
+    from adaos.services.desktop_access import desktop_event_message
+
+    outgoing = await asyncio.to_thread(
+        desktop_event_message, getattr(websocket, "scope", {}).get("adaos_desktop_principal"), message,
+    )
+    if outgoing is None:
         return
     try:
-        await websocket.send_text(json.dumps(message))
+        await websocket.send_text(json.dumps(outgoing))
     except (WebSocketDisconnect, RuntimeError):
         topics = _unregister_ws_event_subscriptions(websocket)
         await _notify_ws_subscription_change(websocket, topics, "unsubscribed")
