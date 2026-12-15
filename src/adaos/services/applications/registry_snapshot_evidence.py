@@ -17,8 +17,6 @@ from adaos.services.mutation_lock import MutationLockTimeout
 from adaos.services.node_maintenance.migration import producer_admission
 from adaos.services.realtime_runtime_binding import confirmed_operator_stop
 
-from .recovery_budget import MIN_FREE_BYTES, plain
-
 if TYPE_CHECKING:
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
@@ -28,11 +26,20 @@ _REPLACEMENT_SCHEMA = "adaos.application.registry_snapshot_replacement.v1"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _CHUNK_BYTES = 1024 * 1024
 _RECEIPT_BYTES = 16 * 1024
+_MIN_FREE_BYTES = 8 * 1024**3
+
+
+def _plain_evidence_entry(path: Path) -> os.stat_result:
+    info = path.lstat()
+    reparse_point = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & reparse_point:
+        raise ValueError("Linked recovery data requires owner review")
+    return info
 
 
 def _file_identity(path: Path) -> tuple[int, int, int, int, int] | None:
     try:
-        info = plain(path)
+        info = _plain_evidence_entry(path)
     except FileNotFoundError:
         return None
     if not stat.S_ISREG(info.st_mode):
@@ -70,7 +77,7 @@ def _file_record(path: Path) -> dict[str, Any] | None:
 
 
 def _retained_receipt(destination: Path, record_id: str, expected_names: tuple[str, ...]) -> dict[str, Any]:
-    if not stat.S_ISDIR(plain(destination).st_mode):
+    if not stat.S_ISDIR(_plain_evidence_entry(destination).st_mode):
         raise ValueError("Invalid registry snapshot evidence directory")
     receipt = destination / "receipt.json"
     identity = _file_identity(receipt)
@@ -118,7 +125,7 @@ def preserve_invalid_registry_snapshot(registry: ApplicationRegistryProjection, 
 
         destination.parent.mkdir(parents=True, exist_ok=True)
         required = sum(info[-1] for info in identities if info is not None) + _RECEIPT_BYTES
-        if shutil.disk_usage(destination.parent).free - required < MIN_FREE_BYTES:
+        if shutil.disk_usage(destination.parent).free - required < _MIN_FREE_BYTES:
             raise ValueError("Registry snapshot capture would exceed the recovery volume reserve")
         staging = destination.parent / f".capture-{uuid4().hex}"
         staging.mkdir(mode=0o700)
@@ -217,7 +224,7 @@ def _replace_under_stopped_supervisor(registry: ApplicationRegistryProjection, r
         files = (shm, wal, database)
         staging = registry.root / f".snapshot-replacement-{record_id.removeprefix('sha256:')}"
         if staging.exists() or staging.is_symlink():
-            if not resuming or not stat.S_ISDIR(plain(staging).st_mode):
+            if not resuming or not stat.S_ISDIR(_plain_evidence_entry(staging).st_mode):
                 raise ValueError("Registry snapshot replacement staging is unavailable")
         verified = []
         for path in files:
