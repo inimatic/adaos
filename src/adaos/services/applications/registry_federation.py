@@ -14,7 +14,7 @@ from adaos.domain.artifact_release import canonical_json_bytes, canonical_payloa
 from adaos.ports.resource_registry import MAX_REGISTRY_PAGE_ITEMS, MAX_REGISTRY_RESOURCE_REF_LENGTH
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, mutation_lock, read_atomic_json
 
-from .trusted_metadata import TrustedMetadataClient, TrustedMetadataError, VerifiedApplicationTargets
+from .trusted_metadata import PUBLIC_CATALOG_CHANNELS, TrustedMetadataClient, TrustedMetadataError, VerifiedApplicationTargets
 from .trusted_metadata_delta import CATALOG_DELTA_SCHEMA, CatalogDeltaBaseUnavailable, expand_catalog_delta
 
 if TYPE_CHECKING:
@@ -42,6 +42,24 @@ def _fact_id(authority: str, application_id: str, release_digest: str) -> str:
 
 def _field(pattern: re.Pattern[str], value: Any) -> bool:
     return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def _channel_pointer_summary_is_valid(value: Any) -> bool:
+    if not isinstance(value, list) or not 1 <= len(value) <= len(PUBLIC_CATALOG_CHANNELS):
+        return False
+    channels = set()
+    for row in value:
+        if (not isinstance(row, dict) or set(row) != {"channel", "pointer_digest", "published_at"}
+                or row["channel"] not in PUBLIC_CATALOG_CHANNELS or not _field(_DIGEST, row["pointer_digest"])):
+            return False
+        try:
+            published_at = datetime.fromisoformat(row["published_at"])
+        except (TypeError, ValueError):
+            return False
+        if published_at.tzinfo is None or published_at.isoformat() != row["published_at"]:
+            return False
+        channels.add(row["channel"])
+    return len(channels) == len(value)
 
 
 def _catalog_key(authority: str) -> str:
@@ -116,11 +134,18 @@ def _public_releases(snapshot: VerifiedApplicationTargets) -> list[dict[str, Any
             status = "emergency_disabled"
         elif publisher_key in snapshot.revoked_publisher_keys:
             status = "publisher_key_revoked"
-        records.append({
+        record: dict[str, Any] = {
             "application_id": application_id, "release_digest": release_digest,
             "publisher_ref": publisher, "version": version,
             "declared_channels": sorted(set(channels)), "status": status,
-        })
+        }
+        if pointers := snapshot.channel_pointers.get(key):
+            record["channel_pointers"] = [{
+                "channel": pointer.channel,
+                "pointer_digest": canonical_payload_digest(pointer.to_dict()),
+                "published_at": datetime.fromisoformat(pointer.updated_at).isoformat(),
+            } for pointer in pointers]
+        records.append(record)
     return records
 
 
@@ -360,7 +385,8 @@ class ApplicationFederationProjection:
         if observed_at >= datetime.fromisoformat(row["expires_at"]):
             return {"state": "stale"}
         record = json.loads(row["payload_json"])
-        if (not isinstance(record, dict) or set(record) != _RELEASE_SUMMARY_FIELDS
+        if (not isinstance(record, dict) or set(record) - {"channel_pointers"} != _RELEASE_SUMMARY_FIELDS
+                or ("channel_pointers" in record and not _channel_pointer_summary_is_valid(record["channel_pointers"]))
                 or canonical_payload_digest(record) != row["payload_digest"]
                 or record["application_id"] != application_id or record["release_digest"] != release_digest
                 or record["publisher_ref"] != row["origin_ref"]):

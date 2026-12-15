@@ -16,16 +16,13 @@ from adaos.services.root.client import RootHttpError
 
 from .distribution import ApplicationDistributionError, ApplicationDistributionService
 from .distribution_journal import DistributionOperationJournal
-from .trusted_metadata import TrustedMetadataAuthority, TrustedMetadataError
+from .trusted_metadata import PUBLIC_CATALOG_CHANNELS, TrustedMetadataAuthority, TrustedMetadataError
 from .trusted_metadata_delta import build_catalog_delta
-
-
-_CHANNELS = ("stable", "prerelease")
 
 
 def _published_channels(distribution: ApplicationDistributionService, project_id: str) -> tuple[ChannelPointer, ...]:
     current = []
-    for channel in _CHANNELS:
+    for channel in PUBLIC_CATALOG_CHANNELS:
         try:
             pointer = distribution.remote.get_channel(project_id, channel)
         except FileNotFoundError:
@@ -61,6 +58,9 @@ def _release_target(
     plan = distribution.remote.get_release(application.legacy_project_id, release_digest)
     if plan.release != release.project_release:
         raise ApplicationDistributionError("Root release differs from the immutable publisher release")
+    if any((pointer.source_revision, pointer.source_branch) != (plan.release.source_ref.revision, plan.release.source_branch)
+           for pointer in pointers):
+        raise ApplicationDistributionError("public channel source differs from the immutable release")
     _, binding = distribution._provenance(plan)
     attestation_digest = binding.attestation_set_digest
     if not attestation_digest or attestation_digest != operation.get("attestation_set_digest"):
@@ -80,6 +80,7 @@ def _release_target(
         attestation_set_digest=attestation_digest,
     )
     target["provenance_refs"] = [attestation_digest]
+    target["channel_pointers"] = [pointer.to_dict() for pointer in sorted(pointers, key=lambda value: value.channel)]
     return target, candidate_id, canonical_payload_digest(operation)
 
 

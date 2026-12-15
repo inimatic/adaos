@@ -15,6 +15,7 @@ from adaos.services.applications import (
     TrustedMetadataClient,
     TrustedMetadataError,
 )
+from adaos.services.artifact_pipeline.channels import ChannelPointer
 
 
 NOW = datetime(2026, 9, 5, 12, 0, tzinfo=timezone.utc)
@@ -73,10 +74,11 @@ def _records() -> tuple[Application, ApplicationRelease]:
     return application, release
 
 
-def _authority(tmp_path: Path) -> TrustedMetadataAuthority:
+def _authority(tmp_path: Path, *, publisher_ref: str | None = None) -> TrustedMetadataAuthority:
     return TrustedMetadataAuthority(
         tmp_path / "metadata",
         signers={role: MetadataSigner.generate(role) for role in ("root", "targets", "snapshot", "freshness")},
+        publisher_ref=publisher_ref,
     )
 
 
@@ -90,6 +92,17 @@ def _target(authority: TrustedMetadataAuthority, *, status: str = "active"):
         attestation_set_digest=ATTESTATION_DIGEST,
         status=status,
     )
+
+
+def _target_with_confirmed_stable(authority: TrustedMetadataAuthority):
+    target = _target(authority)
+    _, release = _records()
+    project = release.project_release
+    target["channel_pointers"] = [ChannelPointer(
+        project_id=project.project_id, channel="stable", release=f"{project.project_id}@{project.version}",
+        release_digest=release.release_digest, source_revision=project.source_ref.revision, updated_at=NOW.isoformat(),
+    ).to_dict()]
+    return target
 
 
 def _client(tmp_path: Path, authority: TrustedMetadataAuthority) -> TrustedMetadataClient:
@@ -342,6 +355,32 @@ def test_federated_catalog_keeps_only_signed_public_release_facts(tmp_path: Path
     ) == value
     with pytest.raises(FileNotFoundError):
         ApplicationStore(state).get_application(public["application_id"])
+
+
+def test_invalid_confirmed_channel_cannot_advance_receiver_trust(tmp_path, monkeypatch):
+    from adaos.services.applications import trusted_metadata
+
+    authority = _authority(tmp_path, publisher_ref="subnet:publisher")
+    client = _client(tmp_path, authority)
+    current = _target_with_confirmed_stable(authority)
+    accepted = client.verify_catalog(authority.publish((current,), now=NOW), now=NOW)
+    wrong_digest = "sha256:" + "e" * 64
+    duplicate = current | {"release_digest": wrong_digest, "channel_pointers": [
+        current["channel_pointers"][0] | {"release_digest": wrong_digest},
+    ]}
+    with pytest.raises(TrustedMetadataError, match="multiple pointers"):
+        authority.publish((current, duplicate), now=NOW)
+    invalid = current | {"channel_pointers": [
+        current["channel_pointers"][0] | {"release_digest": wrong_digest},
+    ]}
+    with pytest.raises(TrustedMetadataError, match="differs from the signed release"):
+        authority.publish((invalid,), now=NOW)
+    with monkeypatch.context() as signer:
+        signer.setattr(trusted_metadata, "_confirmed_channel_pointers", lambda *_: {})
+        inconsistent = authority.publish((invalid,), now=NOW)
+    with pytest.raises(TrustedMetadataError, match="differs from the signed release"):
+        client.verify_catalog(inconsistent, now=NOW)
+    assert client.accepted_bundle_digest() == accepted.bundle_digest
 
 
 def test_federated_projection_cannot_outlive_the_receiving_cores_trust_cut(tmp_path: Path) -> None:

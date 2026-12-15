@@ -20,6 +20,7 @@ from adaos.services.applications.registry_read import (
     cbs_summary_read_profile, federated_release_read_profile,
     package_impact_read_profile,
 )
+from adaos.services.applications.trusted_metadata import PUBLIC_CATALOG_CHANNELS
 
 from .model import (
     ROOT_MCP_RESPONSE_SCHEMA,
@@ -101,6 +102,11 @@ def _federated_release_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
         "declared_channels": {"type": "array", "items": application_id, "maxItems": 16, "uniqueItems": True},
         "status": {"enum": list(FEDERATED_RELEASE_STATUSES)},
     }
+    required_release_fields = list(release)
+    pointer = {"channel": {"enum": list(PUBLIC_CATALOG_CHANNELS)}, "pointer_digest": digest,
+               "published_at": {"type": "string", "format": "date-time"}}
+    release["channel_pointers"] = {"type": "array", "minItems": 1, "maxItems": len(PUBLIC_CATALOG_CHANNELS),
+                                   "items": schema_object(properties=pointer, required=list(pointer))}
     observation = {
         "state": {"const": "current"},
         "authority_ref": {"type": "string", "pattern": "^metadata-root:sha256:[0-9a-f]{64}$"},
@@ -108,14 +114,15 @@ def _federated_release_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
         "observed_at": {"type": "string", "format": "date-time"},
         "expires_at": {"type": "string", "format": "date-time"},
         "bundle_digest": digest,
-        "release": schema_object(properties=release, required=list(release)),
+        "release": schema_object(properties=release, required=required_release_fields),
     }
     return RootMcpToolContract(
         id="applications.observe_federated_release", title="Observe a signed public Application release",
         surface=RootMcpSurface.OPERATIONS, stability="experimental", required_capability="applications.read",
         summary=("Read one public release from a metadata root already admitted by this Core. "
                  "Supports current reads and exact reads at a still-current cut. Reports signed availability "
-                 "and declared channels. Installation, selection and access use their own authority."),
+                 "and declared channels. Publisher exports may include verified pointers for that generation. "
+                 "Installation, selection and access use their own authority."),
         input_schema=schema_object(properties={
             "application_id": application_id, "release_digest": digest, "metadata_root_key_id": digest,
             "read": _registry_read_schema(),

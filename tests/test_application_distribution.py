@@ -412,6 +412,7 @@ def test_export_federated_catalog_signs_only_committed_root_channels(tmp_path: P
 
     from typer.testing import CliRunner
     from adaos.apps.cli.commands import applications as cli
+    from adaos.domain.artifact_release import canonical_payload_digest
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications import runtime
     from adaos.services.applications.federated_catalog_publisher import export_federated_catalog
@@ -447,6 +448,9 @@ def test_export_federated_catalog_signs_only_committed_root_channels(tmp_path: P
     assert {digest: target["channels"] for digest, target in targets.items()} == {
         stable.release_digest: ["stable"], beta.release_digest: ["prerelease"],
     }
+    native_beta_pointer = remote.get_channel("recipes", "prerelease").to_dict()
+    assert targets[beta.release_digest]["channel_pointers"] == [native_beta_pointer]
+    assert targets[stable.release_digest]["channel_pointers"] == [remote.get_channel("recipes", "stable").to_dict()]
     assert all(target["application_id"] == "app_recipes" and target["addressed_report_ids"] == []
                and target["provenance_refs"] == [target["attestation_set_digest"]] for target in targets.values())
     assert (remote.upload_writes, remote.channel_writes) == writes_before and store.list_installations() == installs_before
@@ -454,7 +458,10 @@ def test_export_federated_catalog_signs_only_committed_root_channels(tmp_path: P
     with pytest.raises(TrustedMetadataError, match="pinned publisher scope"):
         receiver.import_catalog(pin, bundle, publisher_ref="subnet:other")
     assert receiver.import_catalog(pin, bundle, publisher_ref=publisher) == 2
-    assert receiver.observe_release(pin, "app_recipes", beta.release_digest)["release"]["declared_channels"] == ["prerelease"]
+    beta_observation = receiver.observe_release(pin, "app_recipes", beta.release_digest)["release"]
+    assert beta_observation["declared_channels"] == ["prerelease"]
+    assert beta_observation["channel_pointers"] == [{"channel": "prerelease",
+        "pointer_digest": canonical_payload_digest(native_beta_pointer), "published_at": native_beta_pointer["updated_at"]}]
 
     previous_channel = remote.get_channel
     with monkeypatch.context() as mismatch:

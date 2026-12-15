@@ -11,7 +11,7 @@ from copy import deepcopy
 from functools import lru_cache
 import json
 from pathlib import Path
-from typing import Annotated, Any, Iterable, Literal, Required, TypedDict
+from typing import Annotated, Any, Iterable, Literal, NotRequired, Required, TypedDict
 import uuid
 
 from adaos.domain.application import RuntimeSelection, utc_now
@@ -160,12 +160,19 @@ class ApplicationCatalogEntryEnvelope(TypedDict, total=False):
     meta: dict[str, Any]
 
 
+class FederatedApplicationChannelPointer(TypedDict):
+    channel: Literal["stable", "prerelease"]
+    pointer_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    published_at: Annotated[str, {"format": "date-time"}]
+
+
 class FederatedApplicationRelease(TypedDict):
     application_id: str
     release_digest: str
     publisher_ref: str
     version: str
     declared_channels: Annotated[list[str], {"maxItems": 16}]
+    channel_pointers: NotRequired[Annotated[list[FederatedApplicationChannelPointer], {"minItems": 1, "maxItems": 2}]]
     status: Annotated[str, {"enum": list(FEDERATED_RELEASE_STATUSES)}]
 
 

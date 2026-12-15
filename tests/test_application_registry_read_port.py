@@ -1382,20 +1382,22 @@ def test_federated_release_read_uses_authenticated_mcp_and_sdk(catalog, tmp_path
     from jsonschema import Draft202012Validator
 
     from adaos.apps.api import server as api_server
+    from adaos.domain.artifact_release import canonical_payload_digest
     from adaos.services import runtime_executor
     from adaos.services.root_mcp.applications_plane import contracts
-    from test_application_trusted_metadata import NOW, _authority, _records, _target
+    from test_application_trusted_metadata import NOW, _authority, _records, _target, _target_with_confirmed_stable
 
     store, projection, _ = catalog
     original_applications = store.list_applications()
     original_installations = store.list_installations()
     _mcp_fixture(catalog, monkeypatch)
-    authority = _authority(tmp_path)
+    authority = _authority(tmp_path, publisher_ref="subnet:publisher")
     root = authority.signers["root"].key_id
     application, release = _records()
     now = datetime.now(timezone.utc)
     private = dict(_target(authority), application_id="private_foreign", visibility="private")
-    projection.federation.import_catalog(root, authority.publish((_target(authority), private), now=now), now=now)
+    public = _target_with_confirmed_stable(authority)
+    projection.federation.import_catalog(root, authority.publish((public, private), now=now), now=now)
 
     monkeypatch.setenv("ADAOS_TOKEN", "fixture-local-token")
     monkeypatch.setattr(api_server, "get_ctx", lambda: SimpleNamespace(config=SimpleNamespace(subnet_id="publisher")))
@@ -1432,13 +1434,17 @@ def test_federated_release_read_uses_authenticated_mcp_and_sdk(catalog, tmp_path
     assert result["observation"]["release"] == {
         "application_id": application.application_id, "release_digest": release.release_digest,
         "publisher_ref": application.publisher_ref, "version": release.project_release.version,
-        "declared_channels": ["stable"], "status": "active",
+        "declared_channels": ["stable"], "status": "active", "channel_pointers": [{
+            "channel": "stable", "pointer_digest": canonical_payload_digest(public["channel_pointers"][0]),
+            "published_at": NOW.isoformat(),
+        }],
     }
     cut = result["registry"]["cut"]
     observed = sdk.read_federated_application_release(
         application.application_id, release.release_digest, metadata_root_key_id=root,
         read={"mode": "exact", "cut": cut})
     assert observed["ok"] and observed["result"]["registry"]["cut"] == cut
+    assert observed["result"]["observation"] == result["observation"]
     assert capabilities == ["applications.read"]
     assert store.list_installations() == original_installations
     assert store.list_applications() == original_applications

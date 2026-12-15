@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Callable, Iterable, Mapping
 
 from cryptography.exceptions import InvalidSignature
@@ -14,10 +15,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 
 from adaos.domain.application import Application, ApplicationRelease
 from adaos.domain.artifact_release import canonical_json_bytes, canonical_payload_digest, sha256_digest
+from adaos.services.artifact_pipeline.channels import ChannelError, ChannelPointer
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
 
 
 METADATA_SCHEMA = "adaos.application.trusted_metadata.v1"
+PUBLIC_CATALOG_CHANNELS = ("stable", "prerelease")
 _ROLES = ("root", "targets", "snapshot", "freshness")
 _PUBLISHER_REF = re.compile(r"subnet:[a-z0-9][a-z0-9_.-]{0,127}")
 _BUNDLE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -45,6 +48,49 @@ def _time(value: str, *, field: str) -> datetime:
 
 def _iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _confirmed_channel_pointers(
+    targets: Iterable[Mapping[str, Any]], publisher_ref: str | None,
+) -> Mapping[tuple[str, str], tuple[ChannelPointer, ...]]:
+    indexed = {}
+    addresses = set()
+    for target in targets:
+        if "channel_pointers" not in target:
+            continue
+        raw = target["channel_pointers"]
+        application_id = target.get("application_id")
+        digest = target.get("release_digest")
+        if (publisher_ref is None or target.get("publisher_ref") != publisher_ref or target.get("visibility") != "public"
+                or not isinstance(application_id, str) or not application_id
+                or not isinstance(digest, str) or not _BUNDLE_DIGEST.fullmatch(digest)
+                or not isinstance(raw, list) or not 1 <= len(raw) <= len(PUBLIC_CATALOG_CHANNELS)):
+            raise TrustedMetadataError("confirmed channel pointers require a publisher-scoped public release")
+        pointers = []
+        for value in raw:
+            if not isinstance(value, Mapping):
+                raise TrustedMetadataError("invalid confirmed channel pointer")
+            try:
+                pointer = ChannelPointer.from_mapping(value)
+            except (ChannelError, TypeError, ValueError) as exc:
+                raise TrustedMetadataError("invalid confirmed channel pointer") from exc
+            if (pointer.to_dict() != value or pointer.channel not in PUBLIC_CATALOG_CHANNELS
+                    or pointer.project_id != target.get("legacy_project_id")
+                    or pointer.release != f"{pointer.project_id}@{target.get('version')}"
+                    or pointer.release_digest != digest):
+                raise TrustedMetadataError("confirmed channel pointer differs from the signed release")
+            address = (application_id, pointer.channel)
+            if address in addresses:
+                raise TrustedMetadataError("signed catalog has multiple pointers for one Application channel")
+            addresses.add(address)
+            pointers.append(pointer)
+        ordered = tuple(sorted(pointers, key=lambda pointer: pointer.channel))
+        if target.get("channels") != [pointer.channel for pointer in ordered]:
+            raise TrustedMetadataError("confirmed pointers differ from declared channel membership")
+        if (application_id, digest) in indexed:
+            raise TrustedMetadataError("signed catalog has multiple pointer targets for one Application release")
+        indexed[application_id, digest] = ordered
+    return MappingProxyType(indexed)
 
 
 @dataclass(frozen=True, slots=True)
@@ -265,6 +311,7 @@ class TrustedMetadataAuthority:
                 raise TrustedMetadataError("metadata root is expired")
             if self.publisher_ref is not None and any(item.get("publisher_ref") != self.publisher_ref for item in ordered_targets):
                 raise TrustedMetadataError("metadata target belongs to another publisher scope")
+            _confirmed_channel_pointers(ordered_targets, self.publisher_ref)
             targets_signed = {
                 "version": versions["targets"],
                 "expires_at": _iso(observed + timedelta(days=targets_days)),
@@ -347,6 +394,7 @@ class VerifiedApplicationTargets:
     targets: tuple[Mapping[str, Any], ...]
     revoked_publisher_keys: frozenset[str]
     disabled_applications: frozenset[str]
+    channel_pointers: Mapping[tuple[str, str], tuple[ChannelPointer, ...]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -531,6 +579,7 @@ class TrustedMetadataClient:
             raise TrustedMetadataError("targets metadata is invalid")
         if publisher_ref is not None and any(item.get("publisher_ref") != publisher_ref for item in targets):
             raise TrustedMetadataError("metadata target belongs to another publisher scope")
+        channel_pointers = _confirmed_channel_pointers(targets, publisher_ref)
         return _VerifiedGeneration(
             state={
                 "schema": "adaos.application.metadata_client_state.v1",
@@ -543,6 +592,7 @@ class TrustedMetadataClient:
             },
             targets=VerifiedApplicationTargets(
                 bundle_digest, observed_at, min(expiries.values()), tuple(targets), frozenset(revoked), frozenset(disabled),
+                channel_pointers,
             ),
             expired_roles=expired,
         )
