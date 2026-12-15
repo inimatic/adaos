@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -107,10 +108,69 @@ def test_registry_recovers_only_the_addressed_native_release_projection(tmp_path
 
     again = runner.invoke(dev_project.app, arguments)
     assert again.exit_code == 0 and json.loads(again.output)["changed"] is False
-    native.write_bytes(b"{}")
+    diagnostics = ["registry-diagnostics", *arguments[1:]]
+    current = runner.invoke(dev_project.app, diagnostics)
+    assert current.exit_code == 0, current.output
+    observed = json.loads(current.output)
+    binding = {"source_bytes_digest": "sha256:" + hashlib.sha256(original).hexdigest(),
+               "source_record_digest": expected["source_record_digest"],
+               "descriptor_digest": expected["descriptor_digest"],
+               "permission_profile_digest": wanted.permission_profile_digest}
+    assert observed["projection"]["last_known_good_binding"] == {"status": "current", **binding}
+    assert observed["source"]["permission_profile_digest"] == binding["permission_profile_digest"]
+
+    source_id, _ = nav._release_source_address(*target_ref)
+    with registry._connect() as con:
+        con.execute("DELETE FROM validation_report WHERE source_id=?", (source_id,))
+        con.execute("DELETE FROM projection_source WHERE source_id=?", (source_id,))
+    legacy = runner.invoke(dev_project.app, arguments)
+    assert legacy.exit_code == 0 and json.loads(legacy.output)["changed"] is True
+    assert nav.release_interface(*target_ref, current_source=True) == expected
+
+    invalid_payload = json.loads(original)
+    invalid_payload["permission_profile_digest"] = "sha256:" + "f" * 64
+    invalid_payload["acceptance_evidence"][0]["note"] = "private release source text"
+    invalid_bytes = json.dumps(invalid_payload).encode()
+    native.write_bytes(invalid_bytes)
+    stale = runner.invoke(dev_project.app, diagnostics)
+    assert stale.exit_code == 0, stale.output
+    assert "private release source text" not in stale.output
+    observed = json.loads(stale.output)
+    assert observed["source"]["status"] == "invalid"
+    assert observed["projection"]["validation_status"] == "valid"
+    assert observed["projection"]["last_known_good_binding"] == {"status": "stale", **binding}
+    assert nav.release_interface(*target_ref, current_source=True) is None
+    with pytest.raises(ValueError, match="permission_profile_digest mismatch"):
+        store.get_release_access_declarations(*target_ref, verify_release_record=True)
+
     refused = runner.invoke(dev_project.app, arguments)
     assert refused.exit_code == 1 and json.loads(refused.output)["reason"] == "application_release_source_invalid"
-    assert native.read_bytes() == b"{}"
+    assert native.read_bytes() == invalid_bytes
+    rejected = runner.invoke(dev_project.app, diagnostics)
+    observed = json.loads(rejected.output)
+    assert observed["projection"]["validation_status"] == "invalid"
+    assert observed["projection"]["checked_digest"] == "sha256:" + hashlib.sha256(invalid_bytes).hexdigest()
+    assert observed["projection"]["last_known_good_binding"] == {"status": "stale", **binding}
+    refused = runner.invoke(dev_project.app, arguments)
+    assert refused.exit_code == 1 and json.loads(refused.output)["reason"] == "application_release_source_invalid"
+    with registry._connect() as con:
+        assert con.execute("SELECT count(*) FROM validation_report WHERE source_id=? AND status='invalid'",
+                           (source_id,)).fetchone()[0] == 1
+
+    native.unlink()
+    missing = runner.invoke(dev_project.app, arguments)
+    assert missing.exit_code == 1 and json.loads(missing.output)["reason"] == "application_release_source_unavailable"
+    observed = json.loads(runner.invoke(dev_project.app, diagnostics).output)
+    assert observed["source"]["status"] == observed["projection"]["validation_status"] == "missing"
+    assert observed["projection"]["last_known_good_binding"] == {"status": "stale", **binding}
+    native.write_bytes(original)
+    restored = runner.invoke(dev_project.app, arguments)
+    assert restored.exit_code == 0 and json.loads(restored.output)["changed"] is True
+    observed = json.loads(runner.invoke(dev_project.app, diagnostics).output)
+    assert observed["source"]["status"] == "valid"
+    assert observed["projection"]["last_known_good_binding"] == {"status": "current", **binding}
+    assert nav.release_interface(*target_ref, current_source=True) == expected
+    assert nav.release_interface(*other_ref, current_source=True) == neighboring
 
 
 def test_registry_recover_clears_quarantine_for_only_the_corrected_dev_source(tmp_path, monkeypatch):

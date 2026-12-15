@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import re
 import sqlite3
 from threading import Lock
 import time
@@ -75,6 +76,9 @@ NAVIGATION_PROFILE_VERSION = 20
 _CATALOG_FACTS = ("definition", "installation", "selection", "channels")
 _NAVIGATION_WITNESS_META_KEY = "application_navigation.startup_witness.v1"
 _NAVIGATION_PREPARATION_META_KEY = "application_navigation.preparation.v1"
+_RELEASE_SOURCE_KIND = "application_store_release_record"
+_RELEASE_VALIDATOR = f"application_release:{RELEASE_INTERFACE_COMPILER_VERSION}"
+_RELEASE_BINDING_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _WRITE_TIMEOUT_SEC = 1.0
 _READ_TIMEOUT_SEC = 0.25
 _LOOKUP_COUNTS: Counter[tuple[str, str, str]] = Counter()
@@ -910,10 +914,120 @@ class ApplicationNavigationProjection:
                     (APPLICATION_STORE_SOURCE_KIND, release.application_id, release.release_digest))
         self.registry._insert_application_roles(con, roles=release.application_roles, **address)
         self._refresh_referenced_delivery(con, release.application_id, release.release_digest, descriptor)
+        self._record_release_validation(con, release.application_id, release.release_digest,
+                                        source_bytes_digest, descriptor=descriptor)
 
     def finish_release(self, intent: NavigationIntent, descriptor: Mapping[str, Any], *,
                        release: ApplicationRelease, source_bytes_digest: str) -> bool:
         return self._finish(intent, lambda con: self._apply_release(con, descriptor, release, source_bytes_digest))
+
+    @staticmethod
+    def _release_source_address(application_id: str, release_digest: str) -> tuple[str, str]:
+        resource_ref = f"application:{application_id}/release:{release_digest}"
+        token = canonical_payload_digest({"kind": _RELEASE_SOURCE_KIND, "ref": resource_ref})
+        return "source." + token.split(":", 1)[1], resource_ref
+
+    @staticmethod
+    def _read_release_validation(con: sqlite3.Connection, source_id: str) -> dict[str, Any] | None:
+        row = con.execute(
+            """SELECT s.payload_json, r.status, r.checked_digest, r.validator_version, r.last_known_good_digest
+               FROM projection_source s JOIN validation_report r ON r.report_id=(
+                   SELECT report_id FROM validation_report WHERE source_id=s.source_id
+                   AND checked_at=s.validated_at AND status=s.validation_status AND checked_digest IS s.content_digest
+                   ORDER BY rowid DESC LIMIT 1
+               ) WHERE s.source_id=? AND s.source_kind=?""",
+            (source_id, _RELEASE_SOURCE_KIND),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row["payload_json"])
+        except (TypeError, ValueError):
+            payload = None
+        retained = payload.get("last_known_good_binding") if isinstance(payload, dict) else None
+        known = ("source_bytes_digest", "source_record_digest", "descriptor_digest", "permission_profile_digest")
+        binding = None
+        if (isinstance(retained, dict) and retained.get("source_bytes_digest") == row["last_known_good_digest"]
+                and all(_RELEASE_BINDING_DIGEST.fullmatch(str(retained.get(key) or "")) for key in known)):
+            binding = {key: retained[key] for key in known}
+        return {"validation_status": row["status"], "checked_digest": row["checked_digest"],
+                "validator_version": row["validator_version"], "binding": binding}
+
+    def _record_release_validation(
+        self, con: sqlite3.Connection, application_id: str, release_digest: str, source_bytes_digest: str | None,
+        *, descriptor: Mapping[str, Any] | None = None,
+    ) -> bool:
+        from .store import application_release_record_path
+
+        source_id, resource_ref = self._release_source_address(application_id, release_digest)
+        previous = self._read_release_validation(con, source_id)
+        status = "valid" if descriptor is not None else "missing" if source_bytes_digest is None else "invalid"
+        binding = previous["binding"] if previous is not None else None
+        if descriptor is not None:
+            binding = {
+                "source_bytes_digest": source_bytes_digest,
+                "source_record_digest": descriptor["source_record_digest"],
+                "descriptor_digest": descriptor["descriptor_digest"],
+                "permission_profile_digest": descriptor["permission_profile_digest"],
+            }
+        if previous == {"validation_status": status, "checked_digest": source_bytes_digest,
+                        "validator_version": _RELEASE_VALIDATOR, "binding": binding}:
+            return False
+        observed_at = utc_now()
+        self.registry._upsert_source(con, {
+            "schema": "adaos.application.registry_projection_source.v1", "source_id": source_id,
+            "source_kind": _RELEASE_SOURCE_KIND, "source_ref": resource_ref,
+            "source_path": str(application_release_record_path(self.registry.state_dir, application_id, release_digest)),
+            "content_digest": source_bytes_digest, "parse_status": "parsed" if status == "valid" else status,
+            "validation_status": status, "observed_at": observed_at, "validated_at": observed_at,
+            "last_known_good_binding": binding,
+        })
+        self.registry._insert_validation_report(con, self.registry._validation_report(
+            source_id=source_id, validator_version=_RELEASE_VALIDATOR, status=status,
+            checked_digest=source_bytes_digest, checked_at=observed_at,
+            errors=("application_release_source_invalid",) if status == "invalid" else (),
+            last_known_good_digest=binding["source_bytes_digest"] if binding else None,
+            exact_source_observation=source_bytes_digest is not None,
+        ))
+        return True
+
+    def record_rejected_release_source(self, application_id: str, release_digest: str,
+                                       source_bytes_digest: str | None) -> None:
+        existing = self.observe_release_validation(application_id, release_digest, None)
+        status = "missing" if source_bytes_digest is None else "invalid"
+        if (existing.get("validation_status") == status and existing.get("checked_digest") == source_bytes_digest
+                and existing.get("validator_version") == _RELEASE_VALIDATOR):
+            return
+        with self._write() as con:
+            self._record_release_validation(con, application_id, release_digest, source_bytes_digest)
+
+    def observe_release_validation(self, application_id: str, release_digest: str,
+                                   current_bytes_digest: str | None) -> dict[str, Any]:
+        source_id, _ = self._release_source_address(application_id, release_digest)
+        with self._read() as con:
+            record = self._read_release_validation(con, source_id) if con is not None else None
+        if record is None:
+            return {"status": "unavailable", "reason": "release_validation_report_unavailable"}
+        binding = record.pop("binding")
+        current = (binding is not None and record["validation_status"] == "valid"
+                   and record["validator_version"] == _RELEASE_VALIDATOR
+                   and current_bytes_digest is not None
+                   and record["checked_digest"] == current_bytes_digest == binding["source_bytes_digest"])
+        if binding:
+            record["last_known_good_binding"] = {"status": "current" if current else "stale", **binding}
+        return {"status": "current" if current else "stale", **record}
+
+    def retain_verified_release_validation(self, application_id: str, release_digest: str,
+                                           source_bytes_digest: str) -> bool:
+        existing = self.observe_release_validation(application_id, release_digest, source_bytes_digest)
+        if existing["status"] == "current":
+            return False
+        with self._write() as con:
+            descriptor = self._release_interface_in_cut(con, application_id, release_digest, current_source=True)
+            if descriptor is None:
+                raise NavigationProjectionUnavailable("release_interface_unavailable")
+            return self._record_release_validation(con, application_id, release_digest, source_bytes_digest,
+                                                   descriptor=descriptor)
 
     def prepare_selection_interface(
         self, snapshot: RuntimeChannelSnapshot,

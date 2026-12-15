@@ -792,9 +792,56 @@ class ApplicationStore:
     def recover_release_projection(self, target: ApplicationReleaseExpectation) -> bool:
         """Restore the prepared view from one existing verified release."""
         with mutation_lock(self.lock_path, timeout_s=30.0):
-            release, digest = self._verified_release_record(target.application_id, target.release_digest)
-            self._require_release_owner(release)
-            return self._persist_release_interface(release, release.to_dict(), existing_source_digest=digest)
+            projection = self._navigation_projection()
+            app_id, requested = target.application_id, target.release_digest
+            try:
+                path, content, key = self._release_record_bytes(app_id, requested)
+            except FileNotFoundError:
+                projection.record_rejected_release_source(app_id, requested, None)
+                raise
+            digest = "sha256:" + key[1].hex()
+            try:
+                release = self._parse_release_record(app_id, requested, path, content, key)
+                self._require_release_owner(release)
+            except (ApplicationStoreError, ValueError):
+                projection.record_rejected_release_source(app_id, requested, digest)
+                raise
+            if self._persist_release_interface(release, release.to_dict(), existing_source_digest=digest):
+                return True
+            return projection.retain_verified_release_validation(app_id, requested, digest)
+
+    def inspect_release_validation(self, target: ApplicationReleaseExpectation) -> dict[str, Any]:
+        """Compare a current immutable source with its private retained validation."""
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        app_id, requested = target.application_id, target.release_digest
+        source: dict[str, Any]
+        verified_digest = None
+        try:
+            path, content, key = self._release_record_bytes(app_id, requested)
+        except FileNotFoundError:
+            source = {"status": "missing", "reason": "application_release_source_unavailable"}
+        except ApplicationStoreError:
+            source = {"status": "unavailable", "reason": "application_release_source_unavailable"}
+        else:
+            digest = "sha256:" + key[1].hex()
+            source = {"content_digest": digest}
+            try:
+                release = self._parse_release_record(app_id, requested, path, content, key)
+                self._require_release_owner(release)
+            except FileNotFoundError:
+                source.update(status="unavailable", reason="application_release_owner_unavailable")
+            except (ApplicationStoreError, ValueError):
+                source.update(status="invalid", reason="application_release_source_invalid")
+            else:
+                verified_digest = digest
+                source.update(status="valid", permission_profile_digest=release.permission_profile_digest)
+        try:
+            projection = self._navigation_projection().observe_release_validation(app_id, requested, verified_digest)
+        except NavigationProjectionUnavailable as exc:
+            projection = {"status": "unavailable", "reason": exc.reason_code}
+        return {"schema": "adaos.application.registry_release_source_diagnostics.v1",
+                "application_id": app_id, "release_digest": requested, "source": source, "projection": projection}
 
     def put_release(self, value: ApplicationRelease) -> ApplicationRelease:
         self._require_release_owner(value)

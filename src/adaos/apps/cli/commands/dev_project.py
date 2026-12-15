@@ -396,11 +396,33 @@ def registry_diagnostics(
     json_output: bool = typer.Option(False, "--json"),
     project_id: str | None = typer.Option(None, "--project-id", help="Observe one Project manifest and its validation report."),
     workspace: bool = typer.Option(False, "--workspace", help="Address a Project in the node's Workspace."),
+    application_id: str | None = typer.Option(None, "--application-id", help="Application that owns the exact release."),
+    release_digest: str | None = typer.Option(None, "--release-digest", help="Observe one verified release and its validation report."),
 ) -> None:
     """Show private Application registry projection diagnostics."""
+    from adaos.domain.application import ApplicationContractError, ApplicationReleaseExpectation
 
     if workspace and project_id is None:
         raise typer.BadParameter("Specify an exact --project-id for Workspace diagnostics.", param_hint="--workspace")
+    try:
+        target = ApplicationReleaseExpectation.optional(application_id, release_digest)
+    except ApplicationContractError as exc:
+        raise typer.BadParameter("Specify an Application ID and its sha256 release digest together.",
+                                 param_hint="--application-id / --release-digest") from exc
+    if target is not None and project_id is not None:
+        raise typer.BadParameter("Choose one Project or one Application release.")
+    if target is not None:
+        from adaos.services.applications.store import ApplicationStore
+
+        ctx = get_ctx()
+        owner = getattr(ctx, "authority_context", None) or ctx
+        result = ApplicationStore(Path(owner.paths.state_dir())).inspect_release_validation(target)
+        if json_output:
+            _echo(result, json_output=True)
+        else:
+            typer.echo(f"application={target.application_id} release={target.release_digest} "
+                       f"source={result['source']['status']} projection={result['projection']['status']}")
+        return
     if project_id is not None:
         try:
             result = compositions.inspect_registry_project_source(project_id, workspace=workspace)
