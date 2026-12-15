@@ -1,6 +1,7 @@
 """Exact selected-release invocation authority, using actual owner stores."""
 from dataclasses import FrozenInstanceError, replace
 import json
+from pathlib import Path
 import time
 
 import pytest
@@ -17,6 +18,7 @@ from adaos.domain.invocation import (
 from adaos.domain.personalization_access import ScopeRef, SubjectRef
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
 from adaos.services.applications.invocation_authority import ApplicationInvocationAuthority
+from adaos.services.applications.read_observation import collect_read_timings
 from adaos.services.applications.store import ApplicationStore
 from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
 from adaos.services.artifact_pipeline.storage import atomic_write_json
@@ -104,6 +106,20 @@ def test_addressed_recheck_refuses_changed_installation(graph):
 
 def test_workspace_invocation_checks_definition_and_release_once_per_observation(graph, monkeypatch):
     store, authority, app, value, *_ = graph
+    store.set_channel(app.application_id, "stable", value.release_digest, expected_release_digest=None)
+    addressed_paths = {
+        store._current_path("definitions", app.application_id),
+        store._current_path("installations", app.application_id),
+        store._channel_path(app.application_id),
+    }
+    is_file = Path.is_file
+
+    def reject_metadata_probe(path):
+        if path in addressed_paths:
+            pytest.fail("a current owner read must open the record directly")
+        return is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", reject_metadata_probe)
     counts = {"definition": 0, "release": 0}
     get_application = store.get_application
     get_release = store._release_record_bytes
@@ -122,8 +138,13 @@ def test_workspace_invocation_checks_definition_and_release_once_per_observation
     selected = authority.selected("desktop", app.application_id)
     assert selected.identity.release_digest == value.release_digest
     assert counts == {"definition": 1, "release": 1}
-    assert authority.recheck(selected.identity).identity == selected.identity
+    timings = {}
+    with collect_read_timings(timings, prefix="invocation"):
+        assert authority.recheck(selected.identity).identity == selected.identity
     assert counts == {"definition": 2, "release": 2}
+    prefix = "invocation.application.invocation_release_authority."
+    assert timings[prefix + "total"] >= timings[prefix + "release_interface"] >= 0
+    assert timings[prefix + "thread_cpu.runtime_admission"] >= 0
 
     store._current_path("definitions", app.application_id).unlink()
     with pytest.raises(InvocationAdmissionError, match="owner_read_unavailable"):

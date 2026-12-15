@@ -19,6 +19,7 @@ from adaos.domain.invocation import (
 )
 from adaos.services.application_registry_projection import ApplicationRegistryProjectionError
 from .lifecycle import observe_runtime_admission, workspace_release_kind
+from .read_observation import observe_read, read_phase
 from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, RuntimeChannelObservation, RuntimeChannelSnapshot
 from .runtime_selection import (
     InstalledApplicationAuthority, RuntimeAuthorityObservation, _observe_implicit_installation_channel,
@@ -143,6 +144,7 @@ class ApplicationInvocationAuthority:
         identity = ApplicationEditionExecutionIdentity(**facts, edition_revision=edition.revision)
         return SelectedEditionAuthority(identity, edition, release, interface)
 
+    @observe_read("application.invocation_release_authority")
     def _verified_release_facts(
         self, selection: RuntimeSelection | SelectedRuntimeEdition, *, transition_pending: bool,
         materialization: tuple[RuntimeChannelObservation, str, str] | None = None,
@@ -151,16 +153,20 @@ class ApplicationInvocationAuthority:
         application_id = selection.application_id
         workspace = selection.runtime_root_ref == "workspace"
         # The Workspace channel-set read below validates the current definition.
-        if not workspace and self.store.get_application(application_id).application_id != application_id:
-            raise InvocationAdmissionError("authority_invalid", "application_identity_mismatch")
+        if not workspace:
+            with read_phase("trial_application_definition", measure_thread_cpu=True):
+                if self.store.get_application(application_id).application_id != application_id:
+                    raise InvocationAdmissionError("authority_invalid", "application_identity_mismatch")
         scenario_id = materialization[1] if materialization is not None else None
-        source = self.store.observe_release_interface_source(
-            application_id, selection.release_digest, scenario_id=scenario_id,
-        )
+        with read_phase("release_source", measure_thread_cpu=True):
+            source = self.store.observe_release_interface_source(
+                application_id, selection.release_digest, scenario_id=scenario_id,
+            )
         release = source.release
-        interface = self.navigation.release_interface(
-            application_id, selection.release_digest, current_source=True, require_ready=True,
-        )
+        with read_phase("release_interface", measure_thread_cpu=True):
+            interface = self.navigation.release_interface(
+                application_id, selection.release_digest, current_source=True, require_ready=True,
+            )
         if interface is None:
             raise InvocationAdmissionError("authority_invalid", "release_interface_unavailable")
         # A prepared stat or self-digest is not the source's byte witness.
@@ -177,7 +183,8 @@ class ApplicationInvocationAuthority:
                 and selection.runtime_root_ref != f"trial:{release.accepted_candidate_id}"):
             raise InvocationAdmissionError("authority_invalid", "trial_candidate_mismatch")
         try:
-            installation = self.store.get_installation(application_id)
+            with read_phase("installation", measure_thread_cpu=True):
+                installation = self.store.get_installation(application_id)
         except FileNotFoundError:
             installation = None
         exact_installation = (
@@ -186,15 +193,17 @@ class ApplicationInvocationAuthority:
         )
         if selection.source == "stable_installation" and exact_installation is None:
             raise InvocationAdmissionError("context_stale", "installation_changed")
-        workspace_kind = (
-            workspace_release_kind(self.store, application_id, selection.release_digest,
-                                   verified_lifecycle=release.lifecycle)
-            if workspace and exact_installation is not None else None
-        )
-        if observe_runtime_admission(
-            self.state_dir, selection, store=self.store, installation=installation,
-            workspace_kind=workspace_kind, transition_pending=transition_pending,
-        ).get("admission") not in {"admitted", "expiring"}:
+        workspace_kind = None
+        if workspace and exact_installation is not None:
+            with read_phase("workspace_release_channel", measure_thread_cpu=True):
+                workspace_kind = workspace_release_kind(self.store, application_id, selection.release_digest,
+                                                        verified_lifecycle=release.lifecycle)
+        with read_phase("runtime_admission", measure_thread_cpu=True):
+            admission = observe_runtime_admission(
+                self.state_dir, selection, store=self.store, installation=installation,
+                workspace_kind=workspace_kind, transition_pending=transition_pending,
+            )
+        if admission.get("admission") not in {"admitted", "expiring"}:
             raise InvocationAdmissionError("authority_invalid", "runtime_admission_unavailable")
         if materialization is not None:
             channel, _, materialized_digest = materialization

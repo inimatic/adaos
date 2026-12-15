@@ -287,9 +287,7 @@ class ApplicationStore:
 
     def get_application(self, application_id: str) -> Application:
         path = self._current_path("definitions", application_id)
-        if not path.is_file():
-            raise FileNotFoundError(f"Application not found: {application_id}")
-        value = Application.from_mapping(_read(path))
+        value = Application.from_mapping(_read(path, missing_message=f"Application not found: {application_id}"))
         if value.application_id != application_id:
             raise ApplicationStoreError("Application path identity mismatch")
         return value
@@ -1251,11 +1249,11 @@ class ApplicationStore:
     def get_channels(self, application_id: str) -> dict[str, Any]:
         self.get_application(application_id)
         path = self._channel_path(application_id)
-        if not path.is_file():
+        try:
+            value = _read(path, missing_message=f"Application channel set not found: {application_id}")
+        except FileNotFoundError:
             return {"schema": "adaos.application.channel_set.v1", "application_id": application_id, "revision": 0, "channels": {}}
-        return self._validate_channel_set(
-            _read(path), application_id=application_id
-        )
+        return self._validate_channel_set(value, application_id=application_id)
 
     def _persist_channels(self, path: Path, value: Mapping[str, Any]) -> None:
         projection = self._navigation_projection()
@@ -1349,9 +1347,9 @@ class ApplicationStore:
 
     def get_installation(self, application_id: str) -> ApplicationInstallation:
         path = self._current_path("installations", application_id)
-        if not path.is_file():
-            raise FileNotFoundError(f"ApplicationInstallation not found: {application_id}")
-        value = ApplicationInstallation.from_mapping(_read(path))
+        value = ApplicationInstallation.from_mapping(
+            _read(path, missing_message=f"ApplicationInstallation not found: {application_id}"),
+        )
         if value.application_id != application_id:
             raise ApplicationStoreError("ApplicationInstallation path identity mismatch")
         return value
@@ -1441,9 +1439,9 @@ class ApplicationStore:
 
     def get_subscription(self, application_id: str) -> ApplicationSubscription:
         path = self._current_path("subscriptions", application_id)
-        if not path.is_file():
-            raise FileNotFoundError(f"ApplicationSubscription not found: {application_id}")
-        return ApplicationSubscription.from_mapping(_read(path))
+        return ApplicationSubscription.from_mapping(
+            _read(path, missing_message=f"ApplicationSubscription not found: {application_id}"),
+        )
 
     def list_subscriptions(self) -> tuple[ApplicationSubscription, ...]:
         return tuple(sorted(self._list_current("subscriptions", ApplicationSubscription.from_mapping), key=lambda item: item.application_id))
