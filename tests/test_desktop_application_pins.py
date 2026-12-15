@@ -671,6 +671,27 @@ def test_native_mcp_home_batch_publishes_only_committed_room_changes(sdk_pin_bat
     assert index.workspace_catalog_version() == version
 
 
+def test_mcp_home_contract_describes_current_and_preview_receipts(sdk_pin_batch):
+    from jsonschema import Draft202012Validator
+
+    from adaos.services.root_mcp import applications_plane as mcp
+
+    schemas = {contract.id: contract.output_schema['properties']['result'] for contract in mcp.contracts()}
+    app = {'application_id': 'stable_pin'}
+    cases = (
+        ('list_home_targets', mcp._handle_list_home_targets, app, False),
+        ('set_home_pin', mcp._handle_set_home_pin, {**app, 'webspace_id': 'desk', 'pinned': True}, True),
+        ('set_home_pin', mcp._handle_set_home_pin, {**app, 'webspace_id': 'desk', 'pinned': True}, False),
+        ('set_home_pins', mcp._handle_set_home_pins, {**app, 'webspace_ids': ['desk']}, True),
+        ('set_home_pins', mcp._handle_set_home_pins, {**app, 'webspace_ids': ['desk']}, False),
+    )
+    for tool, handler, args, preview in cases:
+        result = handler(args, dry_run=preview)
+        schema = schemas[f'applications.{tool}']
+        Draft202012Validator(schema).validate(result)
+    assert result['home_targets']['changed'] == []
+
+
 def test_native_home_batch_rolls_back_if_the_second_overlay_write_fails(sdk_pin_batch, monkeypatch):
     from adaos.sdk import applications
     from adaos.services.agent_context import get_ctx

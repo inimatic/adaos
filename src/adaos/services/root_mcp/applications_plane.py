@@ -51,6 +51,45 @@ def result_response(
     return envelope
 
 
+def _home_pin_response_schemas() -> dict[str, dict[str, Any]]:
+    text = {"type": "string"}
+    flag = {"type": "boolean"}
+    home = schema_object(properties={
+        "schema": {"const": "adaos.application.home_projection.v1"},
+        "application_id": text, "application_ref": text, "webspace_id": text,
+        "application_release_digest": {
+            "type": "string", "pattern": "^sha256:[0-9a-f]{64}$",
+            "description": "Exact release used by the current Desktop pin choice, when backed by an Application release.",
+        },
+        "installed": flag, "pinnable": flag, "pinned": flag, "projection_reconciled": flag,
+        "status": {"const": "ready"},
+    }, required=["schema", "application_id", "application_ref", "webspace_id", "installed", "pinnable", "pinned", "status"])
+    target_fields = {"id": text, "webspace_id": text, "title": text, "kind": text, "installed": flag, "pinned": flag}
+    target_ids = {"type": "array", "items": text, "uniqueItems": True}
+    target_list = {
+        "schema": {"const": "adaos.application.home_targets.v1"}, "application_id": text,
+        "targets": {"type": "array", "items": schema_object(properties=target_fields, required=list(target_fields))},
+        "pinned_webspace_ids": target_ids,
+    }
+    applied_set = {**target_list, "changed": {"type": "array", "items": home}, "status": {"const": "ready"}}
+
+    def outcome(field: str, applied: dict[str, Any], preview: dict[str, Any] | None = None) -> dict[str, Any]:
+        result = schema_object(properties={field: applied}, required=[field])
+        if preview is not None:
+            result = {"oneOf": [result, schema_object(properties=preview, required=list(preview))]}
+        return result_response(result)
+
+    return {
+        "list": outcome("home_targets", schema_object(properties=target_list, required=list(target_list))),
+        "set": outcome("home", home, {
+            "would_set_home_pin": {"const": True}, "application_id": text, "pinned": flag, "webspace_id": text,
+        }),
+        "set_many": outcome("home_targets", schema_object(properties=applied_set, required=list(applied_set)), {
+            "would_set_home_pins": {"const": True}, "application_id": text, "webspace_ids": target_ids,
+        }),
+    }
+
+
 def _federated_release_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
     digest = {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
     application_id = {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}
@@ -932,6 +971,7 @@ def _release_link_contracts() -> list[RootMcpToolContract]:
 def contracts() -> list[RootMcpToolContract]:
     from adaos.services.applications.lifecycle_contract import lifecycle_operation_schema, lifecycle_operation_result_schema
     from adaos.services.applications.release_contract import release_list_result_schema
+    home_pin_responses = _home_pin_response_schemas()
     def response() -> dict[str, Any]:
         return deepcopy(ROOT_MCP_RESPONSE_SCHEMA)
 
@@ -2371,7 +2411,7 @@ def contracts() -> list[RootMcpToolContract]:
                 properties={"application_id": {"type": "string"}},
                 required=["application_id"],
             ),
-            output_schema=response(),
+            output_schema=home_pin_responses["list"],
             required_capability="applications.read",
             metadata={**published, "handler": "applications_list_home_targets"},
         ),
@@ -2388,7 +2428,7 @@ def contracts() -> list[RootMcpToolContract]:
                 },
                 required=["application_id", "pinned"],
             ),
-            output_schema=response(),
+            output_schema=home_pin_responses["set"],
             required_capability="applications.apply",
             side_effects="write",
             metadata={**published, "handler": "applications_set_home_pin"},
@@ -2410,7 +2450,7 @@ def contracts() -> list[RootMcpToolContract]:
                 },
                 required=["application_id", "webspace_ids"],
             ),
-            output_schema=response(),
+            output_schema=home_pin_responses["set_many"],
             required_capability="applications.apply",
             side_effects="write",
             metadata={**published, "handler": "applications_set_home_pins"},
