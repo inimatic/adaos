@@ -1012,17 +1012,23 @@ def get_workspace_kind(workspace_id: str) -> str | None:
     Workspace startup/manifest commands own schema admission and repair.
     """
     workspace_id = _normalize_workspace_id(workspace_id)
-    with get_ctx().sql.connect(read_only=True) as con:
-        try:
-            row = con.execute(
-                "SELECT display_name, kind FROM y_workspaces WHERE workspace_id=?",
-                (workspace_id,),
-            ).fetchone()
-        except sqlite3.OperationalError as exc:
-            if str(exc).lower() not in {"no such table: y_workspaces", "no such column: kind",
-                                       "no such column: display_name"}:
-                raise
-            return None
+    sql = get_ctx().sql
+    statement = "SELECT display_name, kind FROM y_workspaces WHERE workspace_id=?"
+    read = getattr(sql, "fetch_readonly", None)
+    try:
+        if callable(read):
+            rows = read(statement, (workspace_id,))
+            row = rows[0] if rows else None
+        else:
+            with sql.connect(read_only=True) as con:
+                row = con.execute(statement, (workspace_id,)).fetchone()
+    except FileNotFoundError as exc:
+        raise sqlite3.OperationalError("workspace_catalog_unavailable") from exc
+    except sqlite3.OperationalError as exc:
+        if str(exc).lower() not in {"no such table: y_workspaces", "no such column: kind",
+                                   "no such column: display_name"}:
+            raise
+        return None
     return _infer_kind(workspace_id, row[0], row[1]) if row is not None else None
 
 

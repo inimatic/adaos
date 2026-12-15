@@ -88,6 +88,44 @@ def test_workspace_classification_is_a_read_only_owner_observation(monkeypatch, 
     assert workspace_index.workspace_catalog_version() == version
 
 
+def test_native_workspace_classification_reuses_the_current_reader(monkeypatch, tmp_path):
+    from adaos.adapters.db.sqlite_store import SQLite
+
+    sql = SQLite(SimpleNamespace(state_dir=lambda: tmp_path))
+    monkeypatch.setattr(workspace_index, "get_ctx", lambda: SimpleNamespace(sql=sql))
+    opened = []
+    connect = sql._connect_raw
+
+    def observe_open(*, read_only=False, reusable_reader=False):
+        connection = connect(read_only=read_only, reusable_reader=reusable_reader)
+        if read_only:
+            opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(sql, "_connect_raw", observe_open)
+    try:
+        assert workspace_index.get_workspace_kind("known") is None
+        with sql.connect() as writer:
+            writer.execute("CREATE TABLE y_workspaces(workspace_id TEXT PRIMARY KEY, display_name TEXT, kind TEXT)")
+            writer.execute("INSERT INTO y_workspaces VALUES ('known', 'Known', 'workspace')")
+            writer.commit()
+        assert workspace_index.get_workspace_kind("known") == "workspace"
+        assert len(opened) == 2  # The failed pre-schema query discarded its reader.
+        with sql.connect() as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE y_workspaces SET kind='dev' WHERE workspace_id='known'")
+            assert workspace_index.get_workspace_kind("known") == "workspace"
+            writer.commit()
+        assert workspace_index.get_workspace_kind("known") == "dev"
+        with sql.connect() as writer:
+            writer.execute("DELETE FROM y_workspaces WHERE workspace_id='known'")
+            writer.commit()
+        assert workspace_index.get_workspace_kind("known") is None
+        assert len(opened) == 2
+    finally:
+        sql.close_cached_readers()
+
+
 def test_addressed_manifest_observation_projects_defaults_without_writer_or_schema(monkeypatch, tmp_path):
     sql = _Sql(tmp_path / "manifest-observation.db")
     monkeypatch.setattr(workspace_index, "get_ctx", lambda: SimpleNamespace(sql=sql))
