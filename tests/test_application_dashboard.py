@@ -125,6 +125,37 @@ def test_paired_dashboard_reports_install_access_review_for_a_completed_update()
     assert project_application_dashboard(model, local_subnet_ref="subnet:owner")["operation"] is None
 
 
+def test_dashboard_keeps_the_observed_edition_while_operation_index_prepares(monkeypatch):
+    from adaos.sdk import applications
+    from adaos.services.applications.dashboard_browser import browser_application_dashboard
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+    model = dashboard_model()
+    monkeypatch.setattr(applications, "_local_subnet_ref", lambda: "subnet:consumer")
+    monkeypatch.setattr(applications, "get_runtime_revisions", lambda *_args, **_kwargs: {
+        "selected_edition": {"application_id": "app", "release_digest": "local-beta", "source": "local_trial"},
+        "beta": [release("0.1.48", "local-beta")],
+    })
+
+    def pending(*_args, **_kwargs):
+        raise NavigationProjectionUnavailable("operation_profile_unprepared")
+
+    monkeypatch.setattr(applications, "get_lifecycle", pending)
+    model = applications._with_application_runtime_facts(model, "app", "desktop")
+    dashboard = model["dashboard"]
+    assert dashboard["runtime"]["selected_release_digest"] == "local-beta"
+    assert dashboard["runtime"]["selected_version"] == "0.1.48"
+    assert dashboard["runtime"]["admission"] is None
+    assert dashboard["busy"] and dashboard["operation"] is None
+    assert dashboard["actions"]["review_repair"]["reason"] == "ApplicationRegistryPreparing"
+    assert all(not action["eligible"] for position in dashboard["positions"] for action in position["actions"].values())
+    paired = browser_application_dashboard(model)
+    assert paired["dashboard"]["operation_observation"] == {
+        "status": "preparing", "reason": "operation_profile_unprepared",
+    }
+    assert paired["ready"] is False and paired["state"] == "initializing" and paired["retry_after_ms"] == 800
+
+
 def test_removal_progress_follows_its_exact_transition_and_current_installation():
     from adaos.services.applications.dashboard_browser import browser_application_dashboard
 

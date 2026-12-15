@@ -43,6 +43,19 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
     lifecycle = model.get("lifecycle") or {}
     runtime = lifecycle.get("runtime") or {}
     revisions = model.get("runtime_revisions") or {}
+    operation_observation = lifecycle.get("operation_observation") or {}
+    operations_preparing = (operation_observation.get("status"), operation_observation.get("reason")) == (
+        "preparing", "operation_profile_unprepared",
+    )
+    if operations_preparing and not runtime:
+        # The independent current edition observation still identifies the
+        # selected release while its operation index is preparing.
+        edition = revisions.get("selected_edition") or {}
+        digest = edition.get("release_digest")
+        if digest and edition.get("application_id") == application.get("application_id"):
+            observed = next((row for row in (revisions.get("stable"), *(revisions.get("beta") or ()))
+                             if row and row.get("release_digest") == digest), {})
+            runtime = {"release_digest": digest, "source": edition.get("source"), "version": observed.get("version")}
     local = model.get("local_development") or {}
     channels = model.get("channels") or {}
     publisher = bool(local_subnet_ref and application.get("publisher_ref") == local_subnet_ref)
@@ -57,10 +70,11 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
     operation = lifecycle.get("operation") or {}
     transition = lifecycle.get("transition") or {}
     operation_pending = operation.get("status") in {"applying", "unknown", "reconciling"}
-    busy = bool(transition or operation_pending)
+    busy = bool(transition or operation_pending or operations_preparing)
+    busy_reason = "ApplicationRegistryPreparing" if operations_preparing else "RuntimeOperationPending"
 
     def action(eligible, *, reason="ExactReviewedOperationRequired", capability="applications.plan", tool=None, arguments=None):
-        return {"eligible": bool(eligible and not busy), "reason": "RuntimeOperationPending" if busy else reason,
+        return {"eligible": bool(eligible and not busy), "reason": busy_reason if busy else reason,
                 "required_capability": capability, "requires_authorization": True,
                 "requires_review": capability != "applications.read", "tool_id": tool,
                 "arguments": arguments or {}}
@@ -232,7 +246,7 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
                 row["actions"]["share_release"]["host_target"] = "applications.release_link.share"
         if row["id"] == "private_beta":
             publication_reason = (
-                "RuntimeOperationPending" if busy else
+                busy_reason if busy else
                 "PublicChannelUnavailable" if not stable_known or not beta_known else
                 "PublicStableRequired" if not public_stable else
                 "PublicVisibilityRequired" if application.get("visibility") != "public" else
@@ -250,7 +264,7 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
                 tool="applications.development.publish_prerelease", arguments={"candidate_id": row.get("candidate_id"),
                     "expected_prerelease_digest": prerelease_digest})
         if row["id"] == "private_stable":
-            row["publication_reason"] = ("RuntimeOperationPending" if busy else
+            row["publication_reason"] = (busy_reason if busy else
                 "PublicChannelUnavailable" if not stable_known else
                 str((exact_stable.get("publication_blocker") or {}).get("error")) if exact_stable.get("publication_blocker") else
                 "ExactStableCandidateRequired" if not publishable else None)
@@ -305,7 +319,7 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
         if busy:
             for name in ("remove_beta", "restore_stable", "renew_beta", "finalize", "update"):
                 if name in row["actions"]:
-                    row["actions"][name].update(eligible=False, reason="RuntimeOperationPending")
+                    row["actions"][name].update(eligible=False, reason=busy_reason)
         finalize = row["actions"].get("finalize")
         if finalize and not finalize.get("eligible"):
             row["finalization_blocker"] = finalize.get("reason")
@@ -422,5 +436,7 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
             "read_only": True}
     if public_channels is not None:
         result["public_channel_status"] = {name: observation["state"] for name, observation in public_channels.items()}
+    if operations_preparing:
+        result["operation_observation"] = {"status": "preparing", "reason": "operation_profile_unprepared"}
     result["revision"] = canonical_payload_digest({key: value for key, value in result.items() if key != "observed_at"})
     return result

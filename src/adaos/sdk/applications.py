@@ -2909,6 +2909,7 @@ def decide_local_candidate(application_id: str, candidate_id: str, *, accepted: 
 
 def _with_application_runtime_facts(model: dict[str, Any], token: str, webspace_id: str | None) -> dict[str, Any]:
     from adaos.sdk.core.errors import SdkRuntimeNotInitialized
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 
     try:
         model["runtime_revisions"] = get_runtime_revisions(token, webspace_id=str(webspace_id or "desktop"))
@@ -2926,6 +2927,8 @@ def _with_application_runtime_facts(model: dict[str, Any], token: str, webspace_
         model["lifecycle"] = {"schema": "adaos.application.lifecycle.v1",
             "application_id": token, "freshness": "unavailable", "reason": type(exc).__name__,
             "summary": "Core lifecycle could not be observed; no action eligibility is asserted."}
+        if isinstance(exc, NavigationProjectionUnavailable) and exc.reason_code == "operation_profile_unprepared":
+            model["lifecycle"]["operation_observation"] = {"status": "preparing", "reason": exc.reason_code}
     if "runtime_revisions" in model:
         model = enrich_application_conditions(model)
     from adaos.services.applications.dashboard import project_application_dashboard

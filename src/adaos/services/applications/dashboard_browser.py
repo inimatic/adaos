@@ -26,10 +26,13 @@ def browser_application_dashboard(model: Mapping[str, Any], *, administrative_co
     application = model["application"]
     dashboard = model.get("dashboard") or {}
     positions = (dashboard.get("positions") or ())[:5]
+    operation_observation = dashboard.get("operation_observation") or {}
+    readiness = ({"ready": False, "state": "initializing", "retry_after_ms": 800}
+                 if operation_observation.get("status") == "preparing" else {})
     if administrative_controls:
         # This is the compatibility shape of the existing node-owner Dashboard.
         # The direct node credential admits these controls independently of pairing.
-        return {**fields(model, *_CONTROL_FIELDS), "items": list(positions), "administrative_controls": True}
+        return {**fields(model, *_CONTROL_FIELDS), **readiness, "items": list(positions), "administrative_controls": True}
     operation = dashboard.get("operation")
     progress = None
     if operation:
@@ -49,6 +52,7 @@ def browser_application_dashboard(model: Mapping[str, Any], *, administrative_co
         if code == INSTALL_ACCESS_REVIEW_REASON:
             progress["task"]["message"] = INSTALL_ACCESS_REVIEW_MESSAGE
     return {
+        **readiness,
         "application": {
             "application_id": application["application_id"],
             "display": fields(application.get("display"), "title", "summary", "categories"),
@@ -58,7 +62,7 @@ def browser_application_dashboard(model: Mapping[str, Any], *, administrative_co
         "home": {"pinned": bool((model.get("home") or {}).get("pinned"))},
         "attention": fields(model.get("attention"), "status"),
         "dashboard": {
-            **fields(dashboard, "busy", "freshness", "diagnostic"),
+            **fields(dashboard, "busy", "freshness", "diagnostic", "operation_observation"),
             "runtime": fields(dashboard.get("runtime"), "installed_version", "installed_release_digest",
                               "selected_version", "selected_release_digest", "selected_stage", "source",
                               "admission", "integrity", "update_available", "auto_update_enabled"),
