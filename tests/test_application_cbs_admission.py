@@ -1550,11 +1550,21 @@ def test_exact_application_release_admits_every_requirement_and_plan(
     assert unavailable["resolution"]["evidence"] == {"status": "not_available"}
 
 
-def test_exact_release_publishes_and_imports_shared_semantic_registry(
-    tmp_path: Path,
-) -> None:
-    plan, store = _release(tmp_path)
+@pytest.mark.parametrize("stateful_provider", [False, True])
+def test_exact_release_publishes_and_imports_shared_semantic_registry(tmp_path: Path, monkeypatch, stateful_provider: bool) -> None:
+    from adaos.domain.capability_binding_state import StateContract
+    from test_capability_binding_state_contracts import _state_contract
+
+    plan, store = _release(tmp_path, stateful_provider=stateful_provider)
     compilation = _compilation()
+    if stateful_provider:
+        # Release the UI with a portable provider package. No local StateSpace
+        # is required by the selected UI requirement or exported with it.
+        requirements = compilation["requirements"][:1]
+        compilation.update(requirements=requirements, semantic_revision_digest=canonical_payload_digest(requirements))
+        compilation["viability"]["unresolved_requirement_refs"] = [requirements[0]["requirement_ref"]]
+        compilation.pop("compilation_digest")
+        compilation["compilation_digest"] = canonical_payload_digest(compilation)
     state_dir = tmp_path / "publisher-state"
     ApplicationCBSService(state_dir).register(compilation)
     admission_service = NativeApplicationCBSAdmissionService(
@@ -1574,7 +1584,7 @@ def test_exact_release_publishes_and_imports_shared_semantic_registry(
     published = projection.prepare_release(plan, package_store=store)
 
     assert published["status"] == "prepared"
-    assert published["record_count"] == 8
+    assert published["record_count"] == (9 if stateful_provider else 8)
     assert published["portable_evidence_count"] == 2
     assert published["omitted_local_evidence_count"] == 0
     assert published == projection.prepare_release(plan, package_store=store)
@@ -1593,7 +1603,7 @@ def test_exact_release_publishes_and_imports_shared_semantic_registry(
     imported = SemanticRegistryProjection(
         registry, consumer_state
     ).import_to_local_catalog()
-    assert imported["record_count"] == 8
+    assert imported["record_count"] == published["record_count"]
     catalog = PortableContractCatalog(
         consumer_state / "capability-binding-state" / "portable"
     )
@@ -1612,6 +1622,29 @@ def test_exact_release_publishes_and_imports_shared_semantic_registry(
         catalog.load_mapping(digest)["schema"] == "adaos.evidence.claim.v1"
         for digest in imported["record_digests"]
     ) == 2
+    if stateful_provider:
+        state_contract = _state_contract()
+        observed = projection.read_application_release(plan.release.project_id, plan.release.release_digest)
+        assert observed["portable_artifacts"][state_contract.SCHEMA] == [state_contract.digest]
+        assert state_contract.digest in observed["distribution"]["resolved"]["portable_artifact_digests"]
+        assert state_contract.digest in imported["record_digests"]
+        assert catalog.load(state_contract.digest, StateContract) == state_contract
+
+        legacy = SemanticRegistryProjection(tmp_path / "legacy-registry", state_dir)
+        read_verified = store.read_verified
+
+        def verify_legacy_package(digest):
+            data, verified = read_verified(digest)
+            return data, replace(verified, cbs_state_contracts=())
+
+        with monkeypatch.context() as previous:
+            previous.setattr(store, "read_verified", verify_legacy_package)
+            legacy_publication = legacy.prepare_release(plan, package_store=store)
+        assert legacy_publication["record_count"] == 8
+        assert legacy.prepare_release(plan, package_store=store) == legacy_publication
+        assert state_contract.SCHEMA not in legacy.read_application_release(
+            plan.release.project_id, plan.release.release_digest,
+        )["portable_artifacts"]
 
 
 def test_registry_import_retains_local_identity_conflict_and_imports_rest(
