@@ -447,7 +447,7 @@ class ApplicationNavigationProjection:
     def _read(self) -> Iterator[sqlite3.Connection | None]:
         path = self.registry.db_path
         try:
-            with read_phase("apreg.sqlite_open"):
+            with read_phase("apreg.sqlite_open", measure_thread_cpu=True):
                 try:
                     connection = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True,
                                                  timeout=_READ_TIMEOUT_SEC)
@@ -462,7 +462,7 @@ class ApplicationNavigationProjection:
             if connection is None:
                 yield None
                 return
-            with closing(connection) as con, read_phase("apreg.sqlite_read"):
+            with closing(connection) as con, read_phase("apreg.sqlite_read", measure_thread_cpu=True):
                 con.row_factory = sqlite3.Row
                 con.execute("BEGIN")
                 exists = con.execute(

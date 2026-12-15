@@ -534,6 +534,9 @@ def test_catalog_candidate_read_logs_sqlite_open_and_read_phases(registry, monke
     assert "operation=application_registry.catalog_candidates" in messages[0]
     assert "apreg.sqlite_open" in messages[0]
     assert "apreg.sqlite_read" in messages[0]
+    cpu_timings = messages[0].partition("phase_thread_cpu_ms=")[2].partition(" phases_ms=")[0]
+    assert "'apreg.sqlite_open':" in cpu_timings
+    assert "'apreg.sqlite_read':" in cpu_timings
     assert "subnet:publisher" not in messages[0]
 
 
