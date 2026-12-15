@@ -401,10 +401,15 @@ class NativeApplicationCBSActivationService:
             raise NativeApplicationCBSActivationError(
                 "CBS admission has no Application identity"
             )
+        return self._write_resolution_set(str(admission["workspace_ref"]), members.values())
+
+    def _write_resolution_set(
+        self, workspace_ref: str, members: Iterable[Mapping[str, Any]],
+    ) -> tuple[dict[str, Any], str]:
         record: dict[str, Any] = {
             "schema": CBS_RESOLUTION_SET_SCHEMA,
-            "workspace_ref": str(admission["workspace_ref"]),
-            "members": [members[key] for key in sorted(members)],
+            "workspace_ref": workspace_ref,
+            "members": sorted(members, key=lambda member: str(member["application_ref"])),
         }
         digest = canonical_payload_digest(record)
         token = _digest_token(digest)[:24]
@@ -414,6 +419,85 @@ class NativeApplicationCBSActivationService:
         digest = canonical_payload_digest(record)
         record["resolution_set_digest"] = digest
         return record, self._put_resolution_set(record)
+
+    def _write_plan_set(
+        self, resolution_set: Mapping[str, Any], current: WorkspaceLock | None, plans: list[dict[str, Any]],
+    ) -> tuple[str, str]:
+        base_lock: dict[str, Any] = {"revision": current.lock_revision if current else 0}
+        if current is not None:
+            base_lock["digest"] = current.to_dict()["lock_digest"]
+        record: dict[str, Any] = {
+            "schema": CBS_PLAN_SET_SCHEMA,
+            "application_resolution_set_ref": resolution_set["resolution_set_ref"],
+            "application_resolution_set_digest": resolution_set["resolution_set_digest"],
+            "base_lock": base_lock,
+            "plans": plans,
+        }
+        ref = f"resolution-plan:application-set/{_digest_token(canonical_payload_digest(record))[:24]}"
+        record["plan_set_ref"] = ref
+        digest = canonical_payload_digest(record)
+        record["plan_set_digest"] = digest
+        self._put_plan_set(record)
+        return ref, digest
+
+    def retire_workspace_slot(
+        self, *, application_id: str, project_id: str, release_digest: str, removable_packages: Mapping[str, str],
+    ) -> dict[str, Any]:
+        from .cbs import ApplicationCBSService
+
+        manager = self.activation_manager
+        if manager is None:
+            raise NativeApplicationCBSActivationError("Workspace activation manager is unavailable")
+        application_ref = None
+
+        def retire_cbs(lock: WorkspaceLock) -> Mapping[str, Any]:
+            nonlocal application_ref
+            cbs = dict(lock.cbs or {})
+            ref = cbs["application_resolution_ref"]
+            if not ref.startswith("application-resolution:workspace-set/"):
+                return cbs
+            application_ref = ApplicationCBSService(self.state_dir).resolve_release_application_ref(
+                application_id, project_release_digest=release_digest,
+            )
+            current, _ = read_committed_cbs_resolution_set(self.state_dir, ref, cbs["application_resolution_digest"])
+            members = current["members"]
+            matching = [member for member in members if member.get("application_ref") == application_ref]
+            if not matching:
+                return cbs
+            if len(matching) != 1 or matching[0].get("project_release_digest") != release_digest:
+                raise NativeApplicationCBSActivationError("CBS member changed before Application retirement")
+            retained = [member for member in members if member is not matching[0]]
+            resolution_set, _ = self._write_resolution_set(current["workspace_ref"], retained)
+            plan_ref, plan_digest = self._write_plan_set(resolution_set, lock, [])
+            return self._aggregate_lock_payload(resolution_set, plan_set_ref=plan_ref, plan_set_digest=plan_digest)
+
+        previous, current = manager.retire_project_slot(
+            project_id, release_digest, removable_packages=removable_packages, retire_cbs=retire_cbs,
+        )
+        if application_ref is not None and current is not None and current.cbs is not None:
+            from .registry_cbs_dependencies import publish_committed_cbs_dependencies
+
+            try:
+                with mutation_lock(manager.writer_lock_path):
+                    record, source = read_committed_cbs_resolution_set(
+                        self.state_dir, current.cbs["application_resolution_ref"],
+                        current.cbs["application_resolution_digest"],
+                    )
+                    publish_committed_cbs_dependencies(
+                        self.state_dir, self.workspace_root, previous_lock=previous, lock=current,
+                        resolution_set=record, source_bytes_digest=sha256_digest(source),
+                        changed_application_ref=application_ref, retired=True,
+                    )
+            except (ActivationError, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+                _log.warning("CBS retirement projection deferred application=%s reason=%s",
+                             application_ref, getattr(exc, "reason_code", type(exc).__name__))
+        return {
+            "status": "retired" if previous is not current else "slot_absent",
+            "slot_id": project_id,
+            "release_digest": release_digest,
+            "workspace_lock_revision": current.lock_revision if current is not None else None,
+            "workspace_lock_digest": current.to_dict()["lock_digest"] if current is not None else None,
+        }
 
     def current_status(
         self,
@@ -938,35 +1022,9 @@ class NativeApplicationCBSActivationService:
             planner.build(resolution, current_lock=current)
             for resolution in resolutions
         )
-        current_payload = current.to_dict() if current is not None else None
-        base_lock: dict[str, Any] = {
-            "revision": current.lock_revision if current is not None else 0
-        }
-        if current_payload is not None:
-            base_lock["digest"] = current_payload["lock_digest"]
-        plan_set: dict[str, Any] = {
-            "schema": CBS_PLAN_SET_SCHEMA,
-            "application_resolution_set_ref": resolution_set[
-                "resolution_set_ref"
-            ],
-            "application_resolution_set_digest": resolution_set[
-                "resolution_set_digest"
-            ],
-            "base_lock": base_lock,
-            "plans": [
-                plan.to_dict()
-                for plan in sorted(plans, key=lambda item: item.plan_ref)
-            ],
-        }
-        provisional_digest = canonical_payload_digest(plan_set)
-        plan_set_ref = (
-            "resolution-plan:application-set/"
-            f"{_digest_token(provisional_digest)[:24]}"
+        plan_set_ref, plan_set_digest = self._write_plan_set(
+            resolution_set, current, [plan.to_dict() for plan in sorted(plans, key=lambda item: item.plan_ref)],
         )
-        plan_set["plan_set_ref"] = plan_set_ref
-        plan_set_digest = canonical_payload_digest(plan_set)
-        plan_set["plan_set_digest"] = plan_set_digest
-        self._put_plan_set(plan_set)
         cbs_lock = self._aggregate_lock_payload(
             resolution_set,
             plan_set_ref=plan_set_ref,
@@ -994,7 +1052,7 @@ class NativeApplicationCBSActivationService:
                 "approved_by": str(actor_ref or "system:applications"),
                 "reason": "permissions were approved by the reviewed Application operation",
             },
-            expected_lock_digest=base_lock.get("digest"),
+            expected_lock_digest=current.to_dict()["lock_digest"] if current is not None else None,
             cbs_lock=cbs_lock,
             application_resolution_digest=str(
                 resolution_set["resolution_set_digest"]

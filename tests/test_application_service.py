@@ -2855,6 +2855,54 @@ def test_remove_refuses_to_delete_a_package_acquired_by_another_application_afte
     assert service.store.get_installation("app_other") == consumer_before
 
 
+def test_remove_recovers_workspace_retirement_without_redelivering_removal(service, monkeypatch):
+    from adaos.services.applications.aggregate_removal import apply_reviewed_removal
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+
+    authority = dict(actor_ref="user:owner", subnet_ref="subnet:sn_home", capability="applications.plan")
+    release = service.register_release(_release())
+    install = service.plan_operation("app_recipes", "install", release_digest=release.release_digest,
+        expected_revision=0, idempotency_key="retirement-install", **authority)
+    assert _apply_reviewed(service, install).status == "succeeded"
+    planned = service.plan_operation("app_recipes", "remove", expected_revision=1,
+        idempotency_key="retirement-remove", **authority)
+    dispatched, workspace = [], []
+
+    def remove(plan):
+        dispatched.append(plan["idempotency_key"])
+        return {"ok": True, "status": "removed"}
+
+    def retire(plan, installed):
+        assert plan["legacy_project_id"] == "recipes" and installed.installed_release_digest == release.release_digest
+        status = "slot_absent" if workspace else "retired"
+        workspace.append(status)
+        return {"status": status, "workspace_lock_revision": 2}
+
+    remove.retire_workspace_release = retire
+    service.executor = remove
+    with monkeypatch.context() as guard:
+        def lose_installation_write(*args, **kwargs):
+            raise OSError("interrupted after Workspace retirement")
+
+        guard.setattr(service.store, "save_installation", lose_installation_write)
+        with pytest.raises(OSError, match="interrupted after Workspace retirement"):
+            _apply_reviewed(service, planned)
+    interrupted = service.store.get_operation(planned.operation_id)
+    assert interrupted.status == "unknown"
+    assert interrupted.result["removal_executor_receipt"]["status"] == "removed"
+    channel = ApplicationRuntimeChannel(service.store.state_dir, "app_recipes")
+    assert channel.pending_transitions()
+
+    with service.component_effect_lease(interrupted):
+        recovered = apply_reviewed_removal(service, interrupted, recover=True)
+    assert recovered.status == "succeeded"
+    assert recovered.result["workspace_retirement"] == {"status": "slot_absent", "workspace_lock_revision": 2}
+    assert recovered.result["installation"]["status"] == "removed"
+    assert not channel.pending_transitions()
+    assert dispatched == [planned.idempotency_key]
+    assert workspace == ["retired", "slot_absent"]
+
+
 def test_overlapping_operations_recheck_after_the_first_effect_and_disjoint_work_can_continue(service):
     service.register(_application("app_other", "other"))
     service.register(replace(_application("app_unrelated", "unrelated"),

@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping
 
-from adaos.domain.application import utc_now
+from adaos.domain.application import ApplicationInstallation, utc_now
 from adaos.domain.artifact_release import ArtifactPackageRef, canonical_payload_digest
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.domain.project_deployment import (
@@ -947,6 +947,24 @@ class ApplicationDeploymentExecutor:
             "snapshot_receipt": snapshot_receipt,
             "restore_receipt": restore,
         }
+
+    def retire_workspace_release(
+        self, plan: Mapping[str, Any], installation: ApplicationInstallation,
+    ) -> Mapping[str, Any] | None:
+        """Commit the local slot retirement after the deployment receipt is durable."""
+        if self.workspace_root is None:
+            return None
+        from .cbs_activation import NativeApplicationCBSActivationService
+
+        removal = plan.get("removal") or {}
+        removable = {item["component_ref"]: item["package_digest"] for item in removal.get("components") or ()
+                     if item["remove_package"] is True}
+        return NativeApplicationCBSActivationService(
+            state_dir=self.state_dir, workspace_root=self.workspace_root, package_store=self.package_store,
+        ).retire_workspace_slot(
+            application_id=installation.application_id, project_id=str(plan["legacy_project_id"]),
+            release_digest=installation.installed_release_digest, removable_packages=removable,
+        )
 
     def _remove(
         self, plan: Mapping[str, Any], *, principal: DeploymentPrincipal

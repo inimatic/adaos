@@ -100,6 +100,7 @@ def _decode_workspace_lock(source: bytes | None) -> WorkspaceLock | None:
 def publish_committed_cbs_dependencies(
     state_dir: Path, workspace_dir: Path, *, previous_lock: WorkspaceLock | None, lock: WorkspaceLock,
     resolution_set: Mapping[str, Any], source_bytes_digest: str, changed_application_ref: str | None,
+    retired: bool = False,
 ) -> None:
     """Advance the read projection under the native Workspace writer lock."""
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
@@ -142,7 +143,7 @@ def publish_committed_cbs_dependencies(
                 and tuple(former)[:2] == _resolution_set(previous_lock)
                 and former["lock_digest"] == previous_lock.to_dict()["lock_digest"]):
             members = [member for member in members if member.get("application_ref") == changed_application_ref]
-            if len(members) != 1:
+            if len(members) != (0 if retired else 1):
                 raise NavigationProjectionUnavailable("cbs_changed_resolution_member_invalid")
             con.execute("DELETE FROM application_cbs_dependency_edge WHERE scope=? AND application_id=?", (scope, changed_id))
         else:

@@ -79,13 +79,19 @@ def apply_reviewed_removal(service, operation, *, recover=False):
 
     def metadata(_key):
         current = service.store.get_installation(operation.application_id)
+        already_removed = current.status == "removed" and current.revision == operation.expected_revision + 1
+        if current.revision != operation.expected_revision and not already_removed:
+            raise RuntimeChannelConflict("InstallationChangedDuringRemoval")
+        retire_workspace = getattr(service.executor, "retire_workspace_release", None)
+        workspace_receipt = retire_workspace(operation.plan, current) if callable(retire_workspace) else None
         if current.revision == operation.expected_revision:
             service.store.save_installation(replace(current, status="removed",
                 data_policy=str(operation.plan.get("data_policy") or "retain"),
                 revision=current.revision + 1, updated_at=utc_now()), expected_revision=current.revision)
-        elif current.status != "removed" or current.revision != operation.expected_revision + 1:
-            raise RuntimeChannelConflict("InstallationChangedDuringRemoval")
-        return {"ok": True, "status": "removed"}
+        receipt = {"ok": True, "status": "removed"}
+        if workspace_receipt is not None:
+            receipt["workspace_retirement"] = workspace_receipt
+        return receipt
 
     try:
         journal = runner.retire_reviewed(transition_id,
@@ -95,6 +101,9 @@ def apply_reviewed_removal(service, operation, *, recover=False):
         result = dict(service.store.get_operation(operation.operation_id).result.get("removal_executor_receipt") or {})
         result.update(installation=service.store.get_installation(operation.application_id).to_dict(),
                       runtime_transition_operation_id=journal["operation_id"])
+        workspace_receipt = journal["receipts"]["retire_installation"].get("workspace_retirement")
+        if workspace_receipt is not None:
+            result["workspace_retirement"] = workspace_receipt
         if owner:
             from .materialization import request_materialization
             result["runtime_refresh"] = request_materialization(owner, operation.application_id,

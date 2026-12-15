@@ -739,6 +739,64 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
                                         offset=0, limit=2)[1].applications == ()
 
 
+def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_path, monkeypatch):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications import registry_cbs_dependencies
+    from adaos.services.applications.cbs_activation import read_committed_cbs_resolution_set
+    from test_application_registry_navigation import application, installation
+
+    plan, packages = _release(tmp_path)
+    state, workspace = tmp_path / "state", tmp_path / "workspace"
+    owner = NativeApplicationCBSActivationService(state, workspace, packages, now=lambda: FIXED_NOW)
+    manager = owner.activation_manager
+    neighbour = _scenario_named(tmp_path / "source", "other_app")
+    packages.put(neighbour.archive_bytes, expected_digest=neighbour.ref.digest)
+    other_plan = build_project_release(project_id="other_app", version=neighbour.ref.version,
+        source_ref=_source("projects/other_app/"), components=(neighbour.ref,), catalog=PackageCatalog())
+    policy = {"mode": "skip", "approved_by": "pytest", "reason": "no runtime in this fixture"}
+    manager.activate(other_plan, slot_id="other_app", idempotency_key="neighbour", reload_policy=policy, health_policy=policy)
+    compilation = {**_compilation(), "application_ref": "application:mail_client"}
+    compilation["compilation_digest"] = canonical_payload_digest(
+        {key: value for key, value in compilation.items() if key != "compilation_digest"},
+    )
+    admitted = NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW).admit(
+        application_ref=compilation["application_ref"], compilation=compilation,
+        release_plan=plan, package_store=packages, workspace_ref="workspace:home",
+    )
+    applications = ApplicationStore(state)
+    app = applications.save_application(application("mail_client", "mail_client"), expected_revision=0)
+    release = applications.put_release(ApplicationRelease(application_id=app.application_id, publisher_ref=app.publisher_ref,
+        project_release=plan.release, accepted_candidate_id="candidate-mail", lifecycle="stable",
+        acceptance_evidence=({"status": "passed", "validator": "test"},), provenance_refs=(plan.release.release_digest,)))
+    applications.save_installation(installation(release), expected_revision=0)
+    ApplicationRegistryProjection(state).navigation.rebuild(applications)
+    activation = owner.activate(admission=admitted, release_plan=plan, application_id="mail_client",
+        idempotency_key="activate-cbs", actor_ref="user:owner")
+    previous = activation.activation.workspace_lock
+    binding_digest = previous.cbs["binding_instances"][0]["revision_digest"]
+    _, before = registry_cbs_dependencies.observe_installed_cbs_impact(
+        state, workspace, "binding_instance", binding_digest, offset=0, limit=2,
+    )
+    assert [row["application_id"] for row in before.applications] == [app.application_id]
+    proof = owner.retire_workspace_slot(application_id="mail_client", project_id="mail_client",
+        release_digest=plan.release.release_digest, removable_packages={item.key: item.digest for item in plan.packages})
+    assert proof["status"] == "retired"
+    current = manager.load_lock()
+    assert current.slots == tuple(slot for slot in previous.slots if slot.project_id == "other_app")
+    assert current.components == (neighbour.ref,)
+    assert current.cbs["binding_instances"] == []
+    assert current.cbs["application_resolution_digest"] != previous.cbs["application_resolution_digest"]
+    retained, _ = read_committed_cbs_resolution_set(state, activation.resolution_set_ref, activation.resolution_set_digest)
+    assert retained["members"][0]["admission_digest"] == admitted["admission_digest"]
+    with monkeypatch.context() as guard:
+        guard.setattr(registry_cbs_dependencies, "_decode_workspace_lock",
+                      lambda *_: pytest.fail("retirement did not publish the addressed reverse cut"))
+        basis, impacts = registry_cbs_dependencies.observe_installed_cbs_impact(
+            state, workspace, "binding_instance", binding_digest, offset=0, limit=2,
+        )
+    assert basis == proof["workspace_lock_digest"] and impacts.applications == ()
+
+
 def test_browser_cbs_summary_excludes_private_source_fields() -> None:
     from jsonschema import Draft202012Validator
     from adaos.services.applications.cbs_browser import browser_cbs_summary, cbs_browser_summary_schema
