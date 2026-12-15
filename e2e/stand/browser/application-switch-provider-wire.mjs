@@ -18,6 +18,7 @@ const timingFields = new Set([
   'runtime-selection', 'application-admission', 'application-decision',
   'application-decision-queue', 'application-decision-work', 'action-admission',
   'executor-binding', 'skill-dispatch', 'control-queue', 'principal', 'authority', 'publication-wait', 'total',
+  'principal-store', 'principal-facts', 'principal-desktop', 'principal-subject',
   'ingress', 'authentication-queue', 'authentication', 'attachment-queue', 'attachment',
 ])
 const ms = value => Math.round(value * 1000) / 1000
