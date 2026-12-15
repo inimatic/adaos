@@ -5558,9 +5558,12 @@ def _handle_lifecycle_finalize(arguments: dict[str, Any], *, dry_run: bool) -> d
 def _handle_lifecycle_recover(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     if dry_run:
         return {"would_recover": True, "operation_id": arguments.get("operation_id")}
-    return _operation_result(_sdk().recover_core_operation(str(arguments.get("operation_id") or ""),
+    recovered = _read_application_registry(lambda: _sdk().recover_core_operation(
+        str(arguments.get("operation_id") or ""),
         plan_digest=str(arguments.get("plan_digest") or ""),
-        **_mcp_mutation_context(arguments, "applications.recover")))
+        **_mcp_mutation_context(arguments, "applications.recover"),
+    ))
+    return _operation_result(recovered)
 
 
 def _handle_cancel_operation(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:

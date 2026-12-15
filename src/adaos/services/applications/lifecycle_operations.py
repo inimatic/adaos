@@ -25,6 +25,7 @@ from .lifecycle import ApplicationLifecycleService
 from .local_beta_admission import admission_path
 from .publication_attempts import PublicationReviewRequired, observed_recovered_adoption, reviewed_publication
 from .publication_readiness import PublicationPreconditionFailed
+from .registry_navigation import NavigationProjectionUnavailable
 from .runtime import get_application_service
 from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
 from .runtime_transition import ApplicationRuntimeTransition
@@ -692,7 +693,10 @@ class ApplicationLifecycleOperations:
                     if not result["execution"]["effects_started"] and not retryable:
                         return self.service._transition_operation(applying, "failed", result=result,
                             recovery_reason="PublicationPreflightRejected").to_dict()
-                self.service._transition_operation(applying, "unknown", result=result, recovery_reason=type(exc).__name__)
+                reason = type(exc).__name__
+                if applying.plan.get("action") == "recover_runtime" and isinstance(exc, NavigationProjectionUnavailable):
+                    reason = exc.reason_code
+                self.service._transition_operation(applying, "unknown", result=result, recovery_reason=reason)
                 raise
             if applying.plan.get("action") == "promote_stable":
                 result = {**applying.result, **result,

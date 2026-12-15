@@ -224,6 +224,10 @@ def test_healthy_temporary_beta_can_be_opened_from_another_webspace_without_read
 def test_recovery_plan_distinguishes_failed_finalize_from_beta_preparation(operations, monkeypatch):
     from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition, TransitionStep
     from adaos.services.applications import lifecycle_recovery
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.sdk import applications
+    from adaos.services.root_mcp import applications_plane
+    from adaos.services.root_mcp.model import RootMcpToolError
     ops, subnet, _, candidate = operations
     channel = ApplicationRuntimeChannel(ops.state, 'example')
     selected = channel.read()
@@ -238,14 +242,30 @@ def test_recovery_plan_distinguishes_failed_finalize_from_beta_preparation(opera
     reviewed = plan(ops, subnet, 'recover_runtime')
     assert reviewed['plan']['recovery_mode'] == 'cancel_finalize_before_effects'
     calls = []
+
     def cancel(owner, candidate_id, **kwargs):
         calls.append((candidate_id, kwargs['release_digest']))
+        if len(calls) == 1:
+            raise NavigationProjectionUnavailable("addressed_projection_pending")
         return {'ok': True, 'selected_beta_retained': True}
+
     monkeypatch.setattr(lifecycle_recovery, 'cancel_local_finalize_before_effects', cancel)
-    result = ops.apply(reviewed['operation_id'], plan_digest=reviewed['plan_digest'],
-        actor_ref='user:owner', subnet_ref=subnet, capability='applications.recover')
-    assert result['status'] == 'succeeded'
-    assert calls == [(candidate.candidate_id, candidate.release_digest)]
+    monkeypatch.setattr(applications_plane, "_mcp_mutation_context",
+                        lambda arguments, capability: {"actor_ref": "user:owner", "subnet_ref": subnet,
+                            "capability": capability, "idempotency_key": arguments["idempotency_key"]})
+    args = {key: reviewed[key] for key in ("operation_id", "plan_digest", "idempotency_key")}
+    with pytest.raises(RootMcpToolError) as error:
+        applications_plane._handle_lifecycle_recover(args, dry_run=False)
+    assert error.value.code == "application_registry_unavailable"
+    assert error.value.details == {"reason_code": "addressed_projection_pending", "retryable": True}
+    operation = applications.get_operation(reviewed["operation_id"])
+    assert operation["status"] == "unknown"
+    assert operation["recovery_reason"] == "addressed_projection_pending"
+    assert channel.read() == selected
+
+    result = applications_plane._handle_lifecycle_recover(args, dry_run=False)["operation"]
+    assert result["status"] == "succeeded"
+    assert calls == [(candidate.candidate_id, candidate.release_digest)] * 2
     assert channel.read() == selected
 
 
