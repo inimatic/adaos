@@ -57,7 +57,8 @@ PACKAGE_IMPACT_COMPONENT_PATTERN = r"^(skill|scenario):[a-z0-9][a-z0-9_.-]*$"
 _PACKAGE_COMPONENT = re.compile(PACKAGE_IMPACT_COMPONENT_PATTERN)
 _FILTERS = ("installed_only", "catalog_only", "available_only", "include_projects")
 _REQUEST_FIELDS = frozenset((*_FILTERS, "owner_application_id", "query", "webspace_id", "offset", "limit", "cursor", "view", "aggregate_only"))
-_MARKETPLACE_FIELDS = frozenset({"view", "webspace_id", "limit", "cursor", "title", "installed", "sort"})
+_BROWSER_CATALOG_FIELDS = frozenset({"view", "webspace_id", "limit", "cursor", "title", "sort"})
+_MARKETPLACE_FIELDS = _BROWSER_CATALOG_FIELDS | {"installed"}
 
 
 def application_registry_read_profile() -> dict[str, Any]:
@@ -262,19 +263,24 @@ class ApplicationRegistryReadProvider:
         return {**options, "offset": offset, "limit": limit, "cursor": cursor or None, "aggregate_only": aggregate_only}
 
     @classmethod
-    def _normalize_marketplace(cls, request: Mapping[str, Any]) -> dict[str, Any]:
-        if set(request) - _MARKETPLACE_FIELDS:
+    def _normalize_browser_catalog(cls, request: Mapping[str, Any]) -> dict[str, Any]:
+        marketplace = request["view"] == "marketplace"
+        if set(request) - (_MARKETPLACE_FIELDS if marketplace else _BROWSER_CATALOG_FIELDS):
             raise ValueError("unsupported_registry_query_field")
         title, installed = request.get("title", ""), request.get("installed")
         order = request.get("sort", "updated")
         if (not isinstance(title, str) or len(title) > 200
                 or (installed is not None and type(installed) is not bool)
                 or order not in ("application", "updated")):
-            raise ValueError("invalid_marketplace_filter")
-        options = cls._normalize({"catalog_only": True, **{
+            raise ValueError("invalid_marketplace_filter" if marketplace else "invalid_installed_catalog_filter")
+        membership = {"catalog_only": True} if marketplace else {"installed_only": True}
+        options = cls._normalize({**membership, **{
             field: request[field] for field in ("webspace_id", "limit", "cursor") if field in request
         }})
-        return {**options, "marketplace": {"title": title.casefold(), "installed": installed, "sort": order}}
+        presentation = {"title": title.casefold(), "sort": order}
+        if marketplace:
+            return {**options, "marketplace": {**presentation, "installed": installed}}
+        return {**options, "installed_presentation": presentation}
 
     def _change_binding(self, actor: ActorContext, scope: ScopeRef, visibility: str) -> dict[str, Any]:
         return {"profile": _AGGREGATE_COLLECTION, "actor": actor.to_dict(), "scope": scope.to_dict(),
@@ -477,8 +483,8 @@ class ApplicationRegistryReadProvider:
         if isinstance(request, Mapping) and request.get("view") == "installed_cbs_dependency_impact":
             return self._query_cbs_dependency_impact(request, actor=actor, scope=scope, read=read, policy=policy)
         try:
-            options = (self._normalize_marketplace(request)
-                       if isinstance(request, Mapping) and request.get("view") == "marketplace"
+            options = (self._normalize_browser_catalog(request)
+                       if isinstance(request, Mapping) and request.get("view") in ("marketplace", "installed")
                        else self._normalize(request))
         except ValueError as exc:
             code = str(exc)

@@ -113,15 +113,17 @@ async def desktop_application_catalog(
     cursor: Annotated[str, Query(max_length=MAX_REGISTRY_CURSOR_LENGTH)] = "",
     title: Annotated[str, Query(max_length=200)] = "",
     installed: Literal["", "all", "true", "false"] = "all",
-    sort: Literal["", "application", "updated"] = "updated",
+    sort: Literal["", "application", "updated"] = "",
 ) -> JSONResponse:
     query: dict[str, Any] = {"webspace_id": webspace_id, "limit": limit, "cursor": cursor}
     if view == "marketplace":
         query.update(view=view, title=title, installed=(installed == "true") if installed in ("true", "false") else None,
                      sort=sort or "updated")
+    elif installed != "all":
+        raise HTTPException(status_code=422, detail="marketplace_filter_requires_marketplace_view")
+    elif title or sort:
+        query.update(view=view, title=title, sort=sort or "updated")
     else:
-        if title or installed != "all" or sort != "updated":
-            raise HTTPException(status_code=422, detail="marketplace_filter_requires_marketplace_view")
         query["installed_only"] = True
     page = await asyncio.to_thread(_read, _principal(), webspace_id, query=query)
     _require_ready(page)

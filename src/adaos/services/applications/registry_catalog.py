@@ -36,6 +36,7 @@ class CatalogCandidates:
     epoch_id: str = ""
     change_epoch_id: str = ""
     change_sequence: int = 0
+    record_order: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,6 +381,39 @@ def _substring_clause(alias: str) -> str:
     ) + ")"
 
 
+def _installed_catalog_rows(
+    con: sqlite3.Connection, *, presentation: Mapping[str, Any],
+    clause: str, args: Sequence[Any], claim_clause: str, claim_args: Sequence[Any],
+    limit: int, offset: int,
+) -> list[sqlite3.Row]:
+    by_title = presentation["sort"] == "application"
+    order_by = ("candidate.title_folded, candidate.application_id" if by_title else
+                "candidate.updated_at DESC, candidate.application_id")
+    updated_at = "NULL" if by_title else "julianday(json_extract(a.payload_json,'$.application.updated_at'))"
+    title = presentation["title"]
+    return con.execute(
+        f"""WITH matches AS (
+            SELECT a.source_kind,a.application_id,a.title_folded,{updated_at} AS updated_at
+            FROM application_index a WHERE {clause}
+              AND (?='' OR instr(a.title_folded,?)>0)
+            UNION ALL
+            SELECT w.source_kind,w.application_id,w.title_folded,NULL
+            FROM application_index w
+            WHERE w.source_kind=? AND w.validation_status='valid' AND w.visibility!='hidden'
+              AND (?='' OR instr(w.title_folded,?)>0)
+              AND NOT EXISTS(SELECT 1 FROM application_index a WHERE {claim_clause}
+                            AND (a.application_id=w.application_id OR a.legacy_project_id=w.application_id))
+        ), selected AS (
+            SELECT * FROM matches candidate
+            ORDER BY {order_by} LIMIT ? OFFSET ?
+        )
+        SELECT candidate.source_kind,candidate.application_id,a.payload_json
+        FROM selected candidate JOIN application_index a USING(source_kind,application_id)
+        ORDER BY {order_by}""",
+        (*args, title, title, WORKSPACE_PROJECT_SOURCE_KIND, title, title, *claim_args, limit, offset),
+    ).fetchall()
+
+
 def catalog_candidates(
     con: sqlite3.Connection, *, generation: int, installed_only: bool,
     catalog_only: bool, available_only: bool, include_projects: bool,
@@ -390,6 +424,7 @@ def catalog_candidates(
     include_workspace_compatibility: bool = True,
     after_application_id: str | None = None,
     marketplace: Mapping[str, Any] | None = None,
+    installed_presentation: Mapping[str, Any] | None = None,
 ) -> CatalogCandidates:
     """Page membership in SQL, then decode only requested compatibility rows."""
     if exact_application_id is not None and exact_project_id is not None:
@@ -436,10 +471,22 @@ def catalog_candidates(
             else "julianday(json_extract(a.payload_json,'$.application.updated_at')) DESC, a.application_id"
         )
     clause = " AND ".join(where)
-    application_rows = () if exact_project_id is not None else con.execute(
-        f"""SELECT a.application_id,a.payload_json FROM application_index a WHERE {clause}
-            ORDER BY {order_by} LIMIT ? OFFSET ?""", (*args, limit, offset),
-    ).fetchall()
+    projects: tuple[dict[str, Any], ...] = ()
+    record_order: tuple[str, ...] = ()
+    if installed_presentation is not None:
+        if not installed_only or not include_workspace_compatibility or exact_application_id or exact_project_id:
+            raise ValueError("Installed presentation requires the complete installed catalog")
+        rows = _installed_catalog_rows(con, presentation=installed_presentation, clause=clause, args=args,
+                                       claim_clause=" AND ".join(common), claim_args=common_args,
+                                       limit=limit, offset=offset)
+        record_order = tuple(identity for _, identity, _ in rows)
+        application_rows = [(identity, raw) for source, identity, raw in rows if source == APPLICATION_STORE_SOURCE_KIND]
+        projects = tuple(json.loads(raw) for source, _, raw in rows if source == WORKSPACE_PROJECT_SOURCE_KIND)
+    else:
+        application_rows = () if exact_project_id is not None else con.execute(
+            f"""SELECT a.application_id,a.payload_json FROM application_index a WHERE {clause}
+                ORDER BY {order_by} LIMIT ? OFFSET ?""", (*args, limit, offset),
+        ).fetchall()
     application_ids = tuple(row[0] for row in application_rows)
     # Prepare only the display references of the selected page, in its
     # current membership cut. Exact-id fallback remains available if an
@@ -451,10 +498,10 @@ def catalog_candidates(
         digests.add((header.get("installation") or {}).get("installed_release_digest"))
         digests.add((header.get("selected_edition") or {}).get("release_digest"))
         release_refs.update((app_id, str(digest)) for digest in digests if digest)
-    projects: tuple[dict[str, Any], ...] = ()
     local_definition = None
     # The historical compatibility sequence follows aggregate models, and
-    # is excluded by the catalog or managed-project filter.
+    # is excluded by the catalog or managed-project filter. The Installed
+    # browser has already selected both source kinds in one order.
     if exact_project_id is not None and include_workspace_compatibility:
         claim_predicate = (
             f"NOT EXISTS(SELECT 1 FROM application_index a WHERE {' AND '.join(common)} "
@@ -467,7 +514,7 @@ def catalog_candidates(
             (WORKSPACE_PROJECT_SOURCE_KIND, exact_project_id, *common_args),
         ).fetchone()
         projects = (json.loads(row[0]),) if row is not None else ()
-    elif (include_workspace_compatibility and len(application_ids) < limit and not catalog_only
+    elif (installed_presentation is None and include_workspace_compatibility and len(application_ids) < limit and not catalog_only
             and not owner_application_id and exact_application_id is None and exact_project_id is None):
         aggregate_count = con.execute(
             f"SELECT count(*) FROM application_index a WHERE {clause}", args,
@@ -492,15 +539,16 @@ def catalog_candidates(
                ORDER BY w.application_id COLLATE NOCASE LIMIT ? OFFSET ?""",
             (WORKSPACE_PROJECT_SOURCE_KIND, *compat_args, limit - len(application_ids), compat_offset),
         ))
-        if projects:
-            row = con.execute(
-                f"""SELECT a.payload_json FROM application_index a WHERE {" AND ".join(common)}
-                     AND a.publisher_ref=? COLLATE NOCASE ORDER BY a.application_id LIMIT 1""",
-                (*common_args, local_publisher_ref),
-            ).fetchone()
-            if row is not None:
-                local_definition = json.loads(row[0]).get("application")
-    return CatalogCandidates(application_ids, projects, local_definition, generation, tuple(sorted(release_refs)))
+    if projects and exact_project_id is None:
+        row = con.execute(
+            f"""SELECT a.payload_json FROM application_index a WHERE {" AND ".join(common)}
+                 AND a.publisher_ref=? COLLATE NOCASE ORDER BY a.application_id LIMIT 1""",
+            (*common_args, local_publisher_ref),
+        ).fetchone()
+        if row is not None:
+            local_definition = json.loads(row[0]).get("application")
+    return CatalogCandidates(application_ids, projects, local_definition, generation,
+                             tuple(sorted(release_refs)), record_order=record_order)
 
 
 def desktop_projection_pending(con: sqlite3.Connection, application_id: str | None = None, *,

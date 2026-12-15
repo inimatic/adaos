@@ -149,6 +149,69 @@ def test_browser_catalog_and_cbs_keep_owner_session_and_export_boundaries(reader
     assert rejected.status_code == 403 and "items" not in rejected.json() and secret not in rejected.text
 
 
+def test_installed_browser_searches_past_the_first_page_and_binds_the_continuation(reader, authority, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from adaos.apps.api import desktop_application_registry as api
+    from adaos.apps.api.router_registry import mount_runtime_routers
+    from adaos.services.workspaces import index
+    from test_application_registry_navigation import installation, release
+
+    for app_id, title, updated_at in (
+        *((f"installed_{i:03d}", f"Ordinary {i}", "2026-12-01T04:30:00+00:00") for i in range(101)),
+        ("zz_recent", "Gemeinde STRAẞE B", "2026-12-01T04:30:00+00:00"),
+        ("zz_by_title", "Gemeinde STRAẞE A", "2026-12-01T10:00:00+06:00"),
+        ("zz_legacy_neighbor", "legacy_z zebra", "2026-12-01T01:00:00+00:00"),
+    ):
+        app = replace(application(app_id, app_id), display={"title": title}, updated_at=updated_at)
+        reader.store.save_application(app, expected_revision=0)
+        installed_release = reader.store.put_release(release(app, app_id))
+        reader.store.save_installation(installation(installed_release), expected_revision=0)
+
+    target = "/api/node/yjs/webspaces/catalog-room/application-registry/catalog"
+    paired = {"X-AdaOS-Desktop-Credential": credential(authority, authority.access.owner)}
+    monkeypatch.setattr(api, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(api, "current_subnet_id", lambda: "subnet")
+    monkeypatch.setattr(index, "workspace_exists", lambda ident: ident == "catalog-room")
+    app = FastAPI()
+    mount_runtime_routers(app)
+    client = TestClient(app)
+
+    def page_ids(response):
+        assert response.status_code == 200, response.text
+        return [row["application"]["application_id"] for row in response.json()["items"]]
+
+    original_page = page_ids(client.get(target, headers=paired))
+    assert len(original_page) == 100
+    assert {"zz_recent", "zz_by_title"}.isdisjoint(original_page)
+
+    hydrated = []
+    native = sdk._service().list_summary_models_for_ids
+
+    def observe(addresses, **kwargs):
+        hydrated.append(tuple(addresses))
+        return native(addresses, **kwargs)
+
+    monkeypatch.setattr(sdk._service(), "list_summary_models_for_ids", observe)
+    query = {"view": "installed", "title": "gemeinde strasse", "sort": "application", "limit": 1}
+    first = client.get(target, headers=paired, params=query)
+    assert page_ids(first) == ["zz_by_title"]
+    assert hydrated == [("zz_by_title", "zz_recent")]
+    cursor = first.json()["pagination"]["next_cursor"]
+    continuation = {**query, "cursor": cursor}
+    assert page_ids(client.get(target, headers=paired, params=continuation)) == ["zz_recent"]
+    assert client.get(target, headers=paired, params={**continuation, "sort": "updated"}).status_code == 409
+    assert page_ids(client.get(target, headers=paired, params={**query, "sort": "updated"})) == ["zz_recent"]
+    assert page_ids(client.get(target, headers=paired, params={**query, "title": "legacy_z", "limit": 2})) == [
+        "legacy_z", "zz_legacy_neighbor",
+    ]
+    assert page_ids(client.get(target, headers=paired, params={**query, "title": "trial_app"})) == ["trial_app"]
+    updated = reader.store.get_application("zz_recent")
+    reader.store.save_application(replace(updated, revision=updated.revision + 1, display={"title": "Moved"}),
+                                  expected_revision=updated.revision)
+    assert client.get(target, headers=paired, params=continuation).status_code == 409
+
+
 def test_browser_dashboard_exports_exact_versions_and_status_without_control_authority(reader, authority, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient

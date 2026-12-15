@@ -1817,6 +1817,7 @@ def _indexed_summary_page(
     include_workspace_compatibility: bool = True,
     after_application_id: str | None = None,
     marketplace: Mapping[str, Any] | None = None,
+    installed_presentation: Mapping[str, Any] | None = None,
 ):
     """One current Application membership cut, reused by SDK and registry port."""
     from adaos.services.applications.registry_catalog import CatalogSummaryPage
@@ -1841,6 +1842,7 @@ def _indexed_summary_page(
             include_workspace_compatibility=include_workspace_compatibility,
             after_application_id=after_application_id,
             marketplace=marketplace,
+            installed_presentation=installed_presentation,
         )
         if page is None:
             return None  # unprepared migration/standalone compatibility only
@@ -1868,6 +1870,9 @@ def _indexed_summary_page(
             models.extend(_workspace_project_read_models(
                 models, projects=page.workspace_projects, local_publisher=local_publisher,
             ))
+        if page.record_order:
+            positions = {application_id: index for index, application_id in enumerate(page.record_order)}
+            models.sort(key=lambda model: positions[model["application"]["application_id"]])
         models = _enrich_application_models(models, development={}, webspace_id=webspace_id, compact=True) if models else []
         if projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id, exact_application_id=address):
             return CatalogSummaryPage(tuple(models), page.epoch_id, page.generation,
