@@ -14,6 +14,9 @@ from adaos.services.project_deployment.activation_observation import (
     ActivationObservationIndex, ActivationObservationUnavailable,
     reconcile_activation_observation,
 )
+from adaos.services.project_deployment.operation_observation import (
+    OperationObservationIndex, reconcile_operation_observation,
+)
 from adaos.services.project_deployment.projections import build_project_deployment_projection
 from adaos.services.project_deployment.runtime import ProjectDeploymentRuntime
 from adaos.services.project_deployment.store import ProjectDeploymentStore
@@ -44,7 +47,7 @@ def desired(application):
 
 
 def fail_scan(*_args, **_kwargs):
-    pytest.fail("addressed observation scanned unrelated activation inventory")
+    pytest.fail("addressed observation scanned unrelated deployment inventory")
 
 
 @pytest.fixture
@@ -113,11 +116,72 @@ def test_deployment_projection_and_planning_use_only_addressed_activation_record
     assert rows[desired("empty").deployment_id]["latest_operation"] is None
     assert activation_reads == ["first", "second"] and operation_passes == [True]
 
+    assert OperationObservationIndex(store).rebuild()["operation_refs"] == 2
+    operation_passes.clear()
+    exact_operation = store.get_operation
+    operation_reads = []
+
+    def get_operation(identity):
+        operation_reads.append(identity)
+        return exact_operation(identity)
+
+    monkeypatch.setattr(store, "get_operation", get_operation)
+    assert build_project_deployment_projection(store) == result
+    assert operation_reads == ["operation.sample"] and operation_passes == []
+
     activation_reads.clear()
     page = store.observe_activation_pages((first.deployment_id,), limit_per_deployment=1)
     assert page.records[first.deployment_id] == (first,) and page.partial == {first.deployment_id}
     assert activation_reads == ["first", "second"]
     assert ProjectDeploymentRuntime._all_activations(SimpleNamespace(store=store), first.deployment_id) == (first, second)
+
+
+def test_operation_membership_paginates_and_reads_current_status_without_reindexing(tmp_path, monkeypatch):
+    store = ProjectDeploymentStore(state_dir=tmp_path)
+    index = OperationObservationIndex(store)
+    assert index.rebuild()["operation_refs"] == 0
+    deployment_id = desired("sample").deployment_id
+    first = store.create_operation(DeploymentOperation(
+        operation_id="operation.1", deployment_id=deployment_id, plan_digest=RELEASE,
+        kind="apply", state="accepted", expected_revision=1,
+        idempotency_key="first", created_at=NOW, updated_at=NOW,
+    ))
+    second = store.create_operation(replace(first, operation_id="operation.2", idempotency_key="second"))
+    assert index.work_state() == "ready"
+    generation = index.diagnostics()["generation"]
+    updated = store.update_operation(replace(first, state="running"), expected_state="accepted")
+    assert index.diagnostics()["generation"] == generation
+    with monkeypatch.context() as scoped:
+        scoped.setattr(store, "_iter_current_operations", fail_scan)
+        page = store.observe_operation_pages((deployment_id, "missing"), limit_per_deployment=1)
+        assert page["missing"] == ((), None)
+        operations, cursor = page[deployment_id]
+        assert operations == (updated,) and cursor
+        assert store.list_operations(deployment_id=deployment_id, limit=1) == (operations, cursor)
+    assert store.list_operations(deployment_id=deployment_id, cursor=cursor, limit=1) == ((second,), None)
+
+
+def test_interrupted_operation_index_update_preserves_native_result_and_is_repaired(tmp_path, monkeypatch):
+    from adaos.services import runtime_identity
+
+    store = ProjectDeploymentStore(state_dir=tmp_path)
+    index = OperationObservationIndex(store)
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    assert reconcile_operation_observation(owner)["status"] == "ready"
+    operation = DeploymentOperation(
+        operation_id="operation.interrupted", deployment_id=desired("sample").deployment_id,
+        plan_digest=RELEASE, kind="apply", state="accepted", expected_revision=1,
+        idempotency_key="interrupted", created_at=NOW, updated_at=NOW,
+    )
+    with monkeypatch.context() as scoped:
+        scoped.setattr(OperationObservationIndex, "finish", lambda *_args, **_kwargs: None)
+        assert store.create_operation(operation) == operation
+    assert index.work_state() == "repair"
+    assert store.list_operations(deployment_id=operation.deployment_id) == ((operation,), None)
+    assert reconcile_operation_observation(owner) == {"status": "ready", "operation_refs": 1}
+    monkeypatch.setattr(store, "_iter_current_operations", fail_scan)
+    assert store.list_operations(deployment_id=operation.deployment_id) == ((operation,), None)
 
 
 def test_mutations_update_addressed_relation_without_rebuilding(observed, monkeypatch):

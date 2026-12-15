@@ -342,8 +342,15 @@ class ProjectDeploymentStore:
 
     def activation_inventory_revision(self) -> tuple[int, int] | None:
         """Cheap generation observation: activation writes replace files atomically."""
+        return self._inventory_directory_revision("activations")
+
+    def operation_inventory_revision(self) -> tuple[int, int] | None:
+        """Track operation directory membership; state updates replace the addressed current file."""
+        return self._inventory_directory_revision("operations")
+
+    def _inventory_directory_revision(self, directory: str) -> tuple[int, int] | None:
         try:
-            info = (self.root / "activations").stat()
+            info = (self.root / directory).stat()
             if not stat.S_ISDIR(info.st_mode):
                 return None
             return int(info.st_mtime_ns), int(info.st_ctime_ns)
@@ -450,6 +457,8 @@ class ProjectDeploymentStore:
         return self.get_operation(operation_id)
 
     def create_operation(self, operation: DeploymentOperation) -> DeploymentOperation:
+        from .operation_observation import OperationObservationIndex
+
         with mutation_lock(self.lock_path, timeout_s=30.0):
             existing = self.find_operation_by_idempotency(operation.idempotency_key)
             if existing is not None:
@@ -467,6 +476,10 @@ class ProjectDeploymentStore:
                 raise ProjectDeploymentStoreError(
                     "deployment operation id already exists"
                 )
+            # Only creation changes the deployment-to-operation relation.
+            # Native progress updates keep this identity immutable.
+            observation = OperationObservationIndex(self)
+            token = observation.begin(operation.deployment_id)
             atomic_write_json(root / "history" / "000001.json", operation.to_dict())
             atomic_write_json(root / "current.json", operation.to_dict())
             atomic_write_json(
@@ -479,6 +492,7 @@ class ProjectDeploymentStore:
                     "operation_id": operation.operation_id,
                 },
             )
+            observation.finish(token, operation)
             self._audit(
                 "deployment.operation.created",
                 operation_id=operation.operation_id,
@@ -613,6 +627,8 @@ class ProjectDeploymentStore:
         cursor: str | None = None,
         limit: int = 50,
     ) -> tuple[tuple[DeploymentOperation, ...], str | None]:
+        if deployment_id is not None and cursor is None:
+            return self.observe_operation_pages((deployment_id,), limit_per_deployment=limit)[deployment_id]
         records = [record for record in self._iter_current_operations()
                    if deployment_id is None or record.deployment_id == deployment_id]
         return _page(
@@ -625,14 +641,30 @@ class ProjectDeploymentStore:
     def observe_operation_pages(
         self, deployment_ids: Sequence[str], *, limit_per_deployment: int,
     ) -> dict[str, tuple[tuple[DeploymentOperation, ...], str | None]]:
+        from adaos.services.registry.owner_relation_observation import OwnerRelationObservationUnavailable
+        from .operation_observation import OperationObservationIndex
+
         records: dict[str, list[DeploymentOperation]] = {identity: [] for identity in deployment_ids}
         if not records:
             return {}
+        limit = min(200, max(1, int(limit_per_deployment)))
+        try:
+            observed = OperationObservationIndex(self).read(tuple(records), limit_per_scope=limit + 1)
+        except OwnerRelationObservationUnavailable:
+            observed = None
+        if (observed is not None and not observed.unavailable
+                and all(len(observed.records[identity]) > limit for identity in observed.partial)):
+            return {
+                identity: _page(values, key=lambda operation: operation.operation_id, cursor=None, limit=limit)
+                for identity, values in observed.records.items()
+            }
+        # An unprepared, interrupted or dirty relation retains the existing
+        # native observation of the requested page.
         for record in self._iter_current_operations():
             if record.deployment_id in records:
                 records[record.deployment_id].append(record)
         return {
-            identity: _page(values, key=lambda operation: operation.operation_id, cursor=None, limit=limit_per_deployment)
+            identity: _page(values, key=lambda operation: operation.operation_id, cursor=None, limit=limit)
             for identity, values in records.items()
         }
 
@@ -640,7 +672,10 @@ class ProjectDeploymentStore:
         root = self.root / "operations"
         if root.is_dir():
             for path in root.glob("*/current.json"):
-                yield DeploymentOperation.from_mapping(_read_mapping(path))
+                operation = DeploymentOperation.from_mapping(_read_mapping(path))
+                if path.parent.name != _token(operation.operation_id):
+                    raise ProjectDeploymentStoreError("deployment operation path identity mismatch")
+                yield operation
 
 
 __all__ = [
