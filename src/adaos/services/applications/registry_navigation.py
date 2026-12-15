@@ -16,7 +16,7 @@ authority rebuild; there is no hot-path repair scan.
 """
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -978,6 +978,24 @@ class ApplicationNavigationProjection:
             "descriptor_digest": descriptor["descriptor_digest"],
             "permission_profile_digest": descriptor["permission_profile_digest"],
         })
+
+    def _reconciled_release_interface(self, con: sqlite3.Connection, release: ApplicationRelease,
+                                      source_bytes_digest: str) -> dict[str, Any] | None:
+        source = self.release_validation_source(release.application_id, release.release_digest)
+        observed = source.view(source.read(con), source_bytes_digest)
+        if observed["status"] != "current":
+            return None
+        try:
+            descriptor = self._get_interface(con, release.application_id, release.release_digest, current_source=True)
+        except NavigationProjectionUnavailable:
+            return None
+        binding = observed["last_known_good_binding"]
+        if (descriptor is None or descriptor["source_record_digest"] != binding["source_record_digest"]
+                or descriptor["descriptor_digest"] != binding["descriptor_digest"]
+                or descriptor["permission_profile_digest"] != binding["permission_profile_digest"]
+                or descriptor["permission_profile_digest"] != release.permission_profile_digest):
+            return None
+        return descriptor
 
     def retain_verified_release_validation(self, application_id: str, release_digest: str,
                                            source_bytes_digest: str) -> bool:
@@ -2472,24 +2490,31 @@ class ApplicationNavigationProjection:
             )
             release_refs = sorted(set(pending_releases))
             release_record_digests = {}
-            for app_id, release_digest in release_refs:
-                check_cancelled()
-                if (not release_digest.startswith("sha256:") or len(release_digest) != 71
-                        or any(char not in "0123456789abcdef" for char in release_digest[7:])):
-                    raise NavigationProjectionUnavailable("invalid_release_identity")
-                # Rebuild verifies the authoritative release, rather than
-                # trusting an immutable row from an unsealed earlier epoch.
-                try:
-                    release, record_digest = store._verified_release_record(app_id, release_digest)
-                except FileNotFoundError:
+            reconciled_interfaces = set()
+            with (self._read() if reconcile_catalog and release_refs else nullcontext()) as prepared:
+                for app_id, release_digest in release_refs:
+                    check_cancelled()
+                    address = (app_id, release_digest)
+                    if (not release_digest.startswith("sha256:") or len(release_digest) != 71
+                            or any(char not in "0123456789abcdef" for char in release_digest[7:])):
+                        raise NavigationProjectionUnavailable("invalid_release_identity")
                     descriptor = None
-                else:
-                    descriptor = prepare_release_interface(release)
-                    release_record_digests[(app_id, release_digest)] = record_digest
-                    if (app_id, release_digest) in pending_release_refs:
-                        store._require_release_owner(release)
-                        pending_release_values[(app_id, release_digest)] = release
-                descriptors[(app_id, release_digest)] = descriptor
+                    try:
+                        release, record_digest = store._verified_release_record(app_id, release_digest)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        release_record_digests[address] = record_digest
+                        if prepared is not None:
+                            descriptor = self._reconciled_release_interface(prepared, release, record_digest)
+                        if descriptor is not None:
+                            reconciled_interfaces.add(address)
+                        else:
+                            descriptor = prepare_release_interface(release)
+                        if address in pending_release_refs:
+                            store._require_release_owner(release)
+                            pending_release_values[address] = release
+                    descriptors[address] = descriptor
             source_digest = store.navigation_source_digest(
                 release_refs, definition_digests=definition_digests, owner_record_digests=owner_record_digests,
                 release_record_digests=release_record_digests,
@@ -2538,7 +2563,7 @@ class ApplicationNavigationProjection:
                             validation.record(self.registry, con, status="missing")
                     elif address in pending_release_values:
                         self._apply_release(con, descriptor, pending_release_values[address], release_record_digests[address])
-                    else:
+                    elif address not in reconciled_interfaces:
                         self._put_interface(con, descriptor)
                 for application in definitions:
                     check_cancelled()
@@ -2597,6 +2622,7 @@ class ApplicationNavigationProjection:
                     con, source_digest=source_digest, release_refs=release_refs,
                     preparation={"mode": "reconciled_catalog" if reconcile_catalog else "full_rebuild",
                                  "definitions_checked": len(definitions), "catalog_headers_written": catalog_writes,
+                                 "reused_release_interfaces": len(reconciled_interfaces),
                                  "phases_ms": phases_ms},
                 )
             return {
@@ -2606,6 +2632,7 @@ class ApplicationNavigationProjection:
                 "installations": len(installations),
                 "access_grants": len(grants),
                 "catalog_headers_written": catalog_writes,
+                "reused_release_interfaces": len(reconciled_interfaces),
                 "prepared_selected_releases": sum(
                     descriptors[(app_id, edition.release_digest)] is not None
                     for app_id, edition in selected.items()

@@ -828,7 +828,7 @@ def test_navigation_diagnostics_keep_the_preparation_cut_and_measured_phases(reg
     assert receipt["phases_ms"]["source_witness_verification"] >= 0
 
 
-@pytest.mark.parametrize("restart", ["graceful", "unsealed", "discarded"])
+@pytest.mark.parametrize("restart", ["graceful", "graceful_new_bytes", "graceful_corrupt_interface", "unsealed", "discarded"])
 def test_restart_reconciles_catalog_headers_only_from_a_closed_profile(registry, monkeypatch, restart):
     r = registry
     previous = r.projection.start_epoch(runtime_instance_id="previous")
@@ -847,6 +847,13 @@ def test_restart_reconciles_catalog_headers_only_from_a_closed_profile(registry,
     sample = replace(r.app, revision=2, display={"title": "Restored offline"})
     r.store._current_path("definitions", sample.application_id).write_text(json.dumps(sample.to_dict()), encoding="utf-8")
     r.store._current_path("definitions", removed.application_id).unlink()
+    if restart == "graceful_new_bytes":
+        native = r.store._release_path(r.beta.application_id, r.beta.release_digest)
+        native.write_bytes(native.read_bytes() + b"\r\n")
+    if restart == "graceful_corrupt_interface":
+        with r.projection._connect() as con:
+            con.execute("""UPDATE application_release_interface SET payload_json='{}'
+                           WHERE application_id=? AND release_digest=?""", (r.beta.application_id, r.beta.release_digest))
 
     rebuilt = []
     insert = r.projection._insert_application_store_summary
@@ -856,11 +863,22 @@ def test_restart_reconciles_catalog_headers_only_from_a_closed_profile(registry,
         return insert(con, payload, **kwargs)
 
     monkeypatch.setattr(r.projection, "_insert_application_store_summary", observe_insert)
+    compiled = []
+
+    def observe_compile(release):
+        compiled.append(release.release_digest)
+        return prepare_release_interface(release)
+
+    monkeypatch.setattr(registry_navigation, "prepare_release_interface", observe_compile)
     r.projection.start_epoch(runtime_instance_id="restarted")
     result = r.nav.rebuild(r.store, only_if_unprepared=True)
     assert result["status"] == "ready"
     assert result["catalog_headers_written"] == len(rebuilt)
-    assert rebuilt == ([sample.application_id] if restart == "graceful" else [sample.application_id, unchanged.application_id])
+    assert rebuilt == ([sample.application_id] if restart.startswith("graceful")
+                       else [sample.application_id, unchanged.application_id])
+    assert result["reused_release_interfaces"] == (1 if restart == "graceful" else 0)
+    assert compiled == ([] if restart == "graceful" else [r.beta.release_digest])
+    assert r.nav.release_interface(r.beta.application_id, r.beta.release_digest, current_source=True) == prepare_release_interface(r.beta)
     with r.nav._read() as con:
         rows = con.execute("""SELECT application_id,title FROM application_index
             WHERE source_kind='application_store' ORDER BY application_id""").fetchall()
