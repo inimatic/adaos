@@ -326,6 +326,32 @@ def registry_preserve_invalid_snapshot(
         typer.echo(f"snapshot={result['status']} record={result['record_id']} recovery={result['recovery_path']}")
 
 
+@app.command("registry-replace-invalid-snapshot")
+def registry_replace_invalid_snapshot(
+    record_id: str = typer.Option(..., "--record-id", help="Exact snapshot failure record from registry-diagnostics."),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Retain the corrupt snapshot and rebuild from native owners on the next start."""
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.registry_snapshot_evidence import replace_invalid_registry_snapshot
+
+    state = _shared_registry_state()
+    ctx = get_ctx()
+    owner = getattr(ctx, "authority_context", None) or ctx
+    config = owner.config
+    try:
+        result = replace_invalid_registry_snapshot(
+            ApplicationRegistryProjection(state), record_id,
+            node_id=str(config.node_id), subnet_id=str(config.subnet_id or ""),
+        )
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if json_output:
+        _echo(result, json_output=True)
+    else:
+        typer.echo(f"snapshot={result['status']} record={result['record_id']} recovery={result['recovery_path']}")
+
+
 @app.command("registry-diagnostics")
 def registry_diagnostics(
     json_output: bool = typer.Option(False, "--json"),

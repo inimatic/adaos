@@ -405,6 +405,7 @@ class ApplicationNavigationProjection:
             # Participate in the existing projection seal/repair barrier.
             # Readers stay on WAL; this lock never covers authority reads.
             with mutation_lock(self.registry.lock_path, timeout_s=_WRITE_TIMEOUT_SEC):
+                self.registry._assert_no_snapshot_replacement()
                 con = sqlite3.connect(path, timeout=_WRITE_TIMEOUT_SEC)
                 con.row_factory = sqlite3.Row
                 if not navigation_schema_current(con):

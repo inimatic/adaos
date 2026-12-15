@@ -10593,8 +10593,11 @@ async def _startup() -> None:
     owner.__enter__()
     app.state.supervisor_owner = owner
     try:
+        from adaos.services.applications.registry_snapshot_evidence import registry_snapshot_replacement_pending
         from adaos.services.realtime_profile import validate_realtime_profile
 
+        if registry_snapshot_replacement_pending(_supervisor_state_dir().parent):
+            raise RuntimeOwnershipConflict("application_registry_snapshot_replacement_pending")
         validate_realtime_profile(
             os.getenv("ADAOS_REALTIME_IMPLEMENTATION") or "python",
             base_dir=current_base_dir(), env=os.environ,

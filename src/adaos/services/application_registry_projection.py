@@ -41,6 +41,10 @@ class ApplicationRegistryProjectionError(RuntimeError):
     pass
 
 
+class SnapshotReplacementPending(ApplicationRegistryProjectionError):
+    reason_code = "snapshot_replacement_pending"
+
+
 class DevelopmentCatalogPreparing(ApplicationRegistryProjectionError):
     reason_code = "development_catalog_preparing"
 
@@ -323,9 +327,22 @@ class ApplicationRegistryProjection:
     def snapshot_failure_evidence_path(self) -> Path:
         return self.root / "snapshot-failure-evidence.json"
 
+    def _assert_no_snapshot_replacement(self) -> None:
+        from .applications.registry_snapshot_evidence import registry_snapshot_replacement_pending
+
+        if registry_snapshot_replacement_pending(self.state_dir):
+            raise SnapshotReplacementPending("Application registry snapshot replacement is pending")
+
+    def _open_snapshot_reader(self) -> sqlite3.Connection:
+        self._assert_no_snapshot_replacement()
+        connection = sqlite3.connect(self.db_path.as_uri() + "?mode=ro", uri=True)
+        connection.row_factory = sqlite3.Row
+        return connection
+
     def _connect(self) -> sqlite3.Connection:
         from .applications.registry_navigation import navigation_schema_current
 
+        self._assert_no_snapshot_replacement()
         self.root.mkdir(parents=True, exist_ok=True)
 
         def connect() -> sqlite3.Connection:
@@ -383,6 +400,7 @@ class ApplicationRegistryProjection:
         # Opening a fresh DB and changing its journal mode is itself part
         # of schema initialization. Two first-open owners must not race it.
         with mutation_lock(self.lock_path):
+            self._assert_no_snapshot_replacement()
             return finish(connect(), initialize=True)
 
     def _ensure_schema(self, con: sqlite3.Connection) -> None:
@@ -675,7 +693,7 @@ class ApplicationRegistryProjection:
             "started_at": _now(),
         }
         with mutation_lock(self.lock_path):
-            with self._connect() as con:
+            with closing(self._connect()) as con:
                 closed_navigation_epoch = None
                 if startup_trust.get("reason") in {"trusted", "seal_incomplete"}:
                     prior = self._latest_epoch_row(con)
@@ -745,11 +763,14 @@ class ApplicationRegistryProjection:
         validator_version: str = APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
         for_startup: bool = False,
     ) -> dict[str, Any]:
+        from .applications.registry_snapshot_evidence import registry_snapshot_replacement_pending
+
         started = time.perf_counter()
-        if not self.db_path.exists():
+        replacement_pending = registry_snapshot_replacement_pending(self.state_dir)
+        if replacement_pending or not self.db_path.exists():
             return {
                 "trusted_snapshot": False,
-                "reason": "registry_projection_absent",
+                "reason": "snapshot_replacement_pending" if replacement_pending else "registry_projection_absent",
                 "projection_status": "untrusted_rebuild",
                 "sqlite_integrity_ms": 0.0,
                 "sqlite_open_ms": 0.0,
@@ -761,12 +782,17 @@ class ApplicationRegistryProjection:
         sqlite_quick_check_ms = None
         open_started = time.perf_counter()
         try:
-            connection = self._connect()
+            connection = self._open_snapshot_reader()
             sqlite_open_ms = round((time.perf_counter() - open_started) * 1000.0, 3)
             with closing(connection) as con:
                 phase_started = time.perf_counter()
                 try:
-                    row = self._latest_epoch_row(con)
+                    try:
+                        row = self._latest_epoch_row(con)
+                    except sqlite3.OperationalError as exc:
+                        if str(exc) != "no such table: projection_epoch":
+                            raise
+                        row = None
                 finally:
                     sqlite_epoch_query_ms = round(
                         (time.perf_counter() - phase_started) * 1000.0, 3
@@ -861,7 +887,7 @@ class ApplicationRegistryProjection:
                 "reason": "registry_projection_absent",
                 "projection_status": "untrusted_rebuild",
             }
-        with closing(self._connect()) as con:
+        with closing(self._open_snapshot_reader()) as con:
             payload = self._get_meta(con, RUNTIME_START_SNAPSHOT_TRUST_META_KEY, None)
         if not isinstance(payload, Mapping):
             return {
@@ -2663,14 +2689,18 @@ class ApplicationRegistryProjection:
         started = time.perf_counter()
         try:
             return self._diagnostics_payload(started=started)
-        except sqlite3.DatabaseError as exc:
+        except (sqlite3.DatabaseError, SnapshotReplacementPending) as exc:
             return self._unavailable_diagnostics(exc, started=started)
 
     def _unavailable_diagnostics(
-        self, exc: sqlite3.DatabaseError, *, started: float,
+        self, exc: sqlite3.DatabaseError | SnapshotReplacementPending, *, started: float,
     ) -> dict[str, Any]:
-        reason = self._snapshot_database_error_reason(exc)
-        evidence = self._record_snapshot_failure_evidence(reason=reason, error=exc)
+        if isinstance(exc, SnapshotReplacementPending):
+            reason = exc.reason_code
+            evidence = self._load_snapshot_failure_evidence()
+        else:
+            reason = self._snapshot_database_error_reason(exc)
+            evidence = self._record_snapshot_failure_evidence(reason=reason, error=exc)
         invalid = reason == "sqlite_database_invalid"
         status = "invalid" if invalid else "degraded"
         projection_status = "invalid" if invalid else "untrusted_rebuild"
@@ -2867,7 +2897,10 @@ class ApplicationRegistryProjection:
             }
 
     def _diagnostics_payload(self, *, started: float) -> dict[str, Any]:
-        with closing(self._connect()) as con:
+        if not self.db_path.exists():
+            with closing(self._connect()):
+                pass
+        with closing(self._open_snapshot_reader()) as con:
             source_counts = con.execute(
                 """
                 SELECT source_kind, validation_status, COUNT(*) AS count
@@ -2911,8 +2944,12 @@ class ApplicationRegistryProjection:
                 LIMIT 50
                 """
             ).fetchall()
-            trust = self.snapshot_trust_state()
-            runtime_start_trust = self.runtime_start_snapshot_trust_state()
+        trust = self.snapshot_trust_state()
+        runtime_start_trust = self.runtime_start_snapshot_trust_state()
+        validation_counts: dict[str, int] = {}
+        for observed in source_counts:
+            status = observed["validation_status"]
+            validation_counts[status] = validation_counts.get(status, 0) + observed["count"]
         epoch = _load_json(latest_epoch["payload_json"], {}) if latest_epoch else None
         seal_receipt = (
             epoch
@@ -2956,7 +2993,7 @@ class ApplicationRegistryProjection:
                 }
                 for row in app_counts
             ],
-            "validation_counts": self.validation_counts(),
+            "validation_counts": validation_counts,
             "builder_catalog_file_metadata": self._catalog_file_metadata_diagnostics(),
             "stale_rows": [
                 {

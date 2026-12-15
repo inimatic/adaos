@@ -20,6 +20,7 @@ import time
 import uuid
 
 from adaos.services.operation_registry import PAGE_SIZE, _count, _identifier
+from adaos.services.realtime_runtime_binding import confirmed_operator_stop as offline_import_admitted
 from adaos.services.realtime_runtime_binding import read_active_binding
 from adaos.services.storage.duckdb_operation_registry import DuckDBOperationRegistry, write_authority
 from adaos.services.storage.owner_protocol import (
@@ -55,26 +56,6 @@ def exclusive_owner(state: Path):
             except OSError as exc:
                 raise StorageOwnerUnavailable("storage_owner_already_running") from exc
         yield
-
-
-def offline_import_admitted(state: Path, node_id: str, subnet_id: str) -> bool:
-    """A positive full-node stop, not lack of a response from an old Core."""
-    try:
-        with (state / "supervisor" / "operator-stop.json").open("rb") as stream:
-            raw = stream.read(8193)
-        if len(raw) > 8192:
-            return False
-        stop = json.loads(raw)
-        return (
-            isinstance(stop, dict)
-            and stop.get("schema") == "adaos.supervisor.operator_stop.v1"
-            and stop.get("state") == "confirmed"
-            and stop.get("base_dir") == str(state.parent.resolve())
-            and stop.get("node_id") == node_id and stop.get("subnet_id") == subnet_id
-            and read_active_binding(state / "supervisor" / "realtime-binding.json") is None
-        )
-    except (OSError, ValueError):
-        return False
 
 
 def _dispatch(registry, operation, arguments):

@@ -1004,7 +1004,7 @@ def test_corrupt_snapshot_trust_is_retained_before_epoch_start_fails(tmp_path: P
     assert trust["projection_status"] == "invalid"
     assert trust["reason"] == "sqlite_database_invalid"
     assert trust["sqlite_open_ms"] >= 0
-    assert trust["sqlite_epoch_query_ms"] is None
+    assert trust["sqlite_epoch_query_ms"] >= 0
     assert trust["sqlite_quick_check_ms"] is None
     assert trust["snapshot_failure_evidence"]["status"] == "retained"
     with pytest.raises(sqlite3.DatabaseError):
@@ -1052,6 +1052,101 @@ def test_registry_cli_preserves_only_the_addressed_invalid_snapshot(tmp_path: Pa
     assert service.snapshot_trust_state()["projection_status"] == "invalid"
     repeated = runner.invoke(dev_project.app, [*command, evidence["record_id"]])
     assert repeated.exit_code == 0 and json.loads(repeated.output) == receipt
+
+
+def test_stopped_registry_replacement_recovers_after_the_invalid_file_is_parked(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from typer.testing import CliRunner
+
+    from adaos.apps.cli.commands import dev_project
+    from adaos.services.application_registry_projection import SnapshotReplacementPending
+    from adaos.services.applications import registry_snapshot_evidence as recovery
+
+    state = tmp_path / "state"
+    service = ApplicationRegistryProjection(state)
+    service.root.mkdir(parents=True)
+    corrupt = b"not a SQLite database"
+    service.db_path.write_bytes(corrupt)
+    record_id = service.snapshot_trust_state()["snapshot_failure_evidence"]["record_id"]
+    monkeypatch.setattr(dev_project, "_shared_registry_state", lambda: state)
+    config = SimpleNamespace(node_id="node-qualified", subnet_id="sn_test")
+    monkeypatch.setattr(dev_project, "get_ctx", lambda: SimpleNamespace(config=config))
+    monkeypatch.setattr(recovery.shutil, "disk_usage", lambda path: SimpleNamespace(free=10 * 1024**3))
+    runner = CliRunner()
+    command = ["registry-replace-invalid-snapshot", "--json", "--record-id", record_id]
+    denied = runner.invoke(dev_project.app, command)
+    assert denied.exit_code == 2 and service.db_path.read_bytes() == corrupt
+
+    stop = state / "supervisor" / "operator-stop.json"
+    stop.parent.mkdir(exist_ok=True)
+    stop.write_text(json.dumps({"schema": "adaos.supervisor.operator_stop.v1", "state": "confirmed",
+                                "base_dir": str(tmp_path.resolve()), "node_id": config.node_id,
+                                "subnet_id": config.subnet_id}), encoding="utf-8")
+    rename = recovery.replace_with_retry
+
+    def interrupt(source, destination):
+        rename(source, destination)
+        if source == service.db_path:
+            raise OSError("interrupted after parking the invalid snapshot")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(recovery, "replace_with_retry", interrupt)
+        failed = runner.invoke(dev_project.app, command)
+        assert failed.exit_code == 2 and recovery.registry_snapshot_replacement_pending(state)
+    assert not service.db_path.exists()
+    with pytest.raises(SnapshotReplacementPending):
+        service.start_epoch(runtime_instance_id="runtime.blocked")
+    assert service.diagnostics()["startup_status_reason"] == "snapshot_replacement_pending"
+    assert not service.db_path.exists()
+
+    resumed = runner.invoke(dev_project.app, command)
+    assert resumed.exit_code == 0, resumed.output
+    receipt = json.loads(resumed.output)
+    assert receipt["status"] == "rebuild_required" and not recovery.registry_snapshot_replacement_pending(state)
+    assert (Path(receipt["recovery_path"]) / service.db_path.name).read_bytes() == corrupt
+    assert service.snapshot_trust_state()["reason"] == "registry_projection_absent"
+    started = service.start_epoch(runtime_instance_id="runtime.replacement")
+    assert started["state"] == "open"
+    assert not service.runtime_start_snapshot_trust_state()["trusted_snapshot"]
+    replacement_bytes = service.db_path.read_bytes()
+    replay = runner.invoke(dev_project.app, command)
+    assert replay.exit_code == 0 and json.loads(replay.output) == receipt
+    assert service.db_path.read_bytes() == replacement_bytes
+
+
+def test_invalid_snapshot_diagnostics_keep_the_native_wal_and_one_observation(tmp_path):
+    import subprocess
+    import sys
+
+    service = ApplicationRegistryProjection(tmp_path / "state")
+    with closing(service._connect()) as con:
+        con.execute("CREATE TABLE damaged (id INTEGER PRIMARY KEY, payload TEXT)")
+        con.execute("CREATE TABLE written (id INTEGER PRIMARY KEY, marker TEXT)")
+        con.executemany("INSERT INTO damaged(payload) VALUES (?)", [("x" * 1000,)] * 100)
+        con.execute("INSERT INTO written(marker) VALUES ('before')")
+        con.commit()
+        root = con.execute("SELECT rootpage FROM sqlite_schema WHERE name='damaged'").fetchone()[0]
+        size = con.execute("PRAGMA page_size").fetchone()[0]
+        assert con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    retain_wal = (
+        "import os, sqlite3, sys\n"
+        "connection = sqlite3.connect(sys.argv[1])\n"
+        "connection.execute(\"UPDATE written SET marker='retained' WHERE id=1\")\n"
+        "connection.commit()\n"
+        "os._exit(0)\n"
+    )
+    subprocess.run([sys.executable, "-c", retain_wal, str(service.db_path)], check=True, timeout=15)
+    with service.db_path.open("r+b") as stream:
+        stream.seek((root - 1) * size)
+        stream.write(bytes(1))
+    wal = service.db_path.with_name(service.db_path.name + "-wal")
+    original = {path: path.read_bytes() for path in (service.db_path, wal)}
+    first = service.diagnostics()["trusted_snapshot"]
+    second = service.snapshot_trust_state()
+    assert first["projection_status"] == second["projection_status"] == "invalid"
+    assert first["snapshot_failure_evidence"]["record_id"] == second["snapshot_failure_evidence"]["record_id"]
+    assert {path: path.read_bytes() for path in original} == original
 
 
 def test_quick_check_integrity_failure_is_retained_without_mutating_database(
