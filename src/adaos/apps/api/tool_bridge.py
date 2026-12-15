@@ -3777,8 +3777,7 @@ async def _call_tool_from_launch(
     *, logical_address: LogicalOperationAddress | None = None,
 ):
     """Resolve one explicit Core launch before entering the common action gate."""
-    from adaos.services.applications.runtime_selection import selected_trial_exact
-    from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
+    from adaos.services.applications.trial_runtime import NativeTrialRuntime, TrialRuntimeUnavailable
     from adaos.services.applications.runtime_channel import RuntimeChannelConflict
 
     started_at = time.perf_counter()
@@ -3892,24 +3891,20 @@ async def _call_tool_from_launch(
                 prepare_semantic_operation_contract, requirement, public_tool, logical_binding,
             )
         elif provider.runtime_root_ref != "workspace":
-            if isinstance(provider, RuntimeClosureProviderIdentity):
-                from adaos.services.applications.trial_runtime import NativeTrialRuntime
-
-                trial_runtime = await asyncio.to_thread(
-                    NativeTrialRuntime.resolve, ctx, provider.runtime_root_ref.removeprefix("trial:"),
-                    provider.consumer_release_digest,
-                )
-            elif isinstance(provider, ApplicationEditionExecutionIdentity):
+            if isinstance(provider, ApplicationEditionExecutionIdentity):
                 # The current cross-Application dependency profile admits
                 # only exact Workspace editions. Trials use their own
                 # committed closure; never invent a provider placement.
                 raise InvocationAdmissionError("binding_unavailable", "logical_trial_provider_not_admitted")
-            else:
-                trial_runtime = await asyncio.to_thread(
-                    selected_trial_exact, ctx, provider.webspace_id, provider.application_id,
-                    provider.release_digest, "skill", skill, True, fresh=True,
-                )
-            if trial_runtime is None or trial_runtime.component("skill", skill) != requirement.package:
+            release_digest = (provider.consumer_release_digest if isinstance(provider, RuntimeClosureProviderIdentity)
+                              else provider.release_digest)
+            # The current launch has already proved selection and component
+            # ownership. Resolve the immutable executor from that observation.
+            # The executing worker rechecks authority under its own lease.
+            trial_runtime = await asyncio.to_thread(
+                NativeTrialRuntime.resolve, ctx, provider.runtime_root_ref.removeprefix("trial:"), release_digest,
+            )
+            if trial_runtime.component("skill", skill) != requirement.package:
                 raise InvocationAdmissionError("binding_mismatch", "selected_provider_changed")
             manager = await _ready_trial_manager_singleflight(trial_runtime, skill)
         else:
