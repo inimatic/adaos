@@ -466,6 +466,10 @@ def test_install_access_outcome_has_the_same_mcp_apply_and_observation_contract(
               "permissions": ["workspace.read"]}
     assert not outcome.is_valid({"install_access": review})
     assert outcome.is_valid({"install_access": {**review, "reason": "existing_owner_grant_requires_review"}})
+    operation = contracts["applications.get_operation"].output_schema["properties"]["result"]["properties"]["operation"]
+    plan = Draft202012Validator(operation["properties"]["plan"])
+    assert plan.is_valid({"runtime_target": {"kind": "edition", "webspace_id": None,
+                                             "requested_webspace_id": "desktop"}})
 
 
 def test_application_catalog_contracts_publish_exact_records_and_cas_paths() -> None:

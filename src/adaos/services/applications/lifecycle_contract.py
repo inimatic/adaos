@@ -51,7 +51,9 @@ def lifecycle_operation_schema():
         'access': {'type': ['object', 'null'], 'properties': {
             'mode': {'enum': ['publisher_local', 'public_channel', 'trial_redemption']}, 'redemption_id': nullable}},
         'runtime_target': {'type': ['object', 'null'], 'properties': {
-            **{key: text for key in ('webspace_id', 'source', 'release_digest', 'runtime_root_ref')},
+            'kind': {'enum': ['edition', 'preserve_edition', 'placement']},
+            'webspace_id': nullable, 'requested_webspace_id': text,
+            **{key: text for key in ('source', 'release_digest', 'runtime_root_ref')},
             'expected_revision': {'type': 'integer'}, 'previous_source': nullable, 'previous_release_digest': nullable}},
         **{key: {'type': ['object', 'null'], 'additionalProperties': True}
            for key in ('removal', 'subscription_change', 'subscription_default', 'placement_change')},
