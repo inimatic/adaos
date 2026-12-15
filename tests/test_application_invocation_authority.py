@@ -107,19 +107,27 @@ def test_addressed_recheck_refuses_changed_installation(graph):
 def test_workspace_invocation_checks_definition_and_release_once_per_observation(graph, monkeypatch):
     store, authority, app, value, *_ = graph
     store.set_channel(app.application_id, "stable", value.release_digest, expected_release_digest=None)
+    application_records = store.root
     addressed_paths = {
         store._current_path("definitions", app.application_id),
         store._current_path("installations", app.application_id),
         store._channel_path(app.application_id),
     }
     is_file = Path.is_file
+    mkdir = Path.mkdir
 
     def reject_metadata_probe(path):
         if path in addressed_paths:
             pytest.fail("a current owner read must open the record directly")
         return is_file(path)
 
+    def reject_record_directory_preparation(path, *args, **kwargs):
+        if path == application_records:
+            pytest.fail("an addressed owner read must not prepare the Application record directory")
+        return mkdir(path, *args, **kwargs)
+
     monkeypatch.setattr(Path, "is_file", reject_metadata_probe)
+    monkeypatch.setattr(Path, "mkdir", reject_record_directory_preparation)
     counts = {"definition": 0, "release": 0}
     get_application = store.get_application
     get_release = store._release_record_bytes

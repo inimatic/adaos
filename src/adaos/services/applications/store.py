@@ -264,19 +264,21 @@ class ApplicationStore:
         # short-lived store performs a synchronous filesystem walk and made a
         # burst of first-paint reads serialize for seconds on Windows.
         self.state_dir = Path(os.path.abspath(os.fspath(Path(state_dir).expanduser())))
+        self._records_dir = self.state_dir / "applications"
 
     @property
     def root(self) -> Path:
-        path = self.state_dir / "applications"
-        path.mkdir(parents=True, exist_ok=True)
-        return path
+        self._records_dir.mkdir(parents=True, exist_ok=True)
+        return self._records_dir
 
     @property
     def lock_path(self) -> Path:
         return self.root / ".mutation.lock"
 
     def _current_path(self, collection: str, identity: str) -> Path:
-        return self.root / collection / _key(identity) / "current.json"
+        # Record writers create their parents when they commit. Exact reads
+        # can address a missing or existing record without creating a directory.
+        return self._records_dir / collection / _key(identity) / "current.json"
 
     def _list_current(self, collection: str, loader: Callable[[Mapping[str, Any]], _T]) -> tuple[_T, ...]:
         parent = self.root / collection
@@ -1205,7 +1207,7 @@ class ApplicationStore:
         return tuple(sorted(values, key=lambda item: (item.project_release.version, item.release_digest)))
 
     def _channel_path(self, application_id: str) -> Path:
-        return self.root / "channels" / f"{_key(application_id)}.json"
+        return self._records_dir / "channels" / f"{_key(application_id)}.json"
 
     @staticmethod
     def _validate_channel_set(
