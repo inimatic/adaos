@@ -59,6 +59,9 @@ def test_candidate_runtime_cannot_repair_shared_application_registry(monkeypatch
     assert result.exit_code != 0 and "Shared Application repair denied" in result.output
     result = CliRunner().invoke(dev_project.app, ["registry-recover", "--project-id", "target", "--json"])
     assert result.exit_code != 0 and "Shared Application repair denied" in result.output
+    result = CliRunner().invoke(dev_project.app, ["registry-recover", "--application-id", "target",
+                                                "--application-fact", "installation", "--json"])
+    assert result.exit_code != 0 and "Shared Application repair denied" in result.output
 
 
 def test_registry_recovers_only_the_addressed_native_release_projection(tmp_path, monkeypatch):
@@ -119,7 +122,7 @@ def test_registry_recovers_only_the_addressed_native_release_projection(tmp_path
     assert observed["projection"]["last_known_good_binding"] == {"status": "current", **binding}
     assert observed["source"]["permission_profile_digest"] == binding["permission_profile_digest"]
 
-    source_id, _ = nav._release_source_address(*target_ref)
+    source_id = nav.release_validation_source(*target_ref).source_id
     with registry._connect() as con:
         con.execute("DELETE FROM validation_report WHERE source_id=?", (source_id,))
         con.execute("DELETE FROM projection_source WHERE source_id=?", (source_id,))
@@ -171,6 +174,100 @@ def test_registry_recovers_only_the_addressed_native_release_projection(tmp_path
     assert observed["projection"]["last_known_good_binding"] == {"status": "current", **binding}
     assert nav.release_interface(*target_ref, current_source=True) == expected
     assert nav.release_interface(*other_ref, current_source=True) == neighboring
+
+
+@pytest.mark.parametrize("fact", ["definition", "installation"])
+def test_registry_retains_validation_for_a_single_interrupted_current_record(tmp_path, monkeypatch, fact):
+    from adaos.services import runtime_identity
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+    from adaos.services.applications.registry_source_validation import ApplicationRecordFact
+    from adaos.services.applications.store import ApplicationStore, ApplicationStoreError
+    from test_application_registry_navigation import application, installation, release
+
+    state = tmp_path / "state"
+    store = ApplicationStore(state)
+    registry = ApplicationRegistryProjection(state)
+    nav = registry.navigation
+    nav.rebuild(store)
+    app = store.save_application(application("target"), expected_revision=0)
+    neighbor = store.save_application(application("neighbor"), expected_revision=0)
+    stable = store.put_release(release(app))
+    update = store.put_release(release(app, version="1.1.0"))
+    store.save_installation(installation(stable), expected_revision=0)
+    neighboring = store.put_release(release(neighbor, presentation="neighbor_screen"))
+    store.save_installation(installation(neighboring), expected_revision=0)
+    kind = ApplicationRecordFact(fact)
+    source = nav.current_record_validation_source(app.application_id, kind)
+    neighbor_source = nav.current_record_validation_source(neighbor.application_id, kind)
+    neighbor_bytes = neighbor_source.path.read_bytes()
+    neighbor_report = nav.observe_source_validation(neighbor_source, "sha256:" + hashlib.sha256(neighbor_bytes).hexdigest())
+    monkeypatch.setattr(dev_project, "get_ctx", lambda: SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: state)))
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    runner = CliRunner()
+    identity = ["--application-id", app.application_id, "--application-fact", fact, "--json"]
+
+    initial = runner.invoke(dev_project.app, ["registry-diagnostics", *identity])
+    assert initial.exit_code == 0, initial.output
+    first = json.loads(initial.output)["projection"]["last_known_good_binding"]
+    assert first["status"] == "current" and first["revision"] == 1
+    if kind == ApplicationRecordFact.INSTALLATION:
+        assert first["installed_release_digest"] == stable.release_digest
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(ApplicationNavigationProjection, f"finish_{fact}", lambda *_: False)
+        if kind == ApplicationRecordFact.DEFINITION:
+            store.save_application(replace(app, revision=2, display={"title": "Updated"}), expected_revision=1)
+        else:
+            store.save_installation(installation(update, revision=2), expected_revision=1)
+    committed = source.path.read_bytes()
+    invalid = json.loads(committed)
+    invalid["application_id"] = "wrong-owner"
+    invalid_bytes = json.dumps(invalid).encode()
+    source.path.write_bytes(invalid_bytes)
+    read_native = store.get_application if kind == ApplicationRecordFact.DEFINITION else store.get_installation
+    with pytest.raises(ApplicationStoreError, match="path identity mismatch"):
+        read_native(app.application_id)
+    with monkeypatch.context() as addressed:
+        addressed.setattr(ApplicationNavigationProjection, "rebuild",
+                          lambda *_, **__: pytest.fail("addressed recovery entered the global rebuild"))
+        refused = runner.invoke(dev_project.app, ["registry-recover", *identity])
+    assert refused.exit_code == 1 and json.loads(refused.output)["reason"] == f"application_{fact}_source_invalid"
+    assert nav.recover_pending(store, older_than_seconds=0)["pending"] == 1
+    stale = runner.invoke(dev_project.app, ["registry-diagnostics", *identity])
+    assert stale.exit_code == 0 and "wrong-owner" not in stale.output
+    rejected = json.loads(stale.output)
+    assert rejected["projection"]["validation_status"] == rejected["source"]["status"] == "invalid"
+    assert rejected["projection"]["checked_digest"] == "sha256:" + hashlib.sha256(invalid_bytes).hexdigest()
+    assert rejected["projection"]["last_known_good_binding"] == {**first, "status": "stale"}
+    assert source.path.read_bytes() == invalid_bytes
+
+    source.path.write_bytes(committed)
+    if kind == ApplicationRecordFact.DEFINITION:
+        assert nav.recover_pending(store, older_than_seconds=0)["recovered"] == 1
+    else:
+        registry.start_epoch(runtime_instance_id="after-interrupted-installation")
+        assert nav.rebuild(store)["status"] == "ready"
+        assert nav.diagnostics()["pending_intents"] == 0
+    restored = runner.invoke(dev_project.app, ["registry-diagnostics", *identity])
+    second = json.loads(restored.output)["projection"]["last_known_good_binding"]
+    assert second["status"] == "current" and second["revision"] == 2
+    assert second["source_bytes_digest"] == "sha256:" + hashlib.sha256(committed).hexdigest()
+    if kind == ApplicationRecordFact.INSTALLATION:
+        assert second["installed_release_digest"] == update.release_digest
+    assert read_native(app.application_id).revision == 2
+    with registry._connect() as con:
+        con.execute("DELETE FROM validation_report WHERE source_id=?", (source.source_id,))
+        con.execute("DELETE FROM projection_source WHERE source_id=?", (source.source_id,))
+    with monkeypatch.context() as addressed:
+        addressed.setattr(ApplicationNavigationProjection, "rebuild",
+                          lambda *_, **__: pytest.fail("addressed recovery entered the global rebuild"))
+        backfilled = runner.invoke(dev_project.app, ["registry-recover", *identity])
+    assert backfilled.exit_code == 0 and json.loads(backfilled.output)["status"] == "recovered"
+    assert nav.observe_source_validation(source, second["source_bytes_digest"])["last_known_good_binding"] == second
+    assert source.path.read_bytes() == committed
+    assert neighbor_source.path.read_bytes() == neighbor_bytes
+    assert nav.observe_source_validation(neighbor_source, neighbor_report["checked_digest"]) == neighbor_report
 
 
 def test_registry_recover_clears_quarantine_for_only_the_corrected_dev_source(tmp_path, monkeypatch):

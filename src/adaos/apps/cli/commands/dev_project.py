@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING, Any, Mapping
 import typer
 
 from adaos.apps.cli.commands import project as project_cli
+from adaos.domain.application import ApplicationContractError, ApplicationReleaseExpectation
 from adaos.services.agent_context import get_ctx
+from adaos.services.applications.registry_source_validation import ApplicationRecordFact
 from adaos.services.artifact_pipeline.project_build import project_source_snapshot
 from adaos.services.semver import bump_version
 from adaos.sdk.developer import compositions
@@ -76,6 +78,24 @@ def _application_registry_owner():
 
     state = _shared_registry_state()
     return ApplicationRegistryProjection(state).navigation, ApplicationStore(state)
+
+
+def _registry_release_target(application_id: str | None, release_digest: str | None,
+                             application_fact: ApplicationRecordFact | None,
+                             project_id: str | None) -> ApplicationReleaseExpectation | None:
+    if application_fact is not None:
+        if not application_id or release_digest is not None or project_id is not None:
+            raise typer.BadParameter("Specify an Application ID and one Application fact.",
+                                     param_hint="--application-id / --application-fact")
+        return None
+    try:
+        target = ApplicationReleaseExpectation.optional(application_id, release_digest)
+    except ApplicationContractError as exc:
+        raise typer.BadParameter("Specify an Application ID and its sha256 release digest together.",
+                                 param_hint="--application-id / --release-digest") from exc
+    if target is not None and project_id is not None:
+        raise typer.BadParameter("Choose one Project or one Application release.")
+    return target
 
 
 def _dev_workspace_root(service: BuilderWorkspaceService) -> Path:
@@ -256,19 +276,12 @@ def registry_recover(
     workspace: bool = typer.Option(False, "--workspace", help="Address a Project in the node's Workspace."),
     application_id: str | None = typer.Option(None, "--application-id", help="Application that owns the exact release."),
     release_digest: str | None = typer.Option(None, "--release-digest", help="Recover the prepared view of one verified release."),
+    application_fact: ApplicationRecordFact | None = typer.Option(None, "--application-fact", help="Recover one current native record."),
 ) -> None:
     """Reconcile exact pending Application registry obligations, not effects."""
-    from adaos.domain.application import ApplicationContractError, ApplicationReleaseExpectation
-
     if workspace and project_id is None:
         raise typer.BadParameter("Specify an exact --project-id for Workspace recovery.", param_hint="--workspace")
-    try:
-        target = ApplicationReleaseExpectation.optional(application_id, release_digest)
-    except ApplicationContractError as exc:
-        raise typer.BadParameter("Specify an Application ID and its sha256 release digest together.",
-                                 param_hint="--application-id / --release-digest") from exc
-    if target is not None and project_id is not None:
-        raise typer.BadParameter("Choose one Project or one Application release.")
+    target = _registry_release_target(application_id, release_digest, application_fact, project_id)
     if project_id is not None:
         try:
             recovered = compositions.recover_registry_project_source(project_id, workspace=workspace)
@@ -287,13 +300,18 @@ def registry_recover(
     navigation, store = _application_registry_owner()
     if navigation.work_state() == "unprepared":
         raise typer.BadParameter("Prepare the profile with registry-rebuild --application-profile first.")
-    if target is not None:
+    if target is not None or application_fact is not None and application_id is not None:
         from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
         from adaos.services.applications.store import ApplicationStoreError
         from adaos.services.mutation_lock import MutationLockTimeout
 
         try:
-            changed = store.recover_release_projection(target)
+            if target is not None:
+                changed = store.recover_release_projection(target)
+                result = {"status": "recovered", "application_id": target.application_id,
+                          "release_digest": target.release_digest, "changed": changed}
+            else:
+                result = store.recover_current_record_projection(application_id, application_fact)
         except FileNotFoundError:
             result = {"status": "rejected", "reason": "application_release_source_unavailable"}
         except (ApplicationStoreError, ValueError):
@@ -302,13 +320,11 @@ def registry_recover(
             result = {"status": "unavailable", "reason": exc.reason_code}
         except MutationLockTimeout:
             result = {"status": "unavailable", "reason": "application_owner_busy"}
-        else:
-            result = {"status": "recovered", "application_id": target.application_id,
-                      "release_digest": target.release_digest, "changed": changed}
         if json_output:
             _echo(result, json_output=True)
         elif result["status"] == "recovered":
-            typer.echo(f"application={target.application_id} release={target.release_digest} changed={changed}")
+            address = f"release={target.release_digest}" if target is not None else f"fact={application_fact}"
+            typer.echo(f"application={result['application_id']} {address} changed={result['changed']}")
         else:
             typer.echo(f"recovery={result['status']} reason={result['reason']}")
         if result["status"] != "recovered":
@@ -398,29 +414,28 @@ def registry_diagnostics(
     workspace: bool = typer.Option(False, "--workspace", help="Address a Project in the node's Workspace."),
     application_id: str | None = typer.Option(None, "--application-id", help="Application that owns the exact release."),
     release_digest: str | None = typer.Option(None, "--release-digest", help="Observe one verified release and its validation report."),
+    application_fact: ApplicationRecordFact | None = typer.Option(None, "--application-fact", help="Observe one current native record."),
 ) -> None:
     """Show private Application registry projection diagnostics."""
-    from adaos.domain.application import ApplicationContractError, ApplicationReleaseExpectation
-
     if workspace and project_id is None:
         raise typer.BadParameter("Specify an exact --project-id for Workspace diagnostics.", param_hint="--workspace")
-    try:
-        target = ApplicationReleaseExpectation.optional(application_id, release_digest)
-    except ApplicationContractError as exc:
-        raise typer.BadParameter("Specify an Application ID and its sha256 release digest together.",
-                                 param_hint="--application-id / --release-digest") from exc
-    if target is not None and project_id is not None:
-        raise typer.BadParameter("Choose one Project or one Application release.")
-    if target is not None:
+    target = _registry_release_target(application_id, release_digest, application_fact, project_id)
+    if target is not None or application_fact is not None and application_id is not None:
         from adaos.services.applications.store import ApplicationStore
 
         ctx = get_ctx()
         owner = getattr(ctx, "authority_context", None) or ctx
-        result = ApplicationStore(Path(owner.paths.state_dir())).inspect_release_validation(target)
+        store = ApplicationStore(Path(owner.paths.state_dir()))
+        if target is not None:
+            result = store.inspect_release_validation(target)
+            address = f"release={target.release_digest}"
+        else:
+            result = store.inspect_current_record_validation(application_id, application_fact)
+            address = f"fact={application_fact}"
         if json_output:
             _echo(result, json_output=True)
         else:
-            typer.echo(f"application={target.application_id} release={target.release_digest} "
+            typer.echo(f"application={result['application_id']} {address} "
                        f"source={result['source']['status']} projection={result['projection']['status']}")
         return
     if project_id is not None:

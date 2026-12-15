@@ -34,6 +34,7 @@ from adaos.domain.application_access import (
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 
 from .read_observation import observe_read, read_phase
+from .registry_source_validation import ApplicationRecordFact, NativeSourceValidation
 
 if TYPE_CHECKING:
     from .registry_grants import AccessGrantReference
@@ -132,6 +133,10 @@ def _key(value: str) -> str:
 def application_definition_record_path(state_dir: Path, application_id: str) -> Path:
     """Path of the mutable definition used by the catalog read projection."""
     return Path(state_dir) / "applications" / "definitions" / _key(application_id) / "current.json"
+
+
+def application_installation_record_path(state_dir: Path, application_id: str) -> Path:
+    return Path(state_dir) / "applications" / "installations" / _key(application_id) / "current.json"
 
 
 def application_release_record_path(state_dir: Path, application_id: str, release_digest: str) -> Path:
@@ -403,8 +408,11 @@ class ApplicationStore:
         """The caller owns the Application mutation lock."""
         projection = self._navigation_projection()
         intent = projection.begin_definition(value.application_id, value)
-        atomic_write_json(self._current_path("definitions", value.application_id), value.to_dict())
-        projection.finish_definition(intent, value)
+        path = application_definition_record_path(self.state_dir, value.application_id)
+        digest = atomic_write_json(path, value.to_dict(), content_digest=True)
+        if digest is None:
+            raise ApplicationStoreError("Application definition source digest was not recorded")
+        projection.finish_definition(intent, value, digest)
 
     def application_ids_for_entrypoint(self, presentation_ref: str) -> tuple[str, ...]:
         """Find candidate Applications from definitions, independently of live channels."""
@@ -794,17 +802,18 @@ class ApplicationStore:
         with mutation_lock(self.lock_path, timeout_s=30.0):
             projection = self._navigation_projection()
             app_id, requested = target.application_id, target.release_digest
+            validation = projection.release_validation_source(app_id, requested)
             try:
                 path, content, key = self._release_record_bytes(app_id, requested)
             except FileNotFoundError:
-                projection.record_rejected_release_source(app_id, requested, None)
+                projection.record_rejected_source(validation, None)
                 raise
             digest = "sha256:" + key[1].hex()
             try:
                 release = self._parse_release_record(app_id, requested, path, content, key)
                 self._require_release_owner(release)
             except (ApplicationStoreError, ValueError):
-                projection.record_rejected_release_source(app_id, requested, digest)
+                projection.record_rejected_source(validation, digest)
                 raise
             if self._persist_release_interface(release, release.to_dict(), existing_source_digest=digest):
                 return True
@@ -837,11 +846,67 @@ class ApplicationStore:
                 verified_digest = digest
                 source.update(status="valid", permission_profile_digest=release.permission_profile_digest)
         try:
-            projection = self._navigation_projection().observe_release_validation(app_id, requested, verified_digest)
+            navigation = self._navigation_projection()
+            validation = navigation.release_validation_source(app_id, requested)
+            projection = navigation.observe_source_validation(validation, verified_digest)
         except NavigationProjectionUnavailable as exc:
             projection = {"status": "unavailable", "reason": exc.reason_code}
         return {"schema": "adaos.application.registry_release_source_diagnostics.v1",
                 "application_id": app_id, "release_digest": requested, "source": source, "projection": projection}
+
+    @staticmethod
+    def observe_current_record(
+        application_id: str, fact: ApplicationRecordFact, validation: NativeSourceValidation,
+    ) -> tuple[dict[str, Any], Application | ApplicationInstallation | None]:
+        missing_reason = f"application_{fact}_source_unavailable"
+        try:
+            content = validation.path.read_bytes()
+        except FileNotFoundError:
+            return {"status": "missing", "reason": missing_reason}, None
+        except OSError:
+            return {"status": "unavailable", "reason": missing_reason}, None
+        digest = "sha256:" + hashlib.sha256(content).hexdigest()
+        loader = Application.from_mapping if fact == ApplicationRecordFact.DEFINITION else ApplicationInstallation.from_mapping
+        try:
+            value = loader(json.loads(content.decode("utf-8")))
+        except (TypeError, ValueError):
+            value = None
+        if value is None or value.application_id != application_id:
+            return {"status": "invalid", "reason": f"application_{fact}_source_invalid", "content_digest": digest}, None
+        return {"status": "valid", "content_digest": digest, "revision": value.revision}, value
+
+    def inspect_current_record_validation(self, application_id: str, fact: ApplicationRecordFact) -> dict[str, Any]:
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        navigation = self._navigation_projection()
+        validation = navigation.current_record_validation_source(application_id, fact)
+        source, value = self.observe_current_record(application_id, fact, validation)
+        try:
+            projection = navigation.observe_source_validation(validation, source.get("content_digest") if value else None)
+        except NavigationProjectionUnavailable as exc:
+            projection = {"status": "unavailable", "reason": exc.reason_code}
+        return {"schema": "adaos.application.registry_current_record_diagnostics.v1", "application_id": application_id,
+                "fact": str(fact), "source": source, "projection": projection}
+
+    def recover_current_record_projection(self, application_id: str, fact: ApplicationRecordFact) -> dict[str, Any]:
+        """Reproject one verified record without repeating its owner mutation."""
+        with mutation_lock(self.lock_path, timeout_s=30.0):
+            navigation = self._navigation_projection()
+            validation = navigation.current_record_validation_source(application_id, fact)
+            source, value = self.observe_current_record(application_id, fact, validation)
+            if value is None:
+                if source["status"] != "unavailable":
+                    navigation.record_rejected_source(validation, source.get("content_digest"))
+                return {"status": "rejected", "reason": source["reason"]}
+            if isinstance(value, Application):
+                intent = navigation.begin_definition(application_id, value)
+                changed = navigation.finish_definition(intent, value, source["content_digest"])
+            else:
+                descriptor = navigation.prepare_release_reference(application_id, value.installed_release_digest) if (
+                    value.status != "removed") else None
+                intent = navigation.begin_installation(value, descriptor)
+                changed = navigation.finish_installation(intent, value, descriptor, source["content_digest"])
+            return {"status": "recovered", "application_id": application_id, "fact": str(fact), "changed": changed}
 
     def put_release(self, value: ApplicationRelease) -> ApplicationRelease:
         self._require_release_owner(value)
@@ -1443,8 +1508,10 @@ class ApplicationStore:
         descriptor = projection.prepare_release_reference(value.application_id, value.installed_release_digest) if (
             value.status != "removed") else None
         intent = projection.begin_installation(value, descriptor)
-        atomic_write_json(path, value.to_dict())
-        projection.finish_installation(intent, value, descriptor)
+        digest = atomic_write_json(path, value.to_dict(), content_digest=True)
+        if digest is None:
+            raise ApplicationStoreError("Application installation source digest was not recorded")
+        projection.finish_installation(intent, value, descriptor, digest)
 
     def save_installations_batch(
         self,

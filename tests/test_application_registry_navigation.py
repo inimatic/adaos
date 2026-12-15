@@ -22,6 +22,7 @@ from adaos.domain.artifact_release import (
 )
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
 from adaos.services.applications import registry_navigation, runtime_selection, store as store_module
+from adaos.services.applications.registry_source_validation import ApplicationRecordFact
 from adaos.services.applications.registry_navigation import (
     ApplicationNavigationProjection, NavigationProjectionUnavailable,
 )
@@ -631,7 +632,7 @@ def test_failed_before_effect_has_addressed_dirty_intent_and_recovers(registry, 
     ))
     with monkeypatch.context() as patch:
         patch.setattr(store_module, "atomic_write_json",
-                      lambda *args: (_ for _ in ()).throw(OSError("simulated before-effect failure")))
+                      lambda *args, **kwargs: (_ for _ in ()).throw(OSError("simulated before-effect failure")))
         with pytest.raises(OSError, match="before-effect"):
             r.store.save_application(updated, expected_revision=1)
     assert r.store.get_application("sample").revision == 1
@@ -651,7 +652,7 @@ def test_committed_definition_does_not_report_failure_when_projection_is_pending
     ))
     with monkeypatch.context() as patch:
         patch.setattr(ApplicationNavigationProjection, "_apply_definition",
-                      lambda *args: (_ for _ in ()).throw(sqlite3.OperationalError("projection unavailable")))
+                      lambda *args, **kwargs: (_ for _ in ()).throw(sqlite3.OperationalError("projection unavailable")))
         assert r.store.save_application(updated, expected_revision=1) == updated
     assert r.store.get_application("sample") == updated
     with pytest.raises(NavigationProjectionUnavailable, match="addressed_projection_pending"):
@@ -1371,7 +1372,7 @@ a = s.get_application("sample")
 if sys.argv[2] == "after":
     ApplicationNavigationProjection.finish_definition = lambda *args: os._exit(73)
 else:
-    module.atomic_write_json = lambda *args: os._exit(73)
+    module.atomic_write_json = lambda *args, **kwargs: os._exit(73)
 s.save_application(replace(a, revision=2, entrypoints=(
     {"entrypoint_id": "main", "presentation_ref": "scenario:after_crash"},
 )), expected_revision=1)
@@ -1394,6 +1395,10 @@ raise AssertionError("crash point not reached")
     assert r.nav.lookup("scenario:editor", runtime=False) == (() if after_effect else ("sample",))
     assert r.nav.lookup("scenario:after_crash", runtime=False) == (("sample",) if after_effect else ())
     assert r.nav.diagnostics()["pending_intents"] == 0
+    validation = r.nav.current_record_validation_source("sample", ApplicationRecordFact.DEFINITION)
+    digest = "sha256:" + hashlib.sha256(validation.path.read_bytes()).hexdigest()
+    binding = r.nav.observe_source_validation(validation, digest)["last_known_good_binding"]
+    assert binding["status"] == "current" and binding["revision"] == (2 if after_effect else 1)
 
 
 def test_delayed_older_channel_projection_cannot_overwrite_newer_commit(registry, monkeypatch):

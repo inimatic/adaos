@@ -22,7 +22,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import logging
-import re
 import sqlite3
 from threading import Lock
 import time
@@ -30,7 +29,8 @@ from typing import Any, Callable, Iterator, Literal, Mapping, Sequence, TYPE_CHE
 import uuid
 
 from adaos.domain.application import (
-    Application, ApplicationInstallation, ApplicationOperation, ApplicationRelease, RuntimeSelection, SelectedRuntimeEdition, utc_now,
+    APPLICATION_INSTALLATION_SCHEMA, APPLICATION_SCHEMA, Application, ApplicationInstallation,
+    ApplicationOperation, ApplicationRelease, RuntimeSelection, SelectedRuntimeEdition, utc_now,
 )
 from adaos.domain.application_access import ApplicationAccessGrant, canonical_payload_digest
 from adaos.ports.resource_registry import MAX_REGISTRY_CHANGE_BATCH_ITEMS
@@ -65,6 +65,7 @@ from .registry_owner_operations import (
     owner_operation_summary,
     reset_owner_operation_epoch,
 )
+from .registry_source_validation import ApplicationRecordFact, NativeSourceValidation
 
 if TYPE_CHECKING:
     from .registry_catalog import LifecycleDefinitionView
@@ -76,9 +77,6 @@ NAVIGATION_PROFILE_VERSION = 20
 _CATALOG_FACTS = ("definition", "installation", "selection", "channels")
 _NAVIGATION_WITNESS_META_KEY = "application_navigation.startup_witness.v1"
 _NAVIGATION_PREPARATION_META_KEY = "application_navigation.preparation.v1"
-_RELEASE_SOURCE_KIND = "application_store_release_record"
-_RELEASE_VALIDATOR = f"application_release:{RELEASE_INTERFACE_COMPILER_VERSION}"
-_RELEASE_BINDING_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _WRITE_TIMEOUT_SEC = 1.0
 _READ_TIMEOUT_SEC = 0.25
 _LOOKUP_COUNTS: Counter[tuple[str, str, str]] = Counter()
@@ -676,7 +674,9 @@ class ApplicationNavigationProjection:
         )
 
     def _apply_definition(self, con: sqlite3.Connection, application_id: str,
-                          value: Application | None, *, update_catalog: bool = True) -> None:
+                          value: Application | None, *, update_catalog: bool = True,
+                          source_bytes_digest: str | None = None) -> None:
+        payload = None
         if value is None:
             con.execute(
                 "DELETE FROM application_entrypoint_index WHERE source_kind=? AND application_id=?",
@@ -684,18 +684,27 @@ class ApplicationNavigationProjection:
             )
         else:
             payload = value.to_dict()
+            record_digest = canonical_payload_digest(payload)
             self.registry._replace_application_store_entrypoints(
-                con, payload, payload_digest=canonical_payload_digest(payload),
+                con, payload, payload_digest=record_digest,
             )
+            if source_bytes_digest is not None:
+                source = self.current_record_validation_source(application_id, ApplicationRecordFact.DEFINITION)
+                source.record(self.registry, con, status="valid", checked_digest=source_bytes_digest,
+                              binding={"source_record_digest": record_digest, "revision": value.revision})
         if update_catalog:
             from .registry_catalog import update_catalog_definition
 
-            update_catalog_definition(
-                self.registry, con, application_id, value.to_dict() if value is not None else None,
-            )
+            update_catalog_definition(self.registry, con, application_id, payload)
 
-    def finish_definition(self, intent: NavigationIntent, value: Application | None) -> None:
-        self._finish(intent, lambda con: self._apply_definition(con, intent.application_id, value))
+    def finish_definition(self, intent: NavigationIntent, value: Application | None,
+                          source_bytes_digest: str | None = None) -> bool:
+        def apply(con):
+            self._apply_definition(con, intent.application_id, value, source_bytes_digest=source_bytes_digest)
+            if value is None:
+                source = self.current_record_validation_source(intent.application_id, ApplicationRecordFact.DEFINITION)
+                source.record(self.registry, con, status="removed")
+        return self._finish(intent, apply)
 
     def begin_release(self, descriptor: Mapping[str, Any]) -> NavigationIntent:
         return self._begin(str(descriptor["application_id"]), "release:" + str(descriptor["release_digest"]),
@@ -914,120 +923,73 @@ class ApplicationNavigationProjection:
                     (APPLICATION_STORE_SOURCE_KIND, release.application_id, release.release_digest))
         self.registry._insert_application_roles(con, roles=release.application_roles, **address)
         self._refresh_referenced_delivery(con, release.application_id, release.release_digest, descriptor)
-        self._record_release_validation(con, release.application_id, release.release_digest,
-                                        source_bytes_digest, descriptor=descriptor)
+        source = self.release_validation_source(release.application_id, release.release_digest)
+        self._record_verified_release(con, source, source_bytes_digest, descriptor)
 
     def finish_release(self, intent: NavigationIntent, descriptor: Mapping[str, Any], *,
                        release: ApplicationRelease, source_bytes_digest: str) -> bool:
         return self._finish(intent, lambda con: self._apply_release(con, descriptor, release, source_bytes_digest))
 
-    @staticmethod
-    def _release_source_address(application_id: str, release_digest: str) -> tuple[str, str]:
-        resource_ref = f"application:{application_id}/release:{release_digest}"
-        token = canonical_payload_digest({"kind": _RELEASE_SOURCE_KIND, "ref": resource_ref})
-        return "source." + token.split(":", 1)[1], resource_ref
-
-    @staticmethod
-    def _read_release_validation(con: sqlite3.Connection, source_id: str) -> dict[str, Any] | None:
-        row = con.execute(
-            """SELECT s.payload_json, r.status, r.checked_digest, r.validator_version, r.last_known_good_digest
-               FROM projection_source s JOIN validation_report r ON r.report_id=(
-                   SELECT report_id FROM validation_report WHERE source_id=s.source_id
-                   AND checked_at=s.validated_at AND status=s.validation_status AND checked_digest IS s.content_digest
-                   ORDER BY rowid DESC LIMIT 1
-               ) WHERE s.source_id=? AND s.source_kind=?""",
-            (source_id, _RELEASE_SOURCE_KIND),
-        ).fetchone()
-        if row is None:
-            return None
-        try:
-            payload = json.loads(row["payload_json"])
-        except (TypeError, ValueError):
-            payload = None
-        retained = payload.get("last_known_good_binding") if isinstance(payload, dict) else None
-        known = ("source_bytes_digest", "source_record_digest", "descriptor_digest", "permission_profile_digest")
-        binding = None
-        if (isinstance(retained, dict) and retained.get("source_bytes_digest") == row["last_known_good_digest"]
-                and all(_RELEASE_BINDING_DIGEST.fullmatch(str(retained.get(key) or "")) for key in known)):
-            binding = {key: retained[key] for key in known}
-        return {"validation_status": row["status"], "checked_digest": row["checked_digest"],
-                "validator_version": row["validator_version"], "binding": binding}
-
-    def _record_release_validation(
-        self, con: sqlite3.Connection, application_id: str, release_digest: str, source_bytes_digest: str | None,
-        *, descriptor: Mapping[str, Any] | None = None,
-    ) -> bool:
+    def release_validation_source(self, application_id: str, release_digest: str) -> NativeSourceValidation:
         from .store import application_release_record_path
 
-        source_id, resource_ref = self._release_source_address(application_id, release_digest)
-        previous = self._read_release_validation(con, source_id)
-        status = "valid" if descriptor is not None else "missing" if source_bytes_digest is None else "invalid"
-        binding = previous["binding"] if previous is not None else None
-        if descriptor is not None:
-            binding = {
-                "source_bytes_digest": source_bytes_digest,
-                "source_record_digest": descriptor["source_record_digest"],
-                "descriptor_digest": descriptor["descriptor_digest"],
-                "permission_profile_digest": descriptor["permission_profile_digest"],
-            }
-        if previous == {"validation_status": status, "checked_digest": source_bytes_digest,
-                        "validator_version": _RELEASE_VALIDATOR, "binding": binding}:
-            return False
-        observed_at = utc_now()
-        self.registry._upsert_source(con, {
-            "schema": "adaos.application.registry_projection_source.v1", "source_id": source_id,
-            "source_kind": _RELEASE_SOURCE_KIND, "source_ref": resource_ref,
-            "source_path": str(application_release_record_path(self.registry.state_dir, application_id, release_digest)),
-            "content_digest": source_bytes_digest, "parse_status": "parsed" if status == "valid" else status,
-            "validation_status": status, "observed_at": observed_at, "validated_at": observed_at,
-            "last_known_good_binding": binding,
-        })
-        self.registry._insert_validation_report(con, self.registry._validation_report(
-            source_id=source_id, validator_version=_RELEASE_VALIDATOR, status=status,
-            checked_digest=source_bytes_digest, checked_at=observed_at,
-            errors=("application_release_source_invalid",) if status == "invalid" else (),
-            last_known_good_digest=binding["source_bytes_digest"] if binding else None,
-            exact_source_observation=source_bytes_digest is not None,
-        ))
-        return True
+        return NativeSourceValidation(
+            "release", f"application:{application_id}/release:{release_digest}",
+            application_release_record_path(self.registry.state_dir, application_id, release_digest),
+            f"application_release:{RELEASE_INTERFACE_COMPILER_VERSION}",
+            ("descriptor_digest", "permission_profile_digest"),
+        )
 
-    def record_rejected_release_source(self, application_id: str, release_digest: str,
-                                       source_bytes_digest: str | None) -> None:
-        existing = self.observe_release_validation(application_id, release_digest, None)
-        status = "missing" if source_bytes_digest is None else "invalid"
-        if (existing.get("validation_status") == status and existing.get("checked_digest") == source_bytes_digest
-                and existing.get("validator_version") == _RELEASE_VALIDATOR):
-            return
-        with self._write() as con:
-            self._record_release_validation(con, application_id, release_digest, source_bytes_digest)
+    def current_record_validation_source(self, application_id: str, fact: ApplicationRecordFact) -> NativeSourceValidation:
+        from .store import application_definition_record_path, application_installation_record_path
 
-    def observe_release_validation(self, application_id: str, release_digest: str,
-                                   current_bytes_digest: str | None) -> dict[str, Any]:
-        source_id, _ = self._release_source_address(application_id, release_digest)
+        resource_ref = f"application:{application_id}/{fact}"
+        if fact == ApplicationRecordFact.DEFINITION:
+            return NativeSourceValidation(fact, resource_ref,
+                                          application_definition_record_path(self.registry.state_dir, application_id),
+                                          APPLICATION_SCHEMA)
+        return NativeSourceValidation(fact, resource_ref,
+                                      application_installation_record_path(self.registry.state_dir, application_id),
+                                      APPLICATION_INSTALLATION_SCHEMA, ("installed_release_digest",))
+
+    def record_rejected_source(self, source: NativeSourceValidation, source_bytes_digest: str | None) -> None:
         with self._read() as con:
-            record = self._read_release_validation(con, source_id) if con is not None else None
-        if record is None:
-            return {"status": "unavailable", "reason": "release_validation_report_unavailable"}
-        binding = record.pop("binding")
-        current = (binding is not None and record["validation_status"] == "valid"
-                   and record["validator_version"] == _RELEASE_VALIDATOR
-                   and current_bytes_digest is not None
-                   and record["checked_digest"] == current_bytes_digest == binding["source_bytes_digest"])
-        if binding:
-            record["last_known_good_binding"] = {"status": "current" if current else "stale", **binding}
-        return {"status": "current" if current else "stale", **record}
+            existing = source.read(con) if con is not None else None
+        status = "missing" if source_bytes_digest is None else "invalid"
+        if existing is not None:
+            if status == "missing" and existing["validation_status"] == "removed":
+                return
+            if (existing["validation_status"] == status and existing["checked_digest"] == source_bytes_digest
+                    and existing["validator_version"] == source.validator_version):
+                return
+        with self._write() as con:
+            source.record(self.registry, con, status=status, checked_digest=source_bytes_digest)
+
+    def observe_source_validation(self, source: NativeSourceValidation,
+                                  current_bytes_digest: str | None) -> dict[str, Any]:
+        with self._read() as con:
+            record = source.read(con) if con is not None else None
+        return source.view(record, current_bytes_digest)
+
+    def _record_verified_release(self, con: sqlite3.Connection, source: NativeSourceValidation,
+                                 source_bytes_digest: str, descriptor: Mapping[str, Any]) -> bool:
+        return source.record(self.registry, con, status="valid", checked_digest=source_bytes_digest, binding={
+            "source_record_digest": descriptor["source_record_digest"],
+            "descriptor_digest": descriptor["descriptor_digest"],
+            "permission_profile_digest": descriptor["permission_profile_digest"],
+        })
 
     def retain_verified_release_validation(self, application_id: str, release_digest: str,
                                            source_bytes_digest: str) -> bool:
-        existing = self.observe_release_validation(application_id, release_digest, source_bytes_digest)
+        source = self.release_validation_source(application_id, release_digest)
+        existing = self.observe_source_validation(source, source_bytes_digest)
         if existing["status"] == "current":
             return False
         with self._write() as con:
             descriptor = self._release_interface_in_cut(con, application_id, release_digest, current_source=True)
             if descriptor is None:
                 raise NavigationProjectionUnavailable("release_interface_unavailable")
-            return self._record_release_validation(con, application_id, release_digest, source_bytes_digest,
-                                                   descriptor=descriptor)
+            return self._record_verified_release(con, source, source_bytes_digest, descriptor)
 
     def prepare_selection_interface(
         self, snapshot: RuntimeChannelSnapshot,
@@ -1207,8 +1169,9 @@ class ApplicationNavigationProjection:
         )
 
     def _apply_installation(self, con: sqlite3.Connection, value: ApplicationInstallation,
-                            *, update_catalog: bool = True) -> None:
+                            *, update_catalog: bool = True, source_bytes_digest: str | None = None) -> None:
         payload = value.to_dict()
+        record_digest = canonical_payload_digest(payload)
         descriptor = self._get_interface(con, value.application_id, value.installed_release_digest, current_source=True) if (
             value.status == "active") else None
         delivery_status = ("inactive" if value.status != "active" else
@@ -1224,8 +1187,13 @@ class ApplicationNavigationProjection:
         self.registry._replace_application_store_components(
             con, {"application_id": value.application_id,
                   "installation": payload if value.status != "removed" else None},
-            payload_digest=canonical_payload_digest(payload),
+            payload_digest=record_digest,
         )
+        if source_bytes_digest is not None:
+            source = self.current_record_validation_source(value.application_id, ApplicationRecordFact.INSTALLATION)
+            source.record(self.registry, con, status="valid", checked_digest=source_bytes_digest,
+                          binding={"source_record_digest": record_digest, "revision": value.revision,
+                                   "installed_release_digest": value.installed_release_digest})
         self._replace_delivery_edges(con, "installed", value.application_id, descriptor)
         if update_catalog:
             from .registry_catalog import update_catalog_fact
@@ -1233,12 +1201,12 @@ class ApplicationNavigationProjection:
             update_catalog_fact(self.registry, con, value.application_id, "installation", payload)
 
     def finish_installation(self, intent: NavigationIntent, value: ApplicationInstallation,
-                            descriptor: Mapping[str, Any] | None = None) -> None:
+                            descriptor: Mapping[str, Any] | None = None, source_bytes_digest: str | None = None) -> bool:
         def apply(con):
             if descriptor is not None:
                 self._put_interface(con, descriptor)
-            self._apply_installation(con, value)
-        self._finish(intent, apply)
+            self._apply_installation(con, value, source_bytes_digest=source_bytes_digest)
+        return self._finish(intent, apply)
 
     def begin_channels(self, application_id: str) -> NavigationIntent:
         return self._begin(application_id, "channels")
@@ -2432,6 +2400,11 @@ class ApplicationNavigationProjection:
                         "SELECT application_id,fact FROM application_navigation_intent WHERE fact LIKE 'release:%'"
                     )
                 ]
+                pending_records = {
+                    (row["application_id"], row["fact"])
+                    for row in con.execute("""SELECT application_id,fact FROM application_navigation_intent
+                                             WHERE fact IN ('definition','installation')""")
+                }
                 reconcile_catalog = (
                     isinstance(witness, dict) and witness.get("epoch_id") == state["epoch_id"]
                     and witness.get("generation") == generation
@@ -2461,6 +2434,16 @@ class ApplicationNavigationProjection:
                     return {"status": "ready", "generation": generation + 1, "reused": True}
             definitions, definition_digests = store.read_navigation_definitions()
             installations = tuple(store.list_installations())
+            installation_by_id = {item.application_id: item for item in installations}
+            pending_installation_digests = {}
+            for app_id, fact in pending_records:
+                if fact != "installation" or app_id not in installation_by_id:
+                    continue
+                validation = self.current_record_validation_source(app_id, ApplicationRecordFact.INSTALLATION)
+                source, observed = store.observe_current_record(app_id, ApplicationRecordFact.INSTALLATION, validation)
+                if observed != installation_by_id[app_id]:
+                    raise NavigationProjectionUnavailable("installation_source_changed_during_rebuild")
+                pending_installation_digests[app_id] = source["content_digest"]
             grants = tuple(store.list_application_access_grants())
             channel_sets = store.list_channel_sets()
             check_cancelled()
@@ -2474,6 +2457,8 @@ class ApplicationNavigationProjection:
                 raise NavigationProjectionUnavailable("selection_authority_unavailable") from exc
             grouped = {snapshot.application_id: snapshot for snapshot in snapshots}
             descriptors: dict[tuple[str, str], dict[str, Any] | None] = {}
+            pending_release_refs = set(pending_releases)
+            pending_release_values = {}
             selected = {app_id: snapshot.selected_edition for app_id, snapshot in grouped.items()
                         if snapshot.selected_edition is not None}
             for app_id, edition in selected.items():
@@ -2502,6 +2487,9 @@ class ApplicationNavigationProjection:
                 else:
                     descriptor = prepare_release_interface(release)
                     release_record_digests[(app_id, release_digest)] = record_digest
+                    if (app_id, release_digest) in pending_release_refs:
+                        store._require_release_owner(release)
+                        pending_release_values[(app_id, release_digest)] = release
                 descriptors[(app_id, release_digest)] = descriptor
             source_digest = store.navigation_source_digest(
                 release_refs, definition_digests=definition_digests, release_record_digests=release_record_digests,
@@ -2536,6 +2524,7 @@ class ApplicationNavigationProjection:
                 else:
                     clear_catalog_headers(self.registry, con)
                 for (app_id, release_digest), descriptor in descriptors.items():
+                    address = (app_id, release_digest)
                     if descriptor is None:
                         # A before-effect crash or a missing exact release
                         # cannot inherit a stale prepared descriptor.
@@ -2544,14 +2533,30 @@ class ApplicationNavigationProjection:
                                WHERE application_id=? AND release_digest=? AND compiler_version=?""",
                             (app_id, release_digest, RELEASE_INTERFACE_COMPILER_VERSION),
                         )
+                        if address in pending_release_refs:
+                            validation = self.release_validation_source(*address)
+                            validation.record(self.registry, con, status="missing")
+                    elif address in pending_release_values:
+                        self._apply_release(con, descriptor, pending_release_values[address], release_record_digests[address])
                     else:
                         self._put_interface(con, descriptor)
                 for application in definitions:
                     check_cancelled()
-                    self._apply_definition(con, application.application_id, application, update_catalog=False)
+                    app_id = application.application_id
+                    digest = None
+                    if (app_id, "definition") in pending_records:
+                        validation = self.current_record_validation_source(app_id, ApplicationRecordFact.DEFINITION)
+                        digest = "sha256:" + definition_digests[validation.path]
+                    self._apply_definition(con, app_id, application, update_catalog=False, source_bytes_digest=digest)
                 for installation in installations:
                     check_cancelled()
-                    self._apply_installation(con, installation, update_catalog=False)
+                    self._apply_installation(con, installation, update_catalog=False,
+                                             source_bytes_digest=pending_installation_digests.get(installation.application_id))
+                for app_id, fact in pending_records:
+                    current_ids = by_id if fact == "definition" else installation_by_id
+                    if app_id not in current_ids:
+                        validation = self.current_record_validation_source(app_id, ApplicationRecordFact(fact))
+                        validation.record(self.registry, con, status="missing")
                 for grant in grants:
                     check_cancelled()
                     apply_grant_reference(con, grant)
@@ -2559,7 +2564,6 @@ class ApplicationNavigationProjection:
                     check_cancelled()
                     self._apply_selection(con, snapshot, None, update_catalog=False,
                                           transition_pending=snapshot.application_id in pending_runtime_fences)
-                installation_by_id = {item.application_id: item for item in installations}
                 catalog_writes = 0
                 for application in definitions:
                     check_cancelled()
@@ -2685,22 +2689,23 @@ class ApplicationNavigationProjection:
                                 if summary["application_id"] != app_id:
                                     raise NavigationProjectionUnavailable("owner_operation_identity_mismatch")
                                 apply_owner_operation(con, family, summary)
-                    elif intent.fact == "definition":
-                        try:
-                            definition = store.get_application(app_id)
-                        except FileNotFoundError:
-                            definition = None
+                    elif intent.fact in ("definition", "installation"):
+                        fact = ApplicationRecordFact(intent.fact)
+                        validation = self.current_record_validation_source(app_id, fact)
+                        source, value = store.observe_current_record(app_id, fact, validation)
+                        source_status = source["status"]
+                        digest = source.get("content_digest")
+                        if source_status == "invalid":
+                            self.record_rejected_source(validation, digest)
+                        if source_status in ("invalid", "unavailable"):
+                            raise NavigationProjectionUnavailable(source["reason"])
+                        descriptor = self.prepare_release_reference(app_id, value.installed_release_digest) if (
+                            isinstance(value, ApplicationInstallation) and value.status != "removed") else None
+
                         def apply(con):
-                            self._apply_definition(con, app_id, definition)
-                    elif intent.fact == "installation":
-                        try:
-                            installation = store.get_installation(app_id)
-                        except FileNotFoundError:
-                            installation = None
-                        descriptor = self.prepare_release_reference(app_id, installation.installed_release_digest) if (
-                            installation is not None and installation.status != "removed") else None
-                        def apply(con):
-                            if installation is None:
+                            if fact == ApplicationRecordFact.DEFINITION:
+                                self._apply_definition(con, app_id, value, source_bytes_digest=digest)
+                            elif value is None:
                                 con.execute("DELETE FROM application_installation_index WHERE application_id=?", (app_id,))
                                 con.execute(
                                     "DELETE FROM application_component_index WHERE source_kind=? AND application_id=?",
@@ -2712,7 +2717,11 @@ class ApplicationNavigationProjection:
                             else:
                                 if descriptor is not None:
                                     self._put_interface(con, descriptor)
-                                self._apply_installation(con, installation)
+                                self._apply_installation(con, value, source_bytes_digest=digest)
+                            if source_status == "missing":
+                                previous = validation.read(con)
+                                if previous is None or previous["validation_status"] != "removed":
+                                    validation.record(self.registry, con, status="missing")
                     elif intent.fact == "selection":
                         # For a channel, its exclusive commit has settled
                         # before this read. The legacy lookup is a bounded
