@@ -206,6 +206,31 @@ def test_installed_browser_searches_past_the_first_page_and_binds_the_continuati
         "legacy_z", "zz_legacy_neighbor",
     ]
     assert page_ids(client.get(target, headers=paired, params={**query, "title": "trial_app"})) == ["trial_app"]
+
+    attention = {"zz_by_title": "current", "zz_recent": "current",
+                 "trial_app": "action_required", "legacy_z": "action_required"}
+
+    def observe_conditions(models, **kwargs):
+        for model in models:
+            identity = model["application"]["application_id"]
+            model["attention"] = {"status": attention.get(identity, "unknown")}
+        return models
+
+    monkeypatch.setattr(sdk, "_enrich_application_models", observe_conditions)
+    filtered = {"view": "installed", "attention": "current", "sort": "application", "limit": 1}
+    filtered_first = client.get(target, headers=paired, params=filtered)
+    assert page_ids(filtered_first) == ["zz_by_title"]
+    filtered_next = {**filtered, "cursor": filtered_first.json()["pagination"]["next_cursor"]}
+    assert page_ids(client.get(target, headers=paired, params=filtered_next)) == ["zz_recent"]
+    assert page_ids(client.get(target, headers=paired, params={
+        **filtered, "attention": "action_required", "limit": 6,
+    })) == ["legacy_z", "trial_app"]
+    # A committed Application definition need not change for health to change.
+    attention["zz_recent"] = "progressing"
+    assert client.get(target, headers=paired, params=filtered_next).status_code == 409
+    assert page_ids(client.get(target, headers=paired, params={**filtered, "attention": "progressing"})) == ["zz_recent"]
+    assert client.get(target, headers=paired, params={**filtered, "attention": "invalid"}).status_code == 422
+
     updated = reader.store.get_application("zz_recent")
     reader.store.save_application(replace(updated, revision=updated.revision + 1, display={"title": "Moved"}),
                                   expected_revision=updated.revision)

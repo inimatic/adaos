@@ -50,6 +50,8 @@ _DASHBOARD_COLLECTION = "applications:desktop_dashboard"
 _DASHBOARD_NAMESPACE = "application.registry.desktop-dashboard.v1"
 _DEVELOPMENTS_COLLECTION = "applications:developments"
 _DEVELOPMENTS_NAMESPACE = "application.registry.developments.v1"
+_INSTALLED_ATTENTION_COLLECTION = "applications:installed_attention"
+_INSTALLED_ATTENTION_NAMESPACE = "application.registry.installed-attention.v1"
 OWNER_APPLICATION_BROWSER = "owner_application_browser"
 OWNER_DESKTOP_DASHBOARD_CONTROLS = "node_owner_application_dashboard_controls"
 _CURRENT_CUT_NAMESPACE = "application.registry.membership-cut.v1"
@@ -63,6 +65,7 @@ _FILTERS = ("installed_only", "catalog_only", "available_only", "include_project
 _REQUEST_FIELDS = frozenset((*_FILTERS, "owner_application_id", "query", "webspace_id", "offset", "limit", "cursor", "view", "aggregate_only"))
 _BROWSER_CATALOG_FIELDS = frozenset({"view", "webspace_id", "limit", "cursor", "title", "sort"})
 _MARKETPLACE_FIELDS = _BROWSER_CATALOG_FIELDS | {"installed"}
+_BROWSER_ATTENTION_FILTERS = ("all", "current", "action_required", "progressing", "degraded")
 
 
 def application_registry_read_profile() -> dict[str, Any]:
@@ -269,13 +272,14 @@ class ApplicationRegistryReadProvider:
     @classmethod
     def _normalize_browser_catalog(cls, request: Mapping[str, Any]) -> dict[str, Any]:
         marketplace = request["view"] == "marketplace"
-        if set(request) - (_MARKETPLACE_FIELDS if marketplace else _BROWSER_CATALOG_FIELDS):
+        if set(request) - (_MARKETPLACE_FIELDS if marketplace else _BROWSER_CATALOG_FIELDS | {"attention"}):
             raise ValueError("unsupported_registry_query_field")
         title, installed = request.get("title", ""), request.get("installed")
         order = request.get("sort", "updated")
+        attention = request.get("attention", "all")
         if (not isinstance(title, str) or len(title) > 200
                 or (installed is not None and type(installed) is not bool)
-                or order not in ("application", "updated")):
+                or order not in ("application", "updated") or attention not in _BROWSER_ATTENTION_FILTERS):
             raise ValueError("invalid_marketplace_filter" if marketplace else "invalid_installed_catalog_filter")
         membership = {"catalog_only": True} if marketplace else {"installed_only": True}
         options = cls._normalize({**membership, **{
@@ -284,6 +288,8 @@ class ApplicationRegistryReadProvider:
         presentation = {"title": title.casefold(), "sort": order}
         if marketplace:
             return {**options, "marketplace": {**presentation, "installed": installed}}
+        if attention != "all":
+            options["attention"] = attention
         return {**options, "installed_presentation": presentation}
 
     def _change_binding(self, actor: ActorContext, scope: ScopeRef, visibility: str) -> dict[str, Any]:
@@ -495,7 +501,68 @@ class ApplicationRegistryReadProvider:
         except ValueError as exc:
             code = str(exc)
             return self._failure("unsupported" if code.startswith("unsupported_") else "invalid", code)
+        if "attention" in options:
+            return self._query_installed_attention(options, actor=actor, scope=scope, read=read, policy=policy)
         return self._read(options, actor=actor, scope=scope, read=read, policy=policy)
+
+    def _query_installed_attention(
+        self, options: dict[str, Any], *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        if (scope.kind != "webspace" or options["webspace_id"] != scope.id
+                or policy.visibility_ref != OWNER_APPLICATION_BROWSER):
+            return self._failure("denied", "registry_access_denied")
+        title_order = options["installed_presentation"]
+        attention, limit = options["attention"], options["limit"]
+        catalog_filters = {key: value for key, value in options.items()
+                           if key not in {"aggregate_only", "attention", "offset", "limit", "cursor"}}
+
+        def observe(offset: int) -> _AddressedPage | RegistryPage:
+            catalog_cut = None
+            records = []
+            revisions = []
+            scanned = 0
+            while True:
+                # The native catalog applies installation membership, title
+                # and order first. Only the explicit attention view evaluates
+                # current conditions across those bounded source pages.
+                page = self.read_page(**catalog_filters, offset=scanned, limit=MAX_REGISTRY_PAGE_ITEMS)
+                if page is None or not page.epoch_id:
+                    return self._failure("unavailable", "registry_profile_unprepared")
+                current = (page.epoch_id, page.generation)
+                if catalog_cut is not None and catalog_cut != current:
+                    return self._failure("resync_required", "registry_cut_changed")
+                catalog_cut = current
+                for model in page.models:
+                    if (model.get("attention") or {}).get("status") != attention:
+                        continue
+                    record = self._browser_card_record(model)
+                    if offset <= len(revisions) < offset + limit:
+                        records.append(record)
+                    revisions.append(record.revision)
+                if len(page.models) < MAX_REGISTRY_PAGE_ITEMS:
+                    break
+                scanned += len(page.models)
+            # Attention also depends on live owners outside the catalog
+            # generation. Bind the continuation to the observed matches.
+            revision = canonical_payload_digest({"epoch": page.epoch_id, "records": revisions})
+            return _AddressedPage(revision, tuple(records), len(revisions) > offset + limit)
+
+        return self._read_addressed_page(
+            observe, identity={**title_order, "attention": attention, "limit": limit},
+            actor=actor, scope=scope, read=read, policy=policy, cursor=options["cursor"],
+            collection=_INSTALLED_ATTENTION_COLLECTION, namespace=_INSTALLED_ATTENTION_NAMESPACE,
+            field_mask="cards", profile="installed_attention",
+        )
+
+    def _browser_card_record(self, model: dict[str, Any], *, include_development: bool = False) -> RegistryRecord[dict[str, Any]]:
+        resource = self._record(model)
+        card = browser_application_card(model, include_development=include_development)
+        revision = canonical_payload_digest({
+            "resource": resource.resource_ref, "card": card,
+            "selected": (model.get("active_release") or {}).get("release_digest"),
+        })
+        return RegistryRecord(resource.resource_ref, revision, card)
 
     def _query_developments(
         self, request: Mapping[str, Any], *, actor: ActorContext, scope: ScopeRef,
@@ -510,7 +577,7 @@ class ApplicationRegistryReadProvider:
         title, order = request.get("title", ""), request.get("sort", "updated")
         attention = request.get("attention", "all")
         if (not isinstance(title, str) or len(title) > 200 or order not in ("application", "updated")
-                or attention not in ("all", "current", "action_required", "progressing", "degraded")):
+                or attention not in _BROWSER_ATTENTION_FILTERS):
             return self._failure("invalid", "invalid_development_catalog_query")
         try:
             options = self._normalize({name: request[name] for name in ("webspace_id", "limit", "cursor") if name in request})
@@ -533,15 +600,7 @@ class ApplicationRegistryReadProvider:
             # The SDK already orders the unsorted view by current Development
             # operation. The cut binds the ordered cards and the exact selected
             # release, including a selection of another digest at the same version.
-            records = []
-            for model in models:
-                resource = self._record(model)
-                card = browser_application_card(model, include_development=True)
-                revision = canonical_payload_digest({
-                    "resource": resource.resource_ref, "card": card,
-                    "selected": (model.get("active_release") or {}).get("release_digest"),
-                })
-                records.append(RegistryRecord(resource.resource_ref, revision, card))
+            records = [self._browser_card_record(model, include_development=True) for model in models]
             revision = canonical_payload_digest([record.revision for record in records])
             return _AddressedPage(revision, tuple(records[offset : offset + limit]), len(records) > offset + limit)
 

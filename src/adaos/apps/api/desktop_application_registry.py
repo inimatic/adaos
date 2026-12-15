@@ -99,12 +99,12 @@ async def desktop_application_catalog(
     query: dict[str, Any] = {"webspace_id": webspace_id, "limit": limit, "cursor": cursor}
     if view != "marketplace" and installed != "all":
         raise HTTPException(status_code=422, detail="marketplace_filter_requires_marketplace_view")
-    if view != "developments" and attention != "all":
-        raise HTTPException(status_code=422, detail="development_filter_requires_developments_view")
+    if view == "marketplace" and attention != "all":
+        raise HTTPException(status_code=422, detail="attention_filter_requires_installed_or_developments_view")
     if view == "marketplace":
         query.update(view=view, title=title, installed=(installed == "true") if installed in ("true", "false") else None,
                      sort=sort or "updated")
-    elif view == "developments":
+    elif view == "developments" or attention != "all":
         query.update(view=view, title=title, sort=sort or "updated", attention=attention)
     elif title or sort:
         query.update(view=view, title=title, sort=sort or "updated")
@@ -112,7 +112,7 @@ async def desktop_application_catalog(
         query["installed_only"] = True
     page = await asyncio.to_thread(_read, _principal(), webspace_id, query=query)
     _require_ready(page)
-    items = ([record.value for record in page.records] if view == "developments"
+    items = ([record.value for record in page.records] if view == "developments" or attention != "all"
              else [browser_application_card(record.value) for record in page.records])
     return JSONResponse({
         "items": items,
