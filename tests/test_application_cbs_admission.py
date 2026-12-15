@@ -15,6 +15,7 @@ from adaos.domain.artifact_release import (
     ProjectCompositionLock,
     ProjectMemberLock,
     canonical_payload_digest,
+    sha256_digest,
 )
 from adaos.domain.capability_binding_state import (
     ApplicationRequirement,
@@ -625,6 +626,7 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
     assert summary["stages"]["lock"] == {"status": "committed"}
 
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications import registry_cbs_dependencies
     from adaos.services.applications.registry_cbs_dependencies import observe_installed_cbs_impact
 
     ApplicationRegistryProjection(state_dir).navigation.rebuild(store)
@@ -642,6 +644,10 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
     definition = selected_resolution["binding_definition"]["digest"]
     with monkeypatch.context() as current:
         current.setattr(NativeApplicationCBSAdmissionService, "get_exact", lambda *_: pytest.fail("prepared member opened admission"))
+        current.setattr(NativeApplicationCBSActivationService, "_load_current_members",
+                        staticmethod(lambda *_: pytest.fail("prepared reverse read parsed the resolution set")))
+        current.setattr(registry_cbs_dependencies, "_decode_workspace_lock",
+                        lambda *_: pytest.fail("prepared reverse read decoded the WorkspaceLock"))
         for kind, digest in (("capability_contract", contract), ("binding_definition", definition)):
             assert observe_installed_cbs_impact(state_dir, workspace_root, kind, digest, offset=0, limit=2)[1].applications == (row,)
         assert observe_installed_cbs_impact(state_dir, workspace_root, "state_contract", contract, offset=0, limit=2)[1].applications == ()
@@ -668,7 +674,20 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
     from adaos.services.artifact_pipeline.storage import atomic_write_json
 
     resolution_dir = plan_record.parent.parent / "resolutions"
-    legacy = json.loads((resolution_dir / f"{activated.resolution_set_digest.removeprefix('sha256:')}.json").read_bytes())
+    committed_source = resolution_dir / f"{activated.resolution_set_digest.removeprefix('sha256:')}.json"
+    committed_bytes = committed_source.read_bytes()
+    legacy = json.loads(committed_bytes)
+    reordered = replace(lock, components=tuple(reversed(lock.components)))
+    assert reordered.to_dict()["lock_digest"] == lock.to_dict()["lock_digest"]
+    registry_cbs_dependencies.publish_committed_cbs_dependencies(
+        state_dir, workspace_root, previous_lock=None, lock=reordered, resolution_set=legacy,
+        source_bytes_digest=sha256_digest(committed_bytes),
+        changed_application_ref=None,
+    )
+    committed_source.write_text(json.dumps({**legacy, "members": []}), encoding="utf-8")
+    with pytest.raises(NativeApplicationCBSActivationError, match="failed integrity validation"):
+        observe_installed_cbs_impact(state_dir, workspace_root, "binding_instance", binding_digest, offset=0, limit=2)
+    committed_source.write_bytes(committed_bytes)
     legacy.pop("resolution_set_digest")
     legacy.pop("resolution_set_ref")
     for member in legacy["members"]:
@@ -684,7 +703,26 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
         basis, legacy_impact = observe_installed_cbs_impact(state_dir, workspace_root, kind, digest, offset=0, limit=2)
         assert basis == legacy_lock.to_dict()["lock_digest"] and legacy_impact.applications == (row,)
 
+    omitted_slot = replace(lock, slots=tuple(slot for slot in lock.slots if slot.slot_id != "mail_client"))
+    atomic_write_json(workspace_root / ".adaos/workspace.lock.json", omitted_slot.to_dict())
+    assert observe_installed_cbs_impact(state_dir, workspace_root, "binding_instance", binding_digest,
+                                        offset=0, limit=2)[1].applications == ()
+
     atomic_write_json(workspace_root / ".adaos/workspace.lock.json", lock.to_dict())
+
+    updated = NativeApplicationCBSActivationService(
+        state_dir=state_dir, workspace_root=workspace_root, package_store=package_store,
+        now=lambda: FIXED_NOW + timedelta(minutes=5),
+    ).activate(admission=requalified, release_plan=plan, application_id="mail_client",
+               idempotency_key="mail-client-requalified", actor_ref="user:owner")
+    assert updated.activation.status == "completed" and updated.resolution_set_digest != activated.resolution_set_digest
+    with monkeypatch.context() as current:
+        current.setattr(NativeApplicationCBSActivationService, "_load_current_members",
+                        staticmethod(lambda *_: pytest.fail("requalified reverse read parsed the resolution set")))
+        assert observe_installed_cbs_impact(state_dir, workspace_root, "evidence_assessment", next_assessment,
+            offset=0, limit=2)[1].applications == ({**row, "admission_digest": requalified["admission_digest"]},)
+        assert observe_installed_cbs_impact(state_dir, workspace_root, "evidence_assessment", assessment,
+            offset=0, limit=2)[1].applications == ()
 
     build = ApplicationCBSService.lifecycle_projection
 

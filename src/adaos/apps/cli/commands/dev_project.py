@@ -209,13 +209,24 @@ def registry_rebuild(
         return
 
     if application_profile:
+        from adaos.services.applications.registry_cbs_dependencies import rebuild_current_cbs_dependencies
+
         navigation, store = _application_registry_owner()
         result = {"navigation": navigation.rebuild(store), "operations": navigation.rebuild_operations(store)}
+        try:
+            ctx = get_ctx()
+            owner = getattr(ctx, "authority_context", None) or ctx
+            workspace_dir = getattr(owner.paths, "workspace_dir", None)
+            result["cbs_dependencies"] = (rebuild_current_cbs_dependencies(store.state_dir, Path(workspace_dir()))
+                                          if workspace_dir is not None else {"status": "not_configured"})
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            result["cbs_dependencies"] = {"status": "unavailable", "error_type": type(exc).__name__}
         if json_output:
             _echo(result, json_output=True)
         else:
             typer.echo(f"navigation={result['navigation']['status']} definitions={result['navigation']['definitions']} "
-                       f"operations={result['operations']['status']} latest={result['operations']['latest_operations']}")
+                       f"operations={result['operations']['status']} latest={result['operations']['latest_operations']} "
+                       f"cbs_dependencies={result['cbs_dependencies']['status']}")
         return
 
     result = compositions.rebuild_registry_projection()

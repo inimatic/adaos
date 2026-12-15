@@ -11,13 +11,14 @@ transaction.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 
-from adaos.domain.artifact_release import ArtifactPackageRef, WorkspaceLock, canonical_payload_digest
+from adaos.domain.artifact_release import ArtifactPackageRef, WorkspaceLock, canonical_payload_digest, sha256_digest
 from adaos.domain.capability_binding_state import (
     ApplicationResolution,
     ApplicationRequirement,
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
 
 CBS_RESOLUTION_SET_SCHEMA = "adaos.application.cbs_resolution_set.v1"
 CBS_PLAN_SET_SCHEMA = "adaos.application.cbs_plan_set.v1"
+_log = logging.getLogger("adaos.applications.cbs_activation")
 
 
 def _activation_root(state_dir: Path) -> Path:
@@ -126,6 +128,26 @@ def _digest_token(value: str) -> str:
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise NativeApplicationCBSActivationError("CBS digest identity is invalid")
     return digest.removeprefix("sha256:")
+
+
+def read_committed_cbs_resolution_set(state_dir: Path, ref: str, digest: str) -> tuple[dict[str, Any], bytes]:
+    path = _activation_root(state_dir) / "resolutions" / f"{_digest_token(digest)}.json"
+    try:
+        source_bytes = path.read_bytes()
+    except FileNotFoundError as exc:
+        raise NativeApplicationCBSActivationError("active CBS resolution set is unavailable") from exc
+    value = json.loads(source_bytes)
+    if not isinstance(value, dict):
+        raise NativeApplicationCBSActivationError("active CBS resolution set is malformed")
+    record = dict(value)
+    expected = str(record.pop("resolution_set_digest", ""))
+    if (expected != digest or canonical_payload_digest(record) != digest
+            or record.get("schema") != CBS_RESOLUTION_SET_SCHEMA or record.get("resolution_set_ref") != ref):
+        raise NativeApplicationCBSActivationError("active CBS resolution set failed integrity validation")
+    members = record.get("members")
+    if not isinstance(members, list) or any(not isinstance(member, Mapping) for member in members):
+        raise NativeApplicationCBSActivationError("active CBS resolution set members are malformed")
+    return value, source_bytes
 
 
 def _deduplicate(
@@ -234,18 +256,22 @@ class NativeApplicationCBSActivationService:
     def _plan_path(self, digest: str) -> Path:
         return self.root / "plans" / f"{_digest_token(digest)}.json"
 
-    def _put_resolution_set(self, record: Mapping[str, Any]) -> None:
+    def _put_resolution_set(self, record: Mapping[str, Any]) -> str:
         digest = str(record.get("resolution_set_digest") or "")
         path = self._record_path(digest)
         with mutation_lock(self.writer_lock_path):
             if path.is_file():
-                existing = json.loads(path.read_text(encoding="utf-8"))
+                source_bytes = path.read_bytes()
+                existing = json.loads(source_bytes)
                 if existing != dict(record):
                     raise NativeApplicationCBSActivationError(
                         "CBS resolution-set digest collision"
                     )
-            else:
-                atomic_write_json(path, record)
+                return sha256_digest(source_bytes)
+            source_digest = atomic_write_json(path, record, content_digest=True)
+            if source_digest is None:
+                raise NativeApplicationCBSActivationError("CBS resolution-set source digest unavailable")
+            return source_digest
 
     def _put_plan_set(self, record: Mapping[str, Any]) -> None:
         digest = str(record.get("plan_set_digest") or "")
@@ -268,35 +294,8 @@ class NativeApplicationCBSActivationService:
         ref = str(cbs.get("application_resolution_ref") or "")
         digest = str(cbs.get("application_resolution_digest") or "")
         if ref.startswith("application-resolution:workspace-set/"):
-            path = _activation_root(state_dir) / "resolutions" / f"{_digest_token(digest)}.json"
-            if not path.is_file():
-                raise NativeApplicationCBSActivationError(
-                    "active CBS resolution set is unavailable"
-                )
-            value = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(value, Mapping):
-                raise NativeApplicationCBSActivationError(
-                    "active CBS resolution set is malformed"
-                )
-            record = dict(value)
-            expected = str(record.pop("resolution_set_digest", ""))
-            if (
-                expected != digest
-                or canonical_payload_digest(record) != digest
-                or record.get("schema") != CBS_RESOLUTION_SET_SCHEMA
-                or record.get("resolution_set_ref") != ref
-            ):
-                raise NativeApplicationCBSActivationError(
-                    "active CBS resolution set failed integrity validation"
-                )
-            members = record.get("members")
-            if not isinstance(members, list) or any(
-                not isinstance(item, Mapping) for item in members
-            ):
-                raise NativeApplicationCBSActivationError(
-                    "active CBS resolution set members are malformed"
-                )
-            return [dict(item) for item in members]
+            record, _ = read_committed_cbs_resolution_set(state_dir, ref, digest)
+            return record["members"]
 
         # Preserve an older single-resolution CBS authority as an opaque member
         # until its owning lifecycle republishes it as an application set.
@@ -388,7 +387,7 @@ class NativeApplicationCBSActivationService:
         current: WorkspaceLock | None,
         admission: Mapping[str, Any],
         resolutions: tuple[ApplicationResolution, ...],
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], str]:
         members = {
             str(item.get("application_ref") or ""): dict(item)
             for item in self._load_current_members(self.state_dir, current)
@@ -414,8 +413,7 @@ class NativeApplicationCBSActivationService:
         # record digest so a reader cannot substitute another composition.
         digest = canonical_payload_digest(record)
         record["resolution_set_digest"] = digest
-        self._put_resolution_set(record)
-        return record
+        return record, self._put_resolution_set(record)
 
     def current_status(
         self,
@@ -930,7 +928,7 @@ class NativeApplicationCBSActivationService:
                 plan_set_ref=str(cbs["resolution_plan_ref"]),
                 plan_set_digest=str(cbs["resolution_plan_digest"]),
             )
-        resolution_set = self._compose_resolution_set(
+        resolution_set, source_bytes_digest = self._compose_resolution_set(
             current=current,
             admission=admission,
             resolutions=resolutions,
@@ -1003,6 +1001,19 @@ class NativeApplicationCBSActivationService:
             ),
             resolution_plan_digest=plan_set_digest,
         )
+        if activation.status == "completed":
+            from .registry_cbs_dependencies import publish_committed_cbs_dependencies
+
+            try:
+                with mutation_lock(manager.writer_lock_path):
+                    publish_committed_cbs_dependencies(
+                        self.state_dir, self.workspace_root, previous_lock=current, lock=activation.workspace_lock,
+                        resolution_set=resolution_set, source_bytes_digest=source_bytes_digest,
+                        changed_application_ref=application_ref,
+                    )
+            except (ActivationError, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+                _log.warning("CBS dependency projection deferred application=%s reason=%s",
+                             application_ref, getattr(exc, "reason_code", type(exc).__name__))
         return NativeApplicationCBSActivationResult(
             activation=activation,
             resolution_set_ref=str(resolution_set["resolution_set_ref"]),
