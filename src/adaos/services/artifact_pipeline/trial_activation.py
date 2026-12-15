@@ -1076,7 +1076,7 @@ class TrialActivationStore:
             raise TrialActivationError(f"cannot read TrialActivation: {exc}") from exc
         if not isinstance(payload, Mapping) or payload.get("schema") != TRIAL_ACTIVATION_SCHEMA:
             raise TrialActivationError("invalid TrialActivation record")
-        return copy.deepcopy(dict(payload))
+        return dict(payload)
 
     def save(self, record: Mapping[str, Any]) -> dict[str, Any]:
         candidate_ref = record.get("candidate_ref")

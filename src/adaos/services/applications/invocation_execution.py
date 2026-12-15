@@ -220,6 +220,11 @@ def _active_manifest(manager: Any, skill_name: str) -> tuple[dict[str, Any], dic
         raise InvocationAdmissionError("binding_unavailable", "active_runtime_unavailable") from exc
 
 
+def _same_runtime_path(value: str, expected: Path) -> bool:
+    actual = Path(value)
+    return str(actual) == str(expected) or actual.resolve() == expected.resolve()
+
+
 def _verify_runtime_identity(
     manager: Any, skill_name: str, *,
     status: Mapping[str, Any], manifest: dict[str, Any],
@@ -249,11 +254,9 @@ def _verify_runtime_identity(
     # a runtime path supplied by the InvocationRequest.
     try:
         paths = manager._runtime_env(skill_name).build_slot_paths(version, slot)
-        source = Path(str(manifest.get("source") or "")).resolve()
-        expected_source = (paths.src_dir / "skills" / skill_name).resolve()
         if (
-            source != expected_source
-            or Path(str(status["resolved_manifest"])).resolve() != paths.resolved_manifest.resolve()
+            not _same_runtime_path(str(manifest.get("source") or ""), paths.src_dir / "skills" / skill_name)
+            or not _same_runtime_path(str(status["resolved_manifest"]), paths.resolved_manifest)
         ):
             raise InvocationAdmissionError("binding_mismatch", "active_slot_source_mismatch")
     except InvocationAdmissionError:

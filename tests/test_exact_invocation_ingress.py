@@ -644,6 +644,22 @@ def test_changed_actual_slot_contract_fails_before_handler(executor, monkeypatch
     assert not (executor.ctx.paths.state_dir() / "fixture-write-count.txt").exists()
 
 
+def test_exact_invocation_resolves_slot_path_aliases_and_rejects_a_different_source(executor):
+    ref = issue_modal(executor.world).ref
+    manifest = json.loads(executor.slot.resolved_manifest.read_text(encoding="utf-8"))
+    manifest["source"] = str(executor.slot.src_dir / "skills" / ".." / "skills" / "worker")
+    executor.manager._write_resolved_manifest(executor.slot, manifest)
+    accepted = call(executor, ref, args={"value": "same-slot"})
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["result"]["value"] == "same-slot"
+
+    manifest["source"] = str(executor.slot.src_dir / "skills" / "another-source")
+    executor.manager._write_resolved_manifest(executor.slot, manifest)
+    refused = call(executor, ref, args={"value": "different-slot"})
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["reason"] == "active_slot_source_mismatch"
+
+
 def test_exact_read_runs_handler_in_existing_dispatch_worker(executor, monkeypatch):
     from adaos.services.skill import manager as manager_module
 

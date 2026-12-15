@@ -179,7 +179,8 @@ class NativeTrialRuntime:
 
         with read_phase("trial_beta_admission"):
             installed_beta = None if for_data_recovery else read_local_beta_admission(state, candidate_id, release_digest, record)
-            reviewed = _REVIEWED_BETA.get() == (str(state.resolve()), candidate_id, release_digest)
+            review = _REVIEWED_BETA.get()
+            reviewed = review is not None and review == (str(state.resolve()), candidate_id, release_digest)
         if expiry and datetime.fromisoformat(expiry) <= datetime.now(timezone.utc) and not for_data_recovery and not installed_beta and not reviewed:
             raise TrialRuntimeUnavailable("Trial has expired")
         identity = record.get("candidate_ref") or {}
