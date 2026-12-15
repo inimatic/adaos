@@ -32,6 +32,8 @@ from adaos.domain.application_access import (
 )
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 
+from .read_observation import observe_read, read_phase
+
 if TYPE_CHECKING:
     from .registry_grants import AccessGrantReference
     from .runtime_channel import RuntimeChannelSnapshot, RuntimeChannelObservation
@@ -2022,6 +2024,7 @@ class ApplicationStore:
             values = tuple(item for item in values if item.subject_ref in selected)
         return tuple(sorted(values, key=lambda item: (item.updated_at, item.grant_id), reverse=True))
 
+    @observe_read("application.access_grant_scope")
     def addressed_application_access_grants(
         self, application_id: str, subject_ref: str | None = None, *, subject_refs: tuple[str, ...] | None = None,
     ) -> tuple[ApplicationAccessGrant, ...] | None:
@@ -2034,12 +2037,15 @@ class ApplicationStore:
         from .registry_navigation import NavigationProjectionUnavailable
 
         navigation = self._navigation_projection()
-        references = navigation.access_grant_references(application_id, subject_ref, subject_refs=subject_refs)
+        with read_phase("indexed_references"):
+            references = navigation.access_grant_references(application_id, subject_ref, subject_refs=subject_refs)
         if references is None:
             return None
-        grants = self._verified_application_access_grants(references)
-        if navigation.access_grant_references(application_id, subject_ref, subject_refs=subject_refs) != references:
-            raise NavigationProjectionUnavailable("access_grant_membership_changed")
+        with read_phase("native_grant_verification"):
+            grants = self._verified_application_access_grants(references)
+        with read_phase("reference_recheck"):
+            if navigation.access_grant_references(application_id, subject_ref, subject_refs=subject_refs) != references:
+                raise NavigationProjectionUnavailable("access_grant_membership_changed")
         return grants
 
     def _verified_application_access_grants(
