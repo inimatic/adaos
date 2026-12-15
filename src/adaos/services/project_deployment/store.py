@@ -383,6 +383,11 @@ class ProjectDeploymentStore:
         # One pass for the entire batch, not one inventory pass per application
         # or per page of activation history. Pending/dirty prepared profiles
         # report unavailable instead of taking this path.
+        return self._observe_authoritative_activation_pages(requested, limit)
+
+    def _observe_authoritative_activation_pages(self, requested: tuple[str, ...], limit: int) -> ActivationObservations:
+        from .activation_observation import ActivationObservations
+
         records: dict[str, list[ComponentActivation]] = {identity: [] for identity in requested}
         for record in self.iter_authoritative_activations():
             if record.deployment_id in records:
@@ -392,6 +397,26 @@ class ProjectDeploymentStore:
             {identity: tuple(sorted(values, key=lambda record: record.activation_id)[:limit])
              for identity, values in records.items()},
             partial=partial, profile="legacy_unprepared",
+        )
+
+    def observe_activation_pages(self, deployment_ids: Sequence[str], *, limit_per_deployment: int) -> ActivationObservations:
+        """Read exact first-page boundaries for the operator projection."""
+        from .activation_observation import ActivationObservations, ActivationObservationUnavailable
+
+        requested = tuple(sorted(set(deployment_ids)))
+        limit = min(200, max(1, int(limit_per_deployment)))
+        try:
+            observed = self.observe_activations(requested, limit_per_deployment=limit + 1)
+        except ActivationObservationUnavailable:
+            return self._observe_authoritative_activation_pages(requested, limit)
+        # A partial cut can indicate uncertainty in the owner, or one more
+        # current record. Report pagination only when the extra record proves it.
+        if observed.unavailable or any(len(observed.records.get(identity, ())) <= limit for identity in observed.partial):
+            return self._observe_authoritative_activation_pages(requested, limit)
+        return ActivationObservations(
+            {identity: values[:limit] for identity, values in observed.records.items()},
+            partial=frozenset(identity for identity, values in observed.records.items() if len(values) > limit),
+            profile=observed.profile,
         )
 
     def list_activations(
@@ -588,19 +613,34 @@ class ProjectDeploymentStore:
         cursor: str | None = None,
         limit: int = 50,
     ) -> tuple[tuple[DeploymentOperation, ...], str | None]:
-        records: list[DeploymentOperation] = []
-        root = self.root / "operations"
-        if root.is_dir():
-            for path in root.glob("*/current.json"):
-                record = DeploymentOperation.from_mapping(_read_mapping(path))
-                if deployment_id is None or record.deployment_id == deployment_id:
-                    records.append(record)
+        records = [record for record in self._iter_current_operations()
+                   if deployment_id is None or record.deployment_id == deployment_id]
         return _page(
             records,
             key=lambda item: item.operation_id,
             cursor=cursor,
             limit=limit,
         )
+
+    def observe_operation_pages(
+        self, deployment_ids: Sequence[str], *, limit_per_deployment: int,
+    ) -> dict[str, tuple[tuple[DeploymentOperation, ...], str | None]]:
+        records: dict[str, list[DeploymentOperation]] = {identity: [] for identity in deployment_ids}
+        if not records:
+            return {}
+        for record in self._iter_current_operations():
+            if record.deployment_id in records:
+                records[record.deployment_id].append(record)
+        return {
+            identity: _page(values, key=lambda operation: operation.operation_id, cursor=None, limit=limit_per_deployment)
+            for identity, values in records.items()
+        }
+
+    def _iter_current_operations(self) -> Iterator[DeploymentOperation]:
+        root = self.root / "operations"
+        if root.is_dir():
+            for path in root.glob("*/current.json"):
+                yield DeploymentOperation.from_mapping(_read_mapping(path))
 
 
 __all__ = [

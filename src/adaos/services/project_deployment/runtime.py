@@ -19,6 +19,7 @@ from adaos.domain.project_deployment import (
 from adaos.services.artifact_pipeline.releases import ReleasePlan
 from adaos.services.artifact_pipeline.storage import MutationLockTimeout
 
+from .activation_observation import ActivationObservationUnavailable
 from .authorization import DeploymentPrincipal
 from .execution import ComponentDeploymentAdapter, ProjectDeploymentExecutor
 from .planner import ProjectDeploymentPlanner
@@ -483,17 +484,19 @@ class ProjectDeploymentRuntime:
         return self.releases.get_release(project_id, desired.release_digest)
 
     def _all_activations(self, deployment_id: str) -> tuple[ComponentActivation, ...]:
-        records: list[ComponentActivation] = []
-        cursor: str | None = None
-        while True:
-            page, cursor = self.store.list_activations(
-                deployment_id=deployment_id,
-                cursor=cursor,
-                limit=200,
-            )
-            records.extend(page)
-            if cursor is None:
-                return tuple(records)
+        try:
+            observed = self.store.observe_activations((deployment_id,), limit_per_deployment=1000)
+            if deployment_id not in observed.partial and deployment_id not in observed.unavailable:
+                return observed.records[deployment_id]
+        except ActivationObservationUnavailable:
+            pass
+        # Planning needs the complete current set, including when the bounded
+        # projection is incomplete. Read the authority only once in that case.
+        return tuple(sorted(
+            (activation for activation in self.store.iter_authoritative_activations()
+             if activation.deployment_id == deployment_id),
+            key=lambda activation: activation.activation_id,
+        ))
 
     def _publish_projection(self) -> None:
         publisher = self.projection_publisher

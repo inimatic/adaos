@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from adaos.domain.project_deployment import (
-    ComponentActivation, ComponentPlacementPolicy, ProjectDeployment,
+    ComponentActivation, ComponentPlacementPolicy, DeploymentOperation, ProjectDeployment,
 )
 from adaos.sdk import applications as sdk
 from adaos.services.artifact_pipeline.storage import atomic_write_json
@@ -14,6 +14,8 @@ from adaos.services.project_deployment.activation_observation import (
     ActivationObservationIndex, ActivationObservationUnavailable,
     reconcile_activation_observation,
 )
+from adaos.services.project_deployment.projections import build_project_deployment_projection
+from adaos.services.project_deployment.runtime import ProjectDeploymentRuntime
 from adaos.services.project_deployment.store import ProjectDeploymentStore
 
 
@@ -77,6 +79,45 @@ def test_prepared_observation_reads_only_requested_refs_and_distinguishes_partia
     assert page.records[first.deployment_id] == (first,)
     assert page.partial == {first.deployment_id} and reads == ["first"]
     assert index.work_state() == "ready"
+
+
+def test_deployment_projection_and_planning_use_only_addressed_activation_records(observed, monkeypatch):
+    store, _, first, second = observed
+    for application in ("sample", "empty"):
+        store.save_deployment(desired(application), expected_revision=0, actor_ref="fixture", reason="fixture")
+    for application in ("sample", "other"):
+        store.create_operation(DeploymentOperation(
+            operation_id=f"operation.{application}", deployment_id=desired(application).deployment_id,
+            plan_digest=RELEASE, kind="apply", state="succeeded", expected_revision=1,
+            idempotency_key=f"fixture-{application}", created_at=NOW, updated_at=NOW,
+        ))
+    exact = store.get_activation
+    operations = store._iter_current_operations
+    activation_reads, operation_passes = [], []
+
+    def get(identity):
+        activation_reads.append(identity)
+        return exact(identity)
+
+    def observe_operations():
+        operation_passes.append(True)
+        yield from operations()
+
+    monkeypatch.setattr(store, "get_activation", get)
+    monkeypatch.setattr(store, "iter_authoritative_activations", fail_scan)
+    monkeypatch.setattr(store, "_iter_current_operations", observe_operations)
+    result = build_project_deployment_projection(store)
+    rows = {item["deployment_id"]: item["observed"] for item in result["items"]}
+    assert rows[first.deployment_id]["activation_total"] == 2
+    assert rows[first.deployment_id]["latest_operation"]["operation_id"] == "operation.sample"
+    assert rows[desired("empty").deployment_id]["latest_operation"] is None
+    assert activation_reads == ["first", "second"] and operation_passes == [True]
+
+    activation_reads.clear()
+    page = store.observe_activation_pages((first.deployment_id,), limit_per_deployment=1)
+    assert page.records[first.deployment_id] == (first,) and page.partial == {first.deployment_id}
+    assert activation_reads == ["first", "second"]
+    assert ProjectDeploymentRuntime._all_activations(SimpleNamespace(store=store), first.deployment_id) == (first, second)
 
 
 def test_mutations_update_addressed_relation_without_rebuilding(observed, monkeypatch):
