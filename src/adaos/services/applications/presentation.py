@@ -5,6 +5,32 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 
+def browser_application_card(model: Mapping[str, Any], *, include_development: bool = False) -> dict[str, Any]:
+    """Return the catalog fields needed by the Desktop list renderer."""
+    def fields(source: Mapping[str, Any] | None, *names: str) -> dict[str, Any]:
+        return {name: source[name] for name in names if source and name in source}
+
+    application = model["application"]
+    card = {
+        "application": {
+            "application_id": application["application_id"],
+            "display": fields(application.get("display"), "title", "summary", "categories"),
+            "publisher": fields(application.get("publisher"), "display_name"),
+            **fields(application, "updated_at", "icon"),
+        },
+        "installed": bool(model.get("installed")),
+        "active_release": fields(model.get("active_release"), "version"),
+        "marketplace_release": fields(model.get("marketplace_release"), "version", "published_at"),
+        "attention": fields(model.get("attention"), "status", "icon", "color"),
+        "release_cycle": fields(model.get("release_cycle"), "label"),
+        "home": {"pinned": bool((model.get("home") or {}).get("pinned"))},
+        "update_available": bool(model.get("update_available")),
+    }
+    if include_development:
+        card["local_development"] = fields(model.get("local_development"), "phase", "status", "updated_at")
+    return card
+
+
 def effective_release_entrypoints(
     definition_entrypoints: Iterable[Mapping[str, Any]],
     *, status: str, release_entrypoints: Iterable[Mapping[str, Any]] = (),

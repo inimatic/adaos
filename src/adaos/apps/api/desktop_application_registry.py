@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
@@ -15,7 +14,10 @@ from adaos.ports.resource_registry import (
     DEFAULT_REGISTRY_PAGE_ITEMS, MAX_REGISTRY_CURSOR_LENGTH, MAX_REGISTRY_PAGE_ITEMS,
     RegistryCursorCodec, RegistryPage, RegistryPolicyObservation, RegistryReadConstraint,
 )
-from adaos.services.applications.registry_read import ApplicationRegistryReadProvider, OWNER_DESKTOP_DASHBOARD_CONTROLS
+from adaos.services.applications.presentation import browser_application_card
+from adaos.services.applications.registry_read import (
+    ApplicationRegistryReadProvider, OWNER_APPLICATION_BROWSER, OWNER_DESKTOP_DASHBOARD_CONTROLS,
+)
 from adaos.services.bootstrap import load_config
 from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
 from adaos.services.personalization_runtime import current_subnet_id
@@ -54,7 +56,7 @@ def _read(
         except CallerAccessDenied:
             return RegistryPolicyObservation(False)
         visibility = (OWNER_DESKTOP_DASHBOARD_CONTROLS if view == "desktop_dashboard" and principal.session_id is None
-                      else "owner_application_browser")
+                      else OWNER_APPLICATION_BROWSER)
         return RegistryPolicyObservation(True, visibility)
 
     provider = ApplicationRegistryReadProvider(
@@ -83,52 +85,37 @@ def _require_ready(page: RegistryPage[dict[str, Any]]) -> None:
                         headers={**_NO_STORE, **({"Retry-After": "1"} if code == 503 else {})})
 
 
-def _card(model: Mapping[str, Any]) -> dict[str, Any]:
-    def fields(source: Mapping[str, Any] | None, *names: str) -> dict[str, Any]:
-        return {name: source[name] for name in names if source and name in source}
-
-    application = model["application"]
-    return {
-        "application": {
-            "application_id": application["application_id"],
-            "display": fields(application.get("display"), "title", "summary", "categories"),
-            "publisher": fields(application.get("publisher"), "display_name"),
-            **fields(application, "updated_at", "icon"),
-        },
-        "installed": bool(model.get("installed")),
-        "active_release": fields(model.get("active_release"), "version"),
-        "marketplace_release": fields(model.get("marketplace_release"), "version", "published_at"),
-        "attention": fields(model.get("attention"), "status", "icon", "color"),
-        "release_cycle": fields(model.get("release_cycle"), "label"),
-        "home": {"pinned": bool((model.get("home") or {}).get("pinned"))},
-        "update_available": bool(model.get("update_available")),
-    }
-
-
 @router.get("/catalog")
 async def desktop_application_catalog(
     webspace_id: str,
-    view: Literal["installed", "marketplace"] = "installed",
+    view: Literal["installed", "marketplace", "developments"] = "installed",
     limit: Annotated[int, Query(ge=1, le=MAX_REGISTRY_PAGE_ITEMS)] = DEFAULT_REGISTRY_PAGE_ITEMS,
     cursor: Annotated[str, Query(max_length=MAX_REGISTRY_CURSOR_LENGTH)] = "",
     title: Annotated[str, Query(max_length=200)] = "",
     installed: Literal["", "all", "true", "false"] = "all",
     sort: Literal["", "application", "updated"] = "",
+    attention: Annotated[str, Query(max_length=32)] = "all",
 ) -> JSONResponse:
     query: dict[str, Any] = {"webspace_id": webspace_id, "limit": limit, "cursor": cursor}
+    if view != "marketplace" and installed != "all":
+        raise HTTPException(status_code=422, detail="marketplace_filter_requires_marketplace_view")
+    if view != "developments" and attention != "all":
+        raise HTTPException(status_code=422, detail="development_filter_requires_developments_view")
     if view == "marketplace":
         query.update(view=view, title=title, installed=(installed == "true") if installed in ("true", "false") else None,
                      sort=sort or "updated")
-    elif installed != "all":
-        raise HTTPException(status_code=422, detail="marketplace_filter_requires_marketplace_view")
+    elif view == "developments":
+        query.update(view=view, title=title, sort=sort or "updated", attention=attention)
     elif title or sort:
         query.update(view=view, title=title, sort=sort or "updated")
     else:
         query["installed_only"] = True
     page = await asyncio.to_thread(_read, _principal(), webspace_id, query=query)
     _require_ready(page)
+    items = ([record.value for record in page.records] if view == "developments"
+             else [browser_application_card(record.value) for record in page.records])
     return JSONResponse({
-        "items": [_card(record.value) for record in page.records],
+        "items": items,
         "pagination": {"cursor": cursor, "next_cursor": page.next_cursor, "has_more": page.next_cursor is not None},
     }, headers=_NO_STORE)
 

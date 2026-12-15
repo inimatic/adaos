@@ -271,6 +271,78 @@ def test_browser_dashboard_exports_exact_versions_and_status_without_control_aut
     assert response.status_code == 403 and "items" not in response.json() and private not in response.text
 
 
+def test_development_browser_keeps_the_owner_scope_and_current_card_cut(reader, authority, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from adaos.apps.api import desktop_application_registry as api
+    from adaos.services.applications.development import ApplicationDevelopmentCoordinator
+    from adaos.services.desktop_access import DesktopPrincipal
+    from test_application_registry_owner_operations import _publish
+
+    owner = authority.access.owner
+    guest = SubjectRef("user", "development-guest")
+    authority.share(DesktopPrincipal(owner), "catalog-room", guest)
+    paired = {"X-AdaOS-Desktop-Credential": credential(authority, owner)}
+    visiting = {"X-AdaOS-Desktop-Credential": credential(authority, guest)}
+    owner_node = {"X-AdaOS-Token": "owner-node-secret"}
+    monkeypatch.setattr(api, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(api, "current_subnet_id", lambda: "subnet")
+    development = ApplicationDevelopmentCoordinator(sdk._state_dir())
+    for application_id in ("alpha", "beta"):
+        _publish(development, application_id, f"browser-{application_id}", subnet="subnet:publisher")
+    secret = "private-development-operation-detail"
+    selected_digest = "sha256:" + "1" * 64
+    revoke = False
+
+    def enrich(models, *, development, webspace_id, compact):
+        assert compact and webspace_id == "catalog-room"
+        for model in models:
+            identity = model["application"]["application_id"]
+            status = "current" if identity == "alpha" else "degraded"
+            model["local_development"] = {**development[identity], "phase": "verify", "source_webspace_id": secret}
+            model["attention"] = {"status": status, "message": secret}
+            model["active_release"] = {"version": "1.0.0", "release_digest": selected_digest}
+        if revoke:
+            authority.access.revoke_session("session-" + owner.id, actor=owner)
+        return models
+
+    monkeypatch.setattr(sdk, "_enrich_application_models", enrich)
+    monkeypatch.setattr(sdk._service(), "list_models", lambda **_: pytest.fail("development read scanned unrelated Applications"))
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api/node")
+    client = TestClient(app)
+    target = "/api/node/yjs/webspaces/catalog-room/application-registry/catalog"
+    query = {"view": "developments", "limit": 1, "sort": "application"}
+    assert client.get(target, params=query, headers=visiting).status_code == 403
+    first = client.get(target, params=query, headers=paired)
+    assert first.status_code == 200 and first.headers["Cache-Control"] == "private, no-store"
+    assert secret not in first.text and selected_digest not in first.text
+    card, = first.json()["items"]
+    assert card["application"]["application_id"] == "beta"
+    assert card["local_development"]["phase"] == "verify"
+    assert card["local_development"]["status"] == "succeeded"
+    assert card["active_release"] == {"version": "1.0.0"}
+    cursor = first.json()["pagination"]["next_cursor"]
+    assert cursor
+    continuation = {**query, "cursor": cursor}
+    assert client.get(target, params=continuation, headers=owner_node).status_code == 409
+    assert client.get(target, params={**continuation, "attention": "current"}, headers=paired).status_code == 409
+    filtered = client.get(target, params={**query, "title": "STRASSE", "attention": "current"}, headers=paired)
+    assert [item["application"]["application_id"] for item in filtered.json()["items"]] == ["alpha"]
+    assert not filtered.json()["pagination"]["has_more"]
+    assert client.get(target, params={**query, "attention": "not_a_status"}, headers=paired).status_code == 422
+
+    reader.store.save_application(application("unrelated_writer", "unrelated_writer"), expected_revision=0)
+    next_page = client.get(target, params=continuation, headers=paired)
+    assert next_page.status_code == 200
+    assert [item["application"]["application_id"] for item in next_page.json()["items"]] == ["alpha"]
+    selected_digest = "sha256:" + "2" * 64
+    assert client.get(target, params=continuation, headers=paired).status_code == 409
+    revoke = True
+    rejected = client.get(target, params=query, headers=paired)
+    assert rejected.status_code == 403 and "items" not in rejected.json() and secret not in rejected.text
+
+
 def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_cut(catalog, tmp_path, monkeypatch):
     from jsonschema import Draft202012Validator
     from test_root_mcp_foundation import _make_client

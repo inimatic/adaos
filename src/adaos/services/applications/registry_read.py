@@ -27,6 +27,7 @@ from adaos.ports.resource_registry import (
     describe_current_registry_profile,
 )
 
+from .presentation import browser_application_card
 from .registry_catalog import CatalogSummaryPage
 from .registry_cbs_dependencies import CBS_IMPACT_KINDS
 from .registry_changes import CatalogChangeSlice
@@ -47,6 +48,9 @@ _CBS_IMPACT_COLLECTION = "applications:installed_cbs_dependency_impact"
 _CBS_IMPACT_NAMESPACE = "application.registry.installed-cbs-dependency-impact.v1"
 _DASHBOARD_COLLECTION = "applications:desktop_dashboard"
 _DASHBOARD_NAMESPACE = "application.registry.desktop-dashboard.v1"
+_DEVELOPMENTS_COLLECTION = "applications:developments"
+_DEVELOPMENTS_NAMESPACE = "application.registry.developments.v1"
+OWNER_APPLICATION_BROWSER = "owner_application_browser"
 OWNER_DESKTOP_DASHBOARD_CONTROLS = "node_owner_application_dashboard_controls"
 _CURRENT_CUT_NAMESPACE = "application.registry.membership-cut.v1"
 _CHANGE_NAMESPACE = "application.registry.change-cut.v1"
@@ -482,6 +486,8 @@ class ApplicationRegistryReadProvider:
             return self._query_package_impact(request, actor=actor, scope=scope, read=read, policy=policy)
         if isinstance(request, Mapping) and request.get("view") == "installed_cbs_dependency_impact":
             return self._query_cbs_dependency_impact(request, actor=actor, scope=scope, read=read, policy=policy)
+        if isinstance(request, Mapping) and request.get("view") == "developments":
+            return self._query_developments(request, actor=actor, scope=scope, read=read, policy=policy)
         try:
             options = (self._normalize_browser_catalog(request)
                        if isinstance(request, Mapping) and request.get("view") in ("marketplace", "installed")
@@ -490,6 +496,61 @@ class ApplicationRegistryReadProvider:
             code = str(exc)
             return self._failure("unsupported" if code.startswith("unsupported_") else "invalid", code)
         return self._read(options, actor=actor, scope=scope, read=read, policy=policy)
+
+    def _query_developments(
+        self, request: Mapping[str, Any], *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        from adaos.sdk.applications import list_applications
+
+        if scope.kind != "webspace" or policy.visibility_ref != OWNER_APPLICATION_BROWSER:
+            return self._failure("denied", "registry_access_denied")
+        if set(request) - (_BROWSER_CATALOG_FIELDS | {"attention"}):
+            return self._failure("invalid", "invalid_development_catalog_query")
+        title, order = request.get("title", ""), request.get("sort", "updated")
+        attention = request.get("attention", "all")
+        if (not isinstance(title, str) or len(title) > 200 or order not in ("application", "updated")
+                or attention not in ("all", "current", "action_required", "progressing", "degraded")):
+            return self._failure("invalid", "invalid_development_catalog_query")
+        try:
+            options = self._normalize({name: request[name] for name in ("webspace_id", "limit", "cursor") if name in request})
+        except ValueError as exc:
+            return self._failure("invalid", str(exc))
+        if options["webspace_id"] != scope.id:
+            return self._failure("denied", "registry_access_denied")
+        title = title.casefold()
+        limit = options["limit"]
+
+        def display_title(model: Mapping[str, Any]) -> str:
+            return str((model["application"].get("display") or {}).get("title") or "").casefold()
+
+        def observe(offset: int) -> _AddressedPage:
+            models = list_applications(developed_only=True, view="summary", webspace_id=scope.id)
+            models = [model for model in models if title in display_title(model)
+                      and (attention == "all" or (model.get("attention") or {}).get("status") == attention)]
+            if order == "application":
+                models.sort(key=lambda model: (display_title(model), model["application"]["application_id"]))
+            # The SDK already orders the unsorted view by current Development
+            # operation. The cut binds the ordered cards and the exact selected
+            # release, including a selection of another digest at the same version.
+            records = []
+            for model in models:
+                resource = self._record(model)
+                card = browser_application_card(model, include_development=True)
+                revision = canonical_payload_digest({
+                    "resource": resource.resource_ref, "card": card,
+                    "selected": (model.get("active_release") or {}).get("release_digest"),
+                })
+                records.append(RegistryRecord(resource.resource_ref, revision, card))
+            revision = canonical_payload_digest([record.revision for record in records])
+            return _AddressedPage(revision, tuple(records[offset : offset + limit]), len(records) > offset + limit)
+
+        return self._read_addressed_page(
+            observe, identity={"title": title, "attention": attention, "order": order, "limit": limit},
+            actor=actor, scope=scope, read=read, policy=policy, cursor=options["cursor"],
+            collection=_DEVELOPMENTS_COLLECTION, namespace=_DEVELOPMENTS_NAMESPACE,
+            field_mask="cards", profile="development_catalog",
+        )
 
     def _query_package_impact(
         self, request: Mapping[str, Any], *, actor: ActorContext, scope: ScopeRef,
