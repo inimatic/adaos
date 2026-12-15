@@ -2080,7 +2080,7 @@ class ApplicationStore:
             references = navigation.access_grant_references(application_id, subject_ref, subject_refs=subject_refs)
         if references is None:
             return None
-        with read_phase("native_grant_verification"):
+        with read_phase("native_grant_verification", measure_thread_cpu=True):
             grants = self._verified_application_access_grants(references)
         with read_phase("reference_recheck"):
             if navigation.access_grant_references(application_id, subject_ref, subject_refs=subject_refs) != references:

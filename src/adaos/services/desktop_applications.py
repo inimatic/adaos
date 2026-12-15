@@ -184,6 +184,7 @@ def require_desktop_navigation_policy(
     inputs to this owner-side check. Native placement/release admission and
     skill execution permission remain separate checks.
     """
+    from adaos.services.applications.read_observation import collect_read_timings
     from adaos.services.applications.store import ApplicationStore
     from adaos.services.desktop_access import DesktopAccessService
     from adaos.services.policy.caller import CallerAccessDenied
@@ -211,10 +212,15 @@ def require_desktop_navigation_policy(
             raise CallerAccessDenied("desktop_application_unavailable")
         if application_id and release_digest and policy.access.owner not in current.subjects:
             store = ApplicationStore(_application_state_dir(get_ctx()))
-            release = _read_application_navigation_release(store, application_id, release_digest)
-            phase = finish_phase("release_record", phase)
-            _require_application_navigation_grant(store, release, webspace_id, policy, current)
-            finish_phase("application_grant", phase)
+            try:
+                release = _read_application_navigation_release(store, application_id, release_digest)
+            finally:
+                phase = finish_phase("release_record", phase)
+            try:
+                with collect_read_timings(timing_sink, prefix="desktop_access.application_grant"):
+                    _require_application_navigation_grant(store, release, webspace_id, policy, current)
+            finally:
+                finish_phase("application_grant", phase)
     return bound or current
 
 

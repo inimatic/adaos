@@ -12,6 +12,7 @@ from adaos.services.applications.registry_navigation import NavigationProjection
 from adaos.services.applications.store import ApplicationStoreError
 from adaos.services.artifact_pipeline.storage import atomic_write_json
 from test_application_access_service import _service
+from test_desktop_access_ingress import authority
 
 
 @pytest.fixture
@@ -77,6 +78,40 @@ def test_prepared_grant_observation_opens_facts_without_metadata_preflight(grant
     monkeypatch.setattr(Path, "mkdir", mkdir)
     assert addressed(grants, "user:alice") == (grants.alice,)
     assert checks == []
+
+
+def test_desktop_navigation_reports_each_current_application_grant_read(grants, authority, monkeypatch):
+    from adaos.domain.personalization_access import SubjectRef
+    from adaos.services import desktop_access, desktop_applications
+    from adaos.services.desktop_access import DesktopPrincipal
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    alice = SubjectRef("user", "alice")
+    authority.share(DesktopPrincipal(authority.access.owner), "shared", alice)
+    monkeypatch.setattr(desktop_access, "DesktopAccessService", lambda: authority)
+    monkeypatch.setattr(desktop_applications, "get_ctx", lambda: SimpleNamespace(authority_state_dir=grants.store.state_dir))
+
+    def observe(timings):
+        return desktop_applications.require_desktop_navigation_policy(
+            "shared", DesktopPrincipal(alice), application_id="family_tasks", release_digest=grants.release_digest,
+            timing_sink=timings,
+        )
+
+    def check_timings(timings):
+        prefix = "desktop_access.application_grant.application.access_grant_scope"
+        for phase in ("indexed_references", "native_grant_verification", "reference_recheck",
+                      "apreg.sqlite_open", "thread_cpu.native_grant_verification", "thread_cpu.apreg.sqlite_open"):
+            assert timings[f"{prefix}.{phase}"] >= 0
+        assert timings["desktop_access.application_grant"] >= 0
+
+    allowed = {}
+    assert observe(allowed).subjects == (alice,)
+    check_timings(allowed)
+    grants.access.revoke_access(grants.alice.grant_id, expected_revision=1, issuer_ref="user:owner")
+    denied = {}
+    with pytest.raises(CallerAccessDenied, match="desktop_application_unavailable"):
+        observe(denied)
+    check_timings(denied)
 
 
 def test_missing_current_grant_differs_from_an_empty_subject_cut(grants):

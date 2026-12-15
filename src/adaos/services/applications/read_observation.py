@@ -11,6 +11,22 @@ _log = logging.getLogger("adaos.applications.reads")
 _phases: ContextVar[tuple[dict[str, float], dict[str, float]] | None] = ContextVar(
     "application_read_phases", default=None,
 )
+_timing_destination: ContextVar[tuple[dict[str, float], str] | None] = ContextVar(
+    "application_read_timing_destination", default=None,
+)
+
+
+@contextmanager
+def collect_read_timings(timing_sink: dict[str, float] | None, *, prefix: str):
+    """Include completed owner reads in an enclosing operation's timing record."""
+    if timing_sink is None:
+        yield
+        return
+    token = _timing_destination.set((timing_sink, prefix))
+    try:
+        yield
+    finally:
+        _timing_destination.reset(token)
 
 
 @contextmanager
@@ -47,6 +63,13 @@ def observe_read(operation: str):
             finally:
                 elapsed = (time.perf_counter() - started) * 1000
                 _phases.reset(token)
+                destination = _timing_destination.get()
+                if destination is not None:
+                    timing_sink, prefix = destination
+                    for category, values in (("", {"total": elapsed, **phases}), ("thread_cpu.", cpu_phases)):
+                        for phase, duration in values.items():
+                            key = f"{prefix}.{operation}.{category}{phase}"
+                            timing_sink[key] = round(timing_sink.get(key, 0.0) + duration, 3)
                 emit = _log.info if elapsed >= 100 else _log.debug
                 emit("application management read operation=%s total_ms=%.3f failed=%s phase_thread_cpu_ms=%s phases_ms=%s",
                      operation, elapsed, failed, cpu_phases, phases)
