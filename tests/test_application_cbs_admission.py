@@ -1190,8 +1190,11 @@ def test_admitted_requirement_policy_cannot_change_its_realized_resolution(tmp_p
 
 def test_current_operation_delivery_uses_exact_verified_authored_alias(tmp_path, monkeypatch):
     from collections import Counter
+    from adaos.domain.artifact_release import WorkspaceLock
     from adaos.domain.capability_binding_state import ApplicationResolution
     from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionError
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+    from adaos.services.artifact_pipeline.workspace_observation import observe_workspace_lock
 
     plan, packages = _release(tmp_path, provider_operation_id="messages.list")
     state, workspace = tmp_path / "state", tmp_path / "workspace"
@@ -1234,6 +1237,9 @@ def test_current_operation_delivery_uses_exact_verified_authored_alias(tmp_path,
     address = dict(application_ref="application:mail_client", project_release_digest=plan.release.release_digest,
         capability_ref="capability:mail.messages.manage", operation_id="messages.list")
     parsed_resolutions, parsed_requirements, parsed_deliveries = Counter(), Counter(), Counter()
+    parsed_locks = Counter()
+    lock_path = owner.activation_manager.lock_path
+    lock = observe_workspace_lock(lock_path)
 
     def observe_decode(model, field, observed_counts):
         decode = model.from_mapping
@@ -1251,13 +1257,19 @@ def test_current_operation_delivery_uses_exact_verified_authored_alias(tmp_path,
             observe_decode(ApplicationRequirement, "requirement_digest", parsed_requirements))
         observed_read.setattr(AdmittedSkillOperationDelivery, "from_mapping",
             observe_decode(AdmittedSkillOperationDelivery, "resolution_digest", parsed_deliveries))
+        observed_read.setattr(WorkspaceLock, "from_mapping", observe_decode(WorkspaceLock, "lock_digest", parsed_locks))
         observed = owner.observe_current_binding(**address)
     assert parsed_resolutions == Counter(row["resolution_digest"] for row in admitted["resolutions"])
     assert parsed_requirements == Counter(row["requirement_digest"] for row in admitted["requirements"])
     assert parsed_deliveries == Counter(row["resolution_digest"] for row in maps)
+    assert parsed_locks == Counter({lock.lock_digest: 1})
     assert observed.operation_entry_point == "mail_provider.list_messages"
     assert observed.operation_policy.digest == policy_record["contract_digest"]
     assert observed.operation_policy.to_dict() == policy_record["contract"]
+    stored_lock = json.loads(lock_path.read_bytes())
+    for equivalent_digest in (f" {lock.lock_digest.upper()} ", None):
+        atomic_write_json(lock_path, stored_lock | {"lock_digest": equivalent_digest})
+        assert owner.observe_current_binding(**address) == observed
     with pytest.raises(CurrentCBSBindingUnavailable, match="capability_operation_absent"):
         owner.observe_current_binding(**(address | {"operation_id": "list_messages"}))
 

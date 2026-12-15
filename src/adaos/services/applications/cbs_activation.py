@@ -38,6 +38,9 @@ from adaos.services.artifact_pipeline.activation import (
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.releases import ReleasePlan
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from adaos.services.artifact_pipeline.workspace_observation import (
+    WorkspaceLockObservationError, observe_workspace_lock,
+)
 from adaos.services.capability_binding_state import ResolutionPlanner
 from adaos.services.capability_binding_state.local_state import LocalIdentityStore
 from adaos.services.skill.tool_contract import PreparedSkillToolPolicy
@@ -801,10 +804,16 @@ class NativeApplicationCBSActivationService:
                     or local["local_binding_ref"] != f"package:{delivery.package_digest}/{delivery_value['logical_entrypoint']}"):
                 raise CurrentCBSBindingUnavailable("binding_instance_identity_mismatch")
             lock_digest = lock.to_dict()["lock_digest"]
-            current_lock = manager.load_lock()
+            try:
+                current = observe_workspace_lock(manager.lock_path)
+            except WorkspaceLockObservationError:
+                # The native reader also accepts null digests and larger locks.
+                current_lock = manager.load_lock()
+                current_digest = current_lock.to_dict()["lock_digest"] if current_lock is not None else None
+            else:
+                current_digest = current.lock_digest.strip().lower() if current is not None else None
             current_instance = self.identity_store.latest(instance.stable_ref, BindingInstance)
-            if (current_lock is None or current_lock.to_dict()["lock_digest"] != lock_digest
-                    or current_instance != instance):
+            if current_digest != lock_digest or current_instance != instance:
                 raise CurrentCBSBindingUnavailable("binding_owner_changed_during_observation")
             return ActiveApplicationBindingObservation(
                 application_ref, project_release_digest, lock_digest, lock.lock_revision,
