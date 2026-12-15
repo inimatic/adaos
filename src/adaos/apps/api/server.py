@@ -2168,12 +2168,14 @@ def _application_registry_projection_service():
     return ApplicationRegistryProjection(_api_state_dir())
 
 
-def _start_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any]:
+def _start_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any] | None:
     # Require a current Application navigation profile even if opening the
     # epoch fails before a database/epoch row can be established.
     ctx = getattr(app.state, "ctx", None)
     if ctx is not None:
         ctx.application_registry_profile_required = True
+    if not runtime_shared_state_write_authorized():
+        return None
     service = _application_registry_projection_service()
     previous_trust = service.snapshot_trust_state(for_startup=True)
     forced_stop_marker = _read_supervisor_forced_stop_marker()
@@ -2201,6 +2203,24 @@ def _start_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any]
     app.state.application_registry_projection_seal_error = None
     _consume_supervisor_forced_stop_marker(forced_stop_marker)
     return payload
+
+
+def _schedule_application_navigation_preparation(app: FastAPI) -> None:
+    stop = getattr(app.state, "application_navigation_stop", None)
+    if stop is None or stop.is_set() or not runtime_shared_state_write_authorized():
+        return
+
+    async def prepare() -> None:
+        from adaos.services.applications.lifecycle_runtime import prepare_navigation_projection
+
+        try:
+            with _StartupTimer("prepare_application_navigation"):
+                result = await asyncio.to_thread(prepare_navigation_projection, app.state.ctx, cancelled=stop.is_set)
+            _startup_log.info("startup Application navigation preparation result=%s", result)
+        except Exception:
+            _startup_log.warning("startup Application navigation preparation deferred", exc_info=True)
+
+    app.state.application_navigation_task = asyncio.create_task(prepare(), name="application-navigation-startup")
 
 
 def _seal_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any] | None:
@@ -2372,23 +2392,9 @@ async def _runtime_context(app: FastAPI):
             exc_info=True,
         )
 
-    navigation_stop = threading.Event()
-    navigation_task = None
-    if runtime_shared_state_write_authorized():
-        async def _prepare_application_navigation() -> None:
-            from adaos.services.applications.lifecycle_runtime import prepare_navigation_projection
-
-            try:
-                with _StartupTimer("prepare_application_navigation"):
-                    result = await asyncio.to_thread(
-                        prepare_navigation_projection, app.state.ctx, cancelled=navigation_stop.is_set,
-                    )
-                _startup_log.info("startup Application navigation preparation result=%s", result)
-            except Exception:
-                # Lifecycle reconciliation can retry from the same owner sources.
-                _startup_log.warning("startup Application navigation preparation deferred", exc_info=True)
-
-        navigation_task = asyncio.create_task(_prepare_application_navigation(), name="application-navigation-startup")
+    app.state.application_navigation_stop = threading.Event()
+    app.state.application_navigation_task = None
+    _schedule_application_navigation_preparation(app)
 
     background_boot = _background_boot_enabled()
 
@@ -3094,8 +3100,8 @@ async def _runtime_context(app: FastAPI):
     try:
         yield
     finally:
-        navigation_stop.set()
-        await _cancel_background_task(navigation_task)
+        app.state.application_navigation_stop.set()
+        await _cancel_background_task(app.state.application_navigation_task)
         sidecar_diag_monitor.stop()
         app.state.sidecar_diag_monitor = None
         await asyncio.to_thread(stop_worker, maintenance_service)
@@ -4697,8 +4703,11 @@ async def admin_runtime_promote_active(body: RuntimePromoteActiveRequest):
     os.environ["ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED"] = "1"
     from adaos.adapters.db.access_link_store import initialize_access_link_store
 
+    promotion_error = "access_link_store_authority_promotion_failed"
     try:
         await asyncio.to_thread(initialize_access_link_store)
+        promotion_error = "application_registry_authority_promotion_failed"
+        await asyncio.to_thread(_start_application_registry_projection_epoch, app)
     except Exception as exc:
         os.environ["ADAOS_RUNTIME_TRANSITION_ROLE"] = previous_transition_role
         if previous_shared_state_authority is None:
@@ -4709,10 +4718,11 @@ async def admin_runtime_promote_active(body: RuntimePromoteActiveRequest):
             status_code=503,
             detail={
                 "ok": False,
-                "error": "access_link_store_authority_promotion_failed",
+                "error": promotion_error,
                 "error_type": type(exc).__name__,
             },
         ) from exc
+    _schedule_application_navigation_preparation(app)
     await _restore_runtime_incidents()
     service_start = _schedule_promoted_runtime_service_start(body.reason)
     migration_start = asyncio.create_task(
