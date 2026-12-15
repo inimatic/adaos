@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import re
 import sqlite3
-from typing import Any
+from typing import Any, Literal
 
 from adaos.domain.application_access import canonical_payload_digest
 from adaos.domain.personalization_access import ActorContext, ScopeRef
@@ -201,6 +201,16 @@ class ApplicationRegistryReadProvider:
             return RegistryPolicyObservation(False)
         return decision
 
+    def _visibility_failure(
+        self, actor: ActorContext, scope: ScopeRef, policy: RegistryPolicyObservation,
+    ) -> tuple[Literal["denied", "resync_required"], str] | None:
+        current = self._policy(actor, scope)
+        if not current.allowed:
+            return "denied", "registry_access_denied"
+        if current.visibility_ref != policy.visibility_ref:
+            return "resync_required", "registry_visibility_changed"
+        return None
+
     @staticmethod
     def _normalize(request: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(request, Mapping) or set(request) - _REQUEST_FIELDS:
@@ -356,6 +366,7 @@ class ApplicationRegistryReadProvider:
                 return self._failure("unavailable", "registry_cursor_unavailable")
             if not 0 <= offset < 2**63 - 101:
                 return self._failure("resync_required", "registry_cursor_mismatch")
+        unavailable_reason = "registry_profile_unprepared"
         try:
             page = self.read_page(**options, offset=0 if aggregate_only else offset, limit=limit + 1,
                                   exact_application_id=exact_application_id,
@@ -366,16 +377,13 @@ class ApplicationRegistryReadProvider:
                                   ),
                                   after_application_id=anchor)
         except NavigationProjectionUnavailable as exc:
-            return self._failure("unavailable", exc.reason_code)
+            page, unavailable_reason = None, exc.reason_code
         except (OSError, RuntimeError, ValueError):
-            return self._failure("unavailable", "registry_summary_unavailable")
+            page, unavailable_reason = None, "registry_summary_unavailable"
+        if failure := self._visibility_failure(actor, scope, policy):
+            return self._failure(*failure)
         if page is None or not page.epoch_id:
-            return self._failure("unavailable", "registry_profile_unprepared")
-        current_policy = self._policy(actor, scope)
-        if not current_policy.allowed:
-            return self._failure("denied", "registry_access_denied")
-        if current_policy.visibility_ref != policy.visibility_ref:
-            return self._failure("resync_required", "registry_visibility_changed")
+            return self._failure("unavailable", unavailable_reason)
         if aggregate_only:
             if not page.change_epoch_id:
                 return self._failure("unavailable", "registry_change_profile_unprepared")
@@ -606,14 +614,11 @@ class ApplicationRegistryReadProvider:
         try:
             page = observe(offset)
         except NavigationProjectionUnavailable as exc:
-            return self._failure("unavailable", exc.reason_code)
+            page = self._failure("unavailable", exc.reason_code)
         except (OSError, sqlite3.Error, RuntimeError, ValueError, KeyError, TypeError):
-            return self._failure("unavailable", f"{profile}_read_failed")
-        current_policy = self._policy(actor, scope)
-        if not current_policy.allowed:
-            return self._failure("denied", "registry_access_denied")
-        if current_policy.visibility_ref != policy.visibility_ref:
-            return self._failure("resync_required", "registry_visibility_changed")
+            page = self._failure("unavailable", f"{profile}_read_failed")
+        if failure := self._visibility_failure(actor, scope, policy):
+            return self._failure(*failure)
         if isinstance(page, RegistryPage):
             return page
         try:
@@ -696,19 +701,19 @@ class ApplicationRegistryReadProvider:
             return self._failure("unsupported", "cbs_summary_read_mode_unsupported")
         if read.cut is not None and (read.cut.authority_ref, read.cut.collection_ref) != (self.authority_ref, _CBS_COLLECTION):
             return self._failure("resync_required", "registry_cut_mismatch")
+        unavailable_reason = None
         try:
             summary = _get_application_cbs_summary(application_id)
         except FileNotFoundError:
             summary = None
         except NavigationProjectionUnavailable as exc:
-            return self._failure("unavailable", exc.reason_code)
+            summary, unavailable_reason = None, exc.reason_code
         except (OSError, sqlite3.Error, RuntimeError, ValueError, KeyError, TypeError):
-            return self._failure("unavailable", "cbs_summary_read_failed")
-        current_policy = self._policy(actor, scope)
-        if not current_policy.allowed:
-            return self._failure("denied", "registry_access_denied")
-        if current_policy.visibility_ref != policy.visibility_ref:
-            return self._failure("resync_required", "registry_visibility_changed")
+            summary, unavailable_reason = None, "cbs_summary_read_failed"
+        if failure := self._visibility_failure(actor, scope, policy):
+            return self._failure(*failure)
+        if unavailable_reason is not None:
+            return self._failure("unavailable", unavailable_reason)
         if summary is None:
             return self._failure("not_found", "application_not_found")
         if summary["state"] != "observed":
@@ -747,12 +752,11 @@ class ApplicationRegistryReadProvider:
         try:
             observation = _read_federated_release(address)
         except (OSError, sqlite3.Error, RuntimeError, ValueError, KeyError, TypeError):
+            observation = None
+        if failure := self._visibility_failure(actor, scope, policy):
+            return self._failure(*failure)
+        if observation is None:
             return self._failure("unavailable", "federated_release_read_failed")
-        current_policy = self._policy(actor, scope)
-        if not current_policy.allowed:
-            return self._failure("denied", "registry_access_denied")
-        if current_policy.visibility_ref != policy.visibility_ref:
-            return self._failure("resync_required", "registry_visibility_changed")
         state = observation["state"]
         if state == "changing":
             return self._failure("unavailable", "federated_catalog_changed_during_read")
@@ -795,14 +799,18 @@ class ApplicationRegistryReadProvider:
             return RegistryChangeBatch("resync_required", after=after, reason_code="registry_cut_mismatch")
         except (OSError, RuntimeError):
             return RegistryChangeBatch("unavailable", after=after, reason_code="registry_cursor_unavailable")
+        unavailable_reason = "registry_change_profile_unprepared"
         try:
             batch = self.read_changes(after=sequence, limit=limit)
         except NavigationProjectionUnavailable as exc:
-            return RegistryChangeBatch("unavailable", after=after, reason_code=exc.reason_code)
+            batch, unavailable_reason = None, exc.reason_code
         except (OSError, RuntimeError, ValueError):
-            return RegistryChangeBatch("unavailable", after=after, reason_code="registry_change_read_failed")
+            batch, unavailable_reason = None, "registry_change_read_failed"
+        if failure := self._visibility_failure(actor, scope, policy):
+            status, reason = failure
+            return RegistryChangeBatch(status, after=after, reason_code=reason)
         if batch is None:
-            return RegistryChangeBatch("unavailable", after=after, reason_code="registry_change_profile_unprepared")
+            return RegistryChangeBatch("unavailable", after=after, reason_code=unavailable_reason)
         try:
             self.cursor_codec.decode(after.token, namespace=_CHANGE_NAMESPACE, query=binding,
                                      field_mask="aggregate-membership", content_digest=batch.epoch_id)
@@ -812,11 +820,6 @@ class ApplicationRegistryReadProvider:
             return RegistryChangeBatch("unavailable", after=after, reason_code="registry_cursor_unavailable")
         if batch.resync_required:
             return RegistryChangeBatch("resync_required", after=after, reason_code="registry_change_gap")
-        current_policy = self._policy(actor, scope)
-        if not current_policy.allowed:
-            return RegistryChangeBatch("denied", after=after, reason_code="registry_access_denied")
-        if current_policy.visibility_ref != policy.visibility_ref:
-            return RegistryChangeBatch("resync_required", after=after, reason_code="registry_visibility_changed")
         try:
             next_cut = self._change_cut(sequence=batch.next_sequence, epoch=batch.epoch_id, binding=binding)
         except (OSError, RuntimeError, ValueError):

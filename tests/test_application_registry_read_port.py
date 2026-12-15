@@ -1316,8 +1316,10 @@ def test_federated_release_read_uses_authenticated_mcp_and_sdk(catalog, tmp_path
     ("applications.list", "_indexed_summary_page", {"limit": 1}),
     ("applications.observe_cbs", "_get_application_cbs_summary", {"application_id": "alpha"}),
 ])
+@pytest.mark.parametrize("source_pending", [False, True], ids=["ready", "pending"])
 def test_issued_root_grant_revocation_during_hydration_does_not_return_records(catalog, tmp_path, monkeypatch,
-                                                                             tool_id, read_owner, arguments):
+                                                                             tool_id, read_owner, arguments, source_pending):
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.root_mcp import tokens
 
     _mcp_fixture(catalog, monkeypatch)
@@ -1333,6 +1335,8 @@ def test_issued_root_grant_revocation_during_hydration_does_not_return_records(c
     def revoke(*args, **kwargs):
         result = original(*args, **kwargs)
         record["status"] = "revoked"
+        if source_pending:
+            raise NavigationProjectionUnavailable("addressed_projection_pending")
         return result
     monkeypatch.setattr(sdk, read_owner, revoke)
     response = mcp_service.invoke_tool(tool_id, actor=auth["actor"], auth_method=auth["method"],
