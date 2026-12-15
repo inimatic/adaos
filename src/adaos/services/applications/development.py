@@ -12,7 +12,9 @@ from typing import Any, Callable, Mapping
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from .publication_attempts import PublicationReviewRequired, reviewed_publication, observed_recovered_adoption
-from .registry_owner_operations import OwnerOperationQuery, owner_operation_summary, read_owner_operations
+from .registry_owner_operations import (
+    OwnerOperationQuery, owner_operation_summary, read_owner_operation_records, read_owner_operations,
+)
 
 
 def utc_now() -> str:
@@ -232,6 +234,15 @@ class ApplicationDevelopmentCoordinator:
         values = [self._read(path) for path in parent.glob("*.json")] if parent.is_dir() else []
         values = [item for item in values if query.matches(item)]
         return sorted(values, key=lambda item: (item["created_at"], item["operation_id"]), reverse=True)
+
+    def recent_history(self, application_id: str, *, limit: int) -> tuple[list[dict[str, Any]], int]:
+        query = OwnerOperationQuery(application_ids=(application_id,), recent_limit=limit)
+        current = read_owner_operation_records(self.state_dir, "authoring", self, query, hydrate=True,
+                                                require_addressed=self.require_addressed)
+        if current is not None:
+            return current
+        values = sorted(self.list(application_id), key=lambda item: (item["updated_at"], item["operation_id"]), reverse=True)
+        return values[:limit], len(values)
 
     def summaries(self, application_id: str | None = None, *,
                   actions: tuple[str, ...] | None = None, statuses: tuple[str, ...] | None = None,

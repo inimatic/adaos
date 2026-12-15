@@ -27,6 +27,7 @@ class OwnerOperationQuery:
     statuses: tuple[str, ...] | None = None
     subnet_ref: str | None = None
     queued: bool | None = None
+    recent_limit: int | None = None
 
     def __post_init__(self) -> None:
         # The same addressed scope has one cut regardless of input order;
@@ -35,6 +36,11 @@ class OwnerOperationQuery:
             values = getattr(self, field)
             if values is not None:
                 object.__setattr__(self, field, tuple(sorted(set(values))))
+        if self.recent_limit is not None and (
+            self.application_ids is None or len(self.application_ids) != 1
+            or type(self.recent_limit) is not int or not 1 <= self.recent_limit <= 200
+        ):
+            raise ValueError("A recent operation page requires one Application and a bounded limit")
 
     def matches(self, summary: Mapping[str, Any]) -> bool:
         return (
@@ -184,11 +190,12 @@ def owner_operation_candidates(
 ) -> OperationRecordCandidates:
     """One matching scalar relation, excluding every pending native address."""
     if query.application_ids == () or query.statuses == () or query.actions == ():
-        return OperationRecordCandidates((), ())
+        return OperationRecordCandidates((), (), indexed_total=0)
     bases: list[dict[str, Any]] = []
     pending: list[PendingOperationReference] = []
     prefix = family + ":"
     application_ids = query.application_ids
+    indexed_total = None
     batches: Sequence[tuple[str, ...] | None] = [None] if application_ids is None else [
         application_ids[start:start + 500] for start in range(0, len(application_ids), 500)
     ]
@@ -209,8 +216,15 @@ def owner_operation_candidates(
         if query.queued is not None:
             predicates.append("o.queued=?")
             args.append(int(query.queued))
-        bases.extend(json.loads(row[0]) for row in con.execute(
-            "SELECT o.payload_json FROM application_owner_operation_index o WHERE " + " AND ".join(predicates), args))
+        where = " FROM application_owner_operation_index o WHERE " + " AND ".join(predicates)
+        select = "SELECT o.payload_json" + where
+        if query.recent_limit is not None:
+            indexed_total = con.execute("SELECT COUNT(*)" + where, args).fetchone()[0]
+            order_id = "json_extract(o.payload_json,'$.display_operation_id')" if family == "distribution" else "o.operation_id"
+            select += (" ORDER BY json_extract(o.payload_json,'$.updated_at') DESC," + order_id
+                       + " DESC,o.created_at DESC,o.operation_id DESC LIMIT ?")
+            args.append(query.recent_limit)
+        bases.extend(json.loads(row[0]) for row in con.execute(select, args))
         # A pending operation can enter or leave any status/action/queue
         # filter. Restrict only by its immutable Application owner address.
         scope = "" if batch is None else " AND i.application_id IN (" + ",".join("?" for _ in batch) + ")"
@@ -223,6 +237,7 @@ def owner_operation_candidates(
     return OperationRecordCandidates(
         tuple(sorted(bases, key=lambda item: (item["created_at"], item["operation_id"]), reverse=True)),
         tuple(sorted(pending, key=lambda item: (item.application_id, item.operation_id))),
+        indexed_total=indexed_total,
     )
 
 
@@ -230,6 +245,20 @@ def read_owner_operations(
     state_dir: Path, family: str, owner: OperationOwner, query: OwnerOperationQuery, *,
     hydrate: bool, require_addressed: bool,
 ) -> list[dict[str, Any]] | None:
+    page = read_owner_operation_records(state_dir, family, owner, query, hydrate=hydrate,
+                                        require_addressed=require_addressed)
+    return None if page is None else page[0]
+
+
+def _recent_order(summary: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    return (summary["updated_at"], summary.get("display_operation_id", summary["operation_id"]),
+            summary["created_at"], summary["operation_id"])
+
+
+def read_owner_operation_records(
+    state_dir: Path, family: str, owner: OperationOwner, query: OwnerOperationQuery, *,
+    hydrate: bool, require_addressed: bool,
+) -> tuple[list[dict[str, Any]], int] | None:
     """Observe one owner cut; exact native source remains recovery authority.
 
     Summary consumers need no base-record reads. Effect admission and rich
@@ -246,15 +275,12 @@ def read_owner_operations(
         if require_addressed:
             raise NavigationProjectionUnavailable(family + "_operation_profile_unprepared")
         return None
-    values: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    values: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
     try:
         for summary in cut.summaries:
             if not query.matches(summary):
                 raise NavigationProjectionUnavailable(family + "_operation_source_changed")
-            value = owner.get(summary["operation_id"]) if hydrate else summary
-            if hydrate and owner_operation_summary(family, value) != summary:
-                raise NavigationProjectionUnavailable(family + "_operation_source_changed")
-            values.append((summary, value))
+            values.append((summary, None))
         for reference in cut.pending:
             try:
                 value = owner.get(reference.operation_id)
@@ -266,7 +292,25 @@ def read_owner_operations(
             if summary["application_id"] != reference.application_id:
                 raise NavigationProjectionUnavailable(family + "_operation_source_changed")
             if query.matches(summary):
-                values.append((summary, value if hydrate else summary))
+                values.append((summary, value))
+        total = len(values)
+        if query.recent_limit is not None:
+            assert cut.indexed_total is not None
+            total += cut.indexed_total - len(cut.summaries)
+            values.sort(key=lambda item: _recent_order(item[0]), reverse=True)
+            values = values[:query.recent_limit]
+        else:
+            values.sort(key=lambda item: (item[0]["created_at"], item[0]["operation_id"]), reverse=True)
+        result = []
+        for summary, value in values:
+            if not hydrate:
+                result.append(summary)
+                continue
+            if value is None:
+                value = owner.get(summary["operation_id"])
+                if owner_operation_summary(family, value) != summary:
+                    raise NavigationProjectionUnavailable(family + "_operation_source_changed")
+            result.append(value)
     except NavigationProjectionUnavailable:
         raise
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
@@ -275,5 +319,4 @@ def read_owner_operations(
     # in its SQLite snapshot. Exact hydration/pending reads cross that cut.
     if ((hydrate and cut.summaries) or cut.pending) and navigation.owner_operation_candidates(family, query) != cut:
         raise NavigationProjectionUnavailable(family + "_operation_membership_changed")
-    return [value for _, value in sorted(values, key=lambda item: (
-        item[0]["created_at"], item[0]["operation_id"]), reverse=True)]
+    return result, total

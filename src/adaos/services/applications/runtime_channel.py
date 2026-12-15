@@ -605,6 +605,21 @@ class ApplicationRuntimeChannel:
                 return ()
             return self._pending_transitions(connection)
 
+    def recent_transitions(self, *, limit: int) -> tuple[list[tuple[str, dict]], int]:
+        """Read a page and its count in the same native journal observation."""
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise ValueError("A recent transition page requires a bounded limit")
+        if not self.path.is_file():
+            return [], 0
+        with self._connection() as connection:
+            if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='transitions'").fetchone():
+                return [], 0
+            rows = connection.execute("""SELECT operation_id,document,(SELECT COUNT(*) FROM transitions)
+                FROM transitions ORDER BY coalesce(nullif(json_extract(document,'$.progress.updated_at'),''),
+                    json_extract(document,'$.intent.target.updated_at'),'') DESC,operation_id DESC LIMIT ?""",
+                (limit,)).fetchall()
+        return [(op_id, json.loads(document)) for op_id, document, _ in rows], rows[0][2] if rows else 0
+
     @contextmanager
     def execution(self, runtime_root_ref: str, release_digest: str, *,
                   legacy: Sequence[RuntimeSelection] = (), unplaced_home_read: str = "",

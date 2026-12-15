@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from adaos.services.artifact_pipeline.storage import atomic_write_json
-from .registry_owner_operations import OwnerOperationQuery, owner_operation_summary, read_owner_operations
+from .registry_owner_operations import (
+    OwnerOperationQuery, owner_operation_summary, read_owner_operation_records, read_owner_operations,
+)
 from .store import ApplicationStore, _read
 
 
@@ -64,3 +66,14 @@ class DistributionOperationJournal:
             return current
         # Standalone/bootstrap compatibility, never a prepared page miss.
         return [summary for summary in self.authoritative_operation_summaries() if query.matches(summary)]
+
+    def recent_history(self, application_id: str, *, limit: int,
+                       require_addressed: bool = False) -> tuple[list[dict[str, Any]], int]:
+        query = OwnerOperationQuery(application_ids=(application_id,), recent_limit=limit)
+        current = read_owner_operation_records(self.state_dir, "distribution", self, query,
+                                                hydrate=False, require_addressed=require_addressed)
+        if current is not None:
+            return current
+        values = sorted(self.summaries(application_id),
+                        key=lambda item: (item["updated_at"], item["display_operation_id"]), reverse=True)
+        return values[:limit], len(values)

@@ -1231,7 +1231,7 @@ class ApplicationNavigationProjection:
     @observe_read("application_registry.operation_record_candidates")
     def operation_record_candidates(
         self, application_id: str | None, *, statuses: Sequence[str] | None, actions: Sequence[str] | None,
-        release_digest: str | None, latest_only: bool,
+        release_digest: str | None, latest_only: bool, recent_limit: int | None = None,
     ):
         from .registry_operations import operation_record_candidates
 
@@ -1246,7 +1246,8 @@ class ApplicationNavigationProjection:
                     outcome = "unprepared_fallback"
                     return None
                 result = operation_record_candidates(con, application_id, statuses=statuses, actions=actions,
-                                                     release_digest=release_digest, latest_only=latest_only)
+                                                     release_digest=release_digest, latest_only=latest_only,
+                                                     recent_limit=recent_limit)
                 outcome = "indexed_with_pending" if result.pending else "indexed"
                 return result
         except (sqlite3.DatabaseError, ValueError, KeyError, TypeError) as exc:

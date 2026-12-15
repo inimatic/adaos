@@ -260,9 +260,13 @@ class ApplicationLifecycleService:
     def operations(self, application_id: str, *, limit: int = 50) -> dict:
         """Correlated, bounded, redacted history over existing journals."""
         self.store.get_application(application_id)
+        limit = max(1, min(int(limit), 200))
         records = []
         require_addressed = bool(getattr(self.owner, "application_registry_profile_required", False))
-        for op in self.store.list_operations(application_id, require_addressed=require_addressed):
+        operations, operation_total = self.store.recent_operations(
+            application_id, limit=limit, require_addressed=require_addressed,
+        )
+        for op in operations:
             records.append({"operation_id": op.operation_id, "source": "application", "action": op.plan.get("action", op.kind),
                 "status": op.status, "summary": op.plan.get("summary") or op.plan.get("review_summary") or op.kind,
                 "updated_at": op.updated_at, "recovery_reason": "ExactCoreRecoveryRequired" if op.recovery_reason else None,
@@ -271,7 +275,10 @@ class ApplicationLifecycleService:
                     op.plan.get("schema") == "adaos.application.lifecycle_plan.v1" or op.kind == "remove"),
                 "correlated_operation_id": op.result.get("runtime_transition_operation_id")})
         from .development import ApplicationDevelopmentCoordinator, RECOVERABLE_PUBLICATION_ACTIONS
-        for op in ApplicationDevelopmentCoordinator(self.state, require_addressed=require_addressed).list(application_id):
+        authoring, authoring_total = ApplicationDevelopmentCoordinator(
+            self.state, require_addressed=require_addressed,
+        ).recent_history(application_id, limit=limit)
+        for op in authoring:
             records.append({"operation_id": op["operation_id"], "source": "authoring", "action": op["action"],
                 "status": op["status"], "summary": "Authoring operation: " + op["action"], "updated_at": op["updated_at"],
                 "plan_digest": op["intent_digest"],
@@ -280,28 +287,31 @@ class ApplicationLifecycleService:
                     op["action"] == "decide_trial" and "expected_selections" in op["intent"]),
                 "recovery_reason": "ExactCoreRecoveryRequired" if op.get("recovery_reason") else None})
         channel = ApplicationRuntimeChannel(self.state, application_id)
-        if channel.path.is_file():
-            with channel._connection() as db:
-                if db.execute("SELECT 1 FROM sqlite_master WHERE name='transitions'").fetchone():
-                    for op_id, raw in db.execute("SELECT operation_id,document FROM transitions"):
-                        op = json.loads(raw)
-                        progress = observe_transition(op)
-                        records.append({"operation_id": op_id, "source": "runtime", "action": "runtime_transition",
-                            "status": progress["status"], "progress": progress,
-                            "summary": "Runtime journal: " + str(op.get("running_step") or "checkpoint"),
-                            "updated_at": progress["updated_at"] or str((op.get("intent") or {}).get("target", {}).get("updated_at") or ""),
-                            "recovery_reason": None if op.get("completed") or op.get("aborted") else "RuntimeFenced",
-                            "correlated_operation_id": ((op.get("intent") or {}).get("publication_review") or {}).get("review_id"),
-                            "recovered_from_operation_id": ((op.get("intent") or {}).get("publication_review") or {}).get("previous_operation_id")})
+        transitions, transition_total = channel.recent_transitions(limit=limit)
+        for op_id, op in transitions:
+            progress = observe_transition(op)
+            intent = op.get("intent") or {}
+            review = intent.get("publication_review") or {}
+            records.append({"operation_id": op_id, "source": "runtime", "action": "runtime_transition",
+                "status": progress["status"], "progress": progress,
+                "summary": "Runtime journal: " + str(op.get("running_step") or "checkpoint"),
+                "updated_at": progress["updated_at"] or str((intent.get("target") or {}).get("updated_at") or ""),
+                "recovery_reason": None if op.get("completed") or op.get("aborted") else "RuntimeFenced",
+                "correlated_operation_id": review.get("review_id"),
+                "recovered_from_operation_id": review.get("previous_operation_id")})
         from .distribution_journal import DistributionOperationJournal
-        for op in DistributionOperationJournal(self.state).summaries(application_id, require_addressed=require_addressed):
+        publication, publication_total = DistributionOperationJournal(self.state).recent_history(
+            application_id, limit=limit, require_addressed=require_addressed,
+        )
+        for op in publication:
             records.append({"operation_id": op["display_operation_id"],
                 "source": "publication", "action": "publication", "status": op["status"],
                 "summary": "Immutable distribution journal", "updated_at": op["updated_at"],
                 "recovery_reason": None if op["status"] == "completed" else "ReviewDistributionJournal"})
         records.sort(key=lambda r: (r.get("updated_at") or "", r["operation_id"]), reverse=True)
+        total = operation_total + authoring_total + transition_total + publication_total
         return {"schema": "adaos.application.lifecycle_operation_page.v1", "application_id": application_id,
-                "operations": records[:max(1, min(int(limit), 200))], "total": len(records), "private_content_included": False}
+                "operations": records[:limit], "total": total, "private_content_included": False}
 
     def snapshot(self, application_id: str, *, webspace_id: str = "desktop",
                  runtime_revisions: Mapping[str, Any] | None = None,

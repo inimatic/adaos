@@ -1643,6 +1643,22 @@ class ApplicationStore:
     def list_operations(self, application_id: str | None = None, *, statuses: Iterable[str] | None = None,
                         actions: Iterable[str] | None = None, release_digest: str | None = None,
                         latest_only: bool = False, require_addressed: bool = False) -> tuple[ApplicationOperation, ...]:
+        values, _ = self._observe_operations(application_id, statuses=statuses, actions=actions,
+                                             release_digest=release_digest, latest_only=latest_only,
+                                             require_addressed=require_addressed)
+        return values
+
+    def recent_operations(self, application_id: str, *, limit: int,
+                          require_addressed: bool = False) -> tuple[tuple[ApplicationOperation, ...], int]:
+        if not application_id or type(limit) is not int or not 1 <= limit <= 200:
+            raise ValueError("A recent operation page requires one Application and a bounded limit")
+        return self._observe_operations(application_id, recent_limit=limit, require_addressed=require_addressed)
+
+    def _observe_operations(
+        self, application_id: str | None, *, statuses: Iterable[str] | None = None,
+        actions: Iterable[str] | None = None, release_digest: str | None = None,
+        latest_only: bool = False, require_addressed: bool = False, recent_limit: int | None = None,
+    ) -> tuple[tuple[ApplicationOperation, ...], int]:
         from .registry_navigation import NavigationProjectionUnavailable
         from .registry_operations import operation_summary_payload
 
@@ -1651,7 +1667,7 @@ class ApplicationStore:
         navigation = self._navigation_projection()
         query = {"statuses": tuple(sorted(statuses)) if statuses is not None else None,
                  "actions": tuple(sorted(actions)) if actions is not None else None,
-                 "release_digest": release_digest, "latest_only": latest_only}
+                 "release_digest": release_digest, "latest_only": latest_only, "recent_limit": recent_limit}
         cut = navigation.operation_record_candidates(application_id, **query)
         if cut is not None:
             def matches(value: ApplicationOperation) -> bool:
@@ -1682,13 +1698,18 @@ class ApplicationStore:
                 raise NavigationProjectionUnavailable("operation_source_unavailable") from exc
             if navigation.operation_record_candidates(application_id, **query) != cut:
                 raise NavigationProjectionUnavailable("operation_membership_changed")
+            if recent_limit is not None:
+                assert cut.indexed_total is not None
+                total = len(records) + cut.indexed_total - len(cut.summaries)
+                ordered = sorted(records, key=lambda item: (item.updated_at, item.operation_id), reverse=True)
+                return tuple(ordered[:recent_limit]), total
             ordered = sorted(records, key=lambda item: (item.created_at, item.operation_id), reverse=True)
             if latest_only:
                 latest: dict[str, ApplicationOperation] = {}
                 for value in ordered:
                     latest.setdefault(value.application_id, value)
                 ordered = list(latest.values())
-            return tuple(ordered)
+            return tuple(ordered), len(ordered)
         if require_addressed:
             raise NavigationProjectionUnavailable("operation_profile_unprepared")
         # Explicit compatibility/standalone bootstrap. The prepared owner
@@ -1705,7 +1726,11 @@ class ApplicationStore:
             for value in values:
                 latest.setdefault(value['application_id'], value)
             values = list(latest.values())
-        return tuple(self._operation_view(value['operation_id']) for value in values)
+        records = tuple(self._operation_view(value['operation_id']) for value in values)
+        if recent_limit is not None:
+            records = tuple(sorted(records, key=lambda item: (item.updated_at, item.operation_id), reverse=True))
+            return records[:recent_limit], len(records)
+        return records, len(records)
 
     def _operation_view(self, operation_id: str) -> ApplicationOperation:
         # Expand only the records selected by scalar predicates. Execution's

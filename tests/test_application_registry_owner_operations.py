@@ -104,7 +104,7 @@ def test_successful_write_updates_native_only_cut_and_queue(prepared):
 def test_postcommit_pending_status_recovery_uses_native_lock(prepared, monkeypatch):
     coordinator, distribution, store, nav, operation, queued = prepared
     from adaos.services.applications import registry_navigation as navigation
-    changed = dict(queued, status="failed", revision=queued["revision"] + 1)
+    changed = dict(queued, status="failed", revision=queued["revision"] + 1, updated_at="2040-01-01T00:00:00Z")
     with monkeypatch.context() as patch:
         patch.setattr(navigation, "apply_owner_operation",
                       lambda *a: (_ for _ in ()).throw(RuntimeError("write projection interrupted")))
@@ -114,7 +114,10 @@ def test_postcommit_pending_status_recovery_uses_native_lock(prepared, monkeypat
     assert coordinator.get(changed["operation_id"]) == changed
     assert coordinator.queued_publications() == []
     assert coordinator.list("target", statuses=("failed",)) == [changed]
+    assert coordinator.recent_history("target", limit=1) == ([changed], 2)
     assert {item["operation_id"] for item in distribution.summaries("target")} == {"candidate-1", "new-pending"}
+    recent, count = distribution.recent_history("target", limit=1)
+    assert [item["operation_id"] for item in recent] == ["new-pending"] and count == 2
     assert nav.diagnostics()["pending_by_family"] == {"authoring": 1, "distribution": 1}
     # Rebuilding the unrelated navigation and ApplicationOperation cuts
     # must not discard native owner obligations.

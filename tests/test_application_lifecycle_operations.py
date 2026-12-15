@@ -1245,6 +1245,77 @@ def test_source_resolution_and_history_are_core_owned_and_redacted(operations):
     assert "synthetic secret" not in json.dumps(history)
 
 
+def test_history_reads_only_recent_owner_records_and_keeps_the_merged_total(operations, monkeypatch):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications import lifecycle
+    from adaos.services.applications.development import ApplicationDevelopmentCoordinator
+    from adaos.services.applications.distribution_journal import DistributionOperationJournal
+    from adaos.services.artifact_pipeline.storage import mutation_lock
+
+    ops, subnet, *_ = operations
+    first = ops.store.get_operation(plan(ops, subnet, "retain_local_beta")["operation_id"])
+    newer_id = "later-created-operation"
+    ops.store.save_operation(replace(first, operation_id=newer_id, idempotency_key=newer_id,
+                                    created_at="2039-01-01T00:00:00Z", updated_at="2039-01-01T00:00:00Z"),
+                             expected_revision=0)
+    updated = replace(first, updated_at="2040-01-01T00:00:00Z", revision=first.revision + 1)
+    ops.store.save_operation(updated, expected_revision=first.revision)
+    coordinator = ApplicationDevelopmentCoordinator(ops.state)
+    publication = DistributionOperationJournal(ops.state)
+    channel = ApplicationRuntimeChannel(ops.state, "example")
+    for version, stamp in (("older", "2038-01-01T00:00:00Z"), ("recent", "2041-01-01T00:00:00Z")):
+        op = coordinator.execute("publish_to_registry", "example", actor_ref="user:owner", subnet_ref=subnet,
+            capability="applications.publish", expected_revision=1, idempotency_key="author-" + version,
+            intent={"source_webspace_id": "desktop"}, callback=lambda: {"private": "retained result"})
+        with mutation_lock(coordinator.lock_path):
+            coordinator._persist(coordinator._path(op["operation_id"]),
+                                 {**op, "revision": op["revision"] + 1, "updated_at": stamp})
+        with mutation_lock(publication.lock_path):
+            publication.save({
+                "schema": "adaos.application.distribution_operation.v1", "application_id": "example",
+                "candidate_id": "candidate-" + version, "release_digest": "release:" + version,
+                "operation_id": "publication-" + version, "created_at": stamp, "updated_at": stamp,
+            })
+        with channel._connection() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS transitions (operation_id TEXT PRIMARY KEY, completed INTEGER, document TEXT)")
+            document = {"operation_id": "runtime-" + version, "completed": True,
+                        "intent": {"target": {"updated_at": stamp}}}
+            db.execute("INSERT INTO transitions VALUES(?,1,?)", (document["operation_id"], json.dumps(document)))
+    expected = ops.observer.operations("example", limit=200)
+    assert expected["total"] == 8
+    assert expected["operations"][0]["operation_id"] == "runtime-recent"
+
+    nav = ApplicationRegistryProjection(ops.state).navigation
+    nav.rebuild(ops.store)
+    nav.rebuild_operations(ops.store)
+    for family in ("authoring", "distribution"):
+        nav.rebuild_owner_operations(ops.store, family)
+    monkeypatch.setattr(ops.owner, "application_registry_profile_required", True)
+    reads = {"application": [], "authoring": [], "runtime": []}
+    application_get = ops.store.get_operation
+    authoring_get = ApplicationDevelopmentCoordinator.get
+    transition_projection = lifecycle.observe_transition
+
+    def get_operation(identity):
+        reads["application"].append(identity)
+        return application_get(identity)
+
+    def get_authoring(self, identity):
+        reads["authoring"].append(identity)
+        return authoring_get(self, identity)
+
+    def project_transition(document):
+        reads["runtime"].append(document["operation_id"])
+        return transition_projection(document)
+
+    monkeypatch.setattr(ops.store, "get_operation", get_operation)
+    monkeypatch.setattr(ApplicationDevelopmentCoordinator, "get", get_authoring)
+    monkeypatch.setattr(lifecycle, "observe_transition", project_transition)
+    assert ops.observer.operations("example", limit=1) == {**expected, "operations": expected["operations"][:1]}
+    assert reads == {"application": [first.operation_id], "authoring": [op["operation_id"]],
+                     "runtime": ["runtime-recent"]}
+
+
 def _stable_uninstall_plan(ops, subnet, candidate):
     from adaos.domain.application import ApplicationInstallation
     ops.store.save_installation(ApplicationInstallation(installation_id="installation:example", application_id="example",

@@ -27,6 +27,7 @@ class OperationRecordCandidates:
 
     summaries: tuple[dict[str, Any], ...]
     pending: tuple[PendingOperationReference, ...]
+    indexed_total: int | None = None
 
 
 def operation_summary_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -151,7 +152,7 @@ def operation_candidates(
 
 def operation_record_candidates(
     con: sqlite3.Connection, application_id: str | None, *, statuses: Sequence[str] | None,
-    actions: Sequence[str] | None, release_digest: str | None, latest_only: bool,
+    actions: Sequence[str] | None, release_digest: str | None, latest_only: bool, recent_limit: int | None = None,
 ) -> OperationRecordCandidates:
     """Select matching current records without expanding unrelated history.
 
@@ -161,7 +162,7 @@ def operation_record_candidates(
     membership, without assuming the derived summary is current.
     """
     if statuses == () or actions == ():
-        return OperationRecordCandidates((), ())
+        return OperationRecordCandidates((), (), indexed_total=0)
     predicates = ["NOT EXISTS(SELECT 1 FROM application_navigation_intent i "
                   "WHERE i.application_id=o.application_id AND i.fact='operation:'||o.operation_id)"]
     arguments: list[Any] = []
@@ -176,7 +177,13 @@ def operation_record_candidates(
         predicates.append("o.release_digest=?")
         arguments.append(release_digest)
     scope = " FROM application_operation_index o WHERE " + " AND ".join(predicates)
-    if latest_only and application_id is None:
+    indexed_total = None
+    if recent_limit is not None:
+        indexed_total = con.execute("SELECT COUNT(*)" + scope, arguments).fetchone()[0]
+        query = ("SELECT o.payload_json" + scope
+                 + " ORDER BY json_extract(o.payload_json,'$.updated_at') DESC,o.operation_id DESC LIMIT ?")
+        arguments.append(recent_limit)
+    elif latest_only and application_id is None:
         query = ("SELECT payload_json FROM (SELECT o.payload_json,o.created_at,o.operation_id,"
                  "row_number() OVER (PARTITION BY o.application_id ORDER BY o.created_at DESC,o.operation_id DESC) AS rank"
                  + scope + ") WHERE rank=1 ORDER BY created_at DESC,operation_id DESC")
@@ -194,4 +201,4 @@ def operation_record_candidates(
         FROM application_navigation_intent i
         WHERE i.fact LIKE 'operation:%'""" + pending_scope + " ORDER BY i.application_id,i.fact",
         (application_id,) if application_id is not None else ()))
-    return OperationRecordCandidates(summaries, pending)
+    return OperationRecordCandidates(summaries, pending, indexed_total=indexed_total)
