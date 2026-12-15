@@ -166,6 +166,9 @@ class _AddressedPage:
     source_revision: str
     records: tuple[RegistryRecord[dict[str, Any]], ...]
     has_more: bool
+    # A progressively evaluated view proves the prefix used by the incoming
+    # cursor separately from the rows it has just evaluated.
+    resume_revision: str | None = None
 
 
 class ApplicationRegistryReadProvider:
@@ -522,11 +525,13 @@ class ApplicationRegistryReadProvider:
             records = []
             revisions = []
             scanned = 0
+            batch_size = min(MAX_REGISTRY_PAGE_ITEMS, max(16, limit + 1))
+            has_more = False
             while True:
                 # The native catalog applies installation membership, title
                 # and order first. Only the explicit attention view evaluates
-                # current conditions across those bounded source pages.
-                page = self.read_page(**catalog_filters, offset=scanned, limit=MAX_REGISTRY_PAGE_ITEMS)
+                # current conditions until it fills the page and finds a successor.
+                page = self.read_page(**catalog_filters, offset=scanned, limit=batch_size)
                 if page is None or not page.epoch_id:
                     return self._failure("unavailable", "registry_profile_unprepared")
                 current = (page.epoch_id, page.generation)
@@ -536,17 +541,24 @@ class ApplicationRegistryReadProvider:
                 for model in page.models:
                     if (model.get("attention") or {}).get("status") != attention:
                         continue
+                    if len(revisions) == offset + limit:
+                        has_more = True
+                        break
                     record = self._browser_card_record(model)
-                    if offset <= len(revisions) < offset + limit:
+                    if len(revisions) >= offset:
                         records.append(record)
                     revisions.append(record.revision)
-                if len(page.models) < MAX_REGISTRY_PAGE_ITEMS:
+                if has_more or len(page.models) < batch_size:
                     break
                 scanned += len(page.models)
             # Attention also depends on live owners outside the catalog
-            # generation. Bind the continuation to the observed matches.
-            revision = canonical_payload_digest({"epoch": page.epoch_id, "records": revisions})
-            return _AddressedPage(revision, tuple(records), len(revisions) > offset + limit)
+            # generation. Check the matching prefix already served before
+            # issuing the next page from the current suffix.
+            revision = canonical_payload_digest({"epoch": page.epoch_id, "records": revisions, "has_more": has_more})
+            resume = canonical_payload_digest({
+                "epoch": page.epoch_id, "records": revisions[:offset], "has_more": True,
+            }) if offset else None
+            return _AddressedPage(revision, tuple(records), has_more, resume_revision=resume)
 
         return self._read_addressed_page(
             observe, identity={**title_order, "attention": attention, "limit": limit},
@@ -747,13 +759,16 @@ class ApplicationRegistryReadProvider:
             return self._failure(*failure)
         if isinstance(page, RegistryPage):
             return page
+        def source_token(revision: str) -> str:
+            return codec.encode(namespace=namespace, offset=0, query=binding, field_mask="source", content_digest=revision)
+
         try:
-            token = codec.encode(namespace=namespace, offset=0, query=binding, field_mask="source", content_digest=page.source_revision)
-            cut = RegistryCut(self.authority_ref, collection, token)
+            cut = RegistryCut(self.authority_ref, collection, source_token(page.source_revision))
             if read.cut is not None and read.cut != cut:
                 return self._failure("resync_required", "registry_cut_changed")
             if cursor:
-                codec.decode(cursor, namespace=namespace, query=binding, field_mask=field_mask, content_digest=cut.token)
+                resume = source_token(page.resume_revision) if page.resume_revision is not None else cut.token
+                codec.decode(cursor, namespace=namespace, query=binding, field_mask=field_mask, content_digest=resume)
             next_cursor = (codec.encode(namespace=namespace, offset=offset + len(page.records), query=binding,
                                         field_mask=field_mask, content_digest=cut.token) if page.has_more else None)
             if next_cursor and len(next_cursor) > MAX_REGISTRY_CURSOR_LENGTH:

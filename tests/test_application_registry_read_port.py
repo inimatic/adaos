@@ -209,15 +209,20 @@ def test_installed_browser_searches_past_the_first_page_and_binds_the_continuati
 
     attention = {"zz_by_title": "current", "zz_recent": "current",
                  "trial_app": "action_required", "legacy_z": "action_required"}
+    default_status = "current"
 
     def observe_conditions(models, **kwargs):
         for model in models:
             identity = model["application"]["application_id"]
-            model["attention"] = {"status": attention.get(identity, "unknown")}
+            model["attention"] = {"status": attention.get(identity, default_status)}
         return models
 
     monkeypatch.setattr(sdk, "_enrich_application_models", observe_conditions)
     filtered = {"view": "installed", "attention": "current", "sort": "application", "limit": 1}
+    hydrated.clear()
+    assert len(page_ids(client.get(target, headers=paired, params={**filtered, "limit": 6}))) == 6
+    assert len(hydrated) == 1 and len(hydrated[0]) <= 16
+    default_status = "unknown"
     filtered_first = client.get(target, headers=paired, params=filtered)
     assert page_ids(filtered_first) == ["zz_by_title"]
     filtered_next = {**filtered, "cursor": filtered_first.json()["pagination"]["next_cursor"]}
@@ -225,8 +230,10 @@ def test_installed_browser_searches_past_the_first_page_and_binds_the_continuati
     assert page_ids(client.get(target, headers=paired, params={
         **filtered, "attention": "action_required", "limit": 6,
     })) == ["legacy_z", "trial_app"]
-    # A committed Application definition need not change for health to change.
+    # The current suffix can change while the already observed prefix remains valid.
     attention["zz_recent"] = "progressing"
+    assert page_ids(client.get(target, headers=paired, params=filtered_next)) == []
+    attention["zz_by_title"] = "degraded"
     assert client.get(target, headers=paired, params=filtered_next).status_code == 409
     assert page_ids(client.get(target, headers=paired, params={**filtered, "attention": "progressing"})) == ["zz_recent"]
     assert client.get(target, headers=paired, params={**filtered, "attention": "invalid"}).status_code == 422
