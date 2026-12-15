@@ -215,15 +215,20 @@ def test_application_checklist_uses_the_authenticated_participant_and_pin_permis
     assert writes == [('b', ['available'], 'session:visitor-session')]
 
 
-def test_unavailable_current_pin_choice_is_a_definitive_pre_effect_conflict(desktop_api, monkeypatch):
+@pytest.mark.parametrize(("diagnostic", "reason"), [
+    ("private owner diagnostic", "desktop_pin_native_fact_unavailable"),
+    ("desktop_pin_basis_preparing", "desktop_pin_basis_preparing"),
+])
+def test_unavailable_current_pin_choice_is_a_definitive_pre_effect_conflict(desktop_api, monkeypatch, diagnostic, reason):
     client, _, owner, _ = desktop_api
     def unavailable(*_args, **_kwargs):
-        raise desktop_applications.DesktopPinChoicesUnavailable('private owner diagnostic')
+        raise desktop_applications.DesktopPinChoicesUnavailable(diagnostic)
     monkeypatch.setattr(desktop_applications, '_observe_desktop_application_choices', unavailable)
     path = '/api/node/yjs/webspaces/b/desktop/pinned-applications'
     observed = client.get(path, headers=owner)
     assert observed.status_code == 409
-    assert observed.json()['detail'] == {'error': 'desktop_pin_choices_unavailable', 'retryable': True}
+    detail = {'error': 'desktop_pin_choices_unavailable', 'reason_code': reason, 'retryable': True}
+    assert observed.json()['detail'] == detail
     command = client.post(path, headers=owner, json={'application_ids': ['available']})
     assert command.status_code == 409
-    assert command.json()['detail'] == {'error': 'desktop_pin_choices_unavailable', 'retryable': True, 'accepted': False}
+    assert command.json()['detail'] == {**detail, 'accepted': False}

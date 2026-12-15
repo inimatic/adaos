@@ -3733,6 +3733,7 @@ def _read_application_registry(read: Callable[[], Any]) -> Any:
                     "addressed_projection_pending", "catalog_projection_pending",
                     "catalog_changed_during_read", "registry_rebuilding",
                     "registry_read_failed", "desktop_catalog_projection_pending",
+                    "desktop_pin_basis_preparing", "desktop_pin_basis_changed",
                     "operation_profile_unprepared", "operation_membership_changed",
                     "authoring_operation_profile_unprepared", "authoring_operation_membership_changed",
                     "distribution_operation_profile_unprepared", "distribution_operation_membership_changed",
@@ -4195,6 +4196,24 @@ def _handle_setup_provider(
     )
 
 
+def _apply_home_pin(effect: Callable[[], Any]) -> Any:
+    from adaos.services.desktop_applications import DesktopPinChoicesUnavailable
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    try:
+        return _read_application_registry(effect)
+    except DesktopPinChoicesUnavailable as exc:
+        raise RootMcpToolError(
+            "desktop_pin_choices_unavailable", "Current Home pin choices are unavailable. Refresh the Application before retrying.",
+            details={"reason_code": exc.reason_code, "retryable": True},
+        ) from exc
+    except CallerAccessDenied as exc:
+        raise RootMcpToolError(
+            "desktop_application_unavailable", "The current Application is unavailable for Home pinning on this Desktop.",
+            details={"reason_code": "desktop_application_unavailable", "retryable": False},
+        ) from exc
+
+
 def _handle_set_home_pin(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     if dry_run:
         return {
@@ -4204,11 +4223,11 @@ def _handle_set_home_pin(arguments: dict[str, Any], *, dry_run: bool) -> dict[st
             "webspace_id": _webspace_id(arguments),
         }
     return {
-        "home": _sdk().set_home_pinned(
+        "home": _apply_home_pin(lambda: _sdk().set_home_pinned(
             _application_id(arguments),
             pinned=bool(arguments.get("pinned")),
             webspace_id=_webspace_id(arguments),
-        )
+        ))
     }
 
 
@@ -4216,7 +4235,7 @@ def _handle_list_home_targets(
     arguments: dict[str, Any], *, dry_run: bool
 ) -> dict[str, Any]:
     del dry_run
-    return {"home_targets": _sdk().list_home_targets(_application_id(arguments))}
+    return {"home_targets": _read_application_registry(lambda: _sdk().list_home_targets(_application_id(arguments)))}
 
 
 def _handle_set_home_pins(
@@ -4230,9 +4249,9 @@ def _handle_set_home_pins(
             "webspace_ids": webspace_ids,
         }
     return {
-        "home_targets": _sdk().set_home_pinned_many(
+        "home_targets": _apply_home_pin(lambda: _sdk().set_home_pinned_many(
             _application_id(arguments), webspace_ids=webspace_ids
-        )
+        ))
     }
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime, timezone
+import re
 import time
 from typing import Iterable, TYPE_CHECKING
 
@@ -296,6 +297,11 @@ def require_desktop_navigation_access(
 class DesktopPinChoicesUnavailable(RuntimeError):
     """The current choice observation failed before any pin effect."""
 
+    def __init__(self, reason_code: str):
+        self.reason_code = (reason_code if re.fullmatch(r"[a-z][a-z0-9_]{1,95}", reason_code)
+                            else "desktop_pin_native_fact_unavailable")
+        super().__init__(self.reason_code)
+
 
 @dataclass(frozen=True, slots=True)
 class _PinCandidateObservation:
@@ -323,7 +329,7 @@ def _current_launcher_cut(observation: _DesktopPinObservation) -> None:
             space='workspace', application_id=observation.application_id,
         )
     except NavigationProjectionUnavailable as exc:
-        raise DesktopPinChoicesUnavailable(str(exc)) from exc
+        raise DesktopPinChoicesUnavailable(exc.reason_code) from exc
     if current != observation.prepared_cut:
         raise DesktopPinChoicesUnavailable('desktop_pin_basis_changed')
 
@@ -358,7 +364,7 @@ def _require_current_pin_effect(observation: _DesktopPinObservation, principal, 
                 ):
                     raise CallerAccessDenied('desktop_application_unavailable')
     except NavigationProjectionUnavailable as exc:
-        raise DesktopPinChoicesUnavailable(str(exc)) from exc
+        raise DesktopPinChoicesUnavailable(exc.reason_code) from exc
     except (FileNotFoundError, ApplicationStoreError) as exc:
         raise DesktopPinChoicesUnavailable('desktop_pin_native_fact_unavailable') from exc
     _current_launcher_cut(observation)
@@ -435,7 +441,7 @@ def _prepared_owner_launchers(webspace_id: str, principal, policy) -> list[dict]
                  else item['id'] not in removed} for item, aliases in visible]
         return sorted(rows, key=lambda row: (row['title'].casefold(), row['application_id']))
     except NavigationProjectionUnavailable as exc:
-        raise DesktopPinChoicesUnavailable(str(exc)) from exc
+        raise DesktopPinChoicesUnavailable(exc.reason_code) from exc
     except (FileNotFoundError, ApplicationStoreError) as exc:
         raise DesktopPinChoicesUnavailable('desktop_pin_native_fact_unavailable') from exc
 
@@ -508,7 +514,7 @@ def _current_pin_observation(webspace_id: str, principal, *,
     except NavigationProjectionUnavailable as exc:
         # Preserve the definitive pre-effect distinction at HTTP/SDK ingress.
         # The endpoint exposes a bounded public reason, not owner diagnostics.
-        raise DesktopPinChoicesUnavailable(str(exc)) from exc
+        raise DesktopPinChoicesUnavailable(exc.reason_code) from exc
     except (FileNotFoundError, ApplicationStoreError) as exc:
         raise DesktopPinChoicesUnavailable('desktop_pin_native_fact_unavailable') from exc
 

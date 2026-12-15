@@ -8030,6 +8030,7 @@ async def node_yjs_catalog_state(webspace_id: str, kind: str, view: str = "") ->
             items = await asyncio.to_thread(desktop_application_launchers, target_webspace_id, principal)
         except DesktopPinChoicesUnavailable as exc:
             raise HTTPException(status_code=409, detail={"error": "desktop_launchers_unavailable",
+                                                        "reason_code": exc.reason_code,
                                                         "retryable": True}) from exc
         return JSONResponse(
             {"ok": True, "webspace_id": target_webspace_id, "kind": normalized_kind, "items": items},
@@ -8098,6 +8099,7 @@ async def node_yjs_application_pin_choices(webspace_id: str) -> dict[str, Any]:
         items = await asyncio.to_thread(desktop_application_choices, webspace_id, principal)
     except DesktopPinChoicesUnavailable as exc:
         raise HTTPException(status_code=409, detail={"error": "desktop_pin_choices_unavailable",
+                                                     "reason_code": exc.reason_code,
                                                      "retryable": True}) from exc
     can_edit = await asyncio.to_thread(DesktopAccessService().allowed, principal, webspace_id,
                                       capability='desktop.applications.pin')
@@ -8137,6 +8139,7 @@ async def node_yjs_set_pinned_applications(
         # The typed error is emitted only by the choice/access observation
         # before the pin write. Never use it for an uncertain publication.
         raise HTTPException(status_code=409, detail={"error": "desktop_pin_choices_unavailable",
+                                                     "reason_code": exc.reason_code,
                                                      "retryable": True, "accepted": False}) from exc
     desktop = await svc.get_snapshot_async(target_webspace_id)
     return {
