@@ -84,6 +84,7 @@ def test_combined_materialization_cut_preserves_independent_access_and_epoch_fen
 
 
 def test_placement_publication_keeps_another_webspace_resolvable(tmp_path, monkeypatch):
+    from adaos.sdk import applications as sdk_applications
     from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
 
     store, nav, ctx, app, value = fixture_state(tmp_path)
@@ -106,6 +107,13 @@ def test_placement_publication_keeps_another_webspace_resolvable(tmp_path, monke
     stamp = runtime._desktop_catalog_source_stamp(ctx.paths.scenarios_dir(), store.state_dir,
         space="workspace", webspace_id=left.webspace_id, require_addressed=True)
     assert any(ref.startswith("apreg:desktop:") for ref, *_ in stamp)
+    monkeypatch.setattr(sdk_applications, "_state_dir", lambda: store.state_dir)
+    monkeypatch.setattr(sdk_applications, "_service", lambda: SimpleNamespace(store=store))
+    assert sdk_applications._application_home_pin_facts(
+        app.application_id, webspace_id=left.webspace_id,
+    ) == (("scenario:editor",), True)
+    with pytest.raises(NavigationProjectionUnavailable, match="desktop_catalog_projection_pending"):
+        sdk_applications._application_home_pin_facts(app.application_id, webspace_id=right.webspace_id)
     during = runtime_selection.addressed_scenario_release_observation(
         ctx, left.webspace_id, "editor", workspace_is_dev=False,
     )

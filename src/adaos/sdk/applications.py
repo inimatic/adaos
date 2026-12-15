@@ -4431,7 +4431,9 @@ def _application_home_pin_facts(application_id: str, *, webspace_id: str | None 
                     app.entrypoints, status=release["entrypoint_status"], release_entrypoints=release["entrypoints"],
                 )
                 aliases = tuple(dict.fromkeys(entry["presentation_ref"] for entry in entries))
-            if navigation.desktop_catalog_cut(space="workspace", application_id=application_id) != basis.cut:
+            if navigation.desktop_catalog_cut(
+                space="workspace", application_id=application_id, webspace_id=webspace_id or "",
+            ) != basis.cut:
                 raise NavigationProjectionUnavailable("desktop_pin_basis_changed")
             return aliases, installation is not None or trial is not None
 
