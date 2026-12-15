@@ -287,6 +287,26 @@ def _project_row(
     return row
 
 
+def _last_known_good_project_binding(
+    project: Any, *, source_ref: str, source_digest: str | None,
+) -> dict[str, Any] | None:
+    """Keep the verified Project address and display fields for source diagnostics."""
+    if not isinstance(project, Mapping) or not source_digest or project.get("ref") != source_ref:
+        return None
+    manifest_digest = project.get("manifest_digest")
+    if not isinstance(manifest_digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", manifest_digest):
+        return None
+    binding = {
+        "status": "stale", "ref": source_ref, "source_digest": source_digest,
+        "manifest_digest": manifest_digest,
+    }
+    for field, limit in (("title", 256), ("version", 128), ("primary_ref", 256)):
+        value = project.get(field)
+        if isinstance(value, str):
+            binding[field] = value[:limit]
+    return binding
+
+
 class ApplicationRegistryProjection:
     """Private rebuildable Application registry projection.
 
@@ -1266,10 +1286,15 @@ class ApplicationRegistryProjection:
         *,
         application_source_kind: str,
         manifest_source_kind: str,
+        source_ids: Sequence[str] | None = None,
     ) -> dict[str, dict[str, Any]]:
+        scope = " AND ps.source_id IN (SELECT value FROM json_each(?))" if source_ids is not None else ""
+        params = (application_source_kind, manifest_source_kind)
+        if source_ids is not None:
+            params += (_json(source_ids),)
         with self._connect() as con:
             rows = con.execute(
-                """
+                f"""
                 SELECT ps.source_id, ps.content_digest, ps.schema_digest,
                        ps.validation_status, ps.payload_json AS source_payload_json,
                        ai.payload_digest AS application_payload_digest,
@@ -1288,9 +1313,9 @@ class ApplicationRegistryProjection:
                       WHERE source_id=ps.source_id
                       ORDER BY checked_at DESC, rowid DESC LIMIT 1
                   )
-                WHERE ps.source_kind=?
+                WHERE ps.source_kind=?{scope}
                 """,
-                (application_source_kind, manifest_source_kind),
+                params,
             ).fetchall()
         cache: dict[str, dict[str, Any]] = {}
         for row in rows:
@@ -1440,6 +1465,7 @@ class ApplicationRegistryProjection:
         )
         rows: list[dict[str, Any]] = []
         source_rows: list[dict[str, Any]] = []
+        invalid_sources: list[dict[str, Any]] = []
         validation_rows: list[dict[str, Any]] = []
         scanned = 0
         reused = 0
@@ -1640,34 +1666,45 @@ class ApplicationRegistryProjection:
                     "payload_digest": None,
                     "error": error,
                 }
-                cached = cached_sources.get(source_id) or {}
-                last_known_good_digest = str(
-                    cached.get("validation_last_known_good_digest") or ""
-                ).strip() or None
-                if (
-                    last_known_good_digest is None
-                    and cached.get("validation_status") == "valid"
-                    and cached.get("validation_report_status") == "valid"
-                    and cached.get("validation_checked_digest") == cached.get("content_digest")
-                ):
-                    last_known_good_digest = str(cached.get("content_digest") or "").strip() or None
-                validation_rows.append(
-                    self._validation_report(
-                        source_id=source_id,
-                        validator_version=validator_version,
-                        status="invalid",
-                        checked_digest=source_digest,
-                        checked_at=observed_at,
-                        errors=[error],
-                        last_known_good_digest=last_known_good_digest,
-                        exact_source_observation=source_digest is not None,
-                    )
-                )
+                invalid_sources.append(source_payload)
             source_rows.append(source_payload)
             if progress is not None:
                 progress(
                     {"operation_id": op_id, "scanned": scanned, "indexed": len(rows)}
                 )
+        if invalid_sources and not allow_reuse:
+            # Forced validation skips cached parsing. Preserve evidence only
+            # for the exact sources that failed the fresh validation.
+            cached_sources = self._project_rebuild_cache(
+                application_source_kind=application_source_kind,
+                manifest_source_kind=manifest_source_kind,
+                source_ids=tuple(source["source_id"] for source in invalid_sources),
+            )
+        for source in invalid_sources:
+            cached = cached_sources.get(source["source_id"], {})
+            previous_source = cached.get("source", {})
+            last_good = cached.get("validation_last_known_good_digest")
+            binding = previous_source.get("last_known_good_binding")
+            previous_valid = (
+                cached.get("validation_status") == cached.get("validation_report_status") == "valid"
+                and cached.get("validation_checked_digest") == cached.get("content_digest")
+            )
+            if previous_valid:
+                last_good = cached.get("content_digest")
+                payload_digest = cached.get("payload_digest")
+                matching_projection = payload_digest and payload_digest == previous_source.get("payload_digest")
+                binding = cached.get("application") if matching_projection else None
+            elif isinstance(binding, Mapping) and binding.get("source_digest") != last_good:
+                binding = None
+            summary = _last_known_good_project_binding(binding, source_ref=source["source_ref"], source_digest=last_good)
+            if summary is not None:
+                source["last_known_good_binding"] = summary
+            validation_rows.append(self._validation_report(
+                source_id=source["source_id"], validator_version=validator_version,
+                status="invalid", checked_digest=source["content_digest"], checked_at=source["validated_at"],
+                errors=[source["error"]], last_known_good_digest=last_good,
+                exact_source_observation=source["content_digest"] is not None,
+            ))
         return self._finish_rebuild_journal(
             op_id,
             status="completed",
@@ -2439,6 +2476,7 @@ class ApplicationRegistryProjection:
                                vr.validator_version, vr.checked_digest, vr.status AS report_status,
                                json_extract(vr.payload_json, '$.exact_source_observation') AS exact_source_observation,
                                vr.errors_json, vr.last_known_good_digest,
+                               json_extract(ps.payload_json, '$.last_known_good_binding') AS last_known_good_binding,
                                a.validation_status AS indexed_status, a.payload_digest AS indexed_digest,
                                ps.payload_digest AS projected_digest
                         FROM projection_source ps
@@ -2464,6 +2502,12 @@ class ApplicationRegistryProjection:
                 "checked_digest": retained["checked_digest"],
                 "last_known_good_digest": last_good,
             }
+            binding = _load_json(retained["last_known_good_binding"], None)
+            if (retained["validation_status"] == retained["report_status"] == "invalid"
+                    and isinstance(binding, Mapping) and binding.get("source_digest") == last_good):
+                summary = _last_known_good_project_binding(binding, source_ref=source_ref, source_digest=last_good)
+                if summary is not None:
+                    projection["last_known_good_binding"] = summary
         result = {"schema": "adaos.application.registry_project_source_diagnostics.v1",
                   "source_kind": manifest_source_kind, "projection": projection}
         source: dict[str, Any] = {"basis": "source"}

@@ -726,12 +726,20 @@ def test_registry_projection_records_invalid_sources_without_indexing_them(tmp_p
     assert statuses == {"project:broken": "invalid", "project:valid": "valid"}
 
 
-def test_invalid_manifest_report_retains_last_known_good_source_digest(tmp_path: Path) -> None:
+@pytest.mark.parametrize("workspace", [False, True])
+def test_invalid_manifest_report_retains_last_known_good_project_binding(tmp_path: Path, workspace: bool) -> None:
     projects = tmp_path / "projects"
-    _write_project(projects, _project("last-good", "scenario:last-good"))
+    project = _project("last-good", "scenario:last-good")
+    _write_project(projects, project)
     service = ApplicationRegistryProjection(tmp_path / "state")
-    _rebuild(service, projects)
+    rebuild = service.rebuild_workspace_projects if workspace else service.rebuild_development_projects
+    refresh = service.refresh_workspace_manifest if workspace else service.refresh_development_manifest
+    inspect = service.inspect_workspace_project_source if workspace else service.inspect_development_project_source
+    list_projects = service.list_workspace_projects if workspace else service.list_development_projects
+    validation = {"parser": compositions._parse_project, "schema_bytes": compositions._schema_path().read_bytes()}
+    rebuild(projects, **validation)
     manifest = projects / "last-good" / "project.yaml"
+    original, = list_projects()
 
     with closing(service._connect()) as con:
         prior_source = con.execute(
@@ -741,11 +749,7 @@ def test_invalid_manifest_report_retains_last_known_good_source_digest(tmp_path:
     assert prior_source is not None
 
     manifest.write_text("schema: adaos.project.v1\nid: last-good\n", encoding="utf-8")
-    result = service.rebuild_development_projects(
-        projects,
-        parser=compositions._parse_project,
-        schema_bytes=compositions._schema_path().read_bytes(),
-    )
+    result = rebuild(projects, **validation, allow_reuse=False)
 
     assert result["invalid"] == 1
     with closing(service._connect()) as con:
@@ -759,14 +763,18 @@ def test_invalid_manifest_report_retains_last_known_good_source_digest(tmp_path:
     assert report["status"] == "invalid"
     assert report["checked_digest"] != prior_source["content_digest"]
     assert report["last_known_good_digest"] == prior_source["content_digest"]
-    assert service.list_development_projects() == []
+    assert list_projects() == []
+    observation = inspect(manifest, **validation)
+    binding = observation["projection"]["last_known_good_binding"]
+    assert observation["source"]["status"] == "invalid"
+    assert binding == {
+        "status": "stale", "ref": "project:last-good", "title": original["title"],
+        "version": original["version"], "primary_ref": "scenario:last-good",
+        "source_digest": prior_source["content_digest"], "manifest_digest": original["manifest_digest"],
+    }
 
-    revalidated = service.rebuild_development_projects(
-        projects,
-        parser=compositions._parse_project,
-        schema_bytes=compositions._schema_path().read_bytes(),
-        validator_version="apreg.test/lkg-revalidate",
-    )
+    validator_version = "apreg.test/lkg-revalidate"
+    revalidated = rebuild(projects, **validation, validator_version=validator_version)
     assert revalidated["invalid"] == 1
     with closing(service._connect()) as con:
         repeated_report = con.execute(
@@ -778,6 +786,27 @@ def test_invalid_manifest_report_retains_last_known_good_source_digest(tmp_path:
     assert repeated_report is not None
     assert repeated_report["status"] == "invalid"
     assert repeated_report["last_known_good_digest"] == prior_source["content_digest"]
+    assert inspect(manifest, **validation, validator_version=validator_version)["projection"]["last_known_good_binding"] == binding
+
+    revised = _project("last-good", "scenario:corrected")
+    _write_project(projects, revised)
+    refresh(manifest, **validation)
+    recovered = inspect(manifest, **validation)
+    assert recovered["source"]["status"] == "valid"
+    assert "last_known_good_binding" not in recovered["projection"]
+    assert [row["primary_ref"] for row in list_projects()] == ["scenario:corrected"]
+
+    manifest.write_text("id: [unterminated\n", encoding="utf-8")
+    assert rebuild(projects, **validation)["invalid"] == 1
+    newer = inspect(manifest, **validation)["projection"]["last_known_good_binding"]
+    assert newer["primary_ref"] == "scenario:corrected"
+    assert newer["source_digest"] != binding["source_digest"]
+
+    manifest.unlink()
+    rebuild(projects, **validation)
+    removed = inspect(manifest, **validation)
+    assert removed["source"]["status"] == "missing"
+    assert "last_known_good_binding" not in removed["projection"]
 
 
 def test_exact_dev_source_diagnostics_compare_live_manifest_with_retained_validation(tmp_path, monkeypatch):
