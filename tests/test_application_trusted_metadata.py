@@ -359,6 +359,8 @@ def test_federated_projection_cannot_outlive_the_receiving_cores_trust_cut(tmp_p
     assert federation.observe_release(root, public["application_id"], public["release_digest"], now=later) == {
         "state": "not_observed",
     }
+    with pytest.raises(TrustedMetadataError, match="accepted signed Application catalog input is unavailable"):
+        federation.repair_catalog(root, now=later)
     with pytest.raises(TrustedMetadataError, match="rollback"):
         federation.import_catalog(root, first, now=later)
     with closing(registry._connect()) as con, con:
@@ -371,7 +373,8 @@ def test_federated_projection_cannot_outlive_the_receiving_cores_trust_cut(tmp_p
     }
     with closing(registry._connect()) as con, con:
         con.execute("DROP TRIGGER reject_refresh")
-    assert federation.import_catalog(root, removed, now=later) == 1
+    accepted_digest = federation.metadata_client(root).accepted_bundle_digest()
+    assert federation.repair_catalog(root, now=later) == (accepted_digest, 1)
     withdrawn = federation.observe_release(root, public["application_id"], public["release_digest"], now=later)
     assert withdrawn["state"] == "current" and withdrawn["release"]["status"] == "yanked"
 
@@ -394,6 +397,31 @@ def test_federated_public_facts_require_the_pinned_root_and_an_unambiguous_targe
     observed = federation.observe_release(root, public["application_id"], public["release_digest"], now=NOW)
     assert observed["state"] == "current"
     assert observed["bundle_digest"] == accepted["accepted_bundle_digest"]
+
+
+def test_failed_catalog_trust_write_keeps_the_accepted_repair_input(tmp_path: Path, monkeypatch) -> None:
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    authority = _authority(tmp_path)
+    root = authority.signers["root"].key_id
+    federation = ApplicationRegistryProjection(tmp_path / "receiver").federation
+    first = authority.publish((_target(authority),), now=NOW)
+    assert federation.import_catalog(root, first, now=NOW) == 1
+    accepted = federation.catalog_diagnostics(root, now=NOW)
+    newer = authority.publish((_target(authority, status="yanked"),), now=NOW)
+
+    def fail_head(*args):
+        raise OSError("fixture trust state write interrupted")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(TrustedMetadataClient, "_remember_generation", fail_head)
+        with pytest.raises(OSError, match="trust state write interrupted"):
+            federation.import_catalog(root, newer, now=NOW)
+
+    assert federation.repair_catalog(root, now=NOW) == (accepted["accepted_bundle_digest"], 1)
+    assert federation.catalog_diagnostics(root, now=NOW) == accepted
+    assert federation.import_catalog(root, newer, now=NOW) == 1
+    assert federation.catalog_diagnostics(root, now=NOW)["accepted_bundle_digest"] != accepted["accepted_bundle_digest"]
 
 
 def test_local_owner_can_import_and_repair_the_exact_federated_catalog(tmp_path, monkeypatch):
@@ -450,7 +478,8 @@ def test_local_owner_can_import_and_repair_the_exact_federated_catalog(tmp_path,
                        observed_at,expires_at,trust_status,replay_key,payload_digest,payload_json)
                        VALUES(:fact_id,:fact_family,:origin_ref,:authority_ref,:application_id,:release_digest,
                               :observed_at,:expires_at,:trust_status,:replay_key,:payload_digest,:payload_json)""", extra)
-    repaired = runner.invoke(cli.app, ["import-federated-catalog", *request, "--repair"])
+    bundle_path.unlink()
+    repaired = runner.invoke(cli.app, ["import-federated-catalog", "--metadata-root-key-id", pin, "--repair"])
     assert repaired.exit_code == 0, repaired.output
     assert json.loads(repaired.output) == initial
     record = registry.federation.observe_release(pin, target["application_id"], target["release_digest"])

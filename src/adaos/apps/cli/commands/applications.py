@@ -117,10 +117,10 @@ def _federation():
 @app.command("import-federated-catalog")
 def import_federated_catalog(
     metadata_root_key_id: str = typer.Option(..., "--metadata-root-key-id", help="Pinned metadata authority key digest."),
-    bundle_path: Path = typer.Option(..., "--bundle", exists=True, dir_okay=False, readable=True,
-                                    help="Signed catalog bundle from this metadata authority."),
+    bundle_path: Optional[Path] = typer.Option(None, "--bundle", exists=True, dir_okay=False, readable=True,
+                                              help="Signed catalog bundle from this metadata authority."),
     publisher_ref: Optional[str] = typer.Option(None, "--publisher-ref", help="Expected publisher scope of this metadata authority."),
-    repair: bool = typer.Option(False, "--repair", help="Rebuild the projection of this authority from the verified bundle."),
+    repair: bool = typer.Option(False, "--repair", help="Rebuild the projection from a supplied bundle or the retained accepted input."),
 ):
     """Admit public release observations from a pinned metadata authority."""
     from adaos.domain.artifact_release import canonical_payload_digest
@@ -131,18 +131,23 @@ def import_federated_catalog(
     if not runtime_shared_state_write_authorized():
         _print({"status": "denied", "reason_code": "application_registry_owner_required"})
         raise typer.Exit(1)
+    if bundle_path is None and not repair:
+        raise typer.BadParameter("Supply a signed bundle or use --repair to reuse the accepted input.", param_hint="--bundle")
     federation = _federation()
     try:
-        with bundle_path.open(encoding="utf-8-sig") as stream:
-            bundle = json.load(stream)
-        if not isinstance(bundle, dict):
-            raise ValueError("The signed catalog bundle must contain an object.")
-        count = federation.import_catalog(metadata_root_key_id, bundle, repair=repair, publisher_ref=publisher_ref)
+        if bundle_path is None:
+            submitted, count = federation.repair_catalog(metadata_root_key_id, publisher_ref=publisher_ref)
+        else:
+            with bundle_path.open(encoding="utf-8-sig") as stream:
+                bundle = json.load(stream)
+            if not isinstance(bundle, dict):
+                raise ValueError("The signed catalog bundle must contain an object.")
+            count = federation.import_catalog(metadata_root_key_id, bundle, repair=repair, publisher_ref=publisher_ref)
+            submitted = canonical_payload_digest(bundle)
         diagnostic = federation.catalog_diagnostics(metadata_root_key_id)
     except (OSError, ValueError, TrustedMetadataError, NavigationProjectionUnavailable) as exc:
         _print({"status": "rejected", "detail": str(exc)[:280]})
         raise typer.Exit(1) from exc
-    submitted = canonical_payload_digest(bundle)
     _print({**diagnostic, "submitted_bundle_digest": submitted, "submitted_public_release_count": count})
     if diagnostic["status"] != "current" or diagnostic.get("projected_bundle_digest") != submitted:
         raise typer.Exit(1)

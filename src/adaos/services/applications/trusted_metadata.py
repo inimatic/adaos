@@ -548,17 +548,17 @@ class TrustedMetadataClient:
         bundle: Mapping[str, Any],
         *,
         now: datetime | None = None,
-        validate: Callable[[VerifiedApplicationTargets], None] | None = None,
+        prepare: Callable[[VerifiedApplicationTargets], None] | None = None,
     ) -> VerifiedApplicationTargets:
-        """Accept a fresh generation after its consumer validates the complete snapshot."""
+        """Accept a fresh generation after its consumer prepares the complete snapshot."""
         observed_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         with mutation_lock(self.lock_path, timeout_s=30.0):
             state = self._state()
             generation = self._verify_generation(bundle, state, observed_at)
             if generation.expired_roles:
                 raise TrustedMetadataError("Application metadata is stale: " + ", ".join(generation.expired_roles))
-            if validate is not None:
-                validate(generation.targets)
+            if prepare is not None:
+                prepare(generation.targets)
             self._remember_generation(state, generation)
             return generation.targets
 

@@ -7,11 +7,12 @@ import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Mapping, TYPE_CHECKING
 
 from adaos.domain.artifact_release import canonical_json_bytes, canonical_payload_digest
 from adaos.ports.resource_registry import MAX_REGISTRY_RESOURCE_REF_LENGTH
-from adaos.services.artifact_pipeline.storage import mutation_lock
+from adaos.services.artifact_pipeline.storage import atomic_write_bytes, mutation_lock, read_atomic_json
 
 from .trusted_metadata import TrustedMetadataClient, TrustedMetadataError, VerifiedApplicationTargets
 
@@ -132,6 +133,48 @@ class ApplicationFederationProjection:
         path = self.registry.root / "trusted-metadata" / (pinned_root_key_id.removeprefix("sha256:") + ".json")
         return TrustedMetadataClient(path, pinned_root_key_id=pinned_root_key_id, pinned_publisher_ref=publisher_ref)
 
+    def _catalog_input_slots(self, client: TrustedMetadataClient) -> tuple[Path, Path]:
+        directory = self.registry.state_dir / "private_recovery" / "application-catalogs" / client.state_path.stem
+        return directory / "catalog-0.json", directory / "catalog-1.json"
+
+    @staticmethod
+    def _accepted_catalog_input(path: Path, digest: str | None) -> dict[str, Any] | None:
+        if digest is None:
+            return None
+        try:
+            bundle = read_atomic_json(path)
+        except (FileNotFoundError, UnicodeError, ValueError):
+            return None
+        return bundle if isinstance(bundle, dict) and canonical_payload_digest(bundle) == digest else None
+
+    def _retain_catalog_input(self, client: TrustedMetadataClient, candidate: VerifiedApplicationTargets,
+                              bundle: Mapping[str, Any]) -> None:
+        first, second = self._catalog_input_slots(client)
+        accepted = client.accepted_bundle_digest()
+        older = self._accepted_catalog_input(first, accepted)
+        if candidate.bundle_digest == accepted:
+            if older is not None or self._accepted_catalog_input(second, accepted) is not None:
+                return
+        # Leave the accepted input intact until the trust head advances. If
+        # projection then fails, the accepted digest addresses the other slot.
+        atomic_write_bytes(second if older is not None else first, canonical_json_bytes(dict(bundle)))
+
+    def repair_catalog(self, pinned_root_key_id: str, *, now: datetime | None = None,
+                       publisher_ref: str | None = None) -> tuple[str, int]:
+        """Reproject the current accepted input without changing the trust head."""
+        client = self.metadata_client(pinned_root_key_id, publisher_ref=publisher_ref)
+        with mutation_lock(client.lock_path, timeout_s=30.0):
+            digest = client.accepted_bundle_digest()
+            if digest is not None:
+                for path in self._catalog_input_slots(client):
+                    bundle = self._accepted_catalog_input(path, digest)
+                    if bundle is not None:
+                        count = self.import_catalog(
+                            pinned_root_key_id, bundle, now=now, repair=True, publisher_ref=publisher_ref,
+                        )
+                        return digest, count
+        raise TrustedMetadataError("accepted signed Application catalog input is unavailable")
+
     def import_catalog(
         self, pinned_root_key_id: str, bundle: Mapping[str, Any], *, now: datetime | None = None,
         repair: bool = False, publisher_ref: str | None = None,
@@ -141,10 +184,11 @@ class ApplicationFederationProjection:
         authority = "metadata-root:" + pinned_root_key_id
         releases: list[dict[str, Any]] = []
 
-        def validate_catalog(candidate: VerifiedApplicationTargets) -> None:
+        def prepare_catalog(candidate: VerifiedApplicationTargets) -> None:
             releases.extend(_public_releases(candidate))
+            self._retain_catalog_input(client, candidate, bundle)
 
-        snapshot = client.verify_catalog(bundle, now=now, validate=validate_catalog)
+        snapshot = client.verify_catalog(bundle, now=now, prepare=prepare_catalog)
         metadata_key = _catalog_key(authority)
         receipt = {"bundle_digest": snapshot.bundle_digest, "observed_at": snapshot.observed_at.isoformat(),
                    "expires_at": snapshot.expires_at.isoformat(), "public_release_count": len(releases)}
