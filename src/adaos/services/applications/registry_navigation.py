@@ -1356,6 +1356,29 @@ class ApplicationNavigationProjection:
         ).fetchone() is not None
 
     @staticmethod
+    def _development_catalog_projection_pending(con: sqlite3.Connection, candidate_ids: tuple[str, ...], *,
+                                                installed_only: bool) -> bool:
+        addresses = _json(candidate_ids)
+        if con.execute(
+            """SELECT 1 FROM application_navigation_intent WHERE fact IN (?,?,?,?)
+               AND application_id IN (SELECT value FROM json_each(?)) LIMIT 1""",
+            (*_CATALOG_FACTS, addresses),
+        ).fetchone() is not None:
+            return True
+        if con.execute(
+            """SELECT 1 FROM application_navigation_dirty_ref WHERE view='legacy_project'
+               AND presentation_ref IN (SELECT value FROM json_each(?)) LIMIT 1""", (addresses,),
+        ).fetchone() is not None:
+            return True
+        return installed_only and con.execute(
+            """SELECT 1 FROM application_index a
+               JOIN application_navigation_intent i ON i.application_id=a.application_id
+               WHERE a.source_kind=? AND a.legacy_project_id IN (SELECT value FROM json_each(?))
+                 AND i.fact IN ('installation','selection') LIMIT 1""",
+            (APPLICATION_STORE_SOURCE_KIND, addresses),
+        ).fetchone() is not None
+
+    @staticmethod
     def _catalog_read_cut(con: sqlite3.Connection, state: sqlite3.Row,
                           exact_application_id: str | None) -> tuple[int, str]:
         if exact_application_id is None:
@@ -1382,7 +1405,13 @@ class ApplicationNavigationProjection:
                     outcome = "unprepared_fallback"
                     return None
                 exact_id = request.get("exact_application_id")
-                if self._catalog_projection_pending(con, exact_id):
+                candidate_ids = request.get("candidate_ids")
+                pending = (
+                    self._catalog_projection_pending(con, exact_id) if candidate_ids is None
+                    else self._development_catalog_projection_pending(con, candidate_ids,
+                                                                      installed_only=request["installed_only"])
+                )
+                if pending:
                     raise NavigationProjectionUnavailable("catalog_projection_pending")
                 address = exact_id if not request.get("include_workspace_compatibility", True) else None
                 generation, epoch_id = self._catalog_read_cut(con, state, address)

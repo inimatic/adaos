@@ -1818,6 +1818,7 @@ def _indexed_summary_page(
     after_application_id: str | None = None,
     marketplace: Mapping[str, Any] | None = None,
     installed_presentation: Mapping[str, Any] | None = None,
+    candidate_ids: tuple[str, ...] | None = None,
 ):
     """One current Application membership cut, reused by SDK and registry port."""
     from adaos.services.applications.registry_catalog import CatalogSummaryPage
@@ -1843,6 +1844,7 @@ def _indexed_summary_page(
             after_application_id=after_application_id,
             marketplace=marketplace,
             installed_presentation=installed_presentation,
+            candidate_ids=candidate_ids,
         )
         if page is None:
             return None  # unprepared migration/standalone compatibility only
@@ -1873,7 +1875,8 @@ def _indexed_summary_page(
         if page.record_order:
             positions = {application_id: index for index, application_id in enumerate(page.record_order)}
             models.sort(key=lambda model: positions[model["application"]["application_id"]])
-        models = _enrich_application_models(models, development={}, webspace_id=webspace_id, compact=True) if models else []
+        if models and candidate_ids is None:
+            models = _enrich_application_models(models, development={}, webspace_id=webspace_id, compact=True)
         if projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id, exact_application_id=address):
             return CatalogSummaryPage(tuple(models), page.epoch_id, page.generation,
                                       page.change_epoch_id, page.change_sequence)
@@ -2333,7 +2336,20 @@ def list_applications(
         if include_development and (not compact or developed_only)
         else {}
     )
-    models = _application_models(installed_only=installed_only, summary=compact)
+    if developed_only and not development:
+        return []
+    development_page = None
+    if compact and developed_only:
+        # Current Development operations identify the candidates before any
+        # Application model is built. Keep the existing filters, update order
+        # and page bounds after this addressed membership read.
+        development_page = _indexed_summary_page(
+            installed_only=installed_only, catalog_only=False, available_only=False,
+            include_projects=True, owner_application_id=None, query=None, offset=0,
+            limit=len(development), candidate_ids=tuple(development),
+        )
+    models = (list(development_page.models) if development_page is not None
+              else _application_models(installed_only=installed_only, summary=compact))
     owner_id = str(owner_application_id or "").strip().lower()
     if owner_id:
         models = [

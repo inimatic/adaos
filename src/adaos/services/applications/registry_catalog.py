@@ -433,6 +433,7 @@ def catalog_candidates(
     after_application_id: str | None = None,
     marketplace: Mapping[str, Any] | None = None,
     installed_presentation: Mapping[str, Any] | None = None,
+    candidate_ids: tuple[str, ...] | None = None,
 ) -> CatalogCandidates:
     """Page membership in SQL, then decode only requested compatibility rows."""
     if exact_application_id is not None and exact_project_id is not None:
@@ -445,6 +446,10 @@ def catalog_candidates(
     claim_args = (*common_args, *common_args)
     where = list(common)
     args = list(common_args)
+    if candidate_ids is not None:
+        candidate_json = json.dumps(candidate_ids)
+        where.append("a.application_id IN (SELECT value FROM json_each(?))")
+        args.append(candidate_json)
     if exact_application_id is not None:
         where.append("a.application_id=?")
         args.append(exact_application_id)
@@ -519,6 +524,17 @@ def catalog_candidates(
             (WORKSPACE_PROJECT_SOURCE_KIND, exact_project_id, *claim_args),
         ).fetchone()
         projects = (json.loads(row[0]),) if row is not None else ()
+    elif candidate_ids is not None and include_workspace_compatibility:
+        # A development operation names its Application. A legacy Workspace
+        # row at that address remains eligible only when no native definition
+        # claims it, including a definition outside this development set.
+        projects = tuple(json.loads(row[0]) for row in con.execute(
+            f"""SELECT w.payload_json FROM application_index w
+                WHERE w.source_kind=? AND w.validation_status='valid' AND w.visibility!='hidden'
+                  AND w.application_id IN (SELECT value FROM json_each(?)) AND {unclaimed}
+                ORDER BY w.application_id COLLATE NOCASE""",
+            (WORKSPACE_PROJECT_SOURCE_KIND, candidate_json, *claim_args),
+        ))
     elif (installed_presentation is None and include_workspace_compatibility and len(application_ids) < limit and not catalog_only
             and not owner_application_id and exact_application_id is None and exact_project_id is None):
         aggregate_count = con.execute(

@@ -71,6 +71,58 @@ def identities(rows):
     ) for value in rows]
 
 
+def _development_membership(monkeypatch, application_ids):
+    development = {
+        identity: {"exists": True, "updated_at": f"2026-12-15T00:00:{ordinal:02d}+00:00"}
+        for ordinal, identity in enumerate(application_ids)
+    }
+    monkeypatch.setattr(sdk, "_local_development_index", lambda: development)
+
+    def enrich(models, *, development, **options):
+        for model in models:
+            model["local_development"] = development.get(model["application"]["application_id"])
+        return models
+
+    monkeypatch.setattr(sdk, "_enrich_application_models", enrich)
+
+
+@pytest.mark.parametrize("options", ({}, {"installed_only": True}, {"include_projects": True, "offset": 1, "limit": 2}))
+def test_development_catalog_addresses_only_its_current_applications(catalog, monkeypatch, options):
+    store, projection, service = catalog
+    _development_membership(monkeypatch, ("alpha", "legacy_a", "claimed_legacy", "trial_app", "managed"))
+    request = {"view": "summary", "developed_only": True, **options}
+    ready(projection, False)
+    expected = identities(sdk.list_applications(**request))
+    assert expected
+    ready(projection, True)
+    monkeypatch.setattr(service, "list_models", lambda **_: pytest.fail("development read enumerated the catalog"))
+    read = store.get_application
+    definition_ids = []
+
+    def observe(identity):
+        definition_ids.append(identity)
+        return read(identity)
+
+    monkeypatch.setattr(store, "get_application", observe)
+    assert identities(sdk.list_applications(**request)) == expected
+    assert set(definition_ids) == ({"alpha", "trial_app"} if options.get("installed_only")
+                                   else {"alpha", "trial_app", "managed"})
+
+
+def test_development_catalog_fences_pending_claims_at_compatibility_addresses(catalog, monkeypatch):
+    _, projection, _ = catalog
+    _development_membership(monkeypatch, ("legacy_a",))
+    navigation = projection.navigation
+    unrelated = application("unrelated", "unrelated_screen")
+    navigation.begin_definition(unrelated.application_id, unrelated)
+    assert [row[0] for row in identities(sdk.list_applications(view="summary", developed_only=True))] == ["legacy_a"]
+
+    claimant = replace(application("claimant", "claimant_screen"), legacy_project_id="legacy_a")
+    navigation.begin_definition(claimant.application_id, claimant)
+    with pytest.raises(NavigationProjectionUnavailable, match="catalog_projection_pending"):
+        sdk.list_applications(view="summary", developed_only=True)
+
+
 def test_installed_compatibility_checks_are_addressed_on_a_fresh_projection(tmp_path):
     from adaos.services.application_registry_projection import APPLICATION_STORE_SOURCE_KIND, WORKSPACE_PROJECT_SOURCE_KIND
     from adaos.services.applications.registry_catalog import catalog_candidates
