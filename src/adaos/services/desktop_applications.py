@@ -319,7 +319,7 @@ class _DesktopPinObservation:
     application_id: str | None = None
 
 
-def _current_launcher_cut(observation: _DesktopPinObservation) -> None:
+def _current_launcher_cut(observation: _DesktopPinObservation, webspace_id: str) -> None:
     if observation.prepared_cut is None:
         return
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
@@ -327,7 +327,7 @@ def _current_launcher_cut(observation: _DesktopPinObservation) -> None:
 
     try:
         current = ApplicationRegistryProjection(observation.state_dir).navigation.desktop_catalog_cut(
-            space='workspace', application_id=observation.application_id,
+            space='workspace', application_id=observation.application_id, webspace_id=webspace_id,
         )
     except NavigationProjectionUnavailable as exc:
         raise DesktopPinChoicesUnavailable(exc.reason_code) from exc
@@ -368,7 +368,7 @@ def _require_current_pin_effect(observation: _DesktopPinObservation, principal, 
         raise DesktopPinChoicesUnavailable(exc.reason_code) from exc
     except (FileNotFoundError, ApplicationStoreError) as exc:
         raise DesktopPinChoicesUnavailable('desktop_pin_native_fact_unavailable') from exc
-    _current_launcher_cut(observation)
+    _current_launcher_cut(observation, webspace_id)
     return row
 
 
@@ -434,7 +434,7 @@ def _prepared_owner_launchers(webspace_id: str, principal, policy) -> list[dict]
             raise DesktopPinChoicesUnavailable('desktop_launcher_scope_changed')
         if policy.access.owner not in policy.require_navigation(principal, webspace_id, administer=False).subjects:
             raise CallerAccessDenied('desktop_access_denied')
-        if navigation.desktop_catalog_cut(space='workspace') != inventory.cut:
+        if navigation.desktop_catalog_cut(space='workspace', webspace_id=webspace_id) != inventory.cut:
             raise DesktopPinChoicesUnavailable('desktop_pin_basis_changed')
         pins = set(current.pinned_applications_overlay)
         removed = set((current.installed_overlay or {}).get('removedApps', ()))
@@ -501,7 +501,7 @@ def desktop_application_launchers(webspace_id: str, principal) -> list[dict]:
                 })
     except (NavigationProjectionUnavailable, FileNotFoundError, ApplicationStoreError) as exc:
         raise DesktopPinChoicesUnavailable('desktop_launcher_access_unavailable') from exc
-    _current_launcher_cut(observation)
+    _current_launcher_cut(observation, webspace_id)
     return rows
 
 
@@ -654,7 +654,7 @@ def _observe_desktop_application_choices(webspace_id: str, principal, *,
             or navigation.access_grant_application_ids(grant_subjects, launcher_scope) != grant_applications
         ):
             raise NavigationProjectionUnavailable('desktop_launcher_grant_scope_changed')
-        if navigation.desktop_catalog_cut(space='workspace', application_id=application_id) != basis.cut:
+        if navigation.desktop_catalog_cut(space='workspace', application_id=application_id, webspace_id=webspace_id) != basis.cut:
             raise NavigationProjectionUnavailable('desktop_pin_basis_changed')
         pins = _workspace_pin_refs(current)
         for item in items:

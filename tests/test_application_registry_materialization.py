@@ -102,12 +102,19 @@ def test_placement_publication_keeps_another_webspace_resolvable(tmp_path, monke
     assert store.get_runtime_selection(right.webspace_id, app.application_id) == right
     assert nav.materialization_cut(space="workspace", webspace_id=left.webspace_id) is not None
     assert nav.desktop_inventory(webspace_id=left.webspace_id).selections == (left,)
+    runtime = webspace_runtime.WebspaceScenarioRuntime(ctx)
+    stamp = runtime._desktop_catalog_source_stamp(ctx.paths.scenarios_dir(), store.state_dir,
+        space="workspace", webspace_id=left.webspace_id, require_addressed=True)
+    assert any(ref.startswith("apreg:desktop:") for ref, *_ in stamp)
     during = runtime_selection.addressed_scenario_release_observation(
         ctx, left.webspace_id, "editor", workspace_is_dev=False,
     )
     assert during.digest == before.digest
     with pytest.raises(NavigationProjectionUnavailable, match="desktop_catalog_projection_pending"):
         nav.materialization_cut(space="workspace", webspace_id=right.webspace_id)
+    with pytest.raises(NavigationProjectionUnavailable, match="desktop_catalog_projection_pending"):
+        runtime._desktop_catalog_source_stamp(ctx.paths.scenarios_dir(), store.state_dir,
+            space="workspace", webspace_id=right.webspace_id, require_addressed=True)
     with pytest.raises(NavigationProjectionUnavailable, match="addressed_projection_pending"):
         nav.component_candidates("scenario:editor", webspace_id=right.webspace_id)
     with pytest.raises(NavigationProjectionUnavailable, match="addressed_projection_pending"):

@@ -349,7 +349,7 @@ def observe_application_switches(
         # identity merely to prove that an empty candidate set is empty.
         stage_started = time.perf_counter()
         try:
-            empty_cut = registry.desktop_catalog_cut(space=row.effective_source_mode)
+            empty_cut = registry.desktop_catalog_cut(space=row.effective_source_mode, webspace_id=webspace_id)
         except (NavigationProjectionUnavailable, OSError, RuntimeError, ValueError):
             empty_cut = None
         mark("empty_candidate_cut", stage_started)
@@ -366,7 +366,7 @@ def observe_application_switches(
                 if (current_workspace is None or current_workspace.is_dev
                         or current_workspace.effective_source_mode != row.effective_source_mode):
                     changed = "workspace_scope_changed"
-                elif registry.desktop_catalog_cut(space=row.effective_source_mode) != empty_cut:
+                elif registry.desktop_catalog_cut(space=row.effective_source_mode, webspace_id=webspace_id) != empty_cut:
                     changed = "registry_cut_changed"
                 else:
                     changed = _navigation_change_condition(

@@ -6390,7 +6390,7 @@ class WebspaceScenarioRuntime:
 
     def _desktop_catalog_source_stamp(
         self, root: Path, state: Path, *, space: str, require_addressed: bool = False,
-        observed_cut: str | None = None,
+        observed_cut: str | None = None, webspace_id: str = "",
     ) -> tuple[tuple[str, int, int], ...]:
         """Discovery inputs from which a new current launcher can appear.
 
@@ -6427,7 +6427,7 @@ class WebspaceScenarioRuntime:
         from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
         catalog_cut = (observed_cut if observed_cut is not None else
-                       ApplicationRegistryProjection(state).navigation.desktop_catalog_cut(space=space))
+                       ApplicationRegistryProjection(state).navigation.desktop_catalog_cut(space=space, webspace_id=webspace_id))
         if require_addressed and catalog_cut is None:
             from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
             raise NavigationProjectionUnavailable("desktop_catalog_unprepared")
@@ -6516,7 +6516,8 @@ class WebspaceScenarioRuntime:
             catalog_generation = _RUNTIME.cache.desktop_scenarios_generation()
             cached = _RUNTIME.cache.get_desktop_scenarios(cache_key)
             stamp = self._desktop_catalog_source_stamp(
-                root, state_dir, space=space, **({"require_addressed": True} if require_addressed else {}),
+                root, state_dir, space=space, webspace_id=target_webspace,
+                **({"require_addressed": True} if require_addressed else {}),
                 **({"observed_cut": observed_cut} if observed_cut is not None else {}),
             )
             timings["discovery_cut"] = _elapsed_ms(phase_started)
@@ -6892,7 +6893,8 @@ class WebspaceScenarioRuntime:
             # A concurrent installation or Trial change invalidates the read as
             # a reusable snapshot even if this request completed successfully.
             final_stamp = self._desktop_catalog_source_stamp(
-                root, state_dir, space=space, **({"require_addressed": True} if require_addressed else {}),
+                root, state_dir, space=space, webspace_id=target_webspace,
+                **({"require_addressed": True} if require_addressed else {}),
             ) if (
                 cacheable or current_cut is not None) else ()
             if current_cut is not None and current_cut not in {row[0] for row in final_stamp}:

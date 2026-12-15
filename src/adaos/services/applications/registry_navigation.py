@@ -1464,7 +1464,8 @@ class ApplicationNavigationProjection:
             "launcher": application_launcher_witness(con, application_id),
         })
 
-    def desktop_catalog_cut(self, *, space: str, application_id: str | None = None) -> str | None:
+    def desktop_catalog_cut(self, *, space: str, application_id: str | None = None,
+                            webspace_id: str = "") -> str | None:
         outcome = "unavailable"
         try:
             with self._read() as con:
@@ -1472,7 +1473,7 @@ class ApplicationNavigationProjection:
                 if state is None:
                     outcome = "unprepared_fallback"
                     return None
-                result = self._launcher_cut(con, state, space=space, application_id=application_id)
+                result = self._launcher_cut(con, state, space=space, application_id=application_id, webspace_id=webspace_id)
                 outcome = "indexed"
                 return result
         finally:
