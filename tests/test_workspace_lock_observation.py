@@ -5,6 +5,7 @@ import os
 import pytest
 
 from adaos.domain.artifact_release import WorkspaceLock, WorkspaceSlot
+from adaos.services.artifact_pipeline import workspace_observation
 from adaos.services.artifact_pipeline.storage import atomic_write_json
 from adaos.services.artifact_pipeline.workspace_observation import (
     WorkspaceLockObservationError, observe_workspace_lock,
@@ -12,7 +13,9 @@ from adaos.services.artifact_pipeline.workspace_observation import (
 from test_application_registry_navigation import application, release
 
 
-def test_current_lock_read_is_content_bound_not_stat_or_ttl(tmp_path):
+@pytest.mark.parametrize("small_decode_budget", [1024 * 1024, 1])
+def test_current_lock_read_is_content_bound_not_stat_or_ttl(tmp_path, monkeypatch, small_decode_budget):
+    monkeypatch.setattr(workspace_observation, "_CACHEABLE_BYTES", small_decode_budget)
     value = release(application("host", "home"), "home", supporting=("skill:worker",))
     project = value.project_release
     lock = WorkspaceLock(
