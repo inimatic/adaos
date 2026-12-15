@@ -305,6 +305,55 @@ def test_native_runtime_requires_exact_release_and_lock(activation_record):
         NativeTrialRuntime.resolve(get_ctx(), "candidate-example", release.release_digest)
 
 
+def test_native_trial_checks_migration_at_the_application_owning_its_project(activation_record, monkeypatch):
+    from adaos.domain.application import Application, RuntimeSelection
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
+    from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition, TransitionStep
+    from adaos.services.applications.store import ApplicationStore
+
+    activation, release, package = activation_record
+    owner = get_ctx()
+    store = ApplicationStore(owner.paths.state_dir())
+    application = Application(
+        application_id="owned_example", legacy_project_id=release.project_id, slug="example",
+        publisher_ref="subnet:fixture", display={"title": "Example"}, visibility="private",
+        entrypoints=({"entrypoint_id": "example", "presentation_ref": "skill:example"},),
+        publisher={"publisher_ref": "subnet:fixture", "display_name": "Fixture", "subnet_short_ref": "fixture",
+                   "release_key_ref": "key:fixture", "release_key_fingerprint": package.digest,
+                   "home_zone": "local", "trust_relation": "local"},
+    )
+    store.save_application(application, expected_revision=0)
+    store.save_application(replace(application, application_id="another", legacy_project_id="another",
+                                   slug="another"), expected_revision=0)
+    store._navigation_projection().rebuild(store)
+    monkeypatch.setattr(owner, "application_registry_profile_required", True)
+
+    candidate = "candidate-example"
+    runner = ApplicationRuntimeTransition(ApplicationRuntimeChannel(store.state_dir, application.application_id))
+    operation_id = f"application-beta:{application.application_id}:{candidate}"
+    contract = "sha256:" + "2" * 64
+    target = RuntimeSelection(application_id=application.application_id, webspace_id="desktop", source="local_trial",
+                              release_digest=release.release_digest, runtime_root_ref=f"trial:{candidate}", revision=1)
+    with pytest.raises(RuntimeChannelConflict):
+        runner.run(operation_id, contract_digest=contract, expected=(), target=target,
+                   steps=[TransitionStep("snapshot", lambda _: {"ok": False})])
+    for selected_owner in (None, application.application_id):
+        with pytest.raises(TrialRuntimeUnavailable, match="migration is pending"):
+            NativeTrialRuntime.resolve(owner, candidate, release.release_digest, application_id=selected_owner)
+
+    runner.run(operation_id, contract_digest=contract, expected=(), target=target,
+               steps=[TransitionStep("snapshot", lambda _: {"ok": True})])
+    activation.update(candidate, data_mode="snapshot", safety_evidence={"data_transition": {
+        "operation_id": operation_id, "contract_digest": contract,
+    }})
+    for selected_owner in (None, application.application_id):
+        assert NativeTrialRuntime.resolve(
+            owner, candidate, release.release_digest, application_id=selected_owner,
+        ).packages == (package,)
+    with pytest.raises(TrialRuntimeUnavailable, match="differs from the selected Application"):
+        NativeTrialRuntime.resolve(owner, candidate, release.release_digest, application_id="another")
+
+
 @pytest.mark.parametrize("change, reason", [
     ({"data_mode": "real"}, "not qualified"),
     ({"expires_at": "2000-01-01T00:00:00+00:00"}, "expired"),

@@ -3886,15 +3886,19 @@ async def _call_tool_from_launch(
                 # only exact Workspace editions. Trials use their own
                 # committed closure; never invent a provider placement.
                 raise InvocationAdmissionError("binding_unavailable", "logical_trial_provider_not_admitted")
-            release_digest = (provider.consumer_release_digest if isinstance(provider, RuntimeClosureProviderIdentity)
-                              else provider.release_digest)
+            if isinstance(provider, RuntimeClosureProviderIdentity):
+                application_id, release_digest = provider.consumer_application_id, provider.consumer_release_digest
+            else:
+                application_id, release_digest = provider.application_id, provider.release_digest
             # The current launch has already proved selection and component
             # ownership. Resolve the immutable executor from that observation.
             # The executing worker rechecks authority under its own lease.
             def resolve_trial():
                 started = time.perf_counter()
                 selection_timings["selection_trial_worker_queue_ms"] = (started - runtime_started_at) * 1000.0
-                runtime = NativeTrialRuntime.resolve(ctx, provider.runtime_root_ref.removeprefix("trial:"), release_digest)
+                runtime = NativeTrialRuntime.resolve(
+                    ctx, provider.runtime_root_ref.removeprefix("trial:"), release_digest, application_id=application_id,
+                )
                 selection_timings["selection_trial_resolution_ms"] = (time.perf_counter() - started) * 1000.0
                 return runtime
 

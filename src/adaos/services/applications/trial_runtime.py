@@ -118,15 +118,36 @@ class NativeTrialRuntime:
 
     @classmethod
     @observe_read("application.trial_executor_authority")
-    def resolve(cls, owner: AgentContext, candidate_id: str, release_digest: str) -> "NativeTrialRuntime":
+    def resolve(cls, owner: AgentContext, candidate_id: str, release_digest: str, *,
+                application_id: str | None = None) -> "NativeTrialRuntime":
         runtime = cls._resolve_immutable(owner, candidate_id, release_digest)
         state = Path(owner.paths.state_dir())
         with read_phase("trial_current_activation"):
             record = TrialActivationStore(state / "artifact_pipeline/trial-activations").load(candidate_id)
+        if not record or record.get("status") not in {"active", "completed"}:
+            raise TrialRuntimeUnavailable("Trial is missing or inactive")
+        from .registry_navigation import NavigationProjectionUnavailable
         from .runtime_channel import ApplicationRuntimeChannel
         from .runtime_transition import ApplicationRuntimeTransition
+        from .store import ApplicationStore, ApplicationStoreError
 
-        application_id = runtime.project_id
+        with read_phase("trial_migration_owner"):
+            store = ApplicationStore(state)
+            try:
+                if application_id is None:
+                    definitions = store.list_source_applications(
+                        "project", runtime.project_id,
+                        require_addressed=bool(getattr(owner, "application_registry_profile_required", False)),
+                    )
+                    if len(definitions) > 1:
+                        raise TrialRuntimeUnavailable("Trial Project has multiple Application owners")
+                    # A standalone artifact Trial still uses its Project's
+                    # legacy journal when no Application owns that Project.
+                    application_id = definitions[0].application_id if definitions else runtime.project_id
+                elif store.get_application(application_id).legacy_project_id != runtime.project_id:
+                    raise TrialRuntimeUnavailable("Trial Project differs from the selected Application")
+            except (NavigationProjectionUnavailable, ApplicationStoreError, OSError) as exc:
+                raise TrialRuntimeUnavailable("Trial Application owner is unavailable") from exc
         operation_id = f"application-beta:{application_id}:{candidate_id}"
         with read_phase("trial_migration_transition"):
             transition = ApplicationRuntimeTransition(ApplicationRuntimeChannel(state, application_id)).get(operation_id)
