@@ -819,6 +819,73 @@ def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_pa
     assert basis == proof["workspace_lock_digest"] and impacts.applications == ()
 
 
+def test_prepared_cbs_impact_pages_current_installs_and_checks_pending_off_page(tmp_path, monkeypatch):
+    from adaos.domain.artifact_release import WorkspaceLock, WorkspaceSlot
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications import registry_cbs_dependencies as impact
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+    from test_application_registry_navigation import application, installation, release
+
+    state, workspace = tmp_path / "state", tmp_path / "workspace"
+    store = ApplicationStore(state)
+    installed = {}
+    members, slots = [], []
+    target = sha256_digest(b"shared contract")
+    for application_id in ("a_no_slot", "b_other_release", "c_removed", "d_first", "e_second"):
+        value = store.save_application(application(application_id, application_id), expected_revision=0)
+        committed = store.put_release(release(value, application_id))
+        selected = (store.put_release(release(value, application_id, version="2.0.0"))
+                    if application_id == "b_other_release" else committed)
+        status = "removed" if application_id == "c_removed" else "active"
+        installed[application_id] = store.save_installation(installation(selected, status=status), expected_revision=0)
+        if application_id != "a_no_slot":
+            slots.append(WorkspaceSlot(application_id, application_id, "1.0.0", committed.release_digest))
+        members.append({
+            "application_ref": f"application:{application_id}", "project_release_digest": committed.release_digest,
+            "admission_digest": sha256_digest(application_id.encode()), "resolutions": [],
+            "binding_instances": [], "state_attachments": [], "evidence": [],
+            "contract_dependencies": {"capability_contract": [], "binding_definition": [], "state_contract": [target]},
+        })
+    workspace_set = {"schema": "adaos.application.cbs_resolution_set.v1", "workspace_ref": "workspace:home", "members": members}
+    workspace_set["resolution_set_ref"] = "application-resolution:workspace-set/" + canonical_payload_digest(workspace_set)[7:31]
+    digest = canonical_payload_digest(workspace_set)
+    workspace_set["resolution_set_digest"] = digest
+    source_path = state / "applications/cbs-activation-sets/resolutions" / f"{digest[7:]}.json"
+    source_digest = atomic_write_json(source_path, workspace_set, content_digest=True)
+    lock = WorkspaceLock(1, FIXED_NOW.isoformat(), slots=tuple(slots), cbs={
+        "application_resolution_ref": workspace_set["resolution_set_ref"], "application_resolution_digest": digest,
+        "resolution_plan_ref": "resolution-plan:application-set/test", "resolution_plan_digest": sha256_digest(b"plan"),
+        "writer_protocol": "cbs-single-writer-v1", "binding_instances": [], "state_spaces": [],
+        "state_attachments": [], "evidence_set_digest": sha256_digest(b"evidence"),
+    })
+    atomic_write_json(workspace / ".adaos/workspace.lock.json", lock.to_dict())
+    navigation = ApplicationRegistryProjection(state).navigation
+    navigation.rebuild(store)
+    impact.publish_committed_cbs_dependencies(state, workspace, previous_lock=None, lock=lock,
+        resolution_set=workspace_set, source_bytes_digest=source_digest, changed_application_ref=None)
+    monkeypatch.setattr(impact, "_read_compatibility_impact", lambda *_args, **_kwargs: pytest.fail("current cut fell back"))
+
+    def page(offset=0):
+        basis, result = impact.observe_installed_cbs_impact(state, workspace, "state_contract", target, offset=offset, limit=1)
+        assert basis == lock.to_dict()["lock_digest"]
+        return result.applications
+
+    for offset, application_id in enumerate(("d_first", "e_second")):
+        assert page(offset) == ({"application_id": application_id,
+            "release_digest": installed[application_id].installed_release_digest, "installation_revision": 1,
+            "admission_digest": sha256_digest(application_id.encode())},)
+    assert page(2) == ()
+    navigation.begin_installation(installed["a_no_slot"])
+    assert page()[0]["application_id"] == "d_first"
+    navigation.begin_installation(installed["e_second"])
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_projection_pending"):
+        page()
+    store.save_installation(replace(installed["e_second"], revision=2), expected_revision=1)
+    assert page()[0]["application_id"] == "d_first"
+    assert page(1)[0]["installation_revision"] == 2
+
+
 def test_browser_cbs_summary_excludes_private_source_fields() -> None:
     from jsonschema import Draft202012Validator
     from adaos.services.applications.cbs_browser import browser_cbs_summary, cbs_browser_summary_schema
