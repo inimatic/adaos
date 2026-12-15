@@ -194,6 +194,29 @@ def test_current_local_query_rejects_a_changed_owner_cut(tmp_path, monkeypatch, 
     assert service.traces(resource_type="skill.flowboard_skill.work_items", limit=1)[0]["status"] == "conflict"
 
 
+def test_current_local_query_survives_another_collection_commit(tmp_path, monkeypatch):
+    owner = LocalCrudResourceService(state_dir=tmp_path)
+    owner.materialize(_bundle())
+    other = _bundle(title="Another collection")
+    other_type = "skill.flowboard_skill.other_items"
+    other["resource_definition"]["resource_type"] = other_type
+    owner.materialize(other)
+    current = LocalCrudResourceService.require_query_current
+
+    def commit_another_collection(provider, observation):
+        other["resource_definition"]["title"] = "Updated collection"
+        owner.materialize(other)
+        return current(provider, observation)
+
+    monkeypatch.setattr(LocalCrudResourceService, "require_query_current", commit_another_collection)
+    workbench = ResourceWorkbenchService(state_dir=tmp_path, local_service=owner)
+    resource_type = "skill.flowboard_skill.work_items"
+    result = workbench.query({"resource_type": resource_type, "filters": {"status": "planned"}, "limit": 1})
+    assert result["trace"]["status"] == "completed"
+    assert [item["id"] for item in result["items"]] == ["one"]
+    assert owner.definition(other_type)["title"] == "Updated collection"
+
+
 def test_declared_collection_read_denial_precedes_provider_dispatch(tmp_path, monkeypatch):
     from adaos.services.resources import ResourceAccessDenied
     bundle = _bundle()

@@ -399,12 +399,23 @@ class LocalCrudResourceService:
 
     def require_query_current(self, observed: LocalResourceReadObservation) -> None:
         path = self.registry_path.absolute()
+        if observed.registry_path != path:
+            raise LocalResourceConflict("resource_owner_changed_during_observation")
         try:
             current = atomic_json_file_identity(path)
         except FileNotFoundError as exc:
             raise LocalResourceConflict("resource_owner_changed_during_observation") from exc
-        if observed.registry_path != path or observed.file_identity != current:
-            raise LocalResourceConflict("resource_owner_changed_during_observation")
+        if observed.file_identity == current:
+            return
+        # Collections share one atomic document. A commit to another
+        # collection keeps this declaration, records and receipts valid.
+        try:
+            latest = self.observe_query(observed.resource_type)
+        except ValueError as exc:
+            raise LocalResourceConflict("resource_owner_changed_during_observation") from exc
+        if latest is not None and _digest(latest.state) == _digest(observed.state):
+            return
+        raise LocalResourceConflict("resource_owner_changed_during_observation")
 
     def snapshot(self, resource_type: str) -> dict[str, Any] | None:
         """Return one isolated legacy state snapshot for compatibility projection."""
