@@ -119,11 +119,13 @@ def _observe_selected_release(
             installation = store.get_installation(application_id)
         except FileNotFoundError:
             installation = None
-        return cut, installation
+        # Application detail follows the logical edition. Attaching that
+        # edition in another Workspace does not change its CBS facts.
+        return cut.snapshot.selected_edition, cut.snapshot.edition_revision, cut.pending_transitions, installation
 
     try:
-        cut, installation = read_selection()
-        edition = cut.snapshot.selected_edition
+        selection_observation = read_selection()
+        edition, _, pending_transitions, installation = selection_observation
         if edition is not None:
             selection = edition.to_dict()
         elif installation is not None and installation.status == "active":
@@ -135,7 +137,7 @@ def _observe_selected_release(
         stable = bool(digest and selection.get("source") == "stable_installation")
         lock = load_workspace_lock(lock_path) if stable else None
         admission = observe_effective_runtime_admission(state, application_id, edition, installation, store=store,
-                                                        transition_pending=cut.transition_pending)
+                                                        transition_pending=bool(pending_transitions))
         runtime = {**admission, "selected": bool(digest), "source": selection.get("source"), "release_digest": digest}
         presentations = {item["presentation_ref"] for item in application.entrypoints}
         # A legacy source must be both unambiguous in the definition and a
@@ -148,7 +150,7 @@ def _observe_selected_release(
             runtime_selection=selection, runtime_admission=runtime,
             workspace_lock=lock, compatibility_application_ref=compatibility,
         )
-        if read_selection() != (cut, installation) or (stable and load_workspace_lock(lock_path) != lock):
+        if read_selection() != selection_observation or (stable and load_workspace_lock(lock_path) != lock):
             return "changing", {}
     except NavigationProjectionUnavailable:
         raise

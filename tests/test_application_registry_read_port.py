@@ -485,6 +485,61 @@ def test_native_cbs_requirement_pages_are_exact_and_do_not_disclose_binding_payl
     assert changed["error"]["details"]["reason_code"] == "cbs_selected_release_changed" and not changed.get("result")
 
 
+def test_exact_cbs_reads_survive_new_placements_of_the_same_edition(reader, tmp_path, monkeypatch):
+    from adaos.services.applications.cbs import ApplicationCBSService
+    from test_application_registry_navigation import selection
+
+    store = reader.store
+    application_id = "alpha"
+    installation = store.get_installation(application_id)
+    release = store.get_release(application_id, installation.installed_release_digest)
+    store.save_runtime_selection(selection(release, trial=False), expected_revision=0)
+    initial = store.observe_application_runtime_channel(application_id).snapshot
+    owner = SimpleNamespace(paths=SimpleNamespace(workspace_dir=lambda: tmp_path),
+                            application_registry_profile_required=True)
+    monkeypatch.setattr(sdk, "require_ctx", lambda *_: owner)
+
+    def summary(constraint=RegistryReadConstraint()):
+        return reader.provider.get(f"application:{application_id}", view="cbs", actor=reader.actor,
+                                   scope=reader.scope, read=constraint)
+
+    def requirements(constraint=RegistryReadConstraint()):
+        options = {"view": "cbs_requirements", "application_id": application_id,
+                   "release_digest": release.release_digest}
+        return reader.provider.query(options, actor=reader.actor, scope=reader.scope, read=constraint)
+
+    cuts = [(read, read()) for read in (summary, requirements)]
+    assert all(previous.status == "ready" for _, previous in cuts)
+
+    observe = ApplicationCBSService.observe_lifecycle_sources
+    rooms = iter(("sibling_summary", "sibling_requirements"))
+
+    def attach_during_read(service, *args, **kwargs):
+        source = observe(service, *args, **kwargs)
+        store.save_runtime_selection(selection(release, room=next(rooms), trial=False), expected_revision=0,
+                                     join_existing=True, expected_edition_revision=initial.edition_revision)
+        return source
+
+    monkeypatch.setattr(ApplicationCBSService, "observe_lifecycle_sources", attach_during_read)
+    for read, previous in cuts:
+        current = read(RegistryReadConstraint("exact", previous.cut))
+        assert current.status == "ready" and current.cut == previous.cut
+        assert current.records == previous.records
+    resulting = store.observe_application_runtime_channel(application_id).snapshot
+    assert resulting.selected_edition == initial.selected_edition
+    assert resulting.placements_revision == initial.placements_revision + 2
+
+    def remove_installation_during_read(service, *args, **kwargs):
+        source = observe(service, *args, **kwargs)
+        store.save_installation(replace(installation, revision=2, status="removed"), expected_revision=1)
+        return source
+
+    monkeypatch.setattr(ApplicationCBSService, "observe_lifecycle_sources", remove_installation_during_read)
+    mixed = summary()
+    assert mixed.status == "unavailable" and mixed.reason_code == "cbs_summary_changed_during_read"
+    assert mixed.records == ()
+
+
 def test_published_application_change_snapshot_query_is_the_actual_supported_profile(reader):
     from adaos.services.applications.registry_read import application_registry_read_profile
 
