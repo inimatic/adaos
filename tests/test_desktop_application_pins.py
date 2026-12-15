@@ -556,6 +556,60 @@ def sdk_pin_batch(prepared_pins, monkeypatch):
     return r
 
 
+def test_prepared_owner_home_targets_only_observe_workspace_facts(sdk_pin_batch, monkeypatch):
+    from adaos.sdk import applications
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+    monkeypatch.setattr(index, 'list_workspaces',
+                        lambda: pytest.fail('prepared Home targets must not repair or create Workspaces'))
+    version = index.workspace_catalog_version()
+    targets = applications.list_home_targets('stable_pin')['targets']
+    assert {'desk', 'desk-second', 'desk-untouched'} <= {item['webspace_id'] for item in targets}
+    assert index.workspace_catalog_version() == version
+
+    monkeypatch.setattr(type(sdk_pin_batch.nav), 'desktop_launcher_basis', lambda *_args, **_kwargs: None)
+    with pytest.raises(NavigationProjectionUnavailable, match='desktop_pin_basis_preparing'):
+        applications.list_home_targets('stable_pin')
+    assert index.workspace_catalog_version() == version
+
+
+def test_delegated_home_targets_read_only_pin_eligible_desktops_and_current_release(sdk_pin_batch, monkeypatch):
+    from adaos.sdk import applications
+    from adaos.services.policy.caller import verified_caller
+
+    r = sdk_pin_batch
+    owner, user, policy = r.pins.owner, r.pins.user, r.pins.policy
+    read_only = policy.share(owner, 'desk-second', user.actor)
+    policy.set_permissions(owner, 'desk-second', read_only['grant_id'], [])
+    for room in ('desk', 'desk-second', 'desk-untouched'):
+        index.set_workspace_pinned_applications_overlay(room, ['scenario:family_tasks', 'scenario:stable_screen'])
+    addresses = []
+    original_catalog = index.observe_catalog_manifests
+
+    def observe(requested=None):
+        addresses.append(requested)
+        return original_catalog(requested)
+
+    monkeypatch.setattr(index, 'observe_catalog_manifests', observe)
+    with verified_caller(user.actor):
+        assert applications.list_home_targets(r.beta.application_id)['pinned_webspace_ids'] == ['desk']
+        assert applications.list_home_targets('stable_pin')['targets'] == []
+
+    original_choice = desktop_applications._current_pin_observation
+
+    def observe_then_revoke(room, principal, *, application_id):
+        current = original_choice(room, principal, application_id=application_id)
+        r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision,
+                               issuer_ref=owner.actor.ref())
+        return current
+
+    monkeypatch.setattr(desktop_applications, '_current_pin_observation', observe_then_revoke)
+    with verified_caller(user.actor):
+        assert applications.list_home_targets(r.beta.application_id)['targets'] == []
+    assert addresses == [('desk',), ('desk',), ('desk',)]
+    assert r.pins.writes == []
+
+
 def test_native_mcp_home_batch_publishes_only_committed_room_changes(sdk_pin_batch, monkeypatch):
     from adaos.services.root_mcp.applications_plane import _handle_set_home_pins
 

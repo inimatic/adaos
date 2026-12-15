@@ -4405,6 +4405,8 @@ def _application_home_pin_facts(application_id: str, *, webspace_id: str | None 
         basis = navigation.desktop_launcher_basis(application_id=application_id, webspace_id=webspace_id or "")
     except SdkRuntimeNotInitialized:
         basis = None
+    if basis is None and _home_pin_profile_required():
+        raise NavigationProjectionUnavailable("desktop_pin_basis_preparing")
     if basis is not None:
         store = _service().store
         try:
@@ -4437,13 +4439,17 @@ def _application_home_pin_facts(application_id: str, *, webspace_id: str | None 
     return _application_home_aliases(model), bool(model.get("installed"))
 
 
-def _uses_native_home_pins(application_id: str) -> bool:
+def _home_pin_profile_required() -> bool:
     try:
         ctx = require_ctx("sdk.applications")
     except SdkRuntimeNotInitialized:
         return False
     owner = getattr(ctx, "authority_context", None) or ctx
-    if not getattr(owner, "application_registry_profile_required", False):
+    return bool(getattr(owner, "application_registry_profile_required", False))
+
+
+def _uses_native_home_pins(application_id: str) -> bool:
+    if not _home_pin_profile_required():
         return False
     try:
         return _service().store.get_application(application_id).kind == "application"
@@ -4554,20 +4560,46 @@ def set_home_pinned(
 
 
 def list_home_targets(application_id: str) -> dict[str, Any]:
-    """Return bounded desktop pinning choices for one installed Application."""
+    """Observe the current Home pin choices for one Application."""
+    from adaos.services.desktop_access import DesktopPrincipal
+    from adaos.services.desktop_applications import observe_delegated_home_pin_targets
+    from adaos.services.policy.caller import current_caller
 
     token = str(application_id or "").strip()
     if not token:
         raise ValueError("application_id is required")
+    actor = current_caller()
+    scoped = None
+    if actor is not None:
+        principal = DesktopPrincipal(actor, actor.id if actor.kind == "session" else None)
+        scoped = observe_delegated_home_pin_targets(token, principal)
+    targets = (_owner_home_targets(token) if scoped is None else
+               [_home_target(row, installed=True, pinned=pinned) for row, pinned in scoped])
+    return {
+        "schema": "adaos.application.home_targets.v1",
+        "application_id": token,
+        "targets": targets,
+        "pinned_webspace_ids": [item["webspace_id"] for item in targets if item["pinned"]],
+    }
+
+
+def _home_target(row: workspace_index.WebspaceManifest, *, installed: bool, pinned: bool) -> dict[str, Any]:
+    webspace_id = str(row.workspace_id or "").strip()
+    return {"id": webspace_id, "webspace_id": webspace_id, "title": str(row.title or webspace_id),
+            "kind": str(row.effective_kind or "desktop"), "installed": installed, "pinned": pinned}
+
+
+def _owner_home_targets(token: str) -> list[dict[str, Any]]:
     try:
         aliases, installed_model = _application_home_pin_facts(token)
     except FileNotFoundError:
         aliases = (token,)
         installed_model = None
     alias_set = set(aliases)
+    manifests = (workspace_index.observe_catalog_manifests() if _home_pin_profile_required()
+                 else workspace_index.list_workspaces())
     targets: list[dict[str, Any]] = []
-    pinned_webspace_ids: list[str] = []
-    for row in workspace_index.list_workspaces():
+    for row in manifests:
         if bool(getattr(row, "is_dev", False)):
             continue
         webspace_id = str(row.workspace_id or "").strip()
@@ -4596,25 +4628,8 @@ def list_home_targets(application_id: str) -> dict[str, Any]:
             if installed_model is not None
             else token in installed_refs
         )
-        pinned = bool(alias_set.intersection(pinned_refs))
-        if pinned:
-            pinned_webspace_ids.append(webspace_id)
-        targets.append(
-            {
-                "id": webspace_id,
-                "webspace_id": webspace_id,
-                "title": str(row.title or webspace_id),
-                "kind": str(row.effective_kind or "desktop"),
-                "installed": installed,
-                "pinned": pinned,
-            }
-        )
-    return {
-        "schema": "adaos.application.home_targets.v1",
-        "application_id": token,
-        "targets": targets,
-        "pinned_webspace_ids": pinned_webspace_ids,
-    }
+        targets.append(_home_target(row, installed=installed, pinned=bool(alias_set.intersection(pinned_refs))))
+    return targets
 
 
 def set_home_pinned_many(

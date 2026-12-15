@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from adaos.domain.application_access import ApplicationAccessGrant
     from adaos.services.applications.store import ApplicationStore
     from adaos.services.desktop_access import DesktopAccessService, DesktopNavigationAccess, DesktopPrincipal
+    from adaos.services.workspaces.index import WebspaceManifest
 
 
 _CORE_DESKTOP_HOME = {'application_id': 'core:desktop', 'title': 'Desktop', 'scenario_id': 'web_desktop'}
@@ -519,6 +520,11 @@ def _current_pin_observation(webspace_id: str, principal, *,
         raise DesktopPinChoicesUnavailable('desktop_pin_native_fact_unavailable') from exc
 
 
+def _workspace_pin_refs(row: WebspaceManifest) -> set[str]:
+    return set(row.pinned_applications_overlay if row.has_pinned_applications_overlay
+               else (row.installed_overlay or {}).get('apps', []))
+
+
 def _observe_desktop_application_choices(webspace_id: str, principal, *,
                                          application_id: str | None = None) -> _DesktopPinObservation:
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
@@ -537,8 +543,7 @@ def _observe_desktop_application_choices(webspace_id: str, principal, *,
     row = observe_workspace_manifest(webspace_id)
     if row is None:
         raise ValueError('desktop_not_found')
-    pins = set(row.pinned_applications_overlay if row.has_pinned_applications_overlay
-               else (row.installed_overlay or {}).get('apps', []))
+    pins = _workspace_pin_refs(row)
     navigation = ApplicationRegistryProjection(state).navigation
     basis = navigation.desktop_launcher_basis(space='workspace', webspace_id=row.workspace_id,
                                                application_id=application_id)
@@ -650,14 +655,56 @@ def _observe_desktop_application_choices(webspace_id: str, principal, *,
             raise NavigationProjectionUnavailable('desktop_launcher_grant_scope_changed')
         if navigation.desktop_catalog_cut(space='workspace', application_id=application_id) != basis.cut:
             raise NavigationProjectionUnavailable('desktop_pin_basis_changed')
-        pins = set(current.pinned_applications_overlay if current.has_pinned_applications_overlay
-                   else (current.installed_overlay or {}).get('apps', []))
+        pins = _workspace_pin_refs(current)
         for item in items:
             item['pinned'] = bool(pins.intersection(item['aliases']))
     return _DesktopPinObservation(
         tuple(sorted(items, key=lambda item: (item['title'].casefold(), item['application_id']))),
         tuple(candidates), state, basis.cut if basis is not None else None, application_id,
     )
+
+
+def observe_delegated_home_pin_targets(
+    application_id: str, principal: DesktopPrincipal,
+) -> list[tuple[WebspaceManifest, bool]] | None:
+    """Return current editable targets, or None for the subnet owner's catalog."""
+    from adaos.services.desktop_access import DesktopAccessService
+    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.workspaces.index import observe_catalog_manifests
+
+    policy = DesktopAccessService()
+    catalog = policy.observe_catalog_policy(principal)
+    if catalog.owner:
+        return None
+    capability = 'desktop.applications.pin'
+    addresses = catalog.addresses()
+    if addresses is not None:
+        addresses = tuple(room for room in addresses if catalog.permits(room, capability=capability))
+    observed = {}
+    for row in observe_catalog_manifests(addresses):
+        room = row.workspace_id
+        if row.is_dev or not catalog.permits(room, capability=capability):
+            continue
+        try:
+            # The catalog policy is a storage bound. The per-room observation
+            # uses the same addressed release and access law as the command.
+            policy.require(principal, room, capability=capability)
+            observation = _current_pin_observation(room, principal, application_id=application_id)
+        except CallerAccessDenied:
+            continue
+        if observation.choices:
+            observed[room] = observation
+
+    targets = []
+    for room, observation in observed.items():
+        try:
+            row = _require_current_pin_effect(observation, principal, policy, room)
+        except CallerAccessDenied:
+            continue
+        if not row.is_dev:
+            aliases = observation.choices[0]['aliases']
+            targets.append((row, bool(_workspace_pin_refs(row).intersection(aliases))))
+    return targets
 
 
 def set_desktop_application_pins(webspace_id: str, application_ids: list[str], principal) -> list[dict]:
@@ -741,8 +788,7 @@ def authorize_application_pin_refs(webspace_id: str, items: list[str]) -> None:
     observation = _current_pin_observation(webspace_id, principal)
     editable = {alias for choice in observation.choices for alias in choice['aliases']}
     row = _require_current_pin_effect(observation, principal, policy, webspace_id)
-    current = set(row.pinned_applications_overlay if row.has_pinned_applications_overlay
-                  else (row.installed_overlay or {}).get('apps', []))
+    current = _workspace_pin_refs(row)
     requested = set(items)
     if (requested ^ current) - editable:
         raise CallerAccessDenied('desktop_application_unavailable')
