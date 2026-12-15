@@ -358,6 +358,11 @@ class ApplicationRuntimeTransition:
             self.channel._initialize_reviewed(connection, expected, intent.get("expected_channel"))
             connection.execute("BEGIN EXCLUSIVE")
             connection.execute("CREATE TABLE IF NOT EXISTS transitions (operation_id TEXT PRIMARY KEY, completed INTEGER NOT NULL, document TEXT NOT NULL)")
+            # Prepare the addressed channel under its existing owner write.
+            # Execution checks the pending subset without walking its history.
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS transitions_pending ON transitions (completed) WHERE completed=0"
+            )
             row = connection.execute("SELECT document FROM transitions WHERE operation_id=?", (operation_id,)).fetchone()
             if row:
                 record = json.loads(row[0])

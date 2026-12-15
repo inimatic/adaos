@@ -72,6 +72,9 @@ def test_native_observation_reads_selection_and_pending_in_one_transaction(tmp_p
                   steps=[TransitionStep("apply", effect)])
     with pytest.raises(RuntimeError, match="fixture interruption"):
         runner.run("observed", **kwargs)
+    with channel._connection() as connection:
+        # Retain the same pending journal in its previous schema.
+        connection.execute("DROP INDEX IF EXISTS transitions_pending")
     real_connection = ApplicationRuntimeChannel._connection
     opens = []
     @contextmanager
@@ -89,8 +92,15 @@ def test_native_observation_reads_selection_and_pending_in_one_transaction(tmp_p
         assert pending.transition_pending
         assert [item["operation_id"] for item in pending.pending_transitions] == ["observed"]
         assert opens == ["sample"]
+    with channel._connection() as connection:
+        assert connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='transitions_pending'"
+        ).fetchone() is None
     result = runner.run("observed", **kwargs)
     assert result["completed"] and attempts[0] == attempts[1]
+    with channel._connection() as connection:
+        lookup = connection.execute("EXPLAIN QUERY PLAN SELECT document FROM transitions WHERE completed=0").fetchone()
+        assert "transitions_pending" in lookup[3]
     observed = store.observe_application_runtime_channel("sample")
     assert not observed.transition_pending
     assert observed.snapshot.review_payload() == result["completed_channel"]
