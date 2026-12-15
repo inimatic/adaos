@@ -454,6 +454,37 @@ def test_owner_home_targets_read_exact_stable_and_unplaced_beta_without_dashboar
     assert definitions == ['family_tasks', 'stable_pin']
 
 
+def test_native_owner_pin_and_target_read_use_the_exact_current_release(prepared_pins, monkeypatch):
+    from adaos.sdk import applications
+    from adaos.services.agent_context import get_ctx
+
+    r = prepared_pins
+    app = r.store.get_application("stable_pin")
+    r.store.save_application(replace(app, revision=app.revision + 1,
+        entrypoints=({"entrypoint_id": "main", "presentation_ref": "scenario:future_preview"},)),
+        expected_revision=app.revision)
+    monkeypatch.setattr(get_ctx(), "application_registry_profile_required", True)
+    monkeypatch.setattr(applications, "_service", lambda: SimpleNamespace(store=r.store))
+    monkeypatch.setattr(applications, "get_application",
+                        lambda *_args, **_kwargs: pytest.fail("native Home pin must not hydrate the Dashboard"))
+    index.set_workspace_icon_order_overlay("desk", ["scenario:private", "scenario:neighbor"])
+    before = r.store.read_application_runtime_channel(app.application_id)
+
+    result = applications.set_home_pinned(app.application_id, pinned=True, webspace_id="desk")
+    assert result["application_ref"] == "scenario:stable_screen"
+    assert result["pinned"] and result["projection_reconciled"]
+    row = index.observe_workspace_manifest("desk")
+    assert row.pinned_applications_overlay == ["scenario:private", "scenario:stable_screen"]
+    assert row.icon_order_overlay == ["scenario:stable_screen", "scenario:private", "scenario:neighbor"]
+    assert applications.list_home_targets(app.application_id)["pinned_webspace_ids"] == ["desk"]
+    assert not applications.set_home_pinned(app.application_id, pinned=False, webspace_id="desk")["pinned"]
+    row = index.observe_workspace_manifest("desk")
+    assert row.pinned_applications_overlay == ["scenario:private"]
+    assert row.icon_order_overlay == ["scenario:private", "scenario:neighbor"]
+    assert applications.list_home_targets(app.application_id)["pinned_webspace_ids"] == []
+    assert r.store.read_application_runtime_channel(app.application_id) == before
+
+
 def test_single_pin_recognizes_pending_changes_only_on_its_application(prepared_pins):
     r = prepared_pins
     target_id = r.beta.application_id

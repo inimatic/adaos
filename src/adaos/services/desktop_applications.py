@@ -328,7 +328,8 @@ def _current_launcher_cut(observation: _DesktopPinObservation) -> None:
         raise DesktopPinChoicesUnavailable('desktop_pin_basis_changed')
 
 
-def _require_current_pin_effect(observation: _DesktopPinObservation, principal, policy, webspace_id: str):
+def _require_current_pin_effect(observation: _DesktopPinObservation, principal, policy, webspace_id: str, *,
+                                update_icon_order: bool = False):
     """Re-observe current edit and per-Application access before presentation writes."""
     from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
     from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
@@ -339,6 +340,8 @@ def _require_current_pin_effect(observation: _DesktopPinObservation, principal, 
     try:
         with policy.access.read_batch():
             policy.require(principal, webspace_id, capability='desktop.applications.pin')
+            if update_icon_order:
+                policy.require(principal, webspace_id, capability='desktop.layout.reorder')
             row = policy.require_attachment_manifest(principal, webspace_id)
             for candidate in observation.candidates:
                 # The chosen release is immutable and belongs to the same
@@ -655,13 +658,16 @@ def set_desktop_application_pins(webspace_id: str, application_ids: list[str], p
     return _set_desktop_application_pins(webspace_id, application_ids, principal)
 
 
-def set_desktop_application_pin(webspace_id: str, application_id: str, *, pinned: bool, principal) -> dict:
+def set_desktop_application_pin(webspace_id: str, application_id: str, *, pinned: bool, principal,
+                                update_icon_order: bool = False) -> dict:
     requested = [application_id] if pinned else []
-    return _set_desktop_application_pins(webspace_id, requested, principal, application_id=application_id)[0]
+    return _set_desktop_application_pins(
+        webspace_id, requested, principal, application_id=application_id, update_icon_order=update_icon_order,
+    )[0]
 
 
 def _set_desktop_application_pins(webspace_id: str, application_ids: list[str], principal, *,
-                                  application_id: str | None = None) -> list[dict]:
+                                  application_id: str | None = None, update_icon_order: bool = False) -> list[dict]:
     from adaos.services.desktop_access import DesktopAccessService
     from adaos.services.io_web.desktop import WebDesktopService
     from adaos.services.policy.caller import CallerAccessDenied
@@ -680,9 +686,12 @@ def _set_desktop_application_pins(webspace_id: str, application_ids: list[str], 
     # Do not keep the initial edit decision or a prepared launcher cut across
     # the potentially slow current overlay read. This remains a pre-effect
     # observation, not an execution grant or a receipt for a pin already made.
-    _require_current_pin_effect(observation, principal, policy, webspace_id)
-    service._commit_application_pins(webspace_id, snapshot, editable=editable, selected=selected)
-    return [{**item, 'pinned': item['application_id'] in requested} for item in choices]
+    _require_current_pin_effect(observation, principal, policy, webspace_id, update_icon_order=update_icon_order)
+    reconciled = service._commit_application_pins(
+        webspace_id, snapshot, editable=editable, selected=selected, update_icon_order=update_icon_order,
+    )
+    return [{**item, 'pinned': item['application_id'] in requested,
+             **({'projection_reconciled': reconciled} if update_icon_order else {})} for item in choices]
 
 
 def authorize_application_pin_refs(webspace_id: str, items: list[str]) -> None:

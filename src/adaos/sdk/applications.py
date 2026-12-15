@@ -4396,25 +4396,42 @@ def update_application_credential(
 
 
 def _application_home_pin_facts(application_id: str, *, webspace_id: str | None = None) -> tuple[tuple[str, ...], bool]:
-    """One exact definition and installed or selected edition for Home controls."""
+    """Resolve Home aliases from the exact selected edition."""
+    from adaos.services.applications.presentation import effective_release_entrypoints
     from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 
     try:
         navigation = ApplicationRegistryProjection(_state_dir()).navigation
-        basis = navigation.desktop_launcher_basis(application_id=application_id)
+        basis = navigation.desktop_launcher_basis(application_id=application_id, webspace_id=webspace_id or "")
     except SdkRuntimeNotInitialized:
         basis = None
     if basis is not None:
+        store = _service().store
         try:
-            app = _service().store.get_application(application_id)
+            app = store.get_application(application_id)
         except FileNotFoundError:
             pass  # The Workspace compatibility profile owns older Projects.
         else:
-            installed = (any(item.status != "removed" for item in basis.installations)
-                         or any(item.source == "local_trial" for item in basis.selected_editions))
+            installation = next((item for item in basis.installations
+                                 if item.status in {"active", "updating", "degraded"}), None)
+            trial = next((item for item in basis.selected_editions if item.source == "local_trial"), None)
+            selected = next(iter(basis.selections), None) or trial
+            digest = selected.release_digest if selected is not None else (
+                installation.installed_release_digest if installation is not None else None
+            )
+            aliases = _application_home_aliases({"application": app.to_dict()})
+            if digest is not None:
+                try:
+                    release = store.get_verified_release_projection(application_id, digest)
+                except FileNotFoundError as exc:
+                    raise NavigationProjectionUnavailable("desktop_pin_release_unavailable") from exc
+                entries = effective_release_entrypoints(
+                    app.entrypoints, status=release["entrypoint_status"], release_entrypoints=release["entrypoints"],
+                )
+                aliases = tuple(dict.fromkeys(entry["presentation_ref"] for entry in entries))
             if navigation.desktop_catalog_cut(space="workspace", application_id=application_id) != basis.cut:
                 raise NavigationProjectionUnavailable("desktop_pin_basis_changed")
-            return _application_home_aliases({"application": app.to_dict()}), installed
+            return aliases, installation is not None or trial is not None
 
     model = get_application(application_id, webspace_id=webspace_id)
     return _application_home_aliases(model), bool(model.get("installed"))
@@ -4431,19 +4448,42 @@ def set_home_pinned(
     webspace = str(webspace_id or "").strip()
     if not webspace:
         raise ValueError("webspace_id is required")
+    token = str(application_id or "").strip()
+    from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal, require_sdk_desktop
+    from adaos.services.desktop_applications import set_desktop_application_pin
     from adaos.services.policy.caller import current_caller
+
+    principal = None
+    delegated = False
     if current_caller() is not None:
-        from adaos.services.desktop_access import DesktopAccessService, require_sdk_desktop
-        from adaos.services.desktop_applications import set_desktop_application_pin
         principal = require_sdk_desktop(webspace, capability="desktop.applications.pin")
-        if not DesktopAccessService().allowed(principal, webspace, administer=True):
-            choice = set_desktop_application_pin(webspace, application_id, pinned=pinned, principal=principal)
-            return {"schema": "adaos.application.home_projection.v1", "application_id": application_id,
-                    "application_ref": choice['application_ref'], "webspace_id": webspace,
-                    "installed": True, "pinnable": True, "pinned": bool(pinned), "status": "ready"}
+        delegated = not DesktopAccessService().allowed(principal, webspace, administer=True)
+    if not delegated:
+        try:
+            ctx = require_ctx("sdk.applications")
+        except SdkRuntimeNotInitialized:
+            ctx = None
+        owner = getattr(ctx, "authority_context", None) or ctx
+        if getattr(owner, "application_registry_profile_required", False):
+            try:
+                app = _service().store.get_application(token)
+            except FileNotFoundError:
+                app = None
+            if app is not None and app.kind == "application":
+                principal = principal or DesktopPrincipal(DesktopAccessService().access.owner)
+            else:
+                principal = None
+        else:
+            principal = None
+    if principal is not None:
+        choice = set_desktop_application_pin(webspace, token, pinned=pinned, principal=principal,
+                                              update_icon_order=not delegated)
+        return {"schema": "adaos.application.home_projection.v1", "application_id": application_id,
+                "application_ref": choice["application_ref"], "webspace_id": webspace,
+                "installed": True, "pinnable": True, "pinned": choice["pinned"], "status": "ready",
+                **({"projection_reconciled": choice["projection_reconciled"]} if not delegated else {})}
     service = WebDesktopService()
     snapshot = _durable_home_snapshot(webspace)
-    token = str(application_id or "").strip()
     try:
         aliases, installed_model = _application_home_pin_facts(token, webspace_id=webspace)
     except FileNotFoundError:
