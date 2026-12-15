@@ -514,15 +514,17 @@ class NativeApplicationCBSActivationService:
         lock = manager.load_lock()
         if lock is None:
             return {"current": False, "reason": "workspace_lock_absent"}
-        _, _, project_id = str(application_ref or "").partition(":")
-        slot = next((item for item in lock.slots if item.slot_id == project_id), None)
-        if slot is None:
-            return {"current": False, "reason": "application_slot_absent"}
-        if slot.release_digest != project_release_digest:
+        if lock.project_slot_for_release(project_release_digest) is None:
+            project_id = str(application_ref or "").partition(":")[2]
+            previous_slot = next((item for item in lock.slots if item.slot_id == project_id), None)
+            if previous_slot is None:
+                return {"current": False, "reason": "application_slot_absent"}
+            if previous_slot.release_digest == project_release_digest:
+                return {"current": False, "reason": "application_slot_unqualified"}
             return {
                 "current": False,
                 "reason": "application_slot_release_drifted",
-                "observed_release_digest": slot.release_digest,
+                "observed_release_digest": previous_slot.release_digest,
             }
         try:
             members = self._load_current_members(self.state_dir, lock)
@@ -571,9 +573,7 @@ class NativeApplicationCBSActivationService:
         cbs = lock.cbs
         if not isinstance(cbs, Mapping):
             raise CurrentCBSBindingUnavailable("workspace_cbs_not_active")
-        project_id = application_ref.partition(":")[2]
-        slot = next((item for item in lock.slots if item.slot_id == project_id), None)
-        if slot is None or slot.project_id != project_id or slot.release_digest != project_release_digest:
+        if lock.project_slot_for_release(project_release_digest) is None:
             raise CurrentCBSBindingUnavailable("application_slot_changed")
         if not str(cbs.get("application_resolution_ref") or "").startswith("application-resolution:workspace-set/"):
             raise CurrentCBSBindingUnavailable("native_resolution_set_required")

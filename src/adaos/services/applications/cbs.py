@@ -929,18 +929,21 @@ class ApplicationCBSService:
             if isinstance(lock_value.get("slots"), Mapping)
             else {}
         )
-        _, _, project_id = str(application_ref or "").partition(":")
+        selected_release = str(selection.get("release_digest") or "").strip()
+        native_lock = isinstance(workspace_lock, WorkspaceLock)
+        project_slot = workspace_lock.project_slot_for_release(selected_release) if native_lock else None
+        project_id = project_slot.project_id if project_slot else str(application_ref or "").partition(":")[2]
         slot = (
             dict(slots.get(project_id) or {})
             if isinstance(slots.get(project_id), Mapping)
             else {}
         )
         slot_release = str(slot.get("release_digest") or "").strip()
-        selected_release = str(selection.get("release_digest") or "").strip()
         exact_lock = bool(
             source == "stable_installation"
             and selected_release
             and slot_release == selected_release
+            and (not native_lock or project_slot is not None)
         )
         if exact_lock:
             lock = {
@@ -951,7 +954,7 @@ class ApplicationCBSService:
                 "lock_revision": lock_value.get("lock_revision"),
                 "updated_at": lock_value.get("updated_at"),
             }
-        elif source == "stable_installation" and slot_release:
+        elif source == "stable_installation" and slot_release and slot_release != selected_release:
             lock = {
                 "status": "drifted",
                 "summary": (

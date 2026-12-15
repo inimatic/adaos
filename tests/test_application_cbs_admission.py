@@ -820,26 +820,42 @@ def test_browser_cbs_summary_excludes_private_source_fields() -> None:
     assert value["stages"]["lock"]["status"] == "not_available"
 
 
-def test_current_capability_binding_reads_committed_member_not_latest_admission(tmp_path, monkeypatch):
+@pytest.mark.parametrize("application_id", ["mail_client", "mail_focus"])
+def test_current_capability_binding_reads_committed_member_not_latest_admission(tmp_path, monkeypatch, application_id):
     plan, packages = _release(tmp_path)
     state, workspace = tmp_path / "state", tmp_path / "workspace"
+    application_ref = f"application:{application_id}"
     compilation = _compilation()
-    compilation["application_ref"] = "application:mail_client"
+    compilation["application_ref"] = application_ref
     compilation["compilation_digest"] = canonical_payload_digest(
         {key: value for key, value in compilation.items() if key != "compilation_digest"}
     )
     admissions = NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW)
-    common = dict(application_ref="application:mail_client", compilation=compilation,
+    common = dict(application_ref=application_ref, compilation=compilation,
                   release_plan=plan, package_store=packages)
     admitted = admissions.admit(**common, workspace_ref="workspace:home")
     service = NativeApplicationCBSActivationService(state, workspace, packages, now=lambda: FIXED_NOW)
-    address = dict(application_ref="application:mail_client", project_release_digest=plan.release.release_digest,
+    address = dict(application_ref=application_ref, project_release_digest=plan.release.release_digest,
                    capability_ref="capability:mail.messages.manage", operation_id="list_messages")
     with pytest.raises(CurrentCBSBindingUnavailable, match="workspace_cbs_not_active"):
         service.observe_current_binding(**address)
-    activation = service.activate(admission=admitted, release_plan=plan, application_id="mail_client",
+    activation = service.activate(admission=admitted, release_plan=plan, application_id=application_id,
         idempotency_key="logical-observation", actor_ref="user:owner")
+    assert service.current_status(application_ref=application_ref, project_release_digest=plan.release.release_digest,
+                                  admission_digest=admitted["admission_digest"])["current"]
+    repeated = service.activate(admission=admitted, release_plan=plan, application_id=application_id,
+                                idempotency_key="same-admission", actor_ref="user:owner")
+    assert repeated.activation.idempotent_replay
+    assert repeated.activation.workspace_lock == activation.activation.workspace_lock
     initial = service.observe_current_binding(**address)
+    with pytest.raises(CurrentCBSBindingUnavailable):
+        service.observe_current_binding(**(address | {"application_ref": "application:unrelated"}))
+    committed = activation.activation.workspace_lock
+    active_slot, = committed.slots
+    ambiguous = replace(committed, slots=(active_slot, replace(active_slot, slot_id="other", project_id="other")))
+    with pytest.raises(CurrentCBSBindingUnavailable, match="application_slot_changed"):
+        service.observe_workspace_admission(admissions, ambiguous, application_ref=application_ref,
+                                            project_release_digest=plan.release.release_digest)
     provider = next(item for item in plan.packages if item.kind == "skill")
     assert initial.package == provider
     assert initial.operation_entry_point == "mail_provider.list_messages"
