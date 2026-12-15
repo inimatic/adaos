@@ -62,6 +62,7 @@ def test_native_edition_revision_changes_only_when_edition_changes(tmp_path):
     channel = ApplicationRuntimeChannel(tmp_path, "sample")
     first = channel.select(selection(), expected_revision=0)
     initial = channel.read_snapshot()
+    assert ApplicationRuntimeChannel(tmp_path, "sample").read_snapshot() is initial
     assert not initial.legacy
     assert initial.edition_revision == 1
     assert initial.selected_edition.matches(first)
@@ -168,6 +169,7 @@ def test_existing_native_header_without_generations_migrates_only_at_owner_write
 def test_invalid_native_room_generations_cannot_certify_channel(tmp_path, bad):
     channel = ApplicationRuntimeChannel(tmp_path, "sample")
     current = channel.select(selection(), expected_revision=0)
+    assert channel.read_snapshot().placements == (current,)
     with sqlite3.connect(channel.path) as con:
         doc = json.loads(con.execute("SELECT document FROM channel").fetchone()[0])
         doc["placement_generations"] = bad

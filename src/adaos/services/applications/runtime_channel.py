@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import contextmanager, closing
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
@@ -222,6 +223,40 @@ class RuntimeChannelObservation:
         return bool(self.pending_transitions)
 
 
+def _decode_channel_document(application_id: str, raw: str | Mapping) -> RuntimeChannelSnapshot:
+    try:
+        document = json.loads(raw) if isinstance(raw, str) else raw
+        if (not isinstance(document, Mapping)
+                or document.get("schema") not in {RUNTIME_CHANNEL_SCHEMA, UNPLACED_RUNTIME_CHANNEL_SCHEMA}
+                or document.get("application_id") != application_id):
+            raise RuntimeChannelConflict("Application channel identity mismatch")
+        placements = document["selections"]
+        if not isinstance(placements, list):
+            raise RuntimeChannelConflict("Application channel placements must be an array")
+        values = tuple(RuntimeSelection.from_mapping(item) for item in placements)
+        header_fields = {"selected_edition", "edition_revision", "placements_revision", "placement_generations"}
+        if document["schema"] == RUNTIME_CHANNEL_SCHEMA and not header_fields.intersection(document):
+            return RuntimeChannelSnapshot.from_legacy(application_id, values)
+        raw_edition = document["selected_edition"]
+        edition = SelectedRuntimeEdition.from_mapping(raw_edition) if raw_edition is not None else None
+        if (edition is not None and not values) != (document["schema"] == UNPLACED_RUNTIME_CHANNEL_SCHEMA):
+            raise RuntimeChannelConflict("Application channel format does not describe its placement state")
+        generations = None
+        if "placement_generations" in document:
+            raw_generations = document["placement_generations"]
+            if not isinstance(raw_generations, dict):
+                raise RuntimeChannelConflict("Application placement generations must be an object")
+            generations = tuple(raw_generations.items())
+        return RuntimeChannelSnapshot(application_id, document["edition_revision"], edition, values,
+                                      document["placements_revision"], placement_generations=generations)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise RuntimeChannelConflict("Application channel document is invalid") from exc
+
+
+_REUSABLE_CHANNEL_DOCUMENT_LENGTH = 128 * 1024
+_decode_identical_channel_document = lru_cache(maxsize=16)(_decode_channel_document)
+
+
 class ApplicationRuntimeChannel:
     def __init__(self, state_dir: Path, application_id: str):
         if not application_id:
@@ -232,33 +267,11 @@ class ApplicationRuntimeChannel:
             hashlib.sha256(application_id.encode("utf-8")).hexdigest() + ".sqlite3")
 
     def _decode_snapshot(self, raw: str | Mapping) -> RuntimeChannelSnapshot:
-        try:
-            document = json.loads(raw) if isinstance(raw, str) else raw
-            if (not isinstance(document, Mapping)
-                    or document.get("schema") not in {RUNTIME_CHANNEL_SCHEMA, UNPLACED_RUNTIME_CHANNEL_SCHEMA}
-                    or document.get("application_id") != self.application_id):
-                raise RuntimeChannelConflict("Application channel identity mismatch")
-            placements = document["selections"]
-            if not isinstance(placements, list):
-                raise RuntimeChannelConflict("Application channel placements must be an array")
-            values = tuple(RuntimeSelection.from_mapping(item) for item in placements)
-            header_fields = {"selected_edition", "edition_revision", "placements_revision", "placement_generations"}
-            if document["schema"] == RUNTIME_CHANNEL_SCHEMA and not header_fields.intersection(document):
-                return RuntimeChannelSnapshot.from_legacy(self.application_id, values)
-            raw_edition = document["selected_edition"]
-            edition = SelectedRuntimeEdition.from_mapping(raw_edition) if raw_edition is not None else None
-            if (edition is not None and not values) != (document["schema"] == UNPLACED_RUNTIME_CHANNEL_SCHEMA):
-                raise RuntimeChannelConflict("Application channel format does not describe its placement state")
-            generations = None
-            if "placement_generations" in document:
-                raw_generations = document["placement_generations"]
-                if not isinstance(raw_generations, dict):
-                    raise RuntimeChannelConflict("Application placement generations must be an object")
-                generations = tuple(raw_generations.items())
-            return RuntimeChannelSnapshot(self.application_id, document["edition_revision"], edition, values,
-                                          document["placements_revision"], placement_generations=generations)
-        except (ValueError, KeyError, TypeError) as exc:
-            raise RuntimeChannelConflict("Application channel document is invalid") from exc
+        # The supplied text comes from the current native read transaction.
+        # Its exact contents can reuse the immutable decoded snapshot.
+        if isinstance(raw, str) and len(raw) <= _REUSABLE_CHANNEL_DOCUMENT_LENGTH:
+            return _decode_identical_channel_document(self.application_id, raw)
+        return _decode_channel_document(self.application_id, raw)
 
     def _validate(self, values: Sequence[RuntimeSelection]) -> None:
         if (any(item.application_id != self.application_id for item in values)
