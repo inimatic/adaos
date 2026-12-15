@@ -3891,12 +3891,19 @@ async def _call_tool_from_launch(
             # The current launch has already proved selection and component
             # ownership. Resolve the immutable executor from that observation.
             # The executing worker rechecks authority under its own lease.
-            trial_runtime = await asyncio.to_thread(
-                NativeTrialRuntime.resolve, ctx, provider.runtime_root_ref.removeprefix("trial:"), release_digest,
-            )
+            def resolve_trial():
+                started = time.perf_counter()
+                selection_timings["selection_trial_worker_queue_ms"] = (started - runtime_started_at) * 1000.0
+                runtime = NativeTrialRuntime.resolve(ctx, provider.runtime_root_ref.removeprefix("trial:"), release_digest)
+                selection_timings["selection_trial_resolution_ms"] = (time.perf_counter() - started) * 1000.0
+                return runtime
+
+            trial_runtime = await asyncio.to_thread(resolve_trial)
             if trial_runtime.component("skill", skill) != requirement.package:
                 raise InvocationAdmissionError("binding_mismatch", "selected_provider_changed")
+            manager_started_at = time.perf_counter()
             manager = await _ready_trial_manager_singleflight(trial_runtime, skill)
+            selection_timings["selection_trial_manager_ms"] = (time.perf_counter() - manager_started_at) * 1000.0
         else:
             manager = await _skill_manager_for_context(ctx)
         binding_started_at = time.perf_counter()
@@ -4784,6 +4791,12 @@ async def _execute_exact_invocation(
         f"selection-launch;dur={float(phase_timings.get('selection_launch_ms') or 0):.1f}",
         f"selection-component;dur={float(phase_timings.get('selection_component_ms') or 0):.1f}",
         f"selection-runtime;dur={float(phase_timings.get('selection_runtime_ms') or 0):.1f}",
+        *(f"selection-trial-{label};dur={phase_timings[key]:.1f}"
+          for label, key in (
+              ("queue", "selection_trial_worker_queue_ms"),
+              ("resolution", "selection_trial_resolution_ms"),
+              ("manager", "selection_trial_manager_ms"),
+          ) if key in phase_timings),
         f"selection-prepare-binding;dur={float(phase_timings.get('selection_prepare_binding_ms') or 0):.1f}",
         f"application-admission;dur={float(phase_timings.get('application_admission_ms') or 0):.1f}",
         f"application-decision;dur={float(phase_timings.get('application_access_decision_ms') or 0):.1f}",
