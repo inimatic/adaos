@@ -119,6 +119,23 @@ def test_explicit_legacy_markers_without_optional_selection_record_remain_exact(
     assert status["active_slot"] == manifest["slot"] == "A"
 
 
+def test_current_source_presence_does_not_list_the_slot_tree(world, monkeypatch):
+    skill_dir = world.slots["A"].src_dir / "skills" / "worker"
+    original = Path.iterdir
+
+    def reject_listing(path):
+        if path == skill_dir:
+            pytest.fail("the runtime only needs to see one source entry")
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", reject_listing)
+    assert _active_manifest(world.manager, "worker")[0]["ready"]
+    (skill_dir / "skill.yaml").unlink()
+    status, manifest = world.manager.observe_active_runtime("worker")
+    assert status["active_selection_reason"] == "skill_source_missing"
+    assert not status["ready"] and manifest == {}
+
+
 def test_changed_native_owner_commit_inside_read_is_not_current(world, monkeypatch):
     path = world.env.metadata_path("1.0.0")
     original = native.read_atomic_json

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -44,6 +45,14 @@ def _legacy_manifest(path: Path) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _has_source_entries(path: Path) -> bool:
+    try:
+        with os.scandir(path) as entries:
+            return next(entries, None) is not None
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
 @dataclass(frozen=True, slots=True)
 class SlotObservation:
     evidence: dict[str, Any]
@@ -66,7 +75,7 @@ def observe_slot(
     if observe_source is not None:
         observe_source(source_root)
     manifest_present = manifest_path.is_file()
-    source_present = source_root.is_dir() and any(source_root.iterdir())
+    source_present = _has_source_entries(source_root)
     prepared = manifest_present and source_present
     activation_blocker = runtime_activation_blocker(slot_meta) if prepared and require_activation else None
     ready = prepared and activation_blocker is None

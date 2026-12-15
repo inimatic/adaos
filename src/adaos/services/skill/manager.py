@@ -3828,7 +3828,7 @@ class SkillManager:
         extra_paths = [Path(p) for p in runtime_info.get("python_paths", []) if p]
         skill_env_path = Path(runtime_info.get("skill_env") or slot.skill_env_path)
         skill_memory_path = Path(runtime_info.get("skill_memory") or skill_env_path)
-        slot_data_root = Path(getattr(slot, "data_root", env.data_root()))
+        slot_data_root = slot.data_root
 
         ctx = self.ctx
         previous = ctx.skill_ctx.get()
@@ -4158,7 +4158,7 @@ class SkillManager:
         extra_paths = [Path(p) for p in runtime_info.get("python_paths", []) if p]
         skill_env_path = Path(runtime_info.get("skill_env") or slot.skill_env_path)
         skill_memory_path = Path(runtime_info.get("skill_memory") or skill_env_path)
-        slot_data_root = Path(getattr(slot, "data_root", env.data_root()))
+        slot_data_root = slot.data_root
 
         ctx = self.ctx
         previous = ctx.skill_ctx.get()

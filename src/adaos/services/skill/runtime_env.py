@@ -492,23 +492,27 @@ class SkillRuntimeEnvironment:
     # Slot helpers
     # ------------------------------------------------------------------
     def build_slot_paths(self, version: str, slot: str) -> SkillSlotPaths:
-        slot_root = self.slot_root(version, slot)
+        version_root = self.version_root(version)
+        slot_root = version_root / "slots" / slot
+        src_dir = slot_root / "src"
+        runtime_dir = slot_root / "runtime"
+        data_root = version_root / "data" if version else self.data_root()
         return SkillSlotPaths(
             skill_name=self._skill_name,
             version=version,
             slot=slot,
             root=slot_root,
-            src_dir=slot_root / "src",
-            vendor_dir=self.vendor_dir(version),
-            runtime_dir=slot_root / "runtime",
-            tests_dir=slot_root / "src" / "skills" / self._skill_name / "tests",
-            logs_dir=slot_root / "runtime" / "logs",
-            tmp_dir=slot_root / "runtime" / "tmp",
+            src_dir=src_dir,
+            vendor_dir=version_root / "vendor",
+            runtime_dir=runtime_dir,
+            tests_dir=src_dir / "skills" / self._skill_name / "tests",
+            logs_dir=runtime_dir / "logs",
+            tmp_dir=runtime_dir / "tmp",
             resolved_manifest=slot_root / "resolved.manifest.json",
-            data_root=self.data_root(version),
-            files_dir=self.files_dir(version),
-            internal_data_dir=self.internal_root(version),
-            venv_dir=self.venv_dir(version),
+            data_root=data_root,
+            files_dir=data_root / "files",
+            internal_data_dir=data_root / "internal",
+            venv_dir=version_root / "venv",
         )
 
     def read_active_slot(self, version: str) -> str:
