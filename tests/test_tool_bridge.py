@@ -229,6 +229,43 @@ def test_skill_manager_registry_initialization_runs_off_event_loop(monkeypatch) 
         tool_bridge_module._TOOL_CALL_IDEMPOTENCY_CACHE.clear()
 
 
+def test_skill_manager_reuses_the_registry_for_its_current_runtime_sql(monkeypatch) -> None:
+    from dataclasses import replace
+    from adaos.services.agent_context import AgentContext
+
+    openings = []
+
+    def open_registry(sql):
+        openings.append(sql)
+        return SimpleNamespace(sql=sql)
+
+    monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", open_registry)
+    monkeypatch.setattr(tool_bridge_module, "SkillManager", lambda **kwargs: SimpleNamespace(registry=kwargs["registry"]))
+    primary_sql, trial_sql, next_sql = object(), object(), object()
+    primary = AgentContext(settings=None, paths=None, bus=None, proc=None, caps=None, devices=None, kv=None,
+                           sql=primary_sql, secrets=None, net=None, updates=None, git=None, fs=None, sandbox=None)
+    primary._skills_repo = object()
+
+    async def open_managers():
+        first = await tool_bridge_module._skill_manager_for_context(primary)
+        repeated = await tool_bridge_module._skill_manager_for_context(primary)
+        assert repeated.registry is first.registry
+
+        trial = replace(primary, sql=trial_sql)
+        trial._skills_repo = object()
+        isolated = await tool_bridge_module._skill_manager_for_context(trial)
+        assert isolated.registry.sql is trial_sql
+        assert (await tool_bridge_module._skill_manager_for_context(primary)).registry is first.registry
+
+        primary.sql = next_sql
+        moved = await tool_bridge_module._skill_manager_for_context(primary)
+        assert moved.registry.sql is next_sql
+        assert (await tool_bridge_module._skill_manager_for_context(trial)).registry is isolated.registry
+
+    asyncio.run(open_managers())
+    assert openings == [primary_sql, trial_sql, next_sql]
+
+
 @pytest.mark.parametrize("side_effects", ["none", "local_write"])
 def test_long_tool_keeps_owner_loop_responsive_and_fences_only_obsolete_reads(monkeypatch, side_effects) -> None:
     import time

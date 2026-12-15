@@ -97,7 +97,14 @@ _DECLARED_SIDE_EFFECT_RISK_CLASS: dict[str, str] = {
 
 
 async def _skill_manager_for_context(ctx: AgentContext) -> SkillManager:
-    registry = await asyncio.to_thread(SqliteSkillRegistry, ctx.sql)
+    sql = ctx.sql
+    registry = getattr(ctx, "_skill_registry", None)
+    if registry is None or registry.sql is not sql:
+        registry = await asyncio.to_thread(SqliteSkillRegistry, sql)
+        if ctx.sql is not sql:
+            raise RuntimeError("Skill registry SQL authority changed during initialization")
+        if isinstance(ctx, AgentContext):
+            ctx._skill_registry = registry
     return SkillManager(
         repo=ctx.skills_repo,
         registry=registry,
