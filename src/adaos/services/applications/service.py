@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
+from pathlib import Path
 from time import monotonic
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
@@ -164,6 +165,26 @@ class ApplicationService:
                     + project_ids
                 )
 
+    def _local_install_owner(self, subnet: str) -> str | None:
+        from adaos.services.agent_context import get_ctx
+        from adaos.services.personalization_runtime import current_subnet_id, current_user_id
+
+        try:
+            ctx = get_ctx()
+        except RuntimeError:
+            return None
+        owner = getattr(ctx, "authority_context", None) or ctx
+        state = getattr(ctx, "authority_state_dir", None) or owner.paths.state_dir()
+        local_subnet = (
+            getattr(getattr(owner, "config", None), "subnet_id_value", None) or current_subnet_id(owner)
+        )
+        if (
+            Path(state).resolve() != self.store.state_dir.resolve()
+            or str(local_subnet).removeprefix("subnet:") != subnet
+        ):
+            return None
+        return f"user:{current_user_id(owner)}"
+
     def ensure_install_access(
         self,
         application_id: str,
@@ -209,37 +230,35 @@ class ApplicationService:
             raise ApplicationServiceError(
                 "subnet_ref is required for install-time Application access"
             )
-        subject_ref = issuer if issuer.startswith("user:") else f"user:{subnet}"
-        # Only a concrete user can turn a reviewed plan into durable personal
-        # authority. System reconciliation remains limited to declarations
-        # that explicitly opt into grant_on_install.
-        if issuer.startswith("user:"):
+        human_review = issuer.startswith("user:")
+        local_owner = self._local_install_owner(subnet) if not human_review and install_permissions else None
+        subject_ref = issuer if human_review else local_owner or f"user:{subnet}"
+        if local_owner is not None:
+            # Automation can install opt-in defaults for this node's owner.
+            # Its review cannot approve a sensitive permission.
+            install_permissions.difference_update(item.permission_id for item in declarations if item.sensitive)
+        subject_grants = ()
+        if human_review:
             install_permissions.update(reviewed)
             # Updating an unchanged permission profile must not revoke the
             # user's already-reviewed authority merely because the update UI
             # only asks about the delta. Carry the prior ceiling forward, but
             # never beyond permissions declared by the target release.
-            for prior in self.store.list_application_access_grants(
-                application_id,
-                subject_ref=subject_ref,
-            ):
+            subject_grants = self.store.list_application_access_grants(application_id, subject_ref=subject_ref)
+            for prior in subject_grants:
                 if prior.status == "active":
                     install_permissions.update(
                         set(prior.permission_ceiling).intersection(declared)
                     )
-        permissions = tuple(
-            sorted(
-                install_permissions
-            )
-        )
+        permissions = tuple(sorted(install_permissions))
+        result = {
+            "schema": "adaos.application.install_access.v1",
+            "application_id": application_id,
+            "release_digest": release_digest,
+            "permissions": list(permissions),
+        }
         if not permissions:
-            return {
-                "schema": "adaos.application.install_access.v1",
-                "status": "not_required",
-                "application_id": application_id,
-                "release_digest": release_digest,
-                "permissions": [],
-            }
+            return {**result, "status": "not_required"}
         owner_roles = tuple(
             sorted(
                 role.role_id
@@ -247,33 +266,29 @@ class ApplicationService:
                 if role.default_for.get("owner") == role.role_id
             )
         )
-        # A reviewed install performed by an authenticated user must grant the
-        # declared install-time permissions to that user.  The old subnet
-        # surrogate (user:<subnet-id>) was never the browser subject and left
-        # owners facing an unfulfillable approval prompt immediately after a
-        # successful install.  System callers retain the surrogate fallback;
-        # bootstrap resolves the actual local owner before calling us.
-        for grant in self.store.list_application_access_grants(
-            application_id,
-            subject_ref=subject_ref,
-        ):
+        result["application_roles"] = list(owner_roles)
+        if not human_review:
+            subject_grants = self.store.list_application_access_grants(application_id, subject_ref=subject_ref)
+        profile_digest = release.permission_profile.digest
+        if local_owner is not None and subject_grants:
+            # Use the same current grant as runtime access. In particular, a
+            # later unattended update must not reissue an owner's revoked grant.
+            current_grant = next(
+                (grant for grant in subject_grants if grant.reviewed_permission_profile_digest == profile_digest),
+                subject_grants[0],
+            )
+            subject_grants = (current_grant,)
+        for grant in subject_grants:
             if (
                 grant.status == "active"
-                and grant.reviewed_permission_profile_digest
-                == release.permission_profile.digest
+                and grant.reviewed_permission_profile_digest == profile_digest
                 and set(permissions).issubset(grant.permission_ceiling)
                 and set(owner_roles).issubset(grant.application_roles)
+                and (local_owner is None or not set(permissions).intersection(grant.explicit_denies))
             ):
-                return {
-                    "schema": "adaos.application.install_access.v1",
-                    "status": "ready",
-                    "application_id": application_id,
-                    "release_digest": release_digest,
-                    "permissions": list(permissions),
-                    "application_roles": list(owner_roles),
-                    "grant": grant.to_dict(),
-                    "created": False,
-                }
+                return {**result, "status": "ready", "grant": grant.to_dict(), "created": False}
+        if local_owner is not None and subject_grants:
+            return {**result, "status": "review_required", "reason": "existing_owner_grant_requires_review"}
 
         from .access import ApplicationAccessService
 
@@ -295,12 +310,8 @@ class ApplicationService:
             },
         )
         return {
-            "schema": "adaos.application.install_access.v1",
+            **result,
             "status": "ready",
-            "application_id": application_id,
-            "release_digest": release_digest,
-            "permissions": list(permissions),
-            "application_roles": list(owner_roles),
             "grant": grant.to_dict(),
             "created": True,
         }

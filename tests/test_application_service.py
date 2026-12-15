@@ -5,6 +5,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import jsonschema
 import pytest
@@ -1720,6 +1721,48 @@ def test_reviewed_install_materializes_exact_approved_access_for_user(
     assert system_result["status"] == "ready"
     assert system_result["grant"]["subject_ref"] == "user:sn_home"
     assert system_result["grant"]["permission_ceiling"] == ["workspace.read"]
+
+
+def test_local_automation_install_access_uses_owner_and_respects_revocation(tmp_path):
+    from adaos.services.agent_context import use_ctx
+    from adaos.services.applications.access import ApplicationAccessService
+
+    service = ApplicationService(ApplicationStore(tmp_path))
+    service.register(_application())
+    profile = ApplicationPermissionProfile.from_mapping({
+        "schema": "adaos.application.permission_profile.v1",
+        "required": [{"id": "workspace.read", "purpose": "Display the current data"}],
+        "optional": [{"id": "workspace.write", "purpose": "Edit data"},
+                     {"id": "workspace.inspect", "purpose": "Inspect data", "approval_policy": "explicit"}],
+    })
+    def reviewed_release(version):
+        candidate = _release(version=version)
+        project = replace(candidate.project_release, permissions=profile.flat_permissions, release_digest=None).seal()
+        return service.register_release(replace(candidate, project_release=project, permission_profile=profile))
+
+    first = reviewed_release("1.0.0")
+    updated = reviewed_release("2.0.0")
+    actor = "mcp_access_token:reviewer"
+    local = SimpleNamespace(settings=SimpleNamespace(owner_id="desktop-owner", subnet_id="sn_home"),
+                            paths=SimpleNamespace(state_dir=lambda: tmp_path))
+
+    with use_ctx(local):
+        installed = service.ensure_install_access(first.application_id, release_digest=first.release_digest,
+            subnet_ref="subnet:sn_home", issuer_ref=actor, reviewed_permissions=profile.flat_permissions)
+        assert installed["permissions"] == ["workspace.read"]
+        assert installed["grant"]["subject_ref"] == "user:desktop-owner"
+        assert installed["grant"]["issuer_ref"] == actor
+        prior = service.ensure_install_access(updated.application_id, release_digest=updated.release_digest,
+            subnet_ref="subnet:sn_home", issuer_ref=actor)
+        assert prior["grant"] == installed["grant"] and prior["created"] is False
+
+        grant = installed["grant"]
+        revoked = ApplicationAccessService(service).revoke_access(grant["grant_id"],
+            issuer_ref="user:desktop-owner", expected_revision=grant["revision"])
+        again = service.ensure_install_access(updated.application_id, release_digest=updated.release_digest,
+            subnet_ref="subnet:sn_home", issuer_ref=actor)
+        assert again["status"] == "review_required"
+        assert service.store.list_application_access_grants(first.application_id) == (revoked,)
 
 
 def test_install_plans_exact_shared_dependencies_and_reuses_active_reference(
