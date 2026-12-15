@@ -14,6 +14,7 @@ from adaos.services.project_deployment.activation_observation import (
     ActivationObservationIndex, ActivationObservationUnavailable,
     reconcile_activation_observation,
 )
+from adaos.services.project_deployment.authorization import DeploymentPrincipal
 from adaos.services.project_deployment.operation_observation import (
     OperationObservationIndex, reconcile_operation_observation,
 )
@@ -136,11 +137,17 @@ def test_deployment_projection_and_planning_use_only_addressed_activation_record
     assert ProjectDeploymentRuntime._all_activations(SimpleNamespace(store=store), first.deployment_id) == (first, second)
 
 
-def test_operation_membership_paginates_and_reads_current_status_without_reindexing(tmp_path, monkeypatch):
+def test_scoped_inspection_resumes_both_current_pages_without_rebuilding(tmp_path, monkeypatch):
     store = ProjectDeploymentStore(state_dir=tmp_path)
     index = OperationObservationIndex(store)
     assert index.rebuild()["operation_refs"] == 0
-    deployment_id = desired("sample").deployment_id
+    requested = desired("sample")
+    deployment_id = requested.deployment_id
+    store.save_deployment(requested, expected_revision=0, actor_ref="fixture", reason="fixture")
+    first_activation = store.put_activation(activation("first"))
+    second_activation = store.put_activation(activation("second", node="node-b"))
+    store.put_activation(activation("unrelated", "other"))
+    assert ActivationObservationIndex(store).rebuild()["activation_refs"] == 3
     first = store.create_operation(DeploymentOperation(
         operation_id="operation.1", deployment_id=deployment_id, plan_digest=RELEASE,
         kind="apply", state="accepted", expected_revision=1,
@@ -151,14 +158,24 @@ def test_operation_membership_paginates_and_reads_current_status_without_reindex
     generation = index.diagnostics()["generation"]
     updated = store.update_operation(replace(first, state="running"), expected_state="accepted")
     assert index.diagnostics()["generation"] == generation
-    with monkeypatch.context() as scoped:
-        scoped.setattr(store, "_iter_current_operations", fail_scan)
-        page = store.observe_operation_pages((deployment_id, "missing"), limit_per_deployment=1)
-        assert page["missing"] == ((), None)
-        operations, cursor = page[deployment_id]
-        assert operations == (updated,) and cursor
-        assert store.list_operations(deployment_id=deployment_id, limit=1) == (operations, cursor)
-    assert store.list_operations(deployment_id=deployment_id, cursor=cursor, limit=1) == ((second,), None)
+    monkeypatch.setattr(store, "_iter_current_operations", fail_scan)
+    monkeypatch.setattr(store, "iter_authoritative_activations", fail_scan)
+    page = store.observe_operation_pages((deployment_id, "missing"), limit_per_deployment=1)
+    assert page["missing"] == ((), None)
+    operations, cursor = page[deployment_id]
+    principal = DeploymentPrincipal.create(actor_ref="skill:fixture", permissions=("project.deployment.inspect",))
+    runtime = SimpleNamespace(store=store)
+    initial = ProjectDeploymentRuntime.inspect(runtime, deployment_id, principal=principal, limit=1)
+    assert initial.activations == (first_activation,) and initial.activation_cursor
+    assert initial.operations == operations == (updated,)
+    assert initial.operation_cursor == cursor and cursor
+    latest = store.update_operation(replace(second, state="running"), expected_state="accepted")
+    continued = ProjectDeploymentRuntime.inspect(
+        runtime, deployment_id, principal=principal, limit=1,
+        activation_cursor=initial.activation_cursor, operation_cursor=initial.operation_cursor,
+    )
+    assert continued.activations == (second_activation,) and continued.activation_cursor is None
+    assert continued.operations == (latest,) and continued.operation_cursor is None
 
 
 def test_interrupted_operation_index_update_preserves_native_result_and_is_repaired(tmp_path, monkeypatch):

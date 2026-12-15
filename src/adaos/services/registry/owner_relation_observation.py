@@ -338,7 +338,9 @@ class OwnerRelationObservationIndex(Generic[RecordT]):
             return "ready" if self._matches_source(state) else "partial"
         return "ready" if self._matches_source(state) else "unavailable"
 
-    def read(self, scope_ids: Sequence[str], *, limit_per_scope: int) -> OwnerRelationObservations[RecordT] | None:
+    def read(
+        self, scope_ids: Sequence[str], *, limit_per_scope: int, after_ref: str | None = None,
+    ) -> OwnerRelationObservations[RecordT] | None:
         """Hydrate only requested owner refs; do not turn partial into absence."""
         names = self.layout
         requested = tuple(sorted(set(scope_ids)))
@@ -355,8 +357,9 @@ class OwnerRelationObservationIndex(Generic[RecordT]):
             epoch = state["epoch_id"]
             cuts = self._requested_cuts(con, requested)
             refs = {identity: tuple(row[0] for row in con.execute(
-                f"SELECT {names.record_id} FROM {names.ref_table} WHERE {names.scope_id}=? ORDER BY {names.record_id} LIMIT ?",
-                (identity, limit + 1),
+                f"SELECT {names.record_id} FROM {names.ref_table} "
+                f"WHERE {names.scope_id}=? AND {names.record_id}>? ORDER BY {names.record_id} LIMIT ?",
+                (identity, after_ref or "", limit + 1),
             )) for identity in requested}
         records = {}
         partial, unavailable = set(), set()

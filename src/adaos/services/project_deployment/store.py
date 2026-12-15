@@ -373,7 +373,7 @@ class ProjectDeploymentStore:
 
     def observe_activations(
         self, deployment_ids: Sequence[str], *, limit_per_deployment: int = 200,
-        require_addressed: bool = False,
+        require_addressed: bool = False, after_ref: str | None = None,
     ) -> ActivationObservations:
         from .activation_observation import ActivationObservationIndex, ActivationObservations, ActivationObservationUnavailable
 
@@ -381,7 +381,9 @@ class ProjectDeploymentStore:
         limit = min(1000, max(1, int(limit_per_deployment)))
         if not requested:
             return ActivationObservations({})
-        observed = ActivationObservationIndex(self).read(requested, limit_per_deployment=limit)
+        observed = ActivationObservationIndex(self).read(
+            requested, limit_per_deployment=limit, after_ref=after_ref,
+        )
         if observed is not None:
             return observed
         if require_addressed:
@@ -390,14 +392,16 @@ class ProjectDeploymentStore:
         # One pass for the entire batch, not one inventory pass per application
         # or per page of activation history. Pending/dirty prepared profiles
         # report unavailable instead of taking this path.
-        return self._observe_authoritative_activation_pages(requested, limit)
+        return self._observe_authoritative_activation_pages(requested, limit, after_ref=after_ref)
 
-    def _observe_authoritative_activation_pages(self, requested: tuple[str, ...], limit: int) -> ActivationObservations:
+    def _observe_authoritative_activation_pages(
+        self, requested: tuple[str, ...], limit: int, *, after_ref: str | None = None,
+    ) -> ActivationObservations:
         from .activation_observation import ActivationObservations
 
         records: dict[str, list[ComponentActivation]] = {identity: [] for identity in requested}
         for record in self.iter_authoritative_activations():
-            if record.deployment_id in records:
+            if record.deployment_id in records and (after_ref is None or record.activation_id > after_ref):
                 records[record.deployment_id].append(record)
         partial = frozenset(identity for identity, values in records.items() if len(values) > limit)
         return ActivationObservations(
@@ -406,20 +410,22 @@ class ProjectDeploymentStore:
             partial=partial, profile="legacy_unprepared",
         )
 
-    def observe_activation_pages(self, deployment_ids: Sequence[str], *, limit_per_deployment: int) -> ActivationObservations:
-        """Read exact first-page boundaries for the operator projection."""
+    def observe_activation_pages(
+        self, deployment_ids: Sequence[str], *, limit_per_deployment: int, after_ref: str | None = None,
+    ) -> ActivationObservations:
+        """Read exact page boundaries for the operator projection."""
         from .activation_observation import ActivationObservations, ActivationObservationUnavailable
 
         requested = tuple(sorted(set(deployment_ids)))
         limit = min(200, max(1, int(limit_per_deployment)))
         try:
-            observed = self.observe_activations(requested, limit_per_deployment=limit + 1)
+            observed = self.observe_activations(requested, limit_per_deployment=limit + 1, after_ref=after_ref)
         except ActivationObservationUnavailable:
-            return self._observe_authoritative_activation_pages(requested, limit)
+            return self._observe_authoritative_activation_pages(requested, limit, after_ref=after_ref)
         # A partial cut can indicate uncertainty in the owner, or one more
         # current record. Report pagination only when the extra record proves it.
         if observed.unavailable or any(len(observed.records.get(identity, ())) <= limit for identity in observed.partial):
-            return self._observe_authoritative_activation_pages(requested, limit)
+            return self._observe_authoritative_activation_pages(requested, limit, after_ref=after_ref)
         return ActivationObservations(
             {identity: values[:limit] for identity, values in observed.records.items()},
             partial=frozenset(identity for identity, values in observed.records.items() if len(values) > limit),
@@ -433,12 +439,15 @@ class ProjectDeploymentStore:
         cursor: str | None = None,
         limit: int = 50,
     ) -> tuple[tuple[ComponentActivation, ...], str | None]:
-        records: list[ComponentActivation] = []
-        for record in self.iter_authoritative_activations():
-            if deployment_id is None or record.deployment_id == deployment_id:
-                records.append(record)
+        if deployment_id is not None:
+            page = self.observe_activation_pages(
+                (deployment_id,), limit_per_deployment=limit, after_ref=_decode_cursor(cursor),
+            )
+            records = page.records[deployment_id]
+            next_cursor = _encode_cursor(records[-1].activation_id) if deployment_id in page.partial else None
+            return records, next_cursor
         return _page(
-            records,
+            tuple(self.iter_authoritative_activations()),
             key=lambda item: item.activation_id,
             cursor=cursor,
             limit=limit,
@@ -627,19 +636,19 @@ class ProjectDeploymentStore:
         cursor: str | None = None,
         limit: int = 50,
     ) -> tuple[tuple[DeploymentOperation, ...], str | None]:
-        if deployment_id is not None and cursor is None:
-            return self.observe_operation_pages((deployment_id,), limit_per_deployment=limit)[deployment_id]
-        records = [record for record in self._iter_current_operations()
-                   if deployment_id is None or record.deployment_id == deployment_id]
+        if deployment_id is not None:
+            return self.observe_operation_pages(
+                (deployment_id,), limit_per_deployment=limit, cursor=cursor,
+            )[deployment_id]
         return _page(
-            records,
+            tuple(self._iter_current_operations()),
             key=lambda item: item.operation_id,
             cursor=cursor,
             limit=limit,
         )
 
     def observe_operation_pages(
-        self, deployment_ids: Sequence[str], *, limit_per_deployment: int,
+        self, deployment_ids: Sequence[str], *, limit_per_deployment: int, cursor: str | None = None,
     ) -> dict[str, tuple[tuple[DeploymentOperation, ...], str | None]]:
         from adaos.services.registry.owner_relation_observation import OwnerRelationObservationUnavailable
         from .operation_observation import OperationObservationIndex
@@ -648,14 +657,15 @@ class ProjectDeploymentStore:
         if not records:
             return {}
         limit = min(200, max(1, int(limit_per_deployment)))
+        after = _decode_cursor(cursor)
         try:
-            observed = OperationObservationIndex(self).read(tuple(records), limit_per_scope=limit + 1)
+            observed = OperationObservationIndex(self).read(tuple(records), limit_per_scope=limit + 1, after_ref=after)
         except OwnerRelationObservationUnavailable:
             observed = None
         if (observed is not None and not observed.unavailable
                 and all(len(observed.records[identity]) > limit for identity in observed.partial)):
             return {
-                identity: _page(values, key=lambda operation: operation.operation_id, cursor=None, limit=limit)
+                identity: _page(values, key=lambda operation: operation.operation_id, cursor=cursor, limit=limit)
                 for identity, values in observed.records.items()
             }
         # An unprepared, interrupted or dirty relation retains the existing
@@ -664,7 +674,7 @@ class ProjectDeploymentStore:
             if record.deployment_id in records:
                 records[record.deployment_id].append(record)
         return {
-            identity: _page(values, key=lambda operation: operation.operation_id, cursor=None, limit=limit)
+            identity: _page(values, key=lambda operation: operation.operation_id, cursor=cursor, limit=limit)
             for identity, values in records.items()
         }
 

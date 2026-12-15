@@ -55,8 +55,10 @@ class ActivationObservationIndex(OwnerRelationObservationIndex[ComponentActivati
             logger=_LOG,
         )
 
-    def read(self, deployment_ids: Sequence[str], *, limit_per_deployment: int) -> ActivationObservations | None:
-        observed = super().read(deployment_ids, limit_per_scope=limit_per_deployment)
+    def read(
+        self, deployment_ids: Sequence[str], *, limit_per_deployment: int, after_ref: str | None = None,
+    ) -> ActivationObservations | None:
+        observed = super().read(deployment_ids, limit_per_scope=limit_per_deployment, after_ref=after_ref)
         if observed is None:
             return None
         return ActivationObservations(observed.records, observed.partial, observed.unavailable, observed.profile, observed.cut)
