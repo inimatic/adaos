@@ -2005,7 +2005,8 @@ def test_admin_update_status_includes_runtime_identity(monkeypatch) -> None:
 
 
 
-def test_candidate_runtime_can_be_promoted_to_active(monkeypatch) -> None:
+@pytest.mark.parametrize("concurrent_retry", [False, True])
+def test_candidate_runtime_can_be_promoted_to_active(monkeypatch, concurrent_retry) -> None:
     monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "candidate")
     monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "0")
     monkeypatch.setenv("ADAOS_RUNTIME_INSTANCE_ID", "rt-b-c-abcdef12")
@@ -2021,6 +2022,9 @@ def test_candidate_runtime_can_be_promoted_to_active(monkeypatch) -> None:
     reconnect_calls: list[tuple[str | None, str | None, bool]] = []
     service_start_reasons: list[str] = []
     call_order: list[str] = []
+    reconnect_entered = asyncio.Event()
+    finish_reconnect = asyncio.Event()
+    monkeypatch.setattr(api_server.app.state, "runtime_promotion_lock", asyncio.Lock(), raising=False)
     from adaos.services import autostart
 
     class _ServiceSupervisor:
@@ -2045,6 +2049,9 @@ def test_candidate_runtime_can_be_promoted_to_active(monkeypatch) -> None:
         assert api_server.runtime_transition_role() == "active"
         assert api_server.runtime_shared_state_write_authorized() is False
         reconnect_calls.append((transport, url_override, wait_for_authority))
+        if concurrent_retry:
+            reconnect_entered.set()
+            await finish_reconnect.wait()
         return {"ok": True, "accepted": True, "authority": {"required": True, "ready": True}}
 
     monkeypatch.setattr(api_server, "get_service_supervisor", lambda: _ServiceSupervisor())
@@ -2067,11 +2074,29 @@ def test_candidate_runtime_can_be_promoted_to_active(monkeypatch) -> None:
 
     monkeypatch.setattr(api_server, "_start_application_registry_projection_epoch", open_projection)
 
-    payload = asyncio.run(
-        api_server.admin_runtime_promote_active(
-            api_server.RuntimePromoteActiveRequest(reason="test.cutover", reconnect_hub_root=True)
-        )
-    )
+    body = api_server.RuntimePromoteActiveRequest(reason="test.cutover", reconnect_hub_root=True)
+
+    async def promote():
+        if not concurrent_retry:
+            return await api_server.admin_runtime_promote_active(body)
+        first = asyncio.create_task(api_server.admin_runtime_promote_active(body))
+        await asyncio.wait_for(reconnect_entered.wait(), timeout=5.0)
+        retry_started = asyncio.Event()
+
+        async def retry():
+            retry_started.set()
+            return await api_server.admin_runtime_promote_active(body)
+
+        second = asyncio.create_task(retry())
+        await asyncio.wait_for(retry_started.wait(), timeout=5.0)
+        assert not second.done()
+        finish_reconnect.set()
+        result, repeated = await asyncio.gather(first, second)
+        assert repeated["ok"] and repeated["accepted"] is False
+        assert repeated["runtime"]["shared_state_write_authorized"] is True
+        return result
+
+    payload = asyncio.run(promote())
 
     assert payload["ok"] is True
     assert payload["accepted"] is True
@@ -2335,6 +2360,15 @@ def test_promote_active_is_idempotent_for_active_runtime(monkeypatch) -> None:
     assert payload["accepted"] is False
     assert payload["runtime"]["transition_role"] == "active"
     assert payload["runtime"]["admin_mutation_allowed"] is True
+
+
+def test_promote_active_reports_an_incomplete_authority_handoff(monkeypatch) -> None:
+    monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "active")
+    monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "0")
+    with pytest.raises(HTTPException) as pending:
+        asyncio.run(api_server.admin_runtime_promote_active(api_server.RuntimePromoteActiveRequest()))
+    assert pending.value.status_code == 503
+    assert pending.value.detail["error"] == "runtime_authority_promotion_pending"
 
 
 def test_candidate_runtime_promotion_rejects_missing_hub_root_authority(monkeypatch) -> None:

@@ -2333,6 +2333,7 @@ async def _runtime_context(app: FastAPI):
         app.state.shutdown_lifecycle_scope = "subnet"
         app.state.shutdown_request_id = None
         app.state.shutdown_stopping_emitted = False
+        app.state.runtime_promotion_lock = asyncio.Lock()
         app.state.runtime_boot_readiness = {
             "state": "initializing",
             "ready": False,
@@ -4564,9 +4565,20 @@ async def admin_update_reconcile(body: CoreUpdateReconcileRequest):
 
 @app.post("/api/admin/runtime/promote-active", dependencies=[Depends(require_token)])
 async def admin_runtime_promote_active(body: RuntimePromoteActiveRequest):
+    promotion_lock = getattr(app.state, "runtime_promotion_lock", None)
+    if promotion_lock is None:
+        promotion_lock = asyncio.Lock()
+        app.state.runtime_promotion_lock = promotion_lock
+    async with promotion_lock:
+        return await _promote_runtime_to_active(body)
+
+
+async def _promote_runtime_to_active(body: RuntimePromoteActiveRequest):
     info = _runtime_identity_public_payload()
     current_role = str(info.get("transition_role") or "active").strip().lower() or "active"
     if current_role == "active":
+        if not runtime_shared_state_write_authorized():
+            raise HTTPException(status_code=503, detail={"ok": False, "error": "runtime_authority_promotion_pending"})
         return {
             "ok": True,
             "accepted": False,
