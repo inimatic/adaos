@@ -10142,6 +10142,7 @@ async def _ensure_room_effective_materialized(
             )):
                 raise ApplicationReleaseChanged()
         runtime = WebspaceScenarioRuntime()
+        resolve_started = time.perf_counter()
         await runtime.resolve_materialized_payload_async(
             webspace_id,
             scenario_id=expected_scenario,
@@ -10153,6 +10154,8 @@ async def _ensure_room_effective_materialized(
             # store a second time before first paint.
             operational_ydoc=ydoc,
         )
+        resolve_wall_ms = round((time.perf_counter() - resolve_started) * 1000, 3)
+        worker = getattr(runtime, "_last_worker_diagnostics", None) or {}
         payload = getattr(runtime, "_last_materialized_payload", None)
         if not isinstance(payload, Mapping) or not payload:
             raise RuntimeError("room_bootstrap_resolver_missing_payload")
@@ -10179,6 +10182,7 @@ async def _ensure_room_effective_materialized(
             raise RuntimeError(
                 str(apply_result.get("error") or "room_bootstrap_effective_branches_not_ready")
             )
+        finalize_started = time.perf_counter()
         ready_result = await _finalize_materialized_room_bootstrap(
             webspace_id,
             ystore,
@@ -10187,6 +10191,7 @@ async def _ensure_room_effective_materialized(
             space=str((seed_result or {}).get("space") or "workspace"),
             mode="resolved_payload",
         )
+        finalize_wall_ms = round((time.perf_counter() - finalize_started) * 1000, 3)
         if seed_result is not None:
             seed_result.update(
                 {
@@ -10199,6 +10204,10 @@ async def _ensure_room_effective_materialized(
                     ),
                     "room_effective_materialized_bytes": len(update or b""),
                     "room_bootstrap_marker_persisted": bool(ready_result.get("persisted")),
+                    "room_resolver_wall_ms": resolve_wall_ms,
+                    "room_resolver_worker_elapsed_ms": worker.get("elapsed_ms"),
+                    "room_resolver_worker_init_ms": worker.get("init_ms"),
+                    "room_bootstrap_finalize_wall_ms": finalize_wall_ms,
                     "room_resolver_timings_ms": dict(runtime._last_rebuild_timings_ms or {}),
                     "room_payload_apply_timings_ms": dict(apply_result.get("phase_timings_ms") or {}),
                 }
@@ -10209,10 +10218,16 @@ async def _ensure_room_effective_materialized(
         except Exception:
             pass
         _ylog.info(
-            "YRoom effective branches materialized before open webspace=%s persisted=%s bytes=%d resolver_phases=%s apply_phases=%s",
+            "YRoom effective branches materialized before open webspace=%s persisted=%s bytes=%d "
+            "resolve_wall_ms=%.3f worker_elapsed_ms=%s worker_init_ms=%s finalize_wall_ms=%.3f "
+            "resolver_phases=%s apply_phases=%s",
             webspace_id,
             bool(update),
             len(update or b""),
+            resolve_wall_ms,
+            worker.get("elapsed_ms"),
+            worker.get("init_ms"),
+            finalize_wall_ms,
             json.dumps(dict(runtime._last_rebuild_timings_ms or {}), ensure_ascii=True, sort_keys=True),
             json.dumps(dict(apply_result.get("phase_timings_ms") or {}), ensure_ascii=True, sort_keys=True),
         )
