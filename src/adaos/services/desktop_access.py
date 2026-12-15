@@ -17,6 +17,7 @@ import time
 from typing import Any, Iterable, Mapping, TYPE_CHECKING
 
 from adaos.domain.personalization_access import Grant, GrantConstraint, ScopeRef, SubjectRef
+from adaos.services.application_operation_projection import APPLICATION_DASHBOARD_CHANGED_TOPIC
 from adaos.services.personalization_access import PersonalizationAccessService, PersonalizationAccessError
 from adaos.services.policy.caller import CallerAccessDenied
 from adaos.services.runtime_identity import runtime_instance_id
@@ -968,6 +969,10 @@ def desktop_event_allowed(principal: DesktopPrincipal | None, message: Mapping[s
     target = target or topic_target
     try:
         policy = DesktopAccessService()
+        if kind == APPLICATION_DASHBOARD_CHANGED_TOPIC:
+            with policy.access.read_batch():
+                subject, _ = policy.invocation_subject(principal)
+            return subject == policy.access.owner
         return policy.allowed(principal, target or None, administer=not bool(target)) and (
             not topic_target or topic_target == target or policy.allowed(principal, topic_target))
     except (PermissionError, ValueError, RuntimeError):

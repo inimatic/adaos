@@ -7,6 +7,7 @@ import os
 import platform
 import shutil
 import time
+from contextvars import Context
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import RLock, Thread
@@ -740,6 +741,23 @@ def _publisher(ctx: AgentContext, topic: str):
     return publish
 
 
+def _application_operation_publisher(ctx: AgentContext):
+    from adaos.services.application_operation_projection import APPLICATION_DASHBOARD_CHANGED_TOPIC
+
+    publish_operation = _publisher(ctx, "application.operation.changed")
+    notify_dashboard = _publisher(ctx, APPLICATION_DASHBOARD_CHANGED_TOPIC)
+
+    def publish(payload: Mapping[str, Any]) -> None:
+        publish_operation(payload)
+        operation = payload["operation"]
+        if operation["kind"] in {"install", "update"} and operation["status"] != "planned":
+            # The browser only needs an address at which to reread current facts.
+            # Avoid carrying the mutation's invocation metadata into this event.
+            Context().run(notify_dashboard, {"application_id": operation["application_id"]})
+
+    return publish
+
+
 _configure_lock = RLock()
 _configured_key = ""
 _configured_authoritative = False
@@ -1001,9 +1019,7 @@ def configure_default_distributed_runtimes(
                 workspace_root=Path(current.paths.workspace_dir()),
             )
         )
-        register_application_operation_publisher(
-            _publisher(ctx=current, topic="application.operation.changed")
-        )
+        register_application_operation_publisher(_application_operation_publisher(current))
         subnet_id = str(conf.subnet_id)
         subnet_ref = subnet_id if subnet_id.startswith("subnet:") else f"subnet:{subnet_id}"
         zone_id = str(getattr(conf, "zone_id", None) or "local")

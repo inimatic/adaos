@@ -484,6 +484,24 @@ def test_bad_desktop_credential_never_falls_back_to_owner_node_token(authority, 
     assert client.get('/api/node/yjs/webspaces/a', headers=headers).status_code == 401
 
 
+def test_operation_dashboard_change_reaches_only_the_current_desktop_owner(authority):
+    from adaos.services.application_operation_projection import APPLICATION_DASHBOARD_CHANGED_TOPIC
+
+    owner = DesktopPrincipal(authority.access.owner)
+    visitor = DesktopPrincipal(SubjectRef("user", "visitor"))
+    authority.share(owner, "b", visitor.actor)
+    session = SubjectRef("session", "operation-dashboard-owner")
+    authority.access.put_session(SessionKey(session_id=session.id, key_id="paired", subject=owner.actor))
+    paired = DesktopPrincipal(session, session.id)
+    message = {"kind": APPLICATION_DASHBOARD_CHANGED_TOPIC, "payload": {"application_id": "calendar"}}
+
+    assert desktop_event_allowed(owner, message)
+    assert desktop_event_allowed(paired, message)
+    assert not desktop_event_allowed(visitor, message)
+    authority.access.revoke_session(session.id, actor=owner.actor)
+    assert not desktop_event_allowed(paired, message)
+
+
 def test_raw_ws_p2p_commands_cannot_wrap_system_events_or_spoof_target(authority):
     visitor = DesktopPrincipal(SubjectRef('user', 'visitor'))
     authority.share(DesktopPrincipal(authority.access.owner), 'b', visitor.actor)

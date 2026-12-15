@@ -33,9 +33,9 @@ def browser_application_dashboard(model: Mapping[str, Any], *, administrative_co
     if operation:
         task = operation.get("task") or {}
         lifecycle_operation = (model.get("lifecycle") or {}).get("operation") or {}
-        code = ((lifecycle_operation.get("execution_failure") or {}).get("code")
-                if operation.get("operation_id") and operation.get("operation_id") == lifecycle_operation.get("operation_id")
-                else None)
+        code = operation.get("reason_code")
+        if code is None and operation.get("operation_id") and operation.get("operation_id") == lifecycle_operation.get("operation_id"):
+            code = (lifecycle_operation.get("execution_failure") or {}).get("code")
         progress = {
             **fields(operation, "action", "status", "phase", "target_version"),
             **({"reason_code": code} if isinstance(code, str) and _REASON_CODE.fullmatch(code) else {}),

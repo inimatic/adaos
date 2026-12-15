@@ -372,6 +372,27 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
                     if transition_id.startswith("application-beta:") else "select_runtime",
                     "status": transition.get("status"), "target_version": transition.get("target_version"),
                     "phase": transition.get("phase"), "task": runtime_transition_task(transition)}
+    elif operation.get("kind") in {"install", "update"} and operation.get("operation_id"):
+        status = operation.get("status")
+        target = operation.get("release_digest")
+        if (status in {"applying", "reconciling", "unknown", "failed", "cancelled", "succeeded"}
+                and not operation.get("superseded_by_runtime")
+                and (status != "succeeded" or (target and target == usage["installed_release_digest"]))):
+            task = operation_task(operation)
+            error = operation.get("error") or {}
+            reason_code = None
+            if status == "unknown":
+                reason_code = "operation_outcome_unknown"
+            elif status == "failed":
+                reason_code = {"review": error.get("code"), "admission": "release_admission_failed"}.get(
+                    error.get("phase")) or "operation_failed"
+            phase = operation.get("phase")
+            progress = {
+                "operation_id": operation["operation_id"], "action": operation["kind"], "status": status,
+                "release_digest": target, "source_version": operation.get("source_version"),
+                "target_version": operation.get("target_version"),
+                "phase": phase if phase != status else None, "reason_code": reason_code, "task": task,
+            }
     result = {"schema": "adaos.application.dashboard.v1", "application_id": application.get("application_id"),
             "lifecycle_revision": lifecycle.get("revision"), "observed_at": lifecycle.get("observed_at"),
             "freshness": lifecycle.get("freshness", "observed"),
@@ -386,8 +407,8 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
             "plan_review": operation.get("review") if operation.get("status") == "planned" else None,
             "groups": [{"id": scope, "position_ids": [p["id"] for p in positions if p["scope"] == scope]}
                        for scope in ("private", "public") if any(p["scope"] == scope for p in positions)],
-            "operation": {**progress, "source_version": transition.get("source_version") or runtime.get("version"),
-                          "stable_version": stable.get("version")} if progress else None,
+            "operation": {"source_version": transition.get("source_version") or runtime.get("version"),
+                          "stable_version": stable.get("version"), **progress} if progress else None,
             "read_only": True}
     if public_channels is not None:
         result["public_channel_status"] = {name: observation["state"] for name, observation in public_channels.items()}

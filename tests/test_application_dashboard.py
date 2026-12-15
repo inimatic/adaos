@@ -56,6 +56,50 @@ def dashboard_model():
                                                       "application_catalog_publication": {"release_digest": "stable"}}}}
 
 
+def test_dashboard_current_installation_result_does_not_change_selected_beta():
+    model = dashboard_model()
+    model["lifecycle"].pop("transition")
+    model["installed_release"] = release("1.2.0", "installed")
+    operation = model["lifecycle"]["operation"] = {
+        "operation_id": "appop.update", "kind": "update", "status": "succeeded", "release_digest": "installed",
+        "source_version": "1.1.0", "target_version": "1.2.0", "phase": "committed_refresh_pending",
+    }
+    result = project_application_dashboard(model, local_subnet_ref="subnet:owner")
+
+    assert result["runtime"]["selected_release_digest"] == "local-beta"
+    assert result["operation"]["release_digest"] == result["runtime"]["installed_release_digest"] == "installed"
+    assert result["operation"]["source_version"] == "1.1.0"
+    assert result["operation"]["task"]["status"] == "completed"
+    assert result["operation"]["phase"] == "committed_refresh_pending"
+
+    operation["release_digest"] = "superseded-installation"
+    assert project_application_dashboard(model, local_subnet_ref="subnet:owner")["operation"] is None
+    operation["status"] = "planned"
+    assert project_application_dashboard(model, local_subnet_ref="subnet:owner")["operation"] is None
+
+
+def test_paired_dashboard_publishes_review_failure_code_without_internal_details():
+    from adaos.services.applications.dashboard_browser import browser_application_dashboard
+
+    model = dashboard_model()
+    model["lifecycle"].pop("transition")
+    operation = model["lifecycle"]["operation"] = {
+        "operation_id": "appop.update", "kind": "update", "status": "failed", "release_digest": "new-installation",
+        "target_version": "1.2.0", "error": {"phase": "review", "code": "component_conflicts_review_changed",
+                                           "message": "private dependency information"},
+    }
+    model["dashboard"] = project_application_dashboard(model, local_subnet_ref="subnet:owner")
+
+    result = browser_application_dashboard(model)["dashboard"]["operation"]
+    assert result["reason_code"] == "component_conflicts_review_changed"
+    assert result["action"] == "update" and result["task"]["status"] == "failed"
+    assert "private dependency information" not in str(result)
+    assert "operation_id" not in result and "release_digest" not in result
+
+    operation["superseded_by_runtime"] = True
+    assert project_application_dashboard(model, local_subnet_ref="subnet:owner")["operation"] is None
+
+
 @pytest.mark.parametrize("published_version,behind", [
     ("0.3.51", True), ("0.3.49", False), ("0.3.9", False), ("unknown", False),
 ])

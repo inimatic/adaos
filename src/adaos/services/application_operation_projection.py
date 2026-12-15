@@ -11,6 +11,9 @@ from typing import Any
 from adaos.services.operation_registry import _DIGEST, _STAGES, _identifier
 
 
+APPLICATION_DASHBOARD_CHANGED_TOPIC = "core.application.dashboard.changed"
+
+
 def automatic_update_blockers(plan: Mapping[str, Any]) -> list[str]:
     """Return reasons that require a human-reviewed update instead."""
     blockers: list[str] = []
