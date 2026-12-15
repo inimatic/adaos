@@ -190,6 +190,8 @@ class ProjectDeploymentStore:
         actor_ref: str,
         reason: str,
     ) -> DeploymentRevision:
+        from .catalog_observation import DEPLOYMENT_CATALOG, DeploymentCatalogObservationIndex
+
         with mutation_lock(self.lock_path, timeout_s=30.0):
             try:
                 previous = self.get_deployment(desired.deployment_id)
@@ -223,15 +225,20 @@ class ProjectDeploymentStore:
             )
             root = self._deployment_root(desired.deployment_id)
             revision_path = root / "revisions" / f"{desired.revision:020d}.json"
-            if revision_path.exists():
+            revision_exists = revision_path.exists()
+            if revision_exists:
                 existing = _read_mapping(revision_path)
                 if existing != revision.to_dict():
                     raise ProjectDeploymentStoreError(
                         "immutable deployment revision already exists with different content"
                     )
-            else:
+            catalog = DeploymentCatalogObservationIndex(self) if previous is None else None
+            token = catalog.begin(DEPLOYMENT_CATALOG) if catalog is not None else None
+            if not revision_exists:
                 atomic_write_json(revision_path, revision.to_dict())
             atomic_write_json(root / "current.json", desired.to_dict())
+            if catalog is not None:
+                catalog.finish(token, desired)
             self._audit(
                 "deployment.revision.saved",
                 deployment_id=desired.deployment_id,
@@ -244,17 +251,36 @@ class ProjectDeploymentStore:
     def list_deployments(
         self, *, cursor: str | None = None, limit: int = 50
     ) -> tuple[tuple[ProjectDeployment, ...], str | None]:
-        records: list[ProjectDeployment] = []
+        from adaos.services.registry.owner_relation_observation import OwnerRelationObservationUnavailable
+        from .catalog_observation import DEPLOYMENT_CATALOG, DeploymentCatalogObservationIndex
+
+        size = min(200, max(1, int(limit)))
+        after = _decode_cursor(cursor)
+        try:
+            observed = DeploymentCatalogObservationIndex(self).read(
+                (DEPLOYMENT_CATALOG,), limit_per_scope=size + 1, after_ref=after,
+            )
+        except OwnerRelationObservationUnavailable:
+            observed = None
+        if observed is not None and not observed.unavailable:
+            records = observed.records[DEPLOYMENT_CATALOG]
+            if DEPLOYMENT_CATALOG not in observed.partial or len(records) > size:
+                return _page(records, key=lambda item: item.deployment_id, cursor=cursor, limit=size)
+        return _page(
+            tuple(self._iter_current_deployments()),
+            key=lambda item: item.deployment_id,
+            cursor=cursor,
+            limit=size,
+        )
+
+    def _iter_current_deployments(self) -> Iterator[ProjectDeployment]:
         root = self.root / "deployments"
         if root.is_dir():
             for path in root.glob("*/current.json"):
-                records.append(ProjectDeployment.from_mapping(_read_mapping(path)))
-        return _page(
-            records,
-            key=lambda item: item.deployment_id,
-            cursor=cursor,
-            limit=limit,
-        )
+                deployment = ProjectDeployment.from_mapping(_read_mapping(path))
+                if path.parent.name != _token(deployment.deployment_id):
+                    raise ProjectDeploymentStoreError("deployment path identity mismatch")
+                yield deployment
 
     def put_plan(self, plan: DeploymentPlan) -> DeploymentPlan:
         path = self.root / "plans" / f"{str(plan.plan_digest).split(':', 1)[1]}.json"
@@ -347,6 +373,10 @@ class ProjectDeploymentStore:
     def operation_inventory_revision(self) -> tuple[int, int] | None:
         """Track operation directory membership; state updates replace the addressed current file."""
         return self._inventory_directory_revision("operations")
+
+    def deployment_catalog_inventory_revision(self) -> tuple[int, int] | None:
+        """Track deployment membership independently of native desired revisions."""
+        return self._inventory_directory_revision("deployments")
 
     def _inventory_directory_revision(self, directory: str) -> tuple[int, int] | None:
         try:

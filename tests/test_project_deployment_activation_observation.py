@@ -15,6 +15,9 @@ from adaos.services.project_deployment.activation_observation import (
     reconcile_activation_observation,
 )
 from adaos.services.project_deployment.authorization import DeploymentPrincipal
+from adaos.services.project_deployment.catalog_observation import (
+    DeploymentCatalogObservationIndex, reconcile_deployment_catalog_observation,
+)
 from adaos.services.project_deployment.operation_observation import (
     OperationObservationIndex, reconcile_operation_observation,
 )
@@ -199,6 +202,49 @@ def test_interrupted_operation_index_update_preserves_native_result_and_is_repai
     assert reconcile_operation_observation(owner) == {"status": "ready", "operation_refs": 1}
     monkeypatch.setattr(store, "_iter_current_operations", fail_scan)
     assert store.list_operations(deployment_id=operation.deployment_id) == ((operation,), None)
+
+
+def test_desired_catalog_pages_use_current_revisions_without_inventory_reads(tmp_path, monkeypatch):
+    store = ProjectDeploymentStore(state_dir=tmp_path)
+    index = DeploymentCatalogObservationIndex(store)
+    assert index.rebuild()["deployment_refs"] == 0
+    for application in ("first", "second", "third"):
+        store.save_deployment(desired(application), expected_revision=0, actor_ref="fixture", reason="fixture")
+    generation = index.diagnostics()["generation"]
+    updated = replace(desired("second"), revision=2, release_digest=PACKAGE)
+    store.save_deployment(updated, expected_revision=1, actor_ref="fixture", reason="fixture")
+    assert index.diagnostics()["generation"] == generation
+    monkeypatch.setattr(store, "_iter_current_deployments", fail_scan)
+    principal = DeploymentPrincipal.create(actor_ref="skill:fixture", permissions=("project.deployment.inspect",))
+    runtime = SimpleNamespace(store=store)
+    first, cursor = ProjectDeploymentRuntime.list_deployments(runtime, principal=principal, limit=1)
+    assert first == (desired("first"),) and cursor
+    second, continuation = ProjectDeploymentRuntime.list_deployments(
+        runtime, principal=principal, cursor=cursor, limit=1,
+    )
+    assert second == (updated,) and continuation
+    projection = build_project_deployment_projection(store, cursor=cursor, limit=1)
+    assert projection["next_cursor"] == continuation
+    assert projection["items"][0]["desired"]["release_digest"] == updated.release_digest
+
+
+def test_catalog_recovers_interrupted_new_deployment_membership(tmp_path, monkeypatch):
+    from adaos.services import runtime_identity
+
+    store = ProjectDeploymentStore(state_dir=tmp_path)
+    index = DeploymentCatalogObservationIndex(store)
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    assert reconcile_deployment_catalog_observation(owner)["status"] == "ready"
+    target = desired("interrupted")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(DeploymentCatalogObservationIndex, "finish", lambda *_args, **_kwargs: None)
+        store.save_deployment(target, expected_revision=0, actor_ref="fixture", reason="fixture")
+    assert index.work_state() == "repair"
+    assert store.list_deployments() == ((target,), None)
+    assert reconcile_deployment_catalog_observation(owner) == {"status": "ready", "deployment_refs": 1}
+    monkeypatch.setattr(store, "_iter_current_deployments", fail_scan)
+    assert store.list_deployments() == ((target,), None)
 
 
 def test_mutations_update_addressed_relation_without_rebuilding(observed, monkeypatch):
