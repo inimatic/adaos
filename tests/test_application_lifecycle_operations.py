@@ -272,7 +272,9 @@ def test_finalize_recovery_delegates_stateful_no_effect_proof_to_data_lifecycle(
         application_id='example', legacy_project_id='example',
         publisher_ref='subnet:owner')
     store = SimpleNamespace(
-        list_applications=lambda: [application],
+        list_source_applications=lambda kind, project_id, *, require_addressed: (
+            (application,) if (kind, project_id) == ("project", application.legacy_project_id) else ()
+        ),
         get_release=lambda *_: SimpleNamespace(project_release=object()),
         get_installation=lambda *_: SimpleNamespace(
             status='active', installed_release_digest=stable_digest),

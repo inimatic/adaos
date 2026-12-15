@@ -7,8 +7,11 @@ from .lifecycle_operations import ApplicationLifecycleOperations
 from .materialization import request_materialization
 
 
-def _application_for_project(service, project_id):
-    matches = [a for a in service.store.list_applications() if a.legacy_project_id == project_id]
+def _application_for_project(owner, service, project_id):
+    matches = service.store.list_source_applications(
+        "project", project_id,
+        require_addressed=bool(getattr(owner, "application_registry_profile_required", False)),
+    )
     if len(matches) != 1:
         raise ValueError("Recovery requires exactly one Application for the immutable Project")
     return matches[0]
@@ -30,7 +33,7 @@ def cancel_local_finalize_before_effects(owner, candidate_id: str, *, release_di
     operations = ApplicationLifecycleOperations(owner)
     operations._authorize(actor_ref, subnet_ref, capability, "applications.recover")
     runtime = NativeTrialRuntime._resolve_immutable(owner, candidate_id, release_digest, for_data_recovery=True)
-    application = _application_for_project(service, runtime.project_id)
+    application = _application_for_project(owner, service, runtime.project_id)
     if application.publisher_ref.lower() != subnet_ref.lower():
         raise PermissionError("Only the local publisher may cancel its Finalize")
     release = service.store.get_release(application.application_id, release_digest).project_release
@@ -83,13 +86,12 @@ def abort_local_trial_preparation(owner, candidate_id: str, *, release_digest: s
 
     if not actor_ref.strip():
         raise ValueError("Recovery requires an actor")
+    operations._authorize(actor_ref, subnet_ref, capability, "applications.recover")
     runtime = NativeTrialRuntime._resolve_immutable(owner, candidate_id, release_digest, for_data_recovery=True)
     path = runtime.root / ".adaos/releases" / f"{runtime.release_digest.split(':')[1]}.json"
     release = ProjectRelease.from_mapping(json.loads(path.read_text(encoding="utf-8"))).seal()
-    application = _application_for_project(service, release.project_id)
-    subnet = subnet_ref
-    operations._authorize(actor_ref, subnet_ref, capability, "applications.recover")
-    if application.publisher_ref.lower() != subnet.lower():
+    application = _application_for_project(owner, service, release.project_id)
+    if application.publisher_ref.lower() != subnet_ref.lower():
         raise ValueError("Only the local publisher may recover its Beta preparation")
     binding_path = runtime.root / ".adaos/data-transition.json"
     if not binding_path.is_file():
@@ -99,14 +101,14 @@ def abort_local_trial_preparation(owner, candidate_id: str, *, release_digest: s
         # Prove those negatives and retire only the exact activation record;
         # attempting to reconstruct a lifecycle here would repeat the original
         # admission failure and make the failed Candidate unrecoverable.
-        selections = service.store.list_selected_runtime_editions()
-        if any(
-            item.application_id == application.application_id
-            and (
-                item.release_digest == release_digest
-                or item.runtime_root_ref == f"trial:{candidate_id}"
-            )
-            for item in selections
+        channel = service.store.read_application_runtime_channel(
+            application.application_id,
+            require_addressed=bool(getattr(owner, "application_registry_profile_required", False)),
+        )
+        selected = channel.selected_edition
+        if selected is not None and (
+            selected.release_digest == release_digest
+            or selected.runtime_root_ref == f"trial:{candidate_id}"
         ):
             raise ValueError(
                 "Trial runtime selection exists without a data-transition binding"
@@ -196,6 +198,7 @@ def retire_failed_local_publication_preflight(owner, candidate_id: str, *, relea
 
     if not actor_ref.strip():
         raise ValueError("Recovery requires an actor")
+    operations._authorize(actor_ref, subnet_ref, capability, "applications.recover")
     runtime = NativeTrialRuntime._resolve_immutable(owner, candidate_id, release_digest, for_data_recovery=True)
     release_path = (
         runtime.root
@@ -205,10 +208,8 @@ def retire_failed_local_publication_preflight(owner, candidate_id: str, *, relea
     release = ProjectRelease.from_mapping(
         json.loads(release_path.read_text(encoding="utf-8"))
     ).seal()
-    application = _application_for_project(service, release.project_id)
-    subnet = subnet_ref
-    operations._authorize(actor_ref, subnet_ref, capability, "applications.recover")
-    if application.publisher_ref.lower() != subnet.lower():
+    application = _application_for_project(owner, service, release.project_id)
+    if application.publisher_ref.lower() != subnet_ref.lower():
         raise ValueError("Only the local publisher may recover its Stable preflight")
     lifecycle = bind_local_data_lifecycle(owner, runtime, release, application_id=application.application_id)
     metadata = Path(owner.paths.workspace_dir()) / ".adaos"

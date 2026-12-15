@@ -1176,8 +1176,22 @@ def test_rejected_archived_completed_beta_restores_predecessor_selection(setup):
 
 def test_sdk_aborts_exact_trial_rejected_before_data_transition(setup, monkeypatch):
     from adaos.sdk.builder import applications
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 
     owner, service, old, new, activations, _lock = setup
+    store = service.store
+    application = store.get_application("sample")
+    other = store.save_application(
+        replace(application, application_id="another", legacy_project_id="another", slug="another"),
+        expected_revision=0,
+    )
+    navigation = store._navigation_projection()
+    navigation.rebuild(store)
+    monkeypatch.setattr(owner, "application_registry_profile_required", True, raising=False)
+    monkeypatch.setattr(ApplicationStore, "list_applications",
+                        lambda self: pytest.fail("exact recovery scanned all Application definitions"))
+    monkeypatch.setattr(ApplicationStore, "list_selected_runtime_editions",
+                        lambda self: pytest.fail("exact recovery scanned all runtime channels"))
     monkeypatch.setattr(applications, "_ctx", lambda: owner)
     monkeypatch.setattr(applications, "_local_subnet_ref", lambda: "subnet:home")
     monkeypatch.setattr(
@@ -1186,11 +1200,22 @@ def test_sdk_aborts_exact_trial_rejected_before_data_transition(setup, monkeypat
         lambda _application_id: {"ok": True, "webspaces": {}},
     )
 
-    result = applications.abort_local_trial_preparation(
-        "candidate-sample",
-        release_digest=new.release_digest,
-        actor_ref="user:owner",
-    )
+    def abort():
+        return applications.abort_local_trial_preparation(
+            "candidate-sample", release_digest=new.release_digest, actor_ref="user:owner",
+        )
+
+    pending = navigation.begin_definition(application.application_id, application)
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_projection_pending"):
+        abort()
+    assert activations.load("candidate-sample")["status"] == "active"
+    navigation.finish_definition(pending, application)
+
+    other_pending = navigation.begin_definition(other.application_id, other)
+    try:
+        result = abort()
+    finally:
+        navigation.finish_definition(other_pending, other)
 
     assert result["status"] == "aborted_before_data_transition"
     assert activations.load("candidate-sample")["status"] == "failed"
