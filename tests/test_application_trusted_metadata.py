@@ -111,6 +111,33 @@ def _verify(client: TrustedMetadataClient, bundle, *, now: datetime = NOW):
     )
 
 
+def test_publisher_scoped_metadata_keeps_its_identity_across_rotation(tmp_path: Path):
+    roles = ("root", "targets", "snapshot", "freshness")
+    publisher = "subnet:publisher"
+    authority = TrustedMetadataAuthority(tmp_path / "metadata", publisher_ref=publisher,
+        signers={role: MetadataSigner.generate(role) for role in roles})
+    target = _target(authority)
+    first = authority.publish([target], now=NOW)
+    pin = authority.signers["root"].key_id
+    client = TrustedMetadataClient(tmp_path / "accepted.json", pinned_root_key_id=pin, pinned_publisher_ref=publisher)
+    accepted = client.verify_catalog(first, now=NOW)
+    assert first["root"]["signed"]["publisher_ref"] == publisher and accepted.targets == (target,)
+
+    other = TrustedMetadataClient(tmp_path / "wrong-publisher.json", pinned_root_key_id=pin, pinned_publisher_ref="subnet:other")
+    with pytest.raises(TrustedMetadataError, match="pinned publisher scope"):
+        other.verify_catalog(first, now=NOW)
+    assert other.accepted_bundle_digest() is None
+    with pytest.raises(TrustedMetadataError, match="target belongs to another publisher"):
+        authority.publish([{**target, "publisher_ref": "subnet:other"}], now=NOW + timedelta(minutes=1))
+    assert authority.current() == first
+
+    rotated_at = NOW + timedelta(minutes=2)
+    authority.rotate_keys({role: MetadataSigner.generate(role) for role in roles}, now=rotated_at)
+    next_bundle = authority.publish([target], now=rotated_at)
+    assert next_bundle["root"]["signed"]["publisher_ref"] == publisher
+    assert client.verify_catalog(next_bundle, now=rotated_at).targets == (target,)
+
+
 def test_signed_metadata_bundle_verifies_and_rejects_rollback_and_mix(tmp_path: Path) -> None:
     authority = _authority(tmp_path)
     client = _client(tmp_path, authority)
@@ -359,11 +386,14 @@ def test_federated_public_facts_require_the_pinned_root_and_an_unambiguous_targe
     federation = ApplicationRegistryProjection(tmp_path / "receiver").federation
     with pytest.raises(TrustedMetadataError, match="pinned root key"):
         federation.import_catalog(root, foreign.publish((public,), now=NOW), now=NOW)
+    assert federation.import_catalog(root, authority.publish((public,), now=NOW), now=NOW) == 1
+    accepted = federation.catalog_diagnostics(root, now=NOW)
     with pytest.raises(TrustedMetadataError, match="ambiguous"):
         federation.import_catalog(root, authority.publish((public, {**public, "visibility": "private"}), now=NOW), now=NOW)
-    assert federation.observe_release(root, public["application_id"], public["release_digest"], now=NOW) == {
-        "state": "not_observed",
-    }
+    assert federation.catalog_diagnostics(root, now=NOW) == accepted
+    observed = federation.observe_release(root, public["application_id"], public["release_digest"], now=NOW)
+    assert observed["state"] == "current"
+    assert observed["bundle_digest"] == accepted["accepted_bundle_digest"]
 
 
 def test_local_owner_can_import_and_repair_the_exact_federated_catalog(tmp_path, monkeypatch):

@@ -126,21 +126,25 @@ class ApplicationFederationProjection:
     def __init__(self, registry: ApplicationRegistryProjection) -> None:
         self.registry = registry
 
-    def metadata_client(self, pinned_root_key_id: str) -> TrustedMetadataClient:
+    def metadata_client(self, pinned_root_key_id: str, *, publisher_ref: str | None = None) -> TrustedMetadataClient:
         if not _field(_DIGEST, pinned_root_key_id):
             raise TrustedMetadataError("Application federation requires a pinned metadata root")
         path = self.registry.root / "trusted-metadata" / (pinned_root_key_id.removeprefix("sha256:") + ".json")
-        return TrustedMetadataClient(path, pinned_root_key_id=pinned_root_key_id)
+        return TrustedMetadataClient(path, pinned_root_key_id=pinned_root_key_id, pinned_publisher_ref=publisher_ref)
 
     def import_catalog(
         self, pinned_root_key_id: str, bundle: Mapping[str, Any], *, now: datetime | None = None,
-        repair: bool = False,
+        repair: bool = False, publisher_ref: str | None = None,
     ) -> int:
         """Project a complete target snapshot through this Core's pinned trust state."""
-        client = self.metadata_client(pinned_root_key_id)
+        client = self.metadata_client(pinned_root_key_id, publisher_ref=publisher_ref)
         authority = "metadata-root:" + pinned_root_key_id
-        snapshot = client.verify_catalog(bundle, now=now)
-        releases = _public_releases(snapshot)
+        releases: list[dict[str, Any]] = []
+
+        def validate_catalog(candidate: VerifiedApplicationTargets) -> None:
+            releases.extend(_public_releases(candidate))
+
+        snapshot = client.verify_catalog(bundle, now=now, validate=validate_catalog)
         metadata_key = _catalog_key(authority)
         receipt = {"bundle_digest": snapshot.bundle_digest, "observed_at": snapshot.observed_at.isoformat(),
                    "expires_at": snapshot.expires_at.isoformat(), "public_release_count": len(releases)}

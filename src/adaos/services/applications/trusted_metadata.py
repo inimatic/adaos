@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -18,10 +19,17 @@ from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_
 
 METADATA_SCHEMA = "adaos.application.trusted_metadata.v1"
 _ROLES = ("root", "targets", "snapshot", "freshness")
+_PUBLISHER_REF = re.compile(r"subnet:[a-z0-9][a-z0-9_.-]{0,127}")
 
 
 class TrustedMetadataError(RuntimeError):
     pass
+
+
+def _publisher_scope(value: Any) -> str | None:
+    if value is not None and (not isinstance(value, str) or not _PUBLISHER_REF.fullmatch(value)):
+        raise TrustedMetadataError("metadata publisher scope is invalid")
+    return value
 
 
 def _time(value: str, *, field: str) -> datetime:
@@ -113,7 +121,9 @@ def _envelope(role: str, signed: Mapping[str, Any], signers: Iterable[MetadataSi
 class TrustedMetadataAuthority:
     """Produces one internally consistent TUF-like Application metadata generation."""
 
-    def __init__(self, root: Path, *, signers: Mapping[str, MetadataSigner] | None = None) -> None:
+    def __init__(self, root: Path, *, signers: Mapping[str, MetadataSigner] | None = None,
+                 publisher_ref: str | None = None) -> None:
+        self.publisher_ref = _publisher_scope(publisher_ref)
         self.root = Path(root).expanduser().resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock_path = self.root / ".mutation.lock"
@@ -145,6 +155,8 @@ class TrustedMetadataAuthority:
         observed = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         with mutation_lock(self.lock_path, timeout_s=30.0):
             current = self.current()["root"]
+            if (current.get("signed") or {}).get("publisher_ref") != self.publisher_ref:
+                raise TrustedMetadataError("metadata authority belongs to another publisher scope")
             current_version = int((current.get("signed") or {}).get("version") or 0)
             root_signed = {
                 "version": current_version + 1,
@@ -153,6 +165,8 @@ class TrustedMetadataAuthority:
                 "keys": {replacement[role].key_id: replacement[role].public_record() for role in _ROLES},
                 "roles": {role: {"key_ids": [replacement[role].key_id], "threshold": 1} for role in _ROLES},
             }
+            if self.publisher_ref is not None:
+                root_signed["publisher_ref"] = self.publisher_ref
             root_signers = [self.signers["root"]]
             if replacement["root"].key_id != self.signers["root"].key_id:
                 root_signers.append(replacement["root"])
@@ -239,8 +253,17 @@ class TrustedMetadataAuthority:
                     "keys": {self.signers[role].key_id: self.signers[role].public_record() for role in _ROLES},
                     "roles": {role: {"key_ids": [self.signers[role].key_id], "threshold": 1} for role in _ROLES},
                 }
+                if self.publisher_ref is not None:
+                    root_signed["publisher_ref"] = self.publisher_ref
                 root_envelope = _envelope("root", root_signed, (self.signers["root"],))
             ordered_targets = sorted((dict(item) for item in targets), key=lambda item: (str(item.get("application_id")), str(item.get("release_digest"))))
+            signed_root = root_envelope.get("signed") or {}
+            if signed_root.get("publisher_ref") != self.publisher_ref:
+                raise TrustedMetadataError("metadata authority belongs to another publisher scope")
+            if observed >= _time(signed_root.get("expires_at"), field="root.expires_at"):
+                raise TrustedMetadataError("metadata root is expired")
+            if self.publisher_ref is not None and any(item.get("publisher_ref") != self.publisher_ref for item in ordered_targets):
+                raise TrustedMetadataError("metadata target belongs to another publisher scope")
             targets_signed = {
                 "version": versions["targets"],
                 "expires_at": _iso(observed + timedelta(days=targets_days)),
@@ -321,9 +344,10 @@ class _VerifiedGeneration:
 class TrustedMetadataClient:
     """Verifies metadata generations and persists monotonic trust state."""
 
-    def __init__(self, state_path: Path, *, pinned_root_key_id: str) -> None:
+    def __init__(self, state_path: Path, *, pinned_root_key_id: str, pinned_publisher_ref: str | None = None) -> None:
         self.state_path = Path(state_path).expanduser().resolve()
         self.pinned_root_key_id = str(pinned_root_key_id or "")
+        self.pinned_publisher_ref = _publisher_scope(pinned_publisher_ref)
         self.lock_path = self.state_path.with_suffix(".lock")
 
     def _state(self) -> dict[str, Any]:
@@ -436,6 +460,12 @@ class TrustedMetadataClient:
             bootstrap_keys = {self.pinned_root_key_id: bootstrap_keys[self.pinned_root_key_id]}
             bootstrap_threshold = 1
         root_signed = self._verify_envelope(root, role="root", keys=bootstrap_keys, threshold=bootstrap_threshold)
+        publisher_ref = _publisher_scope(root_signed.get("publisher_ref"))
+        if self.pinned_publisher_ref is not None and publisher_ref != self.pinned_publisher_ref:
+            raise TrustedMetadataError("root metadata differs from the pinned publisher scope")
+        previous_publisher = trusted_root["signed"].get("publisher_ref") if trusted_root else None
+        if previous_publisher is not None and publisher_ref != previous_publisher:
+            raise TrustedMetadataError("trusted metadata publisher scope changed")
         if type(root_signed.get("version")) is not int:
             raise TrustedMetadataError("root metadata version is invalid")
         if trusted_root is not None and root_signed["version"] > trusted_root["signed"]["version"]:
@@ -484,6 +514,8 @@ class TrustedMetadataClient:
                 or not isinstance(revoked, list) or not all(isinstance(item, str) for item in revoked)
                 or not isinstance(disabled, list) or not all(isinstance(item, str) for item in disabled)):
             raise TrustedMetadataError("targets metadata is invalid")
+        if publisher_ref is not None and any(item.get("publisher_ref") != publisher_ref for item in targets):
+            raise TrustedMetadataError("metadata target belongs to another publisher scope")
         return _VerifiedGeneration(
             state={
                 "schema": "adaos.application.metadata_client_state.v1",
@@ -511,13 +543,22 @@ class TrustedMetadataClient:
         state = self._state()
         return state.get("last_bundle_digest") if state.get("pinned_root_key_id") == self.pinned_root_key_id else None
 
-    def verify_catalog(self, bundle: Mapping[str, Any], *, now: datetime | None = None) -> VerifiedApplicationTargets:
+    def verify_catalog(
+        self,
+        bundle: Mapping[str, Any],
+        *,
+        now: datetime | None = None,
+        validate: Callable[[VerifiedApplicationTargets], None] | None = None,
+    ) -> VerifiedApplicationTargets:
+        """Accept a fresh generation after its consumer validates the complete snapshot."""
         observed_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         with mutation_lock(self.lock_path, timeout_s=30.0):
             state = self._state()
             generation = self._verify_generation(bundle, state, observed_at)
             if generation.expired_roles:
                 raise TrustedMetadataError("Application metadata is stale: " + ", ".join(generation.expired_roles))
+            if validate is not None:
+                validate(generation.targets)
             self._remember_generation(state, generation)
             return generation.targets
 

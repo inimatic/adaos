@@ -265,6 +265,7 @@ def _qualified_candidate_tests(candidate):
     """The distribution unit fixture supplies its trusted test-owner adapter."""
     from adaos.domain.artifact_release import canonical_payload_digest
     receipt = {"schema": "adaos.application.test_acceptance.v1", "status": "passed",
+        "published_release_digest": candidate.release_digest,
         **{key: getattr(candidate, key) for key in
            ("candidate_id", "project_id", "package_digest", "release_digest")}}
     return {**receipt, "receipt_digest": canonical_payload_digest(receipt)}
@@ -326,7 +327,8 @@ def test_publication_cannot_bypass_exact_candidate_test_acceptance(tmp_path, fau
     with pytest.raises(ValueError if fault == 'test_failure' else ApplicationDistributionError):
         distribution.publish_trial('app_recipes', candidate.candidate_id,
             publisher_ref='subnet:publisher', mode='link_only')
-    assert remote.upload_writes == remote.channel_writes == 0
+    assert remote.upload_writes == 1
+    assert remote.channel_writes == 0
 
 
 def _verify_access_release(
@@ -375,6 +377,15 @@ def test_link_trial_bootstraps_first_stable_without_rebuild(tmp_path: Path) -> N
         admission=admission,
     )
 
+    tests = []
+
+    def verify_after_upload(reviewed):
+        assert remote.get_release(plan.release.project_id, reviewed.release_digest) == plan
+        assert remote.channel_writes == 0
+        tests.append(reviewed.candidate_id)
+        return _qualified_candidate_tests(reviewed)
+
+    distribution.verify_candidate_tests = verify_after_upload
     trial = distribution.publish_trial(
         "app_recipes", candidate.candidate_id, publisher_ref="subnet:publisher", mode="link_only"
     )
@@ -389,8 +400,79 @@ def test_link_trial_bootstraps_first_stable_without_rebuild(tmp_path: Path) -> N
     assert promoted["channel"]["pointer"]["release_digest"] == candidate.release_digest
     assert remote.get_channel("recipes", "stable").release_digest == candidate.release_digest
     assert remote.upload_writes == 1
+    assert tests == [candidate.candidate_id, candidate.candidate_id]
     assert releases.get_release("recipes", candidate.release_digest) == plan
     assert prepared == [candidate.candidate_id]
+
+
+def test_export_federated_catalog_signs_only_committed_root_channels(tmp_path: Path, monkeypatch):
+    from dataclasses import replace
+    from datetime import UTC, datetime, timedelta
+    import json
+    from types import SimpleNamespace
+
+    from typer.testing import CliRunner
+    from adaos.apps.cli.commands import applications as cli
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications import runtime
+    from adaos.services.applications.federated_catalog_publisher import export_federated_catalog
+    from adaos.services.applications.trusted_metadata import TrustedMetadataError
+
+    publisher = "subnet:publisher"
+    distribution, candidates, releases, packages, remote, admission = _service(tmp_path)
+    stable, stable_plan = _accepted_candidate(tmp_path, version="1.0.0", base=None,
+        candidates=candidates, releases=releases, packages=packages, admission=admission)
+    distribution.publish_trial("app_recipes", stable.candidate_id, publisher_ref=publisher, mode="link_only")
+    distribution.promote_stable("app_recipes", stable.candidate_id, publisher_ref=publisher, expected_stable_digest=None)
+    beta, _ = _accepted_candidate(tmp_path, version="1.1.0", base=stable_plan,
+        candidates=candidates, releases=releases, packages=packages, admission=admission)
+    distribution.publish_trial("app_recipes", beta.candidate_id, publisher_ref=publisher, mode="prerelease")
+    store = distribution.applications.store
+    private = replace(_application(), application_id="private_recipes", slug="private-recipes",
+                      legacy_project_id="private_recipes", visibility="private")
+    store.save_application(private, expected_revision=0)
+    ApplicationRegistryProjection(store.state_dir).navigation.rebuild(store)
+    monkeypatch.setattr(cli, "_owner", lambda: SimpleNamespace(config=SimpleNamespace(subnet_id="publisher")))
+    monkeypatch.setattr(cli, "_authority", lambda _capability: {"subnet_ref": publisher})
+    monkeypatch.setattr(runtime, "resolve_application_distribution_service", lambda _ctx: distribution)
+    bundle_path = tmp_path / "catalog.json"
+    writes_before = (remote.upload_writes, remote.channel_writes)
+    installs_before = store.list_installations()
+    result = CliRunner().invoke(cli.app, ["export-federated-catalog", "--bundle", str(bundle_path)])
+    assert result.exit_code == 0, result.output
+    receipt = json.loads(result.output)
+    bundle = json.loads(bundle_path.read_bytes())
+    pin = receipt["metadata_root_key_id"]
+    assert receipt["public_release_count"] == 2 and bundle["root"]["signed"]["publisher_ref"] == publisher
+    targets = {target["release_digest"]: target for target in bundle["targets"]["signed"]["targets"]}
+    assert {digest: target["channels"] for digest, target in targets.items()} == {
+        stable.release_digest: ["stable"], beta.release_digest: ["prerelease"],
+    }
+    assert all(target["application_id"] == "app_recipes" and target["addressed_report_ids"] == []
+               and target["provenance_refs"] == [target["attestation_set_digest"]] for target in targets.values())
+    assert (remote.upload_writes, remote.channel_writes) == writes_before and store.list_installations() == installs_before
+    receiver = ApplicationRegistryProjection(tmp_path / "receiver").federation
+    with pytest.raises(TrustedMetadataError, match="pinned publisher scope"):
+        receiver.import_catalog(pin, bundle, publisher_ref="subnet:other")
+    assert receiver.import_catalog(pin, bundle, publisher_ref=publisher) == 2
+    assert receiver.observe_release(pin, "app_recipes", beta.release_digest)["release"]["declared_channels"] == ["prerelease"]
+
+    previous_channel = remote.get_channel
+    with monkeypatch.context() as mismatch:
+        mismatch.setattr(remote, "get_channel", lambda project_id, channel: replace(previous_channel(project_id, channel),
+            source_revision="f" * 40))
+        with pytest.raises(ApplicationDistributionError, match="publisher receipt differs"):
+            export_federated_catalog(distribution, publisher_ref=publisher, bundle_path=bundle_path)
+    assert json.loads(bundle_path.read_bytes()) == bundle
+
+    remote.clear_channel(stable_plan.release.project_id, "prerelease", expected_release_digest=beta.release_digest)
+    replacement = export_federated_catalog(distribution, publisher_ref=publisher, bundle_path=bundle_path,
+                                           now=datetime.now(UTC) + timedelta(seconds=1))
+    assert replacement["generation"] == receipt["generation"] + 1 and replacement["public_release_count"] == 1
+    assert receiver.import_catalog(pin, json.loads(bundle_path.read_bytes()), publisher_ref=publisher) == 1
+    assert receiver.observe_release(pin, "app_recipes", beta.release_digest) == {"state": "not_observed"}
+    with pytest.raises(TrustedMetadataError, match="rollback"):
+        receiver.import_catalog(pin, bundle, publisher_ref=publisher)
 
 
 def test_access_aware_distribution_requires_trial_and_publication_verification(

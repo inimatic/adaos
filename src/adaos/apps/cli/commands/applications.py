@@ -119,6 +119,7 @@ def import_federated_catalog(
     metadata_root_key_id: str = typer.Option(..., "--metadata-root-key-id", help="Pinned metadata authority key digest."),
     bundle_path: Path = typer.Option(..., "--bundle", exists=True, dir_okay=False, readable=True,
                                     help="Signed catalog bundle from this metadata authority."),
+    publisher_ref: Optional[str] = typer.Option(None, "--publisher-ref", help="Expected publisher scope of this metadata authority."),
     repair: bool = typer.Option(False, "--repair", help="Rebuild the projection of this authority from the verified bundle."),
 ):
     """Admit public release observations from a pinned metadata authority."""
@@ -136,7 +137,7 @@ def import_federated_catalog(
             bundle = json.load(stream)
         if not isinstance(bundle, dict):
             raise ValueError("The signed catalog bundle must contain an object.")
-        count = federation.import_catalog(metadata_root_key_id, bundle, repair=repair)
+        count = federation.import_catalog(metadata_root_key_id, bundle, repair=repair, publisher_ref=publisher_ref)
         diagnostic = federation.catalog_diagnostics(metadata_root_key_id)
     except (OSError, ValueError, TrustedMetadataError, NavigationProjectionUnavailable) as exc:
         _print({"status": "rejected", "detail": str(exc)[:280]})
@@ -145,6 +146,28 @@ def import_federated_catalog(
     _print({**diagnostic, "submitted_bundle_digest": submitted, "submitted_public_release_count": count})
     if diagnostic["status"] != "current" or diagnostic.get("projected_bundle_digest") != submitted:
         raise typer.Exit(1)
+
+
+@app.command("export-federated-catalog")
+def export_federated_catalog(
+    bundle_path: Path = typer.Option(..., "--bundle", dir_okay=False, help="Destination for the signed publisher catalog."),
+):
+    """Export the local publisher's verified public Root channels."""
+    from adaos.services.applications.federated_catalog_publisher import export_federated_catalog as export
+    from adaos.services.applications.runtime import resolve_application_distribution_service
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    if not runtime_shared_state_write_authorized():
+        _print({"status": "denied", "reason_code": "application_registry_owner_required"})
+        raise typer.Exit(1)
+    try:
+        publisher_ref = _authority("applications.publish")["subnet_ref"]
+        distribution = resolve_application_distribution_service(_owner())
+        receipt = export(distribution, publisher_ref=publisher_ref, bundle_path=bundle_path)
+    except (OSError, RuntimeError, ValueError) as exc:
+        _print({"status": "rejected", "detail": str(exc)[:280]})
+        raise typer.Exit(1) from exc
+    _print(receipt)
 
 
 @app.command("federation-diagnostics")

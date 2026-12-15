@@ -1546,6 +1546,24 @@ class ApplicationNavigationProjection:
                 (APPLICATION_STORE_SOURCE_KIND, value),
             ))
 
+    def public_publisher_catalog(self, publisher_ref: str) -> tuple[tuple[str, int], ...]:
+        """Membership and definition revisions for one publisher's signed export."""
+        with self._read() as con:
+            if self._current_state(con) is None:
+                raise NavigationProjectionUnavailable("registry_profile_unprepared")
+            # A pending new definition or publisher change may change membership.
+            if con.execute("SELECT 1 FROM application_navigation_intent WHERE fact='definition' LIMIT 1").fetchone():
+                raise NavigationProjectionUnavailable("publisher_catalog_projection_pending")
+            rows = con.execute(
+                """SELECT application_id,definition_revision,validation_status FROM application_index
+                   WHERE source_kind=? AND kind='application' AND publisher_ref=?
+                     AND lifecycle='active' AND visibility='public' ORDER BY application_id""",
+                (APPLICATION_STORE_SOURCE_KIND, publisher_ref),
+            ).fetchall()
+            if any(row["validation_status"] != "valid" or type(row["definition_revision"]) is not int for row in rows):
+                raise NavigationProjectionUnavailable("publisher_catalog_definition_invalid")
+            return tuple((row["application_id"], row["definition_revision"]) for row in rows)
+
     def selections_for_application(self, application_id: str) -> tuple[RuntimeSelection, ...] | None:
         """Exact scoped legacy selection candidates; not an execution lease."""
         with self._read() as con:
