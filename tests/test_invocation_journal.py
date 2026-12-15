@@ -59,7 +59,10 @@ def _crash_at_boundary(state, envelope, accept):
     os._exit(23)
 
 
-def _crash_after_member_dispatch(state, envelope):
+def _crash_after_member_dispatch(state, connection):
+    with connection:
+        connection.send(True)
+        envelope = connection.recv()
     journal = InvocationJournal(state)
     attempt = member_attempt(envelope)
     if not journal.reserve(envelope, attempt, digest("member-intent")).owner:
@@ -270,15 +273,25 @@ def test_journal_rejects_mismatched_attempt_writes_before_mutating_its_current_r
 
 
 def test_member_dispatch_survives_origin_process_loss_without_claiming_acceptance(graph, tmp_path):
-    envelope = member_envelope(graph)
-    process = multiprocessing.get_context("spawn").Process(target=_crash_after_member_dispatch,
-                                                           args=(tmp_path, envelope))
-    process.start()
-    process.join(20)
-    if process.is_alive():
-        process.terminate()
-        process.join(5)
-        pytest.fail("member dispatch qualification process did not terminate")
+    factory = multiprocessing.get_context("spawn")
+    parent, child = factory.Pipe()
+    process = factory.Process(target=_crash_after_member_dispatch, args=(tmp_path, child))
+    with parent, child:
+        try:
+            process.start()
+            child.close()
+            # Start the invocation deadline after the child has imported the
+            # test graph, so the dispatch proof measures the real operation.
+            assert parent.poll(60), "member dispatch qualification process did not start"
+            assert parent.recv() is True
+            envelope = member_envelope(graph)
+            parent.send(envelope)
+            process.join(20)
+            assert not process.is_alive(), "member dispatch qualification process did not terminate"
+        finally:
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
     assert process.exitcode == 23
 
     expired = envelope.control.deadline_at + 1
