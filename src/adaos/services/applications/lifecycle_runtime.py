@@ -16,7 +16,7 @@ from adaos.services.agent_context import get_ctx
 from adaos.domain.artifact_release import canonical_payload_digest
 from .lifecycle import observe_effective_runtime_admission
 from .lifecycle_events import LifecycleEventCut, LifecycleEvents
-from .materialization import reconcile_materializations, recover_materialization_requests, request_path
+from .materialization import materialization_request_name, reconcile_materializations, recover_materialization_requests
 from .store import ApplicationStore
 
 if TYPE_CHECKING:
@@ -92,7 +92,7 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation:
             grouped[snapshot.application_id] = snapshot
     installations = {item.application_id: item for item in store.list_installations()}
     channel_sets = store.list_channel_sets()
-    request_names = {path.name for path in (state / "applications/materialization_requests").glob("*.json")}
+    request_paths = {path.name: path for path in (state / "applications/materialization_requests").glob("*.json")}
     phases["current_owner_collections"] = round((time.perf_counter() - phase_started) * 1000, 3)
     phase_started = time.perf_counter()
     observations = {}
@@ -148,8 +148,8 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation:
                 fact["runtime_generation"] = canonical_payload_digest({skill: slot_observations[skill] for skill in sorted(skills)})
             except (OSError, ValueError, KeyError):
                 fact["runtime_generation"] = "unavailable"
-        path = request_path(state, application_id)
-        if path.name in request_names and path.is_file():
+        path = request_paths.get(materialization_request_name(application_id)) if request_paths else None
+        if path is not None and path.is_file():
             materialization = json.loads(path.read_text(encoding="utf-8"))
             fact["materialization"] = materialization.get("status", "unknown")
             fact["materialization_request_digest"] = materialization.get("request_digest")

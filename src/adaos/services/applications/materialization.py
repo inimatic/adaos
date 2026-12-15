@@ -37,9 +37,12 @@ def live_projection_ready(application_id: str, release_digest: str, webspace_id:
         and float(current.get('published_at') or 0) >= boundary.timestamp())
 
 
+def materialization_request_name(application_id: str) -> str:
+    return hashlib.sha256(application_id.encode()).hexdigest() + ".json"
+
+
 def request_path(state: Path, application_id: str) -> Path:
-    return Path(state) / "applications/materialization_requests" / (
-        hashlib.sha256(application_id.encode()).hexdigest() + ".json")
+    return Path(state) / "applications/materialization_requests" / materialization_request_name(application_id)
 
 
 def request_materialization(owner: Any, application_id: str, *, webspace_ids=()) -> dict:

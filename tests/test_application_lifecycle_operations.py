@@ -1050,8 +1050,10 @@ def test_lifecycle_event_batch_preserves_exact_changed_events_and_one_transactio
 def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_owner_collections(tmp_path, monkeypatch):
     from adaos.services.applications.lifecycle_runtime import observe_lifecycle_leases
     from adaos.services.applications.lifecycle_events import LifecycleEvents
+    from adaos.services.applications.materialization import request_path
     from adaos.services.applications.store import ApplicationStore
     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
     from test_application_registry_navigation import application
 
     store = ApplicationStore(tmp_path)
@@ -1061,6 +1063,11 @@ def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_
     navigation = store._navigation_projection()
     navigation.rebuild(store)
     navigation.rebuild_operations(store)
+    observed_request = definitions[2].application_id
+    request = request_path(tmp_path, observed_request)
+    atomic_write_json(request, {"status": "pending", "request_digest": "existing-request"})
+    # A retired Application's request must not be loaded or affect the current cut.
+    request_path(tmp_path, "retired").write_text("invalid json", encoding="utf-8")
     owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
     monkeypatch.setattr("adaos.services.publisher_directory.PublisherDirectory",
                         lambda _: SimpleNamespace(resolve=lambda ref, value: {"display_name": ref}))
@@ -1079,6 +1086,8 @@ def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_
     assert all(row["observation"]["admission"] == "not_selected" and
                row["observation"]["application_revision"] == 1 and
                row["observation"]["channel_revision"] == 0 for row in events["events"])
+    assert [(row["application_id"], row["observation"]["materialization"]) for row in events["events"]
+            if "materialization" in row["observation"]] == [(observed_request, "pending")]
     assert observe_lifecycle_leases(owner)["changed"] == 0
     # The definition owner still enforces its mutation-time uniqueness
     # invariant. Only the periodic observation must use prepared facts.
@@ -1090,6 +1099,12 @@ def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_
     assert len(changed["events"]) == 1
     assert changed["events"][0]["application_id"] == definitions[0].application_id
     assert changed["events"][0]["observation"]["application_revision"] == 2
+    atomic_write_json(request, {"status": "completed", "request_digest": "existing-request"})
+    assert observe_lifecycle_leases(owner)["changed"] == 1
+    completed = LifecycleEvents(tmp_path).poll(cursor=changed["observation_cursor"])["events"]
+    assert [(row["application_id"], row["observation"]["materialization"]) for row in completed] == [
+        (observed_request, "completed"),
+    ]
 
 
 def test_periodic_lifecycle_observer_applies_the_committed_catalog_changes(tmp_path, monkeypatch):
