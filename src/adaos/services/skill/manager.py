@@ -3964,6 +3964,10 @@ class SkillManager:
                 step_started = time.perf_counter()
                 self._persist_skill_env(env, slot)
                 call_timings["persist_env_ms"] = (time.perf_counter() - step_started) * 1000.0
+                if envelope is not None and envelope.executor_node_ref != envelope.admitted_by:
+                    from adaos.services.applications.invocation_execution import validate_member_worker_output
+
+                    result = validate_member_worker_output(data, target_tool, result)
                 release_started = time.perf_counter()
             call_timings["application_exit_ms"] = (time.perf_counter() - release_started) * 1000.0
             return result

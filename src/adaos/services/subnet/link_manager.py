@@ -17,7 +17,7 @@ from packaging.version import InvalidVersion, Version
 from adaos.domain import Event as DomainEvent
 from adaos.domain.node_identity import node_identities_match, node_identity_token
 from adaos.services.agent_context import get_ctx
-from adaos.services.applications.member_invocation import MEMBER_EXECUTION_METHOD, MEMBER_EXECUTION_VERSION
+from adaos.services.applications.member_invocation import MEMBER_EXECUTION_METHOD, MEMBER_EXECUTION_VERSION, MEMBER_OUTCOME_METHOD
 from adaos.services.node_display import node_display_from_directory_node
 from adaos.services.subnet.rpc_errors import MemberRpcIncompatibleProtocol, MemberRpcNotSent, remote_member_rpc_error
 from adaos.services.yjs.doc import apply_update_to_live_room, async_get_ydoc, mutate_live_room
@@ -1565,8 +1565,9 @@ class HubLinkManager:
                 raise MemberRpcNotSent("member_not_connected")
             if expected_link_ref is not None and link.invocation_link_ref != expected_link_ref:
                 raise MemberRpcNotSent("member_link_replaced")
-            if method == MEMBER_EXECUTION_METHOD and (
-                expected_link_ref is None or record_dispatch is None
+            protected_application_call = method in {MEMBER_EXECUTION_METHOD, MEMBER_OUTCOME_METHOD}
+            if protected_application_call and (
+                expected_link_ref is None or (method == MEMBER_EXECUTION_METHOD and record_dispatch is None)
                 or self.application_execution_link_ref(node_id) != expected_link_ref
             ):
                 raise MemberRpcNotSent("member_application_execution_unavailable")
@@ -1584,18 +1585,19 @@ class HubLinkManager:
             fut = asyncio.get_running_loop().create_future()
             link.pending_rpc[rid] = fut
 
-            async def before_application_send() -> None:
+            async def require_current_application_link() -> None:
                 from adaos.services.access_links import member_connection_identity_current
 
                 if await self._get_link(node_id) is not link or not await asyncio.to_thread(
                     member_connection_identity_current, node_id, get_ctx().config.subnet_id, link.identity_verifier,
                 ):
                     raise MemberRpcNotSent("member_link_identity_changed")
-                await asyncio.to_thread(record_dispatch)
-                if await self._get_link(node_id) is not link or not await asyncio.to_thread(
-                    member_connection_identity_current, node_id, get_ctx().config.subnet_id, link.identity_verifier,
-                ):
-                    raise MemberRpcNotSent("member_link_identity_changed")
+
+            async def before_application_send() -> None:
+                await require_current_application_link()
+                if record_dispatch is not None:
+                    await asyncio.to_thread(record_dispatch)
+                    await require_current_application_link()
 
             try:
                 await link.send_json({
@@ -1603,12 +1605,15 @@ class HubLinkManager:
                     "id": rid,
                     "method": str(method or "").strip(),
                     "params": dict(params or {}),
-                }, **({"before_send": before_application_send} if method == MEMBER_EXECUTION_METHOD else {}))
+                }, **({"before_send": before_application_send} if protected_application_call else {}))
                 if deadline is None:
                     reply_timeout = 30.0 if timeout is None else float(timeout) + 5.0
-                    return await asyncio.wait_for(fut, timeout=reply_timeout)
-                result = await fut
-                if await self._get_link(node_id) is not link:
+                    result = await asyncio.wait_for(fut, timeout=reply_timeout)
+                else:
+                    result = await fut
+                if method == MEMBER_OUTCOME_METHOD:
+                    await require_current_application_link()
+                elif deadline is not None and await self._get_link(node_id) is not link:
                     raise ConnectionError("link_replaced")
                 return result
             finally:
@@ -1618,6 +1623,24 @@ class HubLinkManager:
                 elif not fut.cancelled():
                     # The link may retire the waiter while sending is still pending.
                     fut.exception()
+
+    async def rpc_call_on_owner_loop(
+        self, node_id: str, *, method: str, params: dict[str, Any], timeout: float, expected_link_ref: str,
+    ) -> Any:
+        loop = self._owner_loop
+        if loop is None or not loop.is_running():
+            raise MemberRpcNotSent("member_link_owner_loop_unavailable")
+        async with asyncio.timeout(timeout):
+            request = self.rpc_call(node_id, method=method, params=params, timeout=timeout,
+                                    deadline=time.monotonic() + timeout, expected_link_ref=expected_link_ref)
+            if loop is asyncio.get_running_loop():
+                return await request
+            try:
+                pending = asyncio.run_coroutine_threadsafe(request, loop)
+            except RuntimeError as exc:
+                request.close()
+                raise MemberRpcNotSent("member_link_owner_loop_unavailable") from exc
+            return await asyncio.wrap_future(pending)
 
     def rpc_call_sync(
         self,

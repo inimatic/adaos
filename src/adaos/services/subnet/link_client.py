@@ -26,7 +26,7 @@ from adaos.services.access_links import MEMBER_LINK_BEARER_PREFIX
 from adaos.services.agent_context import get_ctx
 from adaos.services.applications.member_invocation import (
     MEMBER_AUTHORIZATION_METHOD, MEMBER_DISPATCH_CHECK_METHOD, MEMBER_EXECUTION_AUTHORIZATION_METHOD,
-    MEMBER_EXECUTION_METHOD, MEMBER_EXECUTION_VERSION,
+    MEMBER_EXECUTION_METHOD, MEMBER_EXECUTION_VERSION, MEMBER_OUTCOME_METHOD,
 )
 from adaos.services.core_slots import active_slot_manifest, slot_status
 from adaos.services.core_update import read_last_result as read_core_update_last_result
@@ -2254,6 +2254,7 @@ class MemberLinkClient:
             "distributed.service.observe_executor",
             MEMBER_DISPATCH_CHECK_METHOD,
             MEMBER_EXECUTION_METHOD,
+            MEMBER_OUTCOME_METHOD,
         }
         if method not in allowed_methods:
             await self._send_ws_message(
@@ -2284,6 +2285,16 @@ class MemberLinkClient:
                 result = await self._check_application_dispatch(ws, params, executor_link_witness)
             elif method == MEMBER_EXECUTION_METHOD:
                 result = await self._execute_application_dispatch(ws, params, executor_link_witness)
+            elif method == MEMBER_OUTCOME_METHOD:
+                from adaos.domain.invocation import InvocationAdmissionError
+                from adaos.services.applications.member_invocation import observe_member_outcome
+
+                if self._application_execution_version != MEMBER_EXECUTION_VERSION or not self._current_executor_link(executor_link_witness):
+                    raise InvocationAdmissionError("not_authorized", "member_execution_identity_required")
+                result = await asyncio.to_thread(observe_member_outcome, get_ctx(), params,
+                                                 authenticated_issuer_node_id=executor_link_witness[0])
+                if not self._current_executor_link(executor_link_witness):
+                    raise InvocationAdmissionError("not_authorized", "member_dispatch_link_changed")
             elif method == "distributed.service.observe_executor":
                 from adaos.services.distributed_runtime.service_invocation import observe_registered_service_executor
 
@@ -2390,7 +2401,8 @@ class MemberLinkClient:
         params = (msg.get("params") or {}) if isinstance(msg.get("params"), dict) else {}
         rpc_name = str(params.get("tool") or msg.get("method") or "unknown")
         witness_args = ({"executor_link_witness": (self._hub_node_id, self._hello_ack_at, self._connected_at)}
-                        if msg.get("method") in ("distributed.service.observe_executor", MEMBER_DISPATCH_CHECK_METHOD, MEMBER_EXECUTION_METHOD)
+                        if msg.get("method") in ("distributed.service.observe_executor", MEMBER_DISPATCH_CHECK_METHOD,
+                                                 MEMBER_EXECUTION_METHOD, MEMBER_OUTCOME_METHOD)
                         else {})
         task = asyncio.create_task(
             self._on_rpc(ws, msg, **witness_args),

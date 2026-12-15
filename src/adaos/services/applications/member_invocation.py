@@ -16,7 +16,7 @@ from adaos.domain.invocation import (
 )
 from adaos.domain.node_identity import node_identity_token
 from adaos.services.agent_context import use_ctx
-from adaos.services.invocation_journal import InvocationJournal
+from adaos.services.invocation_journal import InvocationJournal, MemberTerminalOutcome
 from adaos.services.skill.tool_contract import side_effects_are_read_only
 
 MEMBER_AUTHORIZATION_SCHEMA = "adaos.invocation.member_authorization.v1"
@@ -26,10 +26,12 @@ MEMBER_AUTHORIZATION_METHOD = "distributed.application.authorize"
 MEMBER_DISPATCH_CHECK_METHOD = "distributed.application.check_dispatch"
 MEMBER_EXECUTION_METHOD = "distributed.application.execute"
 MEMBER_EXECUTION_AUTHORIZATION_METHOD = "distributed.application.authorize_execution"
+MEMBER_OUTCOME_METHOD = "distributed.application.observe_outcome"
 MEMBER_EXECUTION_VERSION = 1
 MEMBER_EXECUTION_SCHEMA = "adaos.invocation.member_execution.v1"
 MEMBER_EXECUTION_RESULT_SCHEMA = "adaos.invocation.member_execution_result.v1"
 MEMBER_EXECUTION_AUTHORIZATION_RESULT_SCHEMA = "adaos.invocation.member_execution_authorization_result.v1"
+MEMBER_OUTCOME_SCHEMA = "adaos.invocation.member_outcome.v1"
 _ATTEMPT_ID = re.compile(r"attempt:[a-f0-9]{32}")
 
 
@@ -126,6 +128,42 @@ def read_member_execution_receipt(value: Any, request: MemberExecutionRequest) -
         return attempt, None, InvocationAdmissionError(failure["code"], failure["reason"])
     except (ValueError, TypeError, RecursionError) as exc:
         raise InvocationAdmissionError("authority_invalid", "member_execution_receipt_mismatch") from exc
+
+
+def observe_member_outcome(ctx: Any, params: Any, *, authenticated_issuer_node_id: str) -> dict[str, Any]:
+    address = MemberAuthorizationRequest.from_mapping(params)
+    config = ctx.config
+    issuer = node_identity_token(authenticated_issuer_node_id)
+    executor = node_identity_token(config.node_id)
+    if config.role != "member" or not issuer or not executor or issuer == executor:
+        raise InvocationAdmissionError("not_authorized", "member_outcome_scope_mismatch")
+    journal = InvocationJournal(Path(ctx.paths.state_dir()))
+    outcome = journal.member_terminal_outcome(
+        address.invocation_id, address.attempt_id, address.envelope_digest,
+        admitted_by="node:" + issuer, executor_node_ref="node:" + executor,
+    )
+    return {"schema": MEMBER_OUTCOME_SCHEMA, "address": address.to_dict(),
+            "attempt": outcome.attempt.to_dict() if outcome else None,
+            "failure_reason": outcome.failure_reason if outcome else None}
+
+
+def read_member_outcome(value: Any, address: MemberAuthorizationRequest) -> MemberTerminalOutcome | None:
+    if (not isinstance(value, dict) or set(value) != {"schema", "address", "attempt", "failure_reason"}
+            or value["schema"] != MEMBER_OUTCOME_SCHEMA or value["address"] != address.to_dict()):
+        raise InvocationAdmissionError("authority_invalid", "member_outcome_receipt_mismatch")
+    if value["attempt"] is None and value["failure_reason"] is None:
+        return None
+    try:
+        attempt = InvocationAttempt.from_mapping(value["attempt"])
+        reason = value["failure_reason"]
+        if (attempt.attempt_id != address.attempt_id or attempt.invocation_id != address.invocation_id
+                or attempt.dispatched_at is not None or attempt.outcome not in {"completed", "failed", "cancelled"}
+                or reason is not None and (not isinstance(reason, str) or not re.fullmatch(r"[a-z0-9_]{1,96}", reason))
+                or attempt.outcome == "completed" and reason is not None):
+            raise ValueError("member_outcome_receipt_mismatch")
+        return MemberTerminalOutcome(attempt, reason)
+    except (ValueError, TypeError) as exc:
+        raise InvocationAdmissionError("authority_invalid", "member_outcome_receipt_mismatch") from exc
 
 
 def verify_member_dispatch(value: Any, request: MemberAuthorizationRequest, *, request_id: str,

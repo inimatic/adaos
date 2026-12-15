@@ -17,13 +17,14 @@ from adaos.services.distributed_runtime.executor_observation import (
 )
 from adaos.services.distributed_runtime.logical_service import LogicalServiceRouteObservation
 from adaos.services.distributed_runtime.operations import TopologyExecutionError
-from adaos.services.invocation_journal import InvocationJournal
-from adaos.services.subnet.rpc_errors import MemberRpcNotSent, rpc_error_code
+from adaos.services.invocation_journal import InvocationJournal, MemberReconciliationTarget, MemberTerminalOutcome
+from adaos.services.subnet.rpc_errors import MemberRpcNotSent, RemoteMemberRpcError, rpc_error_code
 
 from .invocation_attempt import MemberInvocationAttempt
 from .invocation_execution import PreparedInvocation, workspace_execution_lock
 from .member_invocation import (
-    MEMBER_EXECUTION_METHOD, MemberExecutionRequest, member_execution_receipt, read_member_execution_receipt,
+    MEMBER_EXECUTION_METHOD, MEMBER_OUTCOME_METHOD, MemberAuthorizationRequest, MemberExecutionRequest,
+    member_execution_receipt, read_member_execution_receipt, read_member_outcome,
     verify_member_invocation_origin,
 )
 
@@ -33,6 +34,40 @@ class PreparedMemberExecutor:
     node_id: str
     link_ref: str
     binding: ComponentBinding
+
+
+async def probe_member_outcome(ctx: Any, target: MemberReconciliationTarget) -> tuple[MemberTerminalOutcome | None, str | None]:
+    """Query the original executor's journal over its current paired connection."""
+    from adaos.services.agent_context import use_ctx
+    from adaos.services.subnet.link_manager import get_hub_link_manager
+
+    authority = getattr(ctx, "authority_context", None) or ctx
+    config = authority.config
+    if config.role != "hub" or "node:" + node_identity_token(config.node_id) != target.admitted_by:
+        return None, "invocation_admission_owner_unavailable"
+    attempt = target.observation.attempt
+    node_id = node_identity_token(attempt.node_ref)
+    if attempt.dispatched_at is None or attempt.node_ref == target.admitted_by:
+        return None, "invocation_member_dispatch_missing"
+    manager = get_hub_link_manager()
+    link_ref = manager.application_execution_link_ref(node_id)
+    if link_ref is None:
+        return None, "member_outcome_link_unavailable"
+    address = MemberAuthorizationRequest(attempt.invocation_id, attempt.attempt_id, target.envelope_digest)
+    try:
+        with use_ctx(authority):
+            value = await manager.rpc_call_on_owner_loop(
+                node_id, method=MEMBER_OUTCOME_METHOD, params=address.to_dict(), timeout=5.0,
+                expected_link_ref=link_ref,
+            )
+        outcome = read_member_outcome(value, address)
+    except InvocationAdmissionError:
+        return None, "member_outcome_receipt_mismatch"
+    except RemoteMemberRpcError as exc:
+        return None, "member_outcome_protocol_unavailable" if exc.code == "unknown_method" else "member_outcome_receiver_unavailable"
+    except (OSError, RuntimeError, TimeoutError):
+        return None, "member_outcome_link_unavailable"
+    return (outcome, None) if outcome is not None else (None, "member_terminal_outcome_unavailable")
 
 
 def prepare_member_executor(ctx: Any, prepared: PreparedInvocation,
@@ -143,7 +178,6 @@ def execute_member_application(
     ctx: Any, manager: Any, request: MemberExecutionRequest,
     *, verify_authority: Callable[[bool], ApplicationAccessGrant],
 ) -> dict[str, Any]:
-    from fastapi.encoders import jsonable_encoder
     from adaos.services.policy.caller import verified_caller
     from adaos.services.policy.invocation import admitted_invocation, verified_invocation
 
@@ -173,10 +207,9 @@ def execute_member_application(
             budget = envelope.control.deadline_at - time.time()
             if budget <= 0:
                 raise InvocationAdmissionError("deadline_exceeded", "deadline_before_dispatch")
-            value = manager.run_tool(skill, tool, request.arguments, timeout=budget)
+            result = manager.run_tool(skill, tool, request.arguments, timeout=budget)
         if not attempt.effect_authorized():
             raise InvocationAdmissionError("authority_invalid", "attempt_acceptance_missing")
-        result = jsonable_encoder(value)
         finished = attempt.finish("completed", result_digest=canonical_payload_digest({"result": result}))
         return member_execution_receipt(request, finished, result=result)
     except Exception as exc:

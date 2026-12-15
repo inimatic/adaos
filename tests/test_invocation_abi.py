@@ -18,7 +18,7 @@ from adaos.services.invocation_journal import InvocationObservation
 ABI = Path(__file__).resolve().parents[1] / "src/adaos/abi"
 NAMES = (
     "request", "envelope", "attempt", "attempt_projection", "context_projection",
-    "context_ref", "launch_profile", "result",
+    "context_ref", "launch_profile", "result", "reconciliation",
 )
 SCHEMAS = {name: json.loads((ABI / f"invocation.{name}.v1.schema.json").read_text(encoding="utf-8"))
            for name in NAMES}
@@ -77,6 +77,8 @@ def test_all_local_invocation_abi_examples_are_strict_and_canonical():
     validate("context_ref", EXAMPLES["launch_receipt"])
     validate("launch_profile", EXAMPLES["launch_profile"])
     validate("result", EXAMPLES["result"])
+    validate("reconciliation", {"schema": "adaos.invocation.reconciliation.v1", "state": "already_settled",
+                                "reason": None, "observation": result})
 
 
 def test_scoped_placement_generation_roundtrips_with_private_envelope():

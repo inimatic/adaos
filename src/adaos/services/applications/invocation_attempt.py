@@ -30,6 +30,7 @@ class LocalInvocationAttempt:
         self.journal = journal
         self._lock = Lock()
         self._cancel_requested = False
+        self._validated_member_result: str | None = None
         self._attempt = InvocationAttempt(
             attempt_id=attempt_id, invocation_id=envelope.invocation_id,
             ordinal=1, node_ref=envelope.executor_node_ref,
@@ -77,7 +78,14 @@ class LocalInvocationAttempt:
                     failure_code=failure_code, result_digest=result_digest,
                 )
                 if persist and self.journal is not None:
-                    terminal = self.journal.finish(self.envelope, terminal, reason=reason)
+                    verified_result = self._validated_member_result if outcome == "completed" else None
+                    if (outcome == "completed" and self.envelope.executor_node_ref != self.envelope.admitted_by
+                            and verified_result is None):
+                        raise InvocationAdmissionError("execution_failed", "member_result_not_validated")
+                    terminal = self.journal.finish(
+                        self.envelope, terminal, reason=reason,
+                        **({"verified_member_result": verified_result} if verified_result is not None else {}),
+                    )
                 self._attempt = terminal
             return self._attempt
 
@@ -113,3 +121,9 @@ class MemberInvocationAttempt(LocalInvocationAttempt):
     def effect_authorized(self) -> bool:
         with self._lock:
             return self._effect_authorized
+
+    def validate_result(self, result_digest: str) -> None:
+        with self._lock:
+            if not self._effect_authorized or self._validated_member_result is not None:
+                raise InvocationAdmissionError("authority_invalid", "member_result_validation_invalid")
+            self._validated_member_result = result_digest

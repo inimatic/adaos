@@ -105,11 +105,14 @@ def executor(world, desktop_authority, monkeypatch):
     from adaos.apps.api.desktop_access import require_desktop_caller
     from adaos.apps.api.node_api import (
         node_yjs_webspace_invocation_observe, node_yjs_webspace_invocation_cancel,
+        node_yjs_webspace_invocation_reconcile,
     )
     app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/invocations/observe",
                       node_yjs_webspace_invocation_observe, methods=["POST"], dependencies=[Depends(require_desktop_caller)])
     app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/invocations/cancel",
                       node_yjs_webspace_invocation_cancel, methods=["POST"], dependencies=[Depends(require_desktop_caller)])
+    app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/invocations/reconcile",
+                      node_yjs_webspace_invocation_reconcile, methods=["POST"], dependencies=[Depends(require_desktop_caller)])
     with TestClient(app) as client:
         yield SimpleNamespace(
             world=world, ctx=ctx, manager=manager, env=env, slot=slot, resolved=resolved,

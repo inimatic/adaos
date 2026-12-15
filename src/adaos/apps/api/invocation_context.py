@@ -226,3 +226,67 @@ async def observe_browser_invocation(
         raise invocation_failure_http(exc) from exc
     except BrowserControlBusy as exc:
         raise HTTPException(status_code=503, detail="browser_control_busy", headers={"Retry-After": "1"}) from exc
+
+
+async def reconcile_browser_invocation(
+    request: Request, ctx: Any, webspace_id: str, body: BrowserInvocationObservationRequest,
+) -> dict[str, Any]:
+    """Resolve one actor-scoped outcome using the original executor's journal."""
+    from adaos.services.applications.member_execution import probe_member_outcome
+    from adaos.services.invocation_journal import InvocationJournal, InvocationObservation, invocation_responses
+
+    scope = ScopeRef("webspace", webspace_id)
+    journal = InvocationJournal(Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir()))
+
+    def authorize():
+        principal, _ = verified_browser_invocation_principal(request, ctx, webspace_id)
+        target = journal.member_reconciliation_target(
+            principal, scope, invocation_id=body.invocation_id,
+            key=normalize_idempotency_key(body.idempotency_key) if body.idempotency_key is not None else None,
+        )
+        if target is None:
+            raise HTTPException(status_code=404, detail={"code": "invocation_not_found"})
+        return principal, target
+
+    def reply(observed: InvocationObservation, *, state: str, reason: str | None = None):
+        retained = invocation_responses.retains(journal, observed.attempt.invocation_id)
+        return {"schema": "adaos.invocation.reconciliation.v1", "state": state, "reason": reason,
+                "observation": observed.projection(response_retained=retained)}
+
+    try:
+        principal, target = await run_runtime_browser_control(authorize)
+        status = target.observation.projection()["status"]
+        if status != "outcome_unknown":
+            if status == "in_progress":
+                return reply(target.observation, state="pending", reason="invocation_in_progress")
+            return reply(target.observation, state="already_settled")
+        if target.observation.attempt.dispatched_at is None:
+            return reply(target.observation, state="unavailable", reason="invocation_member_dispatch_missing")
+
+        received, reason = await probe_member_outcome(ctx, target)
+
+        def finish():
+            confirmed, _ = verified_browser_invocation_principal(request, ctx, webspace_id)
+            if confirmed != principal:
+                raise InvocationAdmissionError("not_authorized", "desktop_authority_unavailable")
+            if received is None:
+                observed = journal.observe(principal, scope, invocation_id=target.observation.attempt.invocation_id)
+                changed = False
+            else:
+                observed, changed = journal.reconcile_member_outcome(principal, scope, target, received)
+            if observed is None:
+                raise HTTPException(status_code=404, detail={"code": "invocation_not_found"})
+            if changed:
+                return reply(observed, state="reconciled")
+            status = observed.projection()["status"]
+            if status == "in_progress":
+                return reply(observed, state="pending", reason="invocation_in_progress")
+            if status != "outcome_unknown":
+                return reply(observed, state="already_settled")
+            return reply(observed, state="unavailable", reason=reason or "member_terminal_outcome_unavailable")
+
+        return await run_runtime_browser_control(finish)
+    except InvocationAdmissionError as exc:
+        raise invocation_failure_http(exc) from exc
+    except BrowserControlBusy as exc:
+        raise HTTPException(status_code=503, detail="browser_control_busy", headers={"Retry-After": "1"}) from exc

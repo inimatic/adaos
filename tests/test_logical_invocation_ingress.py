@@ -56,7 +56,8 @@ def world(tmp_path, request):
 
 
 @pytest.fixture
-def logical_executor(executor, monkeypatch):
+def logical_executor(executor, monkeypatch, request):
+    subnet_id = getattr(request, "param", "home")
     state = executor.world.state
     project = executor.world.release.project_release
     plan = ReleasePlan(project, project.components, (), {})
@@ -79,7 +80,7 @@ def logical_executor(executor, monkeypatch):
     admission_service = NativeApplicationCBSAdmissionService(state, now=clock)
     admission = admission_service.admit(
         application_ref=compilation["application_ref"], compilation=compilation,
-        release_plan=plan, package_store=packages, workspace_ref="workspace:home",
+        release_plan=plan, package_store=packages, workspace_ref=f"workspace:{subnet_id}",
     )
     owner = NativeApplicationCBSActivationService(state, executor.ctx.paths.workspace_dir(), packages, now=clock)
     activation = owner.activate(
@@ -96,7 +97,7 @@ def logical_executor(executor, monkeypatch):
     deployments = ProjectDeploymentStore(state_dir=state)
     desired = ProjectDeployment(
         deployment_id="fixture-worker-deployment", project_ref="project:" + project.project_id,
-        release_digest=project.release_digest, subnet_id="home", revision=1,
+        release_digest=project.release_digest, subnet_id=subnet_id, revision=1,
         placements=(ComponentPlacementPolicy(component_ref=active.package.key, mode="selected_nodes",
             selected_node_ids=("local", "member")),), status="active",
         created_at=clock().isoformat(), updated_at=clock().isoformat(),
@@ -109,9 +110,9 @@ def logical_executor(executor, monkeypatch):
             package_digest=active.package.digest, generation=1, status="active",
             created_at=clock().isoformat(), updated_at=clock().isoformat(),
         ))
-    local = replace(_node("local"), observed_at=clock().isoformat())
+    local = replace(_node("local"), subnet_id=subnet_id, observed_at=clock().isoformat())
     remote = {"node_id": "member", "connected": True,
-        "node_snapshot": {"node_id": "member", "subnet_id": "home", "ready": True,
+        "node_snapshot": {"node_id": "member", "subnet_id": subnet_id, "ready": True,
             "captured_at": clock().timestamp(),
             "deployment": {"architecture": local.architecture, "runtime_version": local.runtime_version,
                 "capabilities": list(local.capabilities), "protocols": dict(local.protocols),

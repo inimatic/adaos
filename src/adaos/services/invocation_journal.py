@@ -29,6 +29,7 @@ from adaos.services.skill.tool_contract import side_effects_are_read_only
 JOURNAL_SCHEMA = "adaos.invocation.local_journal.v1"
 RESULT_SCHEMA = "adaos.invocation.result.v1"
 _TERMINAL = {"completed", "failed", "cancelled", "outcome_unknown"}
+_DEFINITE_TERMINAL = _TERMINAL - {"outcome_unknown"}
 _MAX_EVENTS = 300_000
 _MAX_ENVELOPE_BYTES = 64 * 1024
 _INITIALIZE_LOCK = threading.RLock()
@@ -121,6 +122,19 @@ class InvocationObservation:
 class InvocationReservation:
     owner: bool
     observation: InvocationObservation
+
+
+@dataclass(frozen=True, slots=True)
+class MemberReconciliationTarget:
+    observation: InvocationObservation
+    envelope_digest: str
+    admitted_by: str
+
+
+@dataclass(frozen=True, slots=True)
+class MemberTerminalOutcome:
+    attempt: InvocationAttempt
+    failure_reason: str | None
 
 
 class InvocationJournal:
@@ -224,6 +238,21 @@ class InvocationJournal:
     @staticmethod
     def _row(db: sqlite3.Connection, invocation_id: str) -> sqlite3.Row | None:
         return db.execute("SELECT * FROM invocation_records WHERE invocation_id=?", (invocation_id,)).fetchone()
+
+    def _scoped_row(self, db: sqlite3.Connection, principal: InvocationPrincipal, scope: ScopeRef,
+                    invocation_id: str | None, key: str | None) -> sqlite3.Row | None:
+        if (invocation_id is None) == (key is None):
+            raise ValueError("one invocation observation selector required")
+        if key is not None:
+            current = db.execute("SELECT invocation_id FROM invocation_intents WHERE address=?",
+                                 (intent_address(principal, scope, key),)).fetchone()
+            invocation_id = current["invocation_id"] if current else ""
+        row = self._row(db, invocation_id or "")
+        if row is None or (row["actor_ref"], row["subject_ref"], row["scope_ref"]) != (
+            intent_actor(principal), principal.subject.ref(), scope.ref(),
+        ):
+            return None
+        return row
 
     @staticmethod
     def _observation(row: sqlite3.Row, envelope: InvocationEnvelope | None = None) -> InvocationObservation:
@@ -410,7 +439,10 @@ class InvocationJournal:
             self._update(db, finished, "terminal", reason)
             return finished
 
-    def finish(self, envelope: InvocationEnvelope, attempt: InvocationAttempt, *, reason: str | None = None) -> InvocationAttempt:
+    def finish(
+        self, envelope: InvocationEnvelope, attempt: InvocationAttempt, *, reason: str | None = None,
+        verified_member_result: str | None = None,
+    ) -> InvocationAttempt:
         with self._write() as db:
             row = self._row(db, envelope.invocation_id)
             if row is None or row["envelope_digest"] != envelope.digest:
@@ -426,7 +458,13 @@ class InvocationJournal:
                     or replace(attempt, finished_at=None, outcome=prior.outcome,
                                failure_code=None, result_digest=None) != prior):
                 raise InvocationAdmissionError("authority_invalid", "invocation_terminal_invalid")
-            self._update(db, attempt, "terminal", reason)
+            phase = "terminal"
+            if verified_member_result is not None:
+                if (envelope.executor_node_ref == envelope.admitted_by or prior.dispatched_at is not None
+                        or attempt.outcome != "completed" or attempt.result_digest != verified_member_result):
+                    raise InvocationAdmissionError("authority_invalid", "member_result_validation_invalid")
+                phase = "member_result_verified"
+            self._update(db, attempt, phase, reason)
             return attempt
 
     def current(self, invocation_id: str) -> InvocationObservation | None:
@@ -446,18 +484,69 @@ class InvocationJournal:
         if (invocation_id is None) == (key is None):
             raise ValueError("one invocation observation selector required")
         with self._read() as db:
-            if db is None:
+            row = self._scoped_row(db, principal, scope, invocation_id, key) if db is not None else None
+            return self._observation(row) if row is not None else None
+
+    def member_reconciliation_target(
+        self, principal: InvocationPrincipal, scope: ScopeRef, *, invocation_id: str | None = None, key: str | None = None,
+    ) -> MemberReconciliationTarget | None:
+        with self._read() as db:
+            row = self._scoped_row(db, principal, scope, invocation_id, key) if db is not None else None
+            if row is None:
                 return None
-            if key is not None:
-                current = db.execute("SELECT invocation_id FROM invocation_intents WHERE address=?",
-                                     (intent_address(principal, scope, key),)).fetchone()
-                invocation_id = current["invocation_id"] if current else ""
-            row = self._row(db, invocation_id or "")
-            if row is None or (row["actor_ref"], row["subject_ref"], row["scope_ref"]) != (
-                intent_actor(principal), principal.subject.ref(), scope.ref(),
-            ):
+            envelope = InvocationEnvelope.from_mapping(json.loads(row["envelope_json"]))
+            return MemberReconciliationTarget(self._observation(row, envelope), envelope.digest, envelope.admitted_by)
+
+    def member_terminal_outcome(
+        self, invocation_id: str, attempt_id: str, envelope_digest: str, *, admitted_by: str, executor_node_ref: str,
+    ) -> MemberTerminalOutcome | None:
+        """Find one terminal receiver record for its authenticated origin."""
+        with self._read() as db:
+            row = self._row(db, invocation_id) if db is not None else None
+            if row is None or row["envelope_digest"] != envelope_digest or admitted_by == executor_node_ref:
                 return None
-            return self._observation(row)
+            envelope = InvocationEnvelope.from_mapping(json.loads(row["envelope_json"]))
+            observed = self._observation(row, envelope)
+            attempt = observed.attempt
+            if (envelope.admitted_by != admitted_by or envelope.executor_node_ref != executor_node_ref
+                    or attempt.attempt_id != attempt_id or attempt.dispatched_at is not None
+                    or attempt.outcome not in _DEFINITE_TERMINAL):
+                return None
+            if attempt.outcome == "completed":
+                terminal = db.execute("""SELECT phase,attempt_json FROM invocation_attempt_events
+                    WHERE invocation_id=? ORDER BY sequence DESC LIMIT 1""", (invocation_id,)).fetchone()
+                if terminal is None or terminal["phase"] != "member_result_verified" or terminal["attempt_json"] != row["attempt_json"]:
+                    return None
+            return MemberTerminalOutcome(attempt, observed.failure_reason)
+
+    def reconcile_member_outcome(
+        self, principal: InvocationPrincipal, scope: ScopeRef, target: MemberReconciliationTarget, received: MemberTerminalOutcome,
+    ) -> tuple[InvocationObservation | None, bool]:
+        """Resolve one ambiguous dispatched attempt without re-admitting its intent."""
+        invocation_id = target.observation.attempt.invocation_id
+        with self._write() as db:
+            row = self._scoped_row(db, principal, scope, invocation_id, None)
+            if row is None:
+                return None, False
+            observed = self._observation(row)
+            prior = observed.attempt
+            terminal = received.attempt
+            if (row["envelope_digest"] != target.envelope_digest or prior.attempt_id != target.observation.attempt.attempt_id
+                    or terminal.invocation_id != invocation_id or terminal.attempt_id != prior.attempt_id
+                    or terminal.ordinal != prior.ordinal or terminal.node_ref != prior.node_ref
+                    or terminal.runtime_root_ref != prior.runtime_root_ref or terminal.dispatched_at is not None
+                    or prior.dispatched_at is None or terminal.outcome not in _DEFINITE_TERMINAL):
+                raise InvocationAdmissionError("authority_invalid", "member_outcome_attempt_mismatch")
+            if prior.outcome != "outcome_unknown" and (prior.outcome in _TERMINAL or self.now() < observed.deadline_at):
+                return observed, False
+            if (prior.accepted_at is not None and terminal.accepted_at is None
+                    or terminal.outcome == "completed" and prior.accepted_at is None):
+                raise InvocationAdmissionError("authority_invalid", "member_outcome_acceptance_mismatch")
+            reconciled = replace(prior, outcome=terminal.outcome, failure_code=terminal.failure_code,
+                                 result_digest=terminal.result_digest,
+                                 finished_at=max(self.now(), prior.finished_at or prior.accepted_at or prior.dispatched_at))
+            self._update(db, reconciled, "reconciled", received.failure_reason)
+            return self._observation(self._row(db, invocation_id)), True
 
     def cancel_unaccepted(self, principal: InvocationPrincipal, scope: ScopeRef, invocation_id: str) -> InvocationObservation | None:
         """Cancel one queued reservation; cannot assert accepted effects stopped."""

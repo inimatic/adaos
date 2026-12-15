@@ -44,7 +44,7 @@ from adaos.apps.api.desktop_access import (
 )
 from adaos.apps.api.invocation_context import (
     BrowserInvocationContextRequest, BrowserInvocationObservationRequest,
-    issue_browser_invocation_context, observe_browser_invocation,
+    issue_browser_invocation_context, observe_browser_invocation, reconcile_browser_invocation,
 )
 from adaos.services.agent_context import get_ctx
 from adaos.services.bootstrap import (
@@ -6970,6 +6970,14 @@ async def node_yjs_webspace_invocation_cancel(
     result = await observe_browser_invocation(
         request, get_ctx(), _coerce_node_webspace_id(webspace_id), payload, cancel_unaccepted=True,
     )
+    return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
+
+
+@router.post("/yjs/webspaces/{webspace_id}/invocations/reconcile", dependencies=[Depends(require_desktop_caller)])
+async def node_yjs_webspace_invocation_reconcile(
+    webspace_id: str, payload: BrowserInvocationObservationRequest, request: Request,
+) -> Any:
+    result = await reconcile_browser_invocation(request, get_ctx(), _coerce_node_webspace_id(webspace_id), payload)
     return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
 
 

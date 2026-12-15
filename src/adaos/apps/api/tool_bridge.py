@@ -4384,10 +4384,12 @@ async def _durable_invocation_replay(journal, observation, response: Response, *
         return result
     if attempt.outcome == "completed":
         failure = InvocationAdmissionError("result_unavailable", "completed_result_not_retained")
-    elif attempt.accepted_at is not None:
-        failure = InvocationAdmissionError("outcome_unknown", observation.failure_reason or "accepted_invocation_result_pending")
+    elif attempt.outcome == "failed":
+        failure = InvocationAdmissionError(attempt.failure_code, observation.failure_reason or "invocation_failed")
     elif attempt.outcome == "cancelled":
         failure = InvocationAdmissionError("cancelled", observation.failure_reason or "invocation_cancelled_before_acceptance")
+    elif attempt.outcome == "outcome_unknown" or attempt.accepted_at is not None:
+        failure = InvocationAdmissionError("outcome_unknown", observation.failure_reason or "accepted_invocation_result_pending")
     else:
         failure = InvocationAdmissionError("binding_unavailable", observation.failure_reason or "invocation_reservation_pending")
     error = invocation_failure_http(failure)

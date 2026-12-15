@@ -86,6 +86,56 @@ def test_member_execution_wire_binds_arguments_and_terminal_result_to_the_attemp
         read_member_execution_receipt({**receipt, "result": {"value": "different"}}, request)
 
 
+def test_reconcile_only_reads_the_bound_receivers_verified_terminal_outcome(graph, tmp_path):
+    envelope = member_envelope(graph)
+    attempt = member_attempt(envelope)
+    origin = InvocationJournal(tmp_path / "origin")
+    receiver = InvocationJournal(tmp_path / "receiver")
+    for journal in (origin, receiver):
+        assert journal.reserve(envelope, attempt, envelope.digest).owner
+    origin.record_member_dispatch(envelope, attempt.attempt_id, member_link_ref=MEMBER_LINK_REF)
+    origin.accept_member_dispatch(envelope, attempt.attempt_id, member_link_ref=MEMBER_LINK_REF)
+    accepted = replace(attempt, outcome="accepted", accepted_at=time.time())
+    receiver.accept(envelope, accepted)
+    result_digest = digest("member-outcome")
+    receiver.finish(envelope, replace(accepted, outcome="completed", finished_at=time.time(), result_digest=result_digest),
+                    verified_member_result=result_digest)
+    origin.settle_member_dispatch(envelope, attempt.attempt_id, member_link_ref=MEMBER_LINK_REF,
+                                  outcome="outcome_unknown", failure_code="outcome_unknown")
+
+    receiver = InvocationJournal(tmp_path / "receiver")
+    origin = InvocationJournal(tmp_path / "origin")
+    target = origin.member_reconciliation_target(envelope.principal, envelope.effective_scope, key=envelope.control.idempotency_key)
+    assert target.observation.attempt.outcome == "outcome_unknown"
+    assert origin.member_reconciliation_target(envelope.principal, ScopeRef("webspace", "other"),
+                                               invocation_id=envelope.invocation_id) is None
+    assert receiver.member_terminal_outcome(envelope.invocation_id, attempt.attempt_id, envelope.digest,
+                                            admitted_by="node:other", executor_node_ref=envelope.executor_node_ref) is None
+    retained = receiver.member_terminal_outcome(envelope.invocation_id, attempt.attempt_id, envelope.digest,
+                                                admitted_by=envelope.admitted_by, executor_node_ref=envelope.executor_node_ref)
+    reconciled, changed = origin.reconcile_member_outcome(envelope.principal, envelope.effective_scope, target, retained)
+    assert changed and reconciled.attempt.outcome == "completed" and reconciled.attempt.result_digest == result_digest
+    assert reconciled.attempt.member_link_ref == MEMBER_LINK_REF
+    assert origin.reconcile_member_outcome(envelope.principal, envelope.effective_scope, target, retained) == (reconciled, False)
+    assert not origin.reserve(envelope, member_attempt(envelope), envelope.digest).owner
+    with sqlite3.connect(origin.path) as db:
+        assert [row[0] for row in db.execute("SELECT phase FROM invocation_attempt_events ORDER BY sequence")] == [
+            "reserved", "dispatched", "accepted", "terminal", "reconciled",
+        ]
+
+
+def test_member_completion_without_a_verified_output_remains_unqualified(graph, tmp_path):
+    envelope = member_envelope(graph)
+    attempt = member_attempt(envelope)
+    journal = InvocationJournal(tmp_path)
+    assert journal.reserve(envelope, attempt, envelope.digest).owner
+    accepted = replace(attempt, outcome="accepted", accepted_at=time.time())
+    journal.accept(envelope, accepted)
+    journal.finish(envelope, replace(accepted, outcome="completed", finished_at=time.time(), result_digest=digest("old-result")))
+    assert journal.member_terminal_outcome(envelope.invocation_id, attempt.attempt_id, envelope.digest,
+                                           admitted_by=envelope.admitted_by, executor_node_ref=envelope.executor_node_ref) is None
+
+
 def reserve(journal, envelope, fingerprint=None):
     attempt = LocalInvocationAttempt(envelope, journal=journal)
     receipt = journal.reserve(envelope, attempt.snapshot(), fingerprint or digest("logical-intent"))

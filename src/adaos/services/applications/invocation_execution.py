@@ -315,10 +315,13 @@ def prepare_component_binding(
 
 def validate_logical_output(binding: ActiveApplicationBindingObservation, value: Any) -> None:
     """Validate the exact selected operation's output without external schema reads."""
+    validate_operation_output(binding.operation_contract["output_schema"], value)
+
+
+def validate_operation_output(schema: Any, value: Any) -> None:
     from jsonschema.exceptions import SchemaError
     from referencing.exceptions import Unresolvable
 
-    schema = binding.operation_contract["output_schema"]
     try:
         encoded = json.dumps(schema, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
         validator, _ = (_cached_input_contract(encoded) if len(encoded) <= 64 * 1024
@@ -329,6 +332,21 @@ def validate_logical_output(binding: ActiveApplicationBindingObservation, value:
     if error is not None:
         # Do not disclose returned data or dynamic schema error instance.
         raise InvocationAdmissionError("execution_failed", "logical_output_contract_invalid")
+
+
+def validate_member_worker_output(manifest: Mapping[str, Any], public_tool: str, value: Any) -> Any:
+    from fastapi.encoders import jsonable_encoder
+    from adaos.services.policy.invocation import current_invocation_attempt
+    from .invocation_attempt import MemberInvocationAttempt
+
+    attempt = current_invocation_attempt()
+    if not isinstance(attempt, MemberInvocationAttempt):
+        raise InvocationAdmissionError("authority_invalid", "member_execution_identity_required")
+    result = jsonable_encoder(value)
+    schema = manifest["tools"][public_tool]["schema"]["output"]
+    validate_operation_output(schema, result)
+    attempt.validate_result(canonical_payload_digest({"result": result}))
+    return result
 
 
 def verify_component_binding(

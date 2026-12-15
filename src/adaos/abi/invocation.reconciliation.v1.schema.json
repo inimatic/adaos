@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adaos.dev/abi/invocation.reconciliation.v1.schema.json",
+  "title": "AdaOS addressed member outcome reconciliation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "state", "reason", "observation"],
+  "properties": {
+    "schema": {"const": "adaos.invocation.reconciliation.v1"},
+    "state": {"enum": ["reconciled", "already_settled", "pending", "unavailable"]},
+    "reason": {"type": ["string", "null"], "pattern": "^[a-z0-9_]{1,96}$"},
+    "observation": {"$ref": "https://adaos.dev/abi/invocation.result.v1.schema.json"}
+  }
+}
