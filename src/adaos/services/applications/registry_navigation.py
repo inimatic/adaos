@@ -714,12 +714,15 @@ class ApplicationNavigationProjection:
         stamp = self._source_stamp(app_id, release_digest)
         if stamp is None:
             raise NavigationProjectionUnavailable("release_source_unavailable")
+        payload = _json(descriptor)
         previous = con.execute(
-            """SELECT descriptor_digest,source_mtime_ns,source_ctime_ns,source_size_bytes
+            """SELECT descriptor_digest,source_record_digest,source_mtime_ns,source_ctime_ns,source_size_bytes,payload_json
                FROM application_release_interface WHERE application_id=? AND release_digest=? AND compiler_version=?""",
             (app_id, release_digest, RELEASE_INTERFACE_COMPILER_VERSION),
         ).fetchone()
-        if previous is not None and tuple(previous) == (descriptor["descriptor_digest"], *stamp):
+        if previous is not None and tuple(previous) == (
+            descriptor["descriptor_digest"], descriptor["source_record_digest"], *stamp, payload,
+        ):
             return
         con.execute(
             """INSERT INTO application_release_interface(
@@ -734,7 +737,7 @@ class ApplicationNavigationProjection:
             (
                 descriptor["application_id"], descriptor["release_digest"],
                 descriptor["compiler_version"], descriptor["descriptor_digest"],
-                descriptor["source_record_digest"], _json(descriptor), *stamp,
+                descriptor["source_record_digest"], payload, *stamp,
             ),
         )
 
@@ -896,19 +899,21 @@ class ApplicationNavigationProjection:
                  application_id),
             )
 
-    def finish_release(self, intent: NavigationIntent, descriptor: Mapping[str, Any], *,
+    def _apply_release(self, con: sqlite3.Connection, descriptor: Mapping[str, Any],
                        release: ApplicationRelease, source_bytes_digest: str) -> None:
-        def apply(con: sqlite3.Connection) -> None:
-            self._put_interface(con, descriptor)
-            address = {"source_kind": APPLICATION_STORE_SOURCE_KIND, "application_id": release.application_id,
-                       "release_digest": release.release_digest, "release_key": release.release_digest,
-                       "payload_digest": source_bytes_digest}
-            self.registry._insert_permission_profile(con, profile=release.permission_profile, **address)
-            con.execute("DELETE FROM application_role_index WHERE source_kind=? AND application_id=? AND release_key=?",
-                        (APPLICATION_STORE_SOURCE_KIND, release.application_id, release.release_digest))
-            self.registry._insert_application_roles(con, roles=release.application_roles, **address)
-            self._refresh_referenced_delivery(con, intent.application_id, str(descriptor["release_digest"]), descriptor)
-        self._finish(intent, apply)
+        self._put_interface(con, descriptor)
+        address = {"source_kind": APPLICATION_STORE_SOURCE_KIND, "application_id": release.application_id,
+                   "release_digest": release.release_digest, "release_key": release.release_digest,
+                   "payload_digest": source_bytes_digest}
+        self.registry._insert_permission_profile(con, profile=release.permission_profile, **address)
+        con.execute("DELETE FROM application_role_index WHERE source_kind=? AND application_id=? AND release_key=?",
+                    (APPLICATION_STORE_SOURCE_KIND, release.application_id, release.release_digest))
+        self.registry._insert_application_roles(con, roles=release.application_roles, **address)
+        self._refresh_referenced_delivery(con, release.application_id, release.release_digest, descriptor)
+
+    def finish_release(self, intent: NavigationIntent, descriptor: Mapping[str, Any], *,
+                       release: ApplicationRelease, source_bytes_digest: str) -> bool:
+        return self._finish(intent, lambda con: self._apply_release(con, descriptor, release, source_bytes_digest))
 
     def prepare_selection_interface(
         self, snapshot: RuntimeChannelSnapshot,
@@ -2643,21 +2648,24 @@ class ApplicationNavigationProjection:
                                 or any(char not in "0123456789abcdef" for char in release_digest[7:])):
                             raise NavigationProjectionUnavailable("invalid_release_identity")
                         try:
-                            release = store.get_release(app_id, release_digest)
+                            release, source_digest = store._verified_release_record(app_id, release_digest)
                         except FileNotFoundError:
-                            descriptor = None
-                        else:
-                            descriptor = prepare_release_interface(release)
-                        def apply(con):
-                            if descriptor is None:
+                            def apply(con):
                                 con.execute(
                                     """DELETE FROM application_release_interface
                                        WHERE application_id=? AND release_digest=? AND compiler_version=?""",
                                     (app_id, release_digest, RELEASE_INTERFACE_COMPILER_VERSION),
                                 )
-                            else:
-                                self._put_interface(con, descriptor)
-                            self._refresh_referenced_delivery(con, app_id, release_digest, descriptor)
+                                address = (APPLICATION_STORE_SOURCE_KIND, app_id, release_digest)
+                                con.execute("""DELETE FROM application_permission_profile_index
+                                               WHERE source_kind=? AND application_id=? AND release_key=?""", address)
+                                con.execute("""DELETE FROM application_role_index
+                                               WHERE source_kind=? AND application_id=? AND release_key=?""", address)
+                                self._refresh_referenced_delivery(con, app_id, release_digest, None)
+                        else:
+                            descriptor = prepare_release_interface(release)
+                            def apply(con):
+                                self._apply_release(con, descriptor, release, source_digest)
                     else:
                         continue
                     if not cancelled() and self._finish(intent, apply):

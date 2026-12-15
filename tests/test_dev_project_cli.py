@@ -60,6 +60,59 @@ def test_candidate_runtime_cannot_repair_shared_application_registry(monkeypatch
     assert result.exit_code != 0 and "Shared Application repair denied" in result.output
 
 
+def test_registry_recovers_only_the_addressed_native_release_projection(tmp_path, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection, NavigationProjectionUnavailable
+    from adaos.services.applications.store import ApplicationStore
+    from test_application_registry_navigation import application, release
+
+    state = tmp_path / "state"
+    store = ApplicationStore(state)
+    registry = ApplicationRegistryProjection(state)
+    nav = registry.navigation
+    nav.rebuild(store)
+    target = store.save_application(application("target"), expected_revision=0)
+    other = store.save_application(application("other"), expected_revision=0)
+    wanted = store.put_release(release(target))
+    untouched = store.put_release(release(other))
+    target_ref = (wanted.application_id, wanted.release_digest)
+    other_ref = (untouched.application_id, untouched.release_digest)
+    native = store._release_path(*target_ref)
+    original = native.read_bytes()
+    expected = nav.release_interface(*target_ref, current_source=True)
+    neighboring = nav.release_interface(*other_ref, current_source=True)
+    with registry._connect() as con:
+        con.execute("""UPDATE application_release_interface SET payload_json='{}'
+                       WHERE application_id=? AND release_digest=?""", target_ref)
+    with pytest.raises(NavigationProjectionUnavailable, match="invalid_prepared_interface"):
+        nav.release_interface(*target_ref, current_source=True)
+
+    monkeypatch.setattr(dev_project, "get_ctx", lambda: SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: state)))
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(ApplicationNavigationProjection, "rebuild",
+                        lambda *_, **__: pytest.fail("addressed recovery entered the global rebuild"))
+    monkeypatch.setattr(ApplicationStore, "list_releases",
+                        lambda *_, **__: pytest.fail("addressed recovery opened release history"))
+    runner = CliRunner()
+    arguments = ["registry-recover", "--application-id", wanted.application_id,
+                 "--release-digest", wanted.release_digest, "--json"]
+    repaired = runner.invoke(dev_project.app, arguments)
+    assert repaired.exit_code == 0, repaired.output
+    assert json.loads(repaired.output) == {"status": "recovered", "application_id": wanted.application_id,
+                                         "release_digest": wanted.release_digest, "changed": True}
+    assert nav.release_interface(*target_ref, current_source=True) == expected
+    assert nav.release_interface(*other_ref, current_source=True) == neighboring
+    assert native.read_bytes() == original
+
+    again = runner.invoke(dev_project.app, arguments)
+    assert again.exit_code == 0 and json.loads(again.output)["changed"] is False
+    native.write_bytes(b"{}")
+    refused = runner.invoke(dev_project.app, arguments)
+    assert refused.exit_code == 1 and json.loads(refused.output)["reason"] == "application_release_source_invalid"
+    assert native.read_bytes() == b"{}"
+
+
 def test_registry_recover_clears_quarantine_for_only_the_corrected_dev_source(tmp_path, monkeypatch):
     from adaos.services import runtime_identity
     from adaos.services.application_registry_projection import ApplicationRegistryProjection

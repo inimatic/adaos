@@ -183,6 +183,41 @@ def registry(tmp_path):
                            app=app, beta=beta, state=tmp_path)
 
 
+def test_interrupted_release_recovers_its_interface_and_access_declarations(registry, monkeypatch):
+    r = registry
+    fixture = release(r.app, "new_editor", version="2.0.0")
+    project = replace(fixture.project_release, release_digest=None, permissions=("workspace.read",)).seal()
+    value = replace(fixture, project_release=project, provenance_refs=(project.release_digest,),
+        permission_profile={"schema": "adaos.application.permission_profile.v1",
+                            "required": [{"id": "workspace.read", "purpose": "Read the Workspace"}], "optional": []},
+        application_roles=({"id": "reader", "title": "Reader", "grants": ["app.view"],
+                            "requires_permissions": ["workspace.read"], "assignable_to": ["owner"]},))
+    address = (r.app.application_id, value.release_digest)
+
+    def interrupt(*args, **kwargs):
+        raise NavigationProjectionUnavailable("fixture_interrupted_release")
+
+    with monkeypatch.context() as held:
+        held.setattr(ApplicationNavigationProjection, "finish_release", interrupt)
+        with pytest.raises(NavigationProjectionUnavailable, match="fixture_interrupted_release"):
+            r.store.put_release(value)
+    native = r.store._release_path(*address).read_bytes()
+    assert r.store.get_release(*address) == value
+
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 1, "pending": 0}
+    source = r.store.observe_release_interface_source(*address)
+    descriptor = r.nav.release_interface(*address, current_source=True, require_ready=True)
+    declarations = r.nav.prepared_release_access_declarations(
+        *address, source_bytes_digest="sha256:" + hashlib.sha256(native).hexdigest(),
+        source_record_digest=source.record_digest,
+    )
+    assert descriptor["source_record_digest"] == source.record_digest
+    assert declarations is not None
+    assert declarations.permission_profile == value.permission_profile
+    assert declarations.application_roles == value.application_roles
+    assert r.store._release_path(*address).read_bytes() == native
+
+
 @pytest.mark.parametrize("entrypoint", ["local", "public_import"])
 def test_prepared_project_uniqueness_uses_only_the_addressed_definition(registry, monkeypatch, entrypoint):
     r = registry

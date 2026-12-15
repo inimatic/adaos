@@ -19,6 +19,7 @@ from adaos.domain.application import (
     ApplicationInstallation,
     ApplicationOperation,
     ApplicationRelease,
+    ApplicationReleaseExpectation,
     ApplicationSubscription,
     RuntimeSelection,
     SelectedRuntimeEdition,
@@ -753,7 +754,7 @@ class ApplicationStore:
         return application_release_record_path(self.state_dir, application_id, release_digest)
 
     def _persist_release_interface(self, value: ApplicationRelease, payload: Mapping[str, Any], *,
-                                   existing_source_digest: str | None = None) -> None:
+                                   existing_source_digest: str | None = None) -> bool:
         """Prepare immutable declarations at the release owner boundary.
 
         Replaying the same immutable release also repairs an interrupted
@@ -770,7 +771,7 @@ class ApplicationStore:
             if projection.prepared_release_access_declarations(value.application_id, value.release_digest,
                     source_bytes_digest=existing_source_digest, source_record_digest=canonical_payload_digest(payload),
                     require_ready=False) is not None:
-                return
+                return False
         descriptor = prepare_release_interface(value)
         intent = projection.begin_release(descriptor)
         source_digest = existing_source_digest
@@ -779,14 +780,24 @@ class ApplicationStore:
                                               payload, content_digest=True)
         if source_digest is None:
             raise ApplicationStoreError("Application release source digest was not recorded")
-        projection.finish_release(intent, descriptor, release=value, source_bytes_digest=source_digest)
+        return projection.finish_release(intent, descriptor, release=value, source_bytes_digest=source_digest)
 
-    def put_release(self, value: ApplicationRelease) -> ApplicationRelease:
+    def _require_release_owner(self, value: ApplicationRelease) -> None:
         application = self.get_application(value.application_id)
         if application.publisher_ref != value.publisher_ref:
             raise ApplicationStoreError("ApplicationRelease publisher does not own Application")
         if application.legacy_project_id != value.project_release.project_id:
             raise ApplicationStoreError("ApplicationRelease belongs to a different legacy Project")
+
+    def recover_release_projection(self, target: ApplicationReleaseExpectation) -> bool:
+        """Restore the prepared view from one existing verified release."""
+        with mutation_lock(self.lock_path, timeout_s=30.0):
+            release, digest = self._verified_release_record(target.application_id, target.release_digest)
+            self._require_release_owner(release)
+            return self._persist_release_interface(release, release.to_dict(), existing_source_digest=digest)
+
+    def put_release(self, value: ApplicationRelease) -> ApplicationRelease:
+        self._require_release_owner(value)
         path = self._release_path(value.application_id, value.release_digest)
         payload = value.to_dict()
         from adaos.services.contract_evolution.usage import release_usage_locks

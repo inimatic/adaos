@@ -254,10 +254,21 @@ def registry_recover(
     json_output: bool = typer.Option(False, "--json"),
     project_id: str | None = typer.Option(None, "--project-id", help="Recover the projection of one corrected Project manifest."),
     workspace: bool = typer.Option(False, "--workspace", help="Address a Project in the node's Workspace."),
+    application_id: str | None = typer.Option(None, "--application-id", help="Application that owns the exact release."),
+    release_digest: str | None = typer.Option(None, "--release-digest", help="Recover the prepared view of one verified release."),
 ) -> None:
     """Reconcile exact pending Application registry obligations, not effects."""
+    from adaos.domain.application import ApplicationContractError, ApplicationReleaseExpectation
+
     if workspace and project_id is None:
         raise typer.BadParameter("Specify an exact --project-id for Workspace recovery.", param_hint="--workspace")
+    try:
+        target = ApplicationReleaseExpectation.optional(application_id, release_digest)
+    except ApplicationContractError as exc:
+        raise typer.BadParameter("Specify an Application ID and its sha256 release digest together.",
+                                 param_hint="--application-id / --release-digest") from exc
+    if target is not None and project_id is not None:
+        raise typer.BadParameter("Choose one Project or one Application release.")
     if project_id is not None:
         try:
             recovered = compositions.recover_registry_project_source(project_id, workspace=workspace)
@@ -276,6 +287,34 @@ def registry_recover(
     navigation, store = _application_registry_owner()
     if navigation.work_state() == "unprepared":
         raise typer.BadParameter("Prepare the profile with registry-rebuild --application-profile first.")
+    if target is not None:
+        from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+        from adaos.services.applications.store import ApplicationStoreError
+        from adaos.services.mutation_lock import MutationLockTimeout
+
+        try:
+            changed = store.recover_release_projection(target)
+        except FileNotFoundError:
+            result = {"status": "rejected", "reason": "application_release_source_unavailable"}
+        except (ApplicationStoreError, ValueError):
+            result = {"status": "rejected", "reason": "application_release_source_invalid"}
+        except NavigationProjectionUnavailable as exc:
+            result = {"status": "unavailable", "reason": exc.reason_code}
+        except MutationLockTimeout:
+            result = {"status": "unavailable", "reason": "application_owner_busy"}
+        else:
+            result = {"status": "recovered", "application_id": target.application_id,
+                      "release_digest": target.release_digest, "changed": changed}
+        if json_output:
+            _echo(result, json_output=True)
+        elif result["status"] == "recovered":
+            typer.echo(f"application={target.application_id} release={target.release_digest} changed={changed}")
+        else:
+            typer.echo(f"recovery={result['status']} reason={result['reason']}")
+        if result["status"] != "recovered":
+            raise typer.Exit(1)
+        return
+
     result = navigation.recover_pending(store, limit=limit, older_than_seconds=0)
     diagnostics = navigation.diagnostics()
     if json_output:
