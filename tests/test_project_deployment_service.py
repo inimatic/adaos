@@ -96,7 +96,7 @@ def _digest(character: str) -> str:
 
 
 def test_component_activation_generation_is_global_to_node_component(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch,
 ) -> None:
     store = ProjectDeploymentStore(state_dir=tmp_path)
     store.put_activation(
@@ -128,11 +128,21 @@ def test_component_activation_generation_is_global_to_node_component(
         )
     )
 
+    passes = []
+    authoritative = store.iter_authoritative_activations
+
+    def observe():
+        passes.append(True)
+        yield from authoritative()
+
+    monkeypatch.setattr(store, "iter_authoritative_activations", observe)
+    monkeypatch.setattr(store, "list_activations", lambda **_kwargs: pytest.fail("generation read a presentation page"))
     assert next_component_activation_generation(
         store,
         node_id="node-a",
         component_ref="skill:media_library_agent",
     ) == 93
+    assert passes == [True]
 
 
 def _release(

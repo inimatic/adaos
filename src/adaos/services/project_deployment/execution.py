@@ -82,19 +82,11 @@ def next_component_activation_generation(
     epoch, so allocate after the greatest observation regardless of deployment.
     """
 
-    greatest = 0
-    cursor: str | None = None
-    while True:
-        values, cursor = store.list_activations(cursor=cursor, limit=200)
-        for activation in values:
-            if (
-                activation.node_id == node_id
-                and activation.component_ref == component_ref
-            ):
-                greatest = max(greatest, int(activation.generation))
-        if cursor is None:
-            break
-    return greatest + 1
+    generations = (
+        activation.generation for activation in store.iter_authoritative_activations()
+        if activation.node_id == node_id and activation.component_ref == component_ref
+    )
+    return max(generations, default=0) + 1
 
 
 class ComponentDeploymentAdapter(Protocol):
@@ -747,21 +739,14 @@ class ProjectDeploymentExecutor:
         # identities on the same node.  A successfully verified commit is the
         # observation boundary that retires older deployment-local ownership
         # records while preserving other references to this exact package.
-        cursor: str | None = None
-        while True:
-            page, cursor = self.store.list_activations(cursor=cursor, limit=200)
-            for observed in page:
-                if (
-                    observed.status == "active"
-                    and observed.node_id == change.node_id
-                    and observed.component_ref == change.component_ref
-                    and observed.package_digest != package.digest
-                ):
-                    self.store.put_activation(
-                        replace(observed, status="inactive", updated_at=now)
-                    )
-            if cursor is None:
-                break
+        older = sorted(
+            (observed for observed in self.store.iter_authoritative_activations()
+             if observed.status == "active" and observed.node_id == change.node_id
+             and observed.component_ref == change.component_ref and observed.package_digest != package.digest),
+            key=lambda observed: observed.activation_id,
+        )
+        for observed in older:
+            self.store.put_activation(replace(observed, status="inactive", updated_at=now))
         receipts = {item.phase: dict(item.receipt) for item in phases if item.receipt}
         health = dict(receipts.get("health") or {})
         generation = next_component_activation_generation(
