@@ -12,7 +12,9 @@ from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.application_operation_projection import DASHBOARD_OPERATION_KINDS
 from .release_contract import installation_plan_kind
 from .release_links import share_candidate
-from .transition_observation import operation_task, operation_task_action_fields, runtime_transition_task
+from .transition_observation import (
+    install_access_review_reason, operation_task, operation_task_action_fields, runtime_transition_task,
+)
 
 
 def _release(value: Any) -> dict:
@@ -386,7 +388,7 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
                 and (status != "succeeded" or effect_is_current)):
             task = operation_task(operation, transition if removal_transition else None)
             error = operation.get("error") or {}
-            reason_code = None
+            reason_code = install_access_review_reason(operation)
             if status == "unknown":
                 reason_code = "operation_outcome_unknown"
             elif status == "failed":

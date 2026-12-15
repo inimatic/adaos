@@ -1,5 +1,8 @@
 """Browser-safe records returned by the existing reviewed lifecycle service."""
 
+INSTALL_ACCESS_REVIEW_REASON = "existing_owner_grant_requires_review"
+INSTALL_ACCESS_REVIEW_MESSAGE = "The release was installed with owner access pending review."
+
 
 def lifecycle_operation_schema():
     text = {'type': 'string'}
@@ -65,7 +68,7 @@ def lifecycle_operation_schema():
         'properties': {
             'schema': {'const': 'adaos.application.install_access.v1'},
             'status': {'enum': ['ready', 'not_required', 'review_required']},
-            'reason': {'enum': ['existing_owner_grant_requires_review']},
+            'reason': {'const': INSTALL_ACCESS_REVIEW_REASON},
             'application_id': text, 'release_digest': text,
             'permissions': {'type': 'array', 'items': text},
             'application_roles': {'type': 'array', 'items': text},

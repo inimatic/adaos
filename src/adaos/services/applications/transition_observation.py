@@ -10,10 +10,23 @@ from typing import Any, Mapping
 
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.application_operation_projection import operation_task_status
+from .lifecycle_contract import INSTALL_ACCESS_REVIEW_MESSAGE, INSTALL_ACCESS_REVIEW_REASON
 from .publication_readiness import PublicationPreconditionFailed, TEST_QUALIFICATION_BLOCKERS
 
 _ACTIVE: Counter[tuple[str, str]] = Counter()
 _LOCK = Lock()
+
+
+def install_access_review_reason(operation: Mapping[str, Any]) -> str | None:
+    if operation.get("status") != "succeeded":
+        return None
+    if operation.get("install_access_reason") == INSTALL_ACCESS_REVIEW_REASON:
+        return INSTALL_ACCESS_REVIEW_REASON
+    outcome = (operation.get("result") or {}).get("install_access")
+    if (isinstance(outcome, Mapping) and outcome.get("status") == "review_required"
+            and outcome.get("reason") == INSTALL_ACCESS_REVIEW_REASON):
+        return INSTALL_ACCESS_REVIEW_REASON
+    return None
 
 
 def transition_worker(operation_id: str, worker_id: str, delta: int) -> None:
@@ -149,6 +162,8 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
         from .execution_outcome import execution_error
         error = operation.get("error") or execution_error(result) or {}
         task["error"] = error.get("message") or "The operation could not be completed."
+    elif install_access_review_reason(operation):
+        task["message"] = INSTALL_ACCESS_REVIEW_MESSAGE
     if transition:
         completed = list(transition.get("completed_steps") or [])
         total = int(transition.get("total_steps") or 0)

@@ -17,7 +17,9 @@ from adaos.services.artifact_pipeline.trial_activation import TrialActivationSto
 
 from .runtime_channel import ApplicationRuntimeChannel
 from .store import ApplicationStore
-from .transition_observation import observe_transition, observed_finalization_task, operation_task_action_fields
+from .transition_observation import (
+    install_access_review_reason, observe_transition, observed_finalization_task, operation_task_action_fields,
+)
 from .publication_readiness import candidate_publication_blocker, missing_trial_package
 
 
@@ -428,6 +430,8 @@ class ApplicationLifecycleService:
                 "recovery_reason": operation.recovery_reason,
                 "updated_at": operation.updated_at,
             }
+            if access_reason := install_access_review_reason({"status": operation.status, "result": operation.result}):
+                operation_projection["install_access_reason"] = access_reason
         protected = bool((application.protection or {}).get("system_application"))
         removable = bool((application.protection or {}).get("active_installation_removable", not protected))
         exact = bool(candidate and candidate_reason == "ExactCandidate")

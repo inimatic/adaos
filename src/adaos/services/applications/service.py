@@ -29,6 +29,7 @@ from adaos.services.artifact_pipeline.trial_activation import (
 )
 from adaos.services.mutation_lock import mutation_lock
 
+from .lifecycle_contract import INSTALL_ACCESS_REVIEW_REASON
 from .store import ApplicationStore, ReleaseAccessDeclarations
 from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot
 from .read_observation import read_phase
@@ -288,7 +289,7 @@ class ApplicationService:
             ):
                 return {**result, "status": "ready", "grant": grant.to_dict(), "created": False}
         if local_owner is not None and subject_grants:
-            return {**result, "status": "review_required", "reason": "existing_owner_grant_requires_review"}
+            return {**result, "status": "review_required", "reason": INSTALL_ACCESS_REVIEW_REASON}
 
         from .access import ApplicationAccessService
 

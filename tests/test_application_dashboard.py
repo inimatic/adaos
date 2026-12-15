@@ -100,6 +100,31 @@ def test_paired_dashboard_publishes_review_failure_code_without_internal_details
     assert project_application_dashboard(model, local_subnet_ref="subnet:owner")["operation"] is None
 
 
+def test_paired_dashboard_reports_install_access_review_for_a_completed_update():
+    from adaos.services.applications.dashboard_browser import browser_application_dashboard
+    from adaos.services.applications.transition_observation import operation_task
+
+    reason = "existing_owner_grant_requires_review"
+    model = dashboard_model()
+    model["lifecycle"].pop("transition")
+    model["installed_release"] = release("1.2.0", "installed")
+    operation = model["lifecycle"]["operation"] = {
+        "operation_id": "appop.update", "kind": "update", "status": "succeeded", "release_digest": "installed",
+        "target_version": "1.2.0", "install_access_reason": reason,
+    }
+    model["dashboard"] = project_application_dashboard(model, local_subnet_ref="subnet:owner")
+    progress = browser_application_dashboard(model)["dashboard"]["operation"]
+    assert progress["reason_code"] == reason
+    assert progress["task"]["status"] == "completed"
+    task = operation_task({"operation_id": "appop.update", "status": "succeeded", "result": {
+        "install_access": {"status": "review_required", "reason": reason, "grant": "private metadata"},
+    }})
+    assert progress["task"]["message"] == task["message"] == "The release was installed with owner access pending review."
+    assert "private metadata" not in str(task) and "operation_id" not in progress
+    operation["release_digest"] = "older-installation"
+    assert project_application_dashboard(model, local_subnet_ref="subnet:owner")["operation"] is None
+
+
 def test_removal_progress_follows_its_exact_transition_and_current_installation():
     from adaos.services.applications.dashboard_browser import browser_application_dashboard
 

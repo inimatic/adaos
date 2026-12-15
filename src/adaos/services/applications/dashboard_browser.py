@@ -6,6 +6,8 @@ from collections.abc import Mapping
 import re
 from typing import Any
 
+from .lifecycle_contract import INSTALL_ACCESS_REVIEW_MESSAGE, INSTALL_ACCESS_REVIEW_REASON
+
 
 _REASON_CODE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,80}$")
 _CONTROL_FIELDS = (
@@ -44,6 +46,8 @@ def browser_application_dashboard(model: Mapping[str, Any], *, administrative_co
                 "progress": fields(task.get("progress"), "completed", "total"),
             },
         }
+        if code == INSTALL_ACCESS_REVIEW_REASON:
+            progress["task"]["message"] = INSTALL_ACCESS_REVIEW_MESSAGE
     return {
         "application": {
             "application_id": application["application_id"],
