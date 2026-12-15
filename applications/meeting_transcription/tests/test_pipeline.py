@@ -86,7 +86,7 @@ def test_resume_preserves_completed_windows_and_exports_edits(tmp_path):
 
         def diarize(self, path, start, end, channel, checkpoint):
             self.diarization_calls += 1
-            return [Voice(1_000, 12_000, 1), Voice(25_000, 43_000, 2)]
+            return [Voice(1_000, 1_400, 1), Voice(22_200, 25_600, 2)]
 
         @contextmanager
         def recognition(self):
@@ -95,8 +95,8 @@ def test_resume_preserves_completed_windows_and_exports_edits(tmp_path):
                 if self.recognition_calls == 2:
                     raise InterruptedError
                 if start == 0:
-                    return [Word("Первый", 1_000, 1_400)]
-                return [Word("Второй", 26_000, 26_400)]
+                    return [Word("Первый", 1_000, 1_400), Word("Начало", 22_200, 22_800)]
+                return [Word("Второй", 25_200, 25_600)]
 
             yield recognize
 
@@ -119,6 +119,12 @@ def test_resume_preserves_completed_windows_and_exports_edits(tmp_path):
     assert engine.diarization_calls == 1
     assert engine.recognition_calls == 3
     snapshot = reopened.transcript(job_id)
+    gap, = reopened.transcript(job_id, only_review=True)["replies"]
+    assert (gap["start_ms"], gap["end_ms"], gap["speaker_id"]) == (22_800, 25_200, 2)
+    assert gap["flags"] == ["asr_gap"]
+    assert gap["text"] == ""
+    reopened.edit_reply(job_id, gap["id"], gap["revision"], "Восстановлено по звуку", 2)
+    assert reopened.transcript(job_id, only_review=True)["replies"] == []
     first = snapshot["replies"][0]
     reopened.edit_reply(job_id, first["id"], first["revision"], "Исправлено", 1)
     with pytest.raises(Conflict):
@@ -126,10 +132,11 @@ def test_resume_preserves_completed_windows_and_exports_edits(tmp_path):
     reopened.change_speaker(job_id, 2, reopened.job(job_id)["revision"], into_id=1)
     reopened.change_speaker(job_id, 1, reopened.job(job_id)["revision"], name="Участник")
     edited = reopened.transcript(job_id)
-    assert len(edited["replies"]) == 2
+    assert [row["text"] for row in edited["replies"]] == ["Исправлено", "Начало", "Восстановлено по звуку", "Второй"]
     assert {row["speaker_name"] for row in edited["replies"]} == {"Участник"}
     assert json.loads(document(edited, "json"))["replies"][0]["original_text"] == "Первый"
     assert "Исправлено" in document(edited, "md")
+    assert "Восстановлено по звуку" in document(edited, "md")
     assert "00:00:01.000 --> 00:00:01.400" in document(edited, "vtt")
 
 
@@ -152,10 +159,13 @@ from handlers.store import Store
 store = Store(Path(sys.argv[2]))
 with FileLock(store.root / "worker.lock"):
     job = store.claim(sys.argv[3])
-    store.save_voices(job, [])
+    store.save_voices(job, [{"start_ms": 2200, "end_ms": 3100, "speaker_id": 1}])
     store.save_window(job, 0, 6000, [{
         "start_ms": 1000, "end_ms": 1300, "speaker_id": None,
         "text": "Сохранено", "words": [["Сохранено", 1000, 1300]], "flags": ["speaker_missing"],
+    }, {
+        "start_ms": 2200, "end_ms": 3100, "speaker_id": 1,
+        "text": "", "words": [], "flags": ["asr_gap"],
     }])
     os._exit(73)
 """
@@ -167,4 +177,6 @@ with FileLock(store.root / "worker.lock"):
     work(Store(store.root), SimpleNamespace(check=lambda: None), threading.Event(), job_id=job)
     transcript = store.transcript(job)
     assert transcript["job"]["state"] == "succeeded"
-    assert [row["text"] for row in transcript["replies"]] == ["Сохранено"]
+    assert [row["text"] for row in transcript["replies"]] == ["Сохранено", ""]
+    gap = transcript["replies"][1]
+    assert (gap["start_ms"], gap["end_ms"], gap["flags"]) == (2_200, 3_100, ["asr_gap"])

@@ -11,7 +11,7 @@ import numpy as np
 
 
 RATE = 16_000
-FORMATS = {".mp3", ".wav", ".flac", ".m4a"}
+FORMATS = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".mp4", ".m4v", ".mov", ".webm", ".mkv"}
 CHANNELS = {"mix", "left", "right"}
 
 
@@ -29,6 +29,12 @@ def probe(path: Path) -> AudioInfo:
         stream = media.streams.audio[0]
         if stream.duration is not None:
             duration_ms = round(stream.duration * stream.time_base * 1000)
+        elif media.streams.video:
+            # Container duration can include a longer video track. Use audio packets only.
+            origin = stream.start_time or 0
+            last = max((packet.pts + (packet.duration or 0) for packet in media.demux(stream)
+                        if packet.pts is not None), default=origin)
+            duration_ms = round((last - origin) * stream.time_base * 1000)
         else:
             duration_ms = round((media.duration or 0) * 1000 / av.time_base)
         if duration_ms < 100:
@@ -49,6 +55,8 @@ def pcm_blocks(
     limit = end_ms * RATE // 1000
     cursor = first
     with av.open(str(path)) as media:
+        if not media.streams.audio:
+            raise ValueError("В файле отсутствует звуковая дорожка")
         stream = media.streams.audio[0]
         origin = (stream.start_time or 0) * stream.time_base
         if start_ms >= 500:

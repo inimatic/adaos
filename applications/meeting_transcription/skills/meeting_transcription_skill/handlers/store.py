@@ -7,9 +7,12 @@ from pathlib import Path
 import sqlite3
 import time
 import uuid
+from typing import BinaryIO
 
 from .audio import CHANNELS, FORMATS, probe
-from .engine import PROFILE
+from .meetings import EVENT_SCHEMA
+from .models import PROFILE, PROFILES
+from .segments import Voice, build_gap_replies
 
 
 SCHEMA = """
@@ -43,6 +46,11 @@ CREATE TABLE IF NOT EXISTS replies (
 CREATE TABLE IF NOT EXISTS exports (
     digest TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id), filename TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS text_versions (
+    job_id TEXT NOT NULL REFERENCES jobs(id), revision INTEGER NOT NULL,
+    title TEXT NOT NULL, created REAL NOT NULL, payload TEXT NOT NULL,
+    PRIMARY KEY (job_id, revision)
+);
 """
 
 class Conflict(ValueError):
@@ -56,7 +64,7 @@ class Store:
         self.database = self.root / "transcription.sqlite3"
         with closing(sqlite3.connect(self.database, timeout=15, isolation_level=None)) as db:
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(SCHEMA)
+            db.executescript(SCHEMA + EVENT_SCHEMA)
 
     @contextmanager
     def connect(self, *, write: bool = False):
@@ -74,15 +82,22 @@ class Store:
             db.close()
 
     def import_recording(self, source: Path) -> dict:
+        if not source.is_file():
+            raise ValueError("Файл записи не найден")
+        with source.open("rb") as stream:
+            return self.import_media(source.name, stream)
+
+    def import_media(self, filename: str, original: BinaryIO) -> dict:
+        source = Path(filename)
         suffix = source.suffix.lower()
-        if suffix not in FORMATS or not source.is_file():
-            raise ValueError("Выберите локальный MP3, WAV, FLAC или M4A")
-        recordings = self.root / "recordings"
-        recordings.mkdir(exist_ok=True)
-        partial = recordings / (uuid.uuid4().hex + suffix + ".part")
+        if suffix not in FORMATS:
+            raise ValueError("Выберите аудиофайл или видео со звуковой дорожкой")
+        staging = self.root / "recording_stage"
+        staging.mkdir(exist_ok=True)
+        partial = staging / (uuid.uuid4().hex + suffix + ".part")
         digest = hashlib.sha256()
         try:
-            with source.open("rb") as original, partial.open("xb") as staged:
+            with partial.open("xb") as staged:
                 while block := original.read(1024 * 1024):
                     digest.update(block)
                     staged.write(block)
@@ -91,15 +106,21 @@ class Store:
             filename = recording_id + suffix
             with self.connect(write=True) as db:
                 current = db.execute("SELECT * FROM recordings WHERE id=?", (recording_id,)).fetchone()
-                if current is None or not (recordings / current["file_name"]).is_file():
-                    filename = current["file_name"] if current else filename
-                    content_size = partial.stat().st_size
-                    partial.replace(recordings / filename)
-                    db.execute(
-                        "INSERT OR IGNORE INTO recordings VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (recording_id, source.stem, filename, info.duration_ms, info.channels,
-                         info.sample_rate, content_size, time.time()),
-                    )
+                filename = current["file_name"] if current else filename
+                content_size = partial.stat().st_size
+                target = self._content_path(filename)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                retained = False
+                if target.is_file() and target.stat().st_size == content_size:
+                    with target.open("rb") as stream:
+                        retained = hashlib.file_digest(stream, "sha256").hexdigest() == recording_id
+                if not retained:
+                    partial.replace(target)
+                db.execute(
+                    "INSERT OR IGNORE INTO recordings VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (recording_id, source.stem, filename, info.duration_ms, info.channels,
+                     info.sample_rate, content_size, time.time()),
+                )
                 return dict(db.execute("SELECT * FROM recordings WHERE id=?", (recording_id,)).fetchone())
         finally:
             partial.unlink(missing_ok=True)
@@ -111,10 +132,26 @@ class Store:
             raise ValueError("Запись не найдена")
         return dict(row)
 
+    def _content_path(self, name: str) -> Path:
+        # The local owner import writes into the same checksum-addressed binding as WebUI uploads.
+        identity = Path(name)
+        if (identity.name != name or identity.suffix not in FORMATS or len(identity.stem) != 64
+                or any(char not in "0123456789abcdef" for char in identity.stem)):
+            raise ValueError("Недопустимый идентификатор файла записи")
+        root = self.root / "files" / "recordings" / "objects" / identity.stem[:2]
+        path = root / name
+        if path.resolve() != path:
+            raise ValueError("Путь к записи изменён")
+        return path
+
     def recording_path(self, recording: dict) -> Path:
-        root = self.root / "recordings"
-        path = (root / recording["file_name"]).resolve()
-        if path.parent != root or not path.is_file() or path.stat().st_size != recording["bytes"]:
+        path = self._content_path(recording["file_name"])
+        if not path.is_file():
+            # Existing standalone CPU runs used a flat, private recordings directory.
+            legacy = self.root / "recordings" / path.name
+            if legacy.is_file() and legacy.resolve() == legacy and legacy.stat().st_size == recording["bytes"]:
+                return legacy
+        if not path.is_file() or path.stat().st_size != recording["bytes"]:
             raise ValueError("Локальная копия записи недоступна или изменена")
         return path
 
@@ -122,14 +159,17 @@ class Store:
         with self.connect() as db:
             return [dict(row) for row in db.execute("SELECT * FROM recordings ORDER BY created DESC")]
 
-    def enqueue(self, recording_id: str, start_ms: int, end_ms: int | None, channel: str) -> str:
+    def enqueue(self, recording_id: str, start_ms: int, end_ms: int | None, channel: str,
+                profile: str = PROFILE) -> str:
         recording = self.recording(recording_id)
         end_ms = recording["duration_ms"] if end_ms is None else end_ms
         if not 0 <= start_ms <= end_ms - 100 or end_ms > recording["duration_ms"]:
             raise ValueError("Задайте интервал внутри записи длиной хотя бы 0,1 с")
         if channel not in CHANNELS or (channel != "mix" and recording["channels"] != 2):
             raise ValueError("Отдельный канал доступен для стереозаписи")
-        key = json.dumps([recording_id, start_ms, end_ms, channel, PROFILE]).encode()
+        if profile not in PROFILES:
+            raise ValueError("Профиль моделей не найден")
+        key = json.dumps([recording_id, start_ms, end_ms, channel, profile]).encode()
         job_id = hashlib.sha256(key).hexdigest()[:32]
         now = time.time()
         with self.connect(write=True) as db:
@@ -137,7 +177,7 @@ class Store:
                 """INSERT OR IGNORE INTO jobs
                    (id, recording_id, start_ms, end_ms, channel, profile, state, stage, created, updated)
                    VALUES (?, ?, ?, ?, ?, ?, 'queued', 'diarization', ?, ?)""",
-                (job_id, recording_id, start_ms, end_ms, channel, PROFILE, now, now),
+                (job_id, recording_id, start_ms, end_ms, channel, profile, now, now),
             )
         return job_id
 
@@ -151,7 +191,7 @@ class Store:
     def jobs(self) -> list[dict]:
         with self.connect() as db:
             return [dict(row) for row in db.execute(
-                """SELECT jobs.id, recordings.title, start_ms, end_ms, channel, state, stage, processed_ms,
+                """SELECT jobs.id, recording_id, recordings.title, start_ms, end_ms, channel, profile, state, stage, processed_ms,
                           error, cancel_requested, revision, updated
                    FROM jobs JOIN recordings ON recordings.id=recording_id ORDER BY jobs.created DESC"""
             )]
@@ -241,7 +281,7 @@ class Store:
                 (state, error, time.time(), job_id),
             )
 
-    def finish(self, job_id: str, speakers: set[int], expected_windows: int) -> None:
+    def finish(self, job_id: str, expected_windows: int) -> None:
         with self.connect(write=True) as db:
             job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if job["cancel_requested"]:
@@ -255,10 +295,19 @@ class Store:
             ).fetchall()
             if len(windows) != expected_windows:
                 raise RuntimeError("Набор контрольных точек неполный")
-            replies = (reply for window in windows for reply in json.loads(window["payload"]))
+            voices = [Voice(**turn) for turn in json.loads(job["voices"])]
+            # Rebuild gap markers from the complete timeline, including legacy checkpoints.
+            replies = [
+                reply
+                for window in windows
+                for reply in json.loads(window["payload"])
+                if "asr_gap" not in reply["flags"]
+            ]
+            replies.extend(build_gap_replies(replies, voices, job["start_ms"], job["end_ms"]))
+            replies.sort(key=lambda reply: (reply["start_ms"], reply["end_ms"]))
             db.executemany(
                 "INSERT INTO speakers (job_id, id, name) VALUES (?, ?, ?)",
-                ((job_id, speaker, f"Спикер {speaker}") for speaker in sorted(speakers)),
+                ((job_id, speaker, f"Спикер {speaker}") for speaker in sorted({voice.speaker_id for voice in voices})),
             )
             db.executemany(
                 """INSERT INTO replies
@@ -276,7 +325,8 @@ class Store:
                        revision=revision+1, updated=? WHERE id=?""", (time.time(), job_id)
             )
 
-    def transcript(self, job_id: str, *, only_review: bool = False, offset: int = 0, limit: int = -1) -> dict:
+    def transcript(self, job_id: str, *, only_review: bool = False, offset: int = 0, limit: int = -1,
+                   bounds: tuple[int, int] | None = None) -> dict:
         with self.connect() as db:
             job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if job is None:
@@ -285,16 +335,19 @@ class Store:
             speakers = db.execute(
                 "SELECT id, name FROM speakers WHERE job_id=? AND merged_into IS NULL ORDER BY id", (job_id,)
             ).fetchall()
+            first, last = bounds or (job["start_ms"], job["end_ms"])
+            scope = (job_id, only_review, first, last)
             rows = db.execute(
                 """SELECT replies.*, speakers.name AS speaker_name FROM replies
                    LEFT JOIN speakers ON speakers.job_id=replies.job_id AND speakers.id=replies.speaker_id
                    WHERE replies.job_id=? AND (NOT ? OR (verified=0 AND flags!='[]'))
+                         AND replies.end_ms>? AND replies.start_ms<?
                    ORDER BY replies.start_ms, replies.id LIMIT ? OFFSET ?""",
-                (job_id, only_review, limit, offset),
+                (*scope, limit, offset),
             ).fetchall()
             count = db.execute(
-                "SELECT count(*) FROM replies WHERE job_id=? AND (NOT ? OR (verified=0 AND flags!='[]'))",
-                (job_id, only_review),
+                """SELECT count(*) FROM replies WHERE job_id=? AND (NOT ? OR (verified=0 AND flags!='[]'))
+                   AND end_ms>? AND start_ms<?""", scope,
             ).fetchone()[0]
         return {
             "job": dict(job), "recording": dict(recording), "speakers": [dict(row) for row in speakers],
@@ -371,3 +424,62 @@ class Store:
     def can_read_export(self, digest: str) -> bool:
         with self.connect() as db:
             return db.execute("SELECT 1 FROM exports WHERE digest=?", (digest,)).fetchone() is not None
+
+    def text_versions(self, job_id: str) -> list[dict]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                """SELECT revision, title, created FROM text_versions
+                   WHERE job_id=? ORDER BY revision DESC""", (job_id,),
+            )]
+
+    @staticmethod
+    def _version_payload(db, job_id: str) -> dict:
+        return {
+            "replies": [list(row) for row in db.execute(
+                "SELECT id, text, speaker_id, verified FROM replies WHERE job_id=? ORDER BY id", (job_id,),
+            )],
+            "speakers": [list(row) for row in db.execute(
+                "SELECT id, name, merged_into FROM speakers WHERE job_id=? ORDER BY id", (job_id,),
+            )],
+        }
+
+    def save_text_version(self, job_id: str, revision: int, title: str = "") -> None:
+        with self.connect(write=True) as db:
+            self._require_text_revision(db, job_id, revision)
+            self._retain_text_version(db, job_id, revision, title)
+
+    def restore_text_version(self, job_id: str, revision: int, version: int) -> None:
+        with self.connect(write=True) as db:
+            self._require_text_revision(db, job_id, revision)
+            row = db.execute(
+                "SELECT payload FROM text_versions WHERE job_id=? AND revision=?", (job_id, version),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Версия не найдена")
+            self._retain_text_version(db, job_id, revision, "Черновик перед восстановлением")
+            payload = json.loads(row["payload"])
+            db.executemany(
+                "UPDATE speakers SET name=?, merged_into=? WHERE job_id=? AND id=?",
+                [(name, merged, job_id, speaker_id) for speaker_id, name, merged in payload["speakers"]],
+            )
+            db.executemany(
+                """UPDATE replies SET text=?, speaker_id=?, verified=?, revision=revision+1
+                   WHERE job_id=? AND id=?""",
+                [(text, speaker_id, verified, job_id, reply_id)
+                 for reply_id, text, speaker_id, verified in payload["replies"]],
+            )
+            db.execute("UPDATE jobs SET revision=revision+1, updated=? WHERE id=?", (time.time(), job_id))
+            self._retain_text_version(db, job_id, revision + 1, f"Восстановление версии {version}")
+
+    @staticmethod
+    def _require_text_revision(db, job_id: str, revision: int) -> None:
+        row = db.execute("SELECT state, revision FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if row is None or row["state"] != "succeeded" or row["revision"] != revision:
+            raise Conflict("Стенограмма изменилась. Откройте свежую редакцию.")
+
+    def _retain_text_version(self, db, job_id: str, revision: int, title: str) -> None:
+        db.execute(
+            "INSERT OR IGNORE INTO text_versions VALUES (?, ?, ?, ?, ?)",
+            (job_id, revision, title.strip()[:120] or f"Версия {revision}", time.time(),
+             json.dumps(self._version_payload(db, job_id), ensure_ascii=False)),
+        )

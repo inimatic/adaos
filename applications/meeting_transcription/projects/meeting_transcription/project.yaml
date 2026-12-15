@@ -1,7 +1,7 @@
 schema: adaos.project.v1
 kind: project
 id: meeting_transcription
-version: 0.1.0
+version: 0.2.0
 profiles: []
 components:
   owned:
@@ -23,9 +23,9 @@ entrypoints:
     bindings: {}
 catalog:
   title: Расшифровка встреч
-  description: Локальная стенограмма с говорящими, таймкодами и проверкой реплик.
+  description: Аудио и видео мероприятия на общей шкале, CPU-распознавание и редактор стенограммы.
   categories: [productivity]
-  tags: [transcription, audio]
+  tags: [transcription, audio, video, meetings]
 publication:
   stage: beta
   visibility: hidden

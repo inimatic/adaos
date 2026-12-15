@@ -15,18 +15,64 @@
             "contentWidth": "fluid",
             "scroll": "page",
             "regions": [
-              {"id": "main", "role": "main", "priority": 100, "scroll": "page", "presentation": {"wide": "pane", "compact": "stack"}},
-              {"id": "inspector", "role": "inspector", "priority": 60, "scroll": "page", "presentation": {"wide": "pane", "compact": "stack"}, "size": {"minPx": 320, "preferredPx": 365, "maxPx": 520, "resizable": true, "remember": true}}
+              {
+                "id": "main",
+                "role": "main",
+                "priority": 100,
+                "scroll": "page",
+                "presentation": {
+                  "wide": "pane",
+                  "compact": "stack"
+                }
+              },
+              {
+                "id": "inspector",
+                "role": "inspector",
+                "priority": 60,
+                "scroll": "page",
+                "presentation": {
+                  "wide": "pane",
+                  "compact": "stack"
+                },
+                "size": {
+                  "minPx": 305,
+                  "preferredPx": 365,
+                  "maxPx": 520,
+                  "resizable": true,
+                  "remember": true
+                }
+              }
             ],
-            "interaction": {"selection": "single", "rowActivation": "select", "filters": "inline", "actions": "adaptive"}
+            "interaction": {
+              "selection": "single",
+              "rowActivation": "select",
+              "filters": "inline",
+              "actions": "adaptive"
+            }
           },
           "initialState": {
-            "section": "jobs",
+            "section": "events",
             "jobId": "",
             "replyId": 0,
             "speakerId": 0,
             "replyCursor": "",
-            "onlyReview": false
+            "onlyReview": false,
+            "eventId": "",
+            "reviewEventId": "",
+            "timelineSection": "",
+            "reviewSection": "",
+            "reviewLocation": "",
+            "reviewSource": "",
+            "reviewProfile": "gigaam-v4-nemotron3-q8-cpu-v1",
+            "comparisonProfile": "whisper-large-v3-nemotron3-cpu-v1",
+            "selectedTrack": "",
+            "timelineMode": "upload",
+            "canEdit": false,
+            "clip": null,
+            "compareShown": false,
+            "versionRecord": "current",
+            "alignmentNote": null,
+            "queueNote": null
           },
           "autoActions": [
             {
@@ -36,9 +82,15 @@
                 "on": "interval",
                 "type": "callSkill",
                 "target": "meeting_transcription_skill.snapshot",
-                "params": {"job_id": "$state.jobId"},
-                "invalidates": ["meeting.jobs"]
-              }
+                "params": {
+                  "job_id": "$state.jobId"
+                },
+                "invalidates": [
+                  "meeting.jobs",
+                  "meeting.timeline"
+                ]
+              },
+              "enabledIf": "$state.section !== 'timeline' || $state.timelineMode === 'alignment'"
             }
           ],
           "widgets": [
@@ -50,12 +102,1060 @@
                 "variant": "segmented",
                 "selectedStateKey": "section",
                 "buttons": [
-                  {"id": "jobs", "label": "Задания"},
-                  {"id": "transcript", "label": "Стенограмма", "enabledIf": "$state.jobId !== ''"},
-                  {"id": "speakers", "label": "Говорящие", "enabledIf": "$state.jobId !== ''"}
+                  {
+                    "id": "events",
+                    "label": "Мероприятия"
+                  },
+                  {
+                    "id": "timeline",
+                    "label": "Шкала и секции",
+                    "enabledIf": "$state.eventId !== ''"
+                  },
+                  {
+                    "id": "jobs",
+                    "label": "Обработка"
+                  },
+                  {
+                    "id": "transcript",
+                    "label": "Стенограмма",
+                    "enabledIf": "$state.reviewSection !== '' || $state.jobId !== ''"
+                  },
+                  {
+                    "id": "speakers",
+                    "label": "Говорящие",
+                    "enabledIf": "$state.reviewSection !== '' || $state.jobId !== ''"
+                  },
+                  {
+                    "id": "versions",
+                    "label": "Версии",
+                    "enabledIf": "$state.reviewSection !== '' || $state.jobId !== ''"
+                  }
                 ]
               },
-              "actions": [{"on": "click", "type": "updateState", "params": {"section": "$event.id"}}]
+              "actions": [
+                {
+                  "on": "click",
+                  "type": "updateState",
+                  "params": {
+                    "section": "$event.id"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "meeting-events",
+              "type": "ui.table",
+              "title": "Мероприятия",
+              "area": "main",
+              "visibleIf": "$state.section === 'events'",
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.events",
+                "invalidationTags": [
+                  "meeting.timeline"
+                ],
+                "resultPath": "items",
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              },
+              "inputs": {
+                "rowKey": "id",
+                "compactPresentation": "cards",
+                "emptyText": "Создайте мероприятие, чтобы совместить записи.",
+                "columns": [
+                  {
+                    "key": "title",
+                    "label": "Название"
+                  }
+                ],
+                "selectedStateKey": "eventId",
+                "selectionIndicator": "radio"
+              },
+              "actions": [
+                {
+                  "on": "select",
+                  "type": "updateState",
+                  "params": {
+                    "eventId": "$event.id",
+                    "section": "timeline",
+                    "timelineSection": "",
+                    "selectedTrack": "",
+                    "timelineMode": "upload",
+                    "alignmentNote": null,
+                    "queueNote": null
+                  }
+                }
+              ]
+            },
+            {
+              "id": "meeting-event-new",
+              "type": "ui.form",
+              "title": "Новое мероприятие",
+              "area": "inspector",
+              "visibleIf": "$state.section === 'events'",
+              "inputs": {
+                "fields": [
+                  {
+                    "id": "title",
+                    "type": "text",
+                    "label": "Название",
+                    "required": true
+                  }
+                ],
+                "submitLabel": "Создать мероприятие"
+              },
+              "actions": [
+                {
+                  "on": "submit",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.create_event",
+                  "params": {
+                    "title": "$event.values.title"
+                  },
+                  "resultStateKey": "createdEvent",
+                  "invalidates": [
+                    "meeting.timeline",
+                    "meeting.jobs",
+                    "meeting.transcript"
+                  ]
+                },
+                {
+                  "on": "submit",
+                  "type": "updateState",
+                  "params": {
+                    "eventId": "$state.createdEvent.event.id",
+                    "section": "timeline",
+                    "timelineSection": "",
+                    "selectedTrack": "",
+                    "timelineMode": "upload",
+                    "alignmentNote": null,
+                    "queueNote": null
+                  }
+                }
+              ]
+            },
+            {
+              "id": "meeting-timeline-heading",
+              "type": "ui.table",
+              "title": "Шкала мероприятия",
+              "area": "main",
+              "visibleIf": "$state.section === 'timeline' && $state.eventId !== ''",
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.events",
+                "invalidationTags": [
+                  "meeting.timeline"
+                ],
+                "params": {
+                  "event_id": "$state.eventId",
+                  "section_id": "$state.timelineSection",
+                  "track_id": "$state.selectedTrack"
+                },
+                "resultPath": "events",
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              },
+              "inputs": {
+                "rowKey": "id",
+                "compactPresentation": "cards",
+                "emptyText": "Пока пусто.",
+                "columns": [
+                  {
+                    "key": "title",
+                    "label": "Мероприятие"
+                  },
+                  {
+                    "key": "sync_status",
+                    "label": "Совмещение"
+                  }
+                ],
+                "buttons": [
+                  {
+                    "id": "align",
+                    "label": "Совместить по звуку"
+                  }
+                ]
+              },
+              "actions": [
+                {
+                  "on": "click:align",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.align_event",
+                  "params": {
+                    "event_id": "$event.id",
+                    "revision": "$event.revision"
+                  },
+                  "resultStateKey": "alignmentNote",
+                  "invalidates": [
+                    "meeting.timeline",
+                    "meeting.jobs",
+                    "meeting.transcript"
+                  ]
+                },
+                {
+                  "on": "click:align",
+                  "type": "updateState",
+                  "params": {
+                    "timelineMode": "alignment"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "meeting-sync-note",
+              "type": "item.details",
+              "area": "main",
+              "visibleIf": "$state.section === 'timeline' && $state.eventId !== '' && $state.alignmentNote != null",
+              "dataSource": {
+                "kind": "static",
+                "value": {}
+              },
+              "inputs": {
+                "fields": [
+                  {
+                    "key": "note",
+                    "label": "Совмещение",
+                    "value": "$state.alignmentNote.note"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "meeting-tracks",
+              "type": "ui.table",
+              "title": "Записи на общей шкале",
+              "area": "main",
+              "visibleIf": "$state.section === 'timeline' && $state.eventId !== ''",
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.events",
+                "invalidationTags": [
+                  "meeting.timeline"
+                ],
+                "params": {
+                  "event_id": "$state.eventId",
+                  "section_id": "$state.timelineSection",
+                  "track_id": "$state.selectedTrack"
+                },
+                "resultPath": "tracks",
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              },
+              "inputs": {
+                "rowKey": "id",
+                "compactPresentation": "cards",
+                "emptyText": "Добавьте аудио или видео. Начало первого файла задаёт ноль мероприятия.",
+                "columns": [
+                  {
+                    "key": "title",
+                    "label": "Запись"
+                  },
+                  {
+                    "key": "location",
+                    "label": "Локация"
+                  },
+                  {
+                    "key": "role_name",
+                    "label": "Роль"
+                  },
+                  {
+                    "key": "first",
+                    "label": "Начало",
+                    "mono": true
+                  },
+                  {
+                    "key": "last",
+                    "label": "Конец",
+                    "mono": true
+                  },
+                  {
+                    "key": "status",
+                    "label": "Привязка"
+                  }
+                ],
+                "selectedStateKey": "selectedTrack",
+                "selectionIndicator": "radio"
+              },
+              "actions": [
+                {
+                  "on": "select",
+                  "type": "updateState",
+                  "params": {
+                    "selectedTrack": "$event.id",
+                    "timelineMode": "alignment"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "meeting-timeline-sections",
+              "type": "ui.table",
+              "title": "Секции",
+              "area": "main",
+              "visibleIf": "$state.section === 'timeline' && $state.eventId !== ''",
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.events",
+                "invalidationTags": [
+                  "meeting.timeline"
+                ],
+                "params": {
+                  "event_id": "$state.eventId",
+                  "section_id": "$state.timelineSection",
+                  "track_id": "$state.selectedTrack"
+                },
+                "resultPath": "sections",
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              },
+              "inputs": {
+                "rowKey": "id",
+                "compactPresentation": "cards",
+                "emptyText": "Сохраните границы секции и укажите её локации.",
+                "columns": [
+                  {
+                    "key": "title",
+                    "label": "Секция"
+                  },
+                  {
+                    "key": "first",
+                    "label": "Начало",
+                    "mono": true
+                  },
+                  {
+                    "key": "last",
+                    "label": "Конец",
+                    "mono": true
+                  },
+                  {
+                    "key": "places",
+                    "label": "Локации"
+                  }
+                ],
+                "selectedStateKey": "timelineSection",
+                "selectionIndicator": "radio",
+                "buttons": [
+                  {
+                    "id": "open",
+                    "label": "Стенограмма"
+                  }
+                ]
+              },
+              "actions": [
+                {
+                  "on": "select",
+                  "type": "updateState",
+                  "params": {
+                    "timelineSection": "$event.id",
+                    "timelineMode": "section"
+                  }
+                },
+                {
+                  "on": "click:open",
+                  "type": "updateState",
+                  "params": {
+                    "section": "transcript",
+                    "reviewEventId": "$state.eventId",
+                    "reviewLocation": "",
+                    "reviewSource": "",
+                    "reviewSection": "$event.id",
+                    "compareShown": false,
+                    "replyId": 0,
+                    "speakerId": 0,
+                    "replyCursor": "",
+                    "onlyReview": false,
+                    "canEdit": false,
+                    "clip": null
+                  }
+                }
+              ]
+            },
+            {
+              "id": "meeting-discussions",
+              "type": "ui.table",
+              "title": "Обсуждения",
+              "area": "main",
+              "visibleIf": "$state.section === 'timeline' && $state.eventId !== ''",
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.events",
+                "invalidationTags": [
+                  "meeting.timeline"
+                ],
+                "params": {
+                  "event_id": "$state.eventId",
+                  "section_id": "$state.timelineSection",
+                  "track_id": "$state.selectedTrack"
+                },
+                "resultPath": "discussions",
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              },
+              "inputs": {
+                "rowKey": "id",
+                "compactPresentation": "cards",
+                "emptyText": "Здесь появятся локации каждой секции.",
+                "columns": [
+                  {
+                    "key": "name",
+                    "label": "Секция"
+                  },
+                  {
+                    "key": "location",
+                    "label": "Локация"
+                  },
+                  {
+                    "key": "first",
+                    "label": "Начало",
+                    "mono": true
+                  },
+                  {
+                    "key": "last",
+                    "label": "Конец",
+                    "mono": true
+                  }
+                ]
+              },
+              "actions": [
+                {
+                  "on": "select",
+                  "type": "updateState",
+                  "params": {
+                    "section": "transcript",
+                    "reviewEventId": "$state.eventId",
+                    "reviewLocation": "$event.location",
+                    "reviewSource": "",
+                    "reviewSection": "$event.section_id",
+                    "compareShown": false,
+                    "replyId": 0,
+                    "speakerId": 0,
+                    "replyCursor": "",
+                    "onlyReview": false,
+                    "canEdit": false,
+                    "clip": null
+                  }
+                }
+              ]
+            },
+            {
+              "id": "meeting-timeline-tools",
+              "type": "input.commandBar",
+              "area": "inspector",
+              "visibleIf": "$state.section === 'timeline' && $state.eventId !== ''",
+              "inputs": {
+                "variant": "segmented",
+                "buttons": [
+                  {
+                    "id": "upload",
+                    "label": "Загрузить файл"
+                  },
+                  {
+                    "id": "existing",
+                    "label": "Файл на узле"
+                  },
+                  {
+                    "id": "alignment",
+                    "label": "Сдвиг записи"
+                  },
+                  {
+                    "id": "section",
+                    "label": "Границы секции"
+                  }
+                ]
+              },
+              "actions": [
+                {
+                  "on": "click:upload",
+                  "type": "updateState",
+                  "params": {
+                    "timelineMode": "upload",
+                    "trackClip": null
+                  }
+                },
+                {
+                  "on": "click:existing",
+                  "type": "updateState",
+                  "params": {
+                    "timelineMode": "existing",
+                    "trackClip": null
+                  }
+                },
+                {
+                  "on": "click:alignment",
+                  "type": "updateState",
+                  "params": {
+                    "timelineMode": "alignment",
+                    "trackClip": null
+                  }
+                },
+                {
+                  "on": "click:section",
+                  "type": "updateState",
+                  "params": {
+                    "timelineMode": "section",
+                    "trackClip": null
+                  }
+                }
+              ]
+            },
+            {
+              "id": "meeting-upload",
+              "type": "ui.form",
+              "title": "Аудио или видео до 64 МБ",
+              "area": "inspector",
+              "visibleIf": "$state.section === 'timeline' && $state.eventId !== '' && $state.timelineMode === 'upload'",
+              "inputs": {
+                "fields": [
+                  {
+                    "id": "attachment",
+                    "type": "fileUpload",
+                    "label": "Файл с аудиодорожкой",
+                    "required": true,
+                    "accept": "audio/*,video/*,.mp3,.wav,.m4a,.flac,.mp4,.mov,.webm,.mkv",
+                    "fileStorage": "skill",
+                    "uploadTarget": "meeting_transcription_skill.upload_media",
+                    "readTarget": "meeting_transcription_skill.read_media",
+                    "maxBytes": 67108864
+                  },
+                  {
+                    "id": "location",
+                    "type": "text",
+                    "label": "Локации микрофона",
+                    "required": true,
+                    "placeholder": "Общий зал, Стол 2"
+                  },
+                  {
+                    "id": "role",
+                    "type": "select",
+                    "label": "Роль",
+                    "defaultValue": "main",
+                    "options": [
+                      {
+                        "value": "main",
+                        "label": "Основная"
+                      },
+                      {
+                        "value": "backup",
+                        "label": "Дополнительная"
+                      }
+                    ]
+                  }
+                ],
+                "submitLabel": "Добавить на шкалу",
+                "recordsPath": "event_record",
+                "selectedStateKey": "eventId"
+              },
+              "actions": [
+                {
+                  "on": "submit",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.bind_upload",
+                  "params": {
+                    "event_id": "$state.eventId",
+                    "revision": "$event.record.revision",
+                    "location": "$event.values.location",
+                    "role": "$event.values.role",
+                    "attachment": "$event.values.attachment"
+                  },
+                  "invalidates": [
+                    "meeting.timeline",
+                    "meeting.jobs",
+                    "meeting.transcript"
+                  ]
+                }
+              ],
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.events",
+                "invalidationTags": [
+                  "meeting.timeline"
+                ],
+                "params": {
+                  "event_id": "$state.eventId",
+                  "section_id": "$state.timelineSection",
+                  "track_id": "$state.selectedTrack"
+                },
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              }
+            },
+            {
+              "id": "meeting-bind",
+              "type": "ui.form",
+              "title": "Локальная запись",
+              "area": "inspector",
+              "visibleIf": "$state.section === 'timeline' && $state.eventId !== '' && $state.timelineMode === 'existing'",
+              "inputs": {
+                "fields": [
+                  {
+                    "id": "recording_id",
+                    "type": "select",
+                    "label": "Файл на узле",
+                    "optionsDataSource": {
+                      "kind": "skill",
+                      "name": "meeting_transcription_skill.snapshot",
+                      "invalidationTags": [
+                        "meeting.jobs"
+                      ],
+                      "resultPath": "recordings",
+                      "cacheTtlMs": 0,
+                      "maxRequestHz": 4,
+                      "preserveLastValue": true
+                    },
+                    "optionValuePath": "value",
+                    "optionLabelPaths": [
+                      "label"
+                    ],
+                    "required": true
+                  },
+                  {
+                    "id": "location",
+                    "type": "text",
+                    "label": "Локации микрофона",
+                    "required": true,
+                    "placeholder": "Общий зал, Стол 2"
+                  },
+                  {
+                    "id": "role",
+                    "type": "select",
+                    "label": "Роль",
+                    "defaultValue": "main",
+                    "options": [
+                      {
+                        "value": "main",
+                        "label": "Основная"
+                      },
+                      {
+                        "value": "backup",
+                        "label": "Дополнительная"
+                      }
+                    ]
+                  }
+                ],
+                "submitLabel": "Сохранить локацию",
+                "recordsPath": "event_record",
+                "selectedStateKey": "eventId"
+              },
+              "actions": [
+                {
+                  "on": "submit",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.bind_recording",
+                  "params": {
+                    "event_id": "$state.eventId",
+                    "revision": "$event.record.revision",
+                    "location": "$event.values.location",
+                    "role": "$event.values.role",
+                    "recording_id": "$event.values.recording_id"
+                  },
+                  "invalidates": [
+                    "meeting.timeline",
+                    "meeting.jobs",
+                    "meeting.transcript"
+                  ]
+                }
+              ],
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.events",
+                "invalidationTags": [
+                  "meeting.timeline"
+                ],
+                "params": {
+                  "event_id": "$state.eventId",
+                  "section_id": "$state.timelineSection",
+                  "track_id": "$state.selectedTrack"
+                },
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              }
+            },
+            {
+              "id": "meeting-alignment",
+              "type": "ui.form",
+              "title": "Ручная привязка",
+              "area": "inspector",
+              "visibleIf": "$state.section === 'timeline' && $state.eventId !== '' && $state.timelineMode === 'alignment' && $state.selectedTrack !== ''",
+              "inputs": {
+                "fields": [
+                  {
+                    "id": "offset",
+                    "type": "text",
+                    "label": "Начало файла на шкале",
+                    "required": true,
+                    "placeholder": "−00:00:02.314"
+                  },
+                  {
+                    "id": "drift_ms_per_hour",
+                    "type": "number",
+                    "label": "Поправка дрейфа, мс/ч",
+                    "defaultValue": 0,
+                    "step": 0.1
+                  }
+                ],
+                "submitLabel": "Применить сдвиг",
+                "recordsPath": "alignment_record",
+                "selectedStateKey": "selectedTrack"
+              },
+              "actions": [
+                {
+                  "on": "submit",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.set_alignment",
+                  "params": {
+                    "event_id": "$state.eventId",
+                    "revision": "$event.record.revision",
+                    "recording_id": "$event.record.recording_id",
+                    "offset": "$event.values.offset",
+                    "drift_ms_per_hour": "$event.values.drift_ms_per_hour"
+                  },
+                  "invalidates": [
+                    "meeting.timeline",
+                    "meeting.jobs",
+                    "meeting.transcript"
+                  ]
+                }
+              ],
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.events",
+                "invalidationTags": [
+                  "meeting.timeline"
+                ],
+                "params": {
+                  "event_id": "$state.eventId",
+                  "section_id": "$state.timelineSection",
+                  "track_id": "$state.selectedTrack"
+                },
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              }
+            },
+            {
+              "id": "meeting-track-audition",
+              "type": "ui.form",
+              "title": "Проверка по звуку",
+              "area": "inspector",
+              "visibleIf": "$state.section === 'timeline' && $state.eventId !== '' && $state.timelineMode === 'alignment' && $state.selectedTrack !== ''",
+              "inputs": {
+                "fields": [
+                  {
+                    "id": "at",
+                    "type": "text",
+                    "label": "Позиция",
+                    "required": true,
+                    "placeholder": "00:02:31.020"
+                  }
+                ],
+                "submitLabel": "Прослушать 15 секунд"
+              },
+              "actions": [
+                {
+                  "on": "submit",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.preview_track",
+                  "params": {
+                    "event_id": "$state.eventId",
+                    "recording_id": "$state.selectedTrack",
+                    "at": "$event.values.at"
+                  },
+                  "resultStateKey": "trackClip",
+                  "resultPath": "clip"
+                }
+              ]
+            },
+            {
+              "id": "meeting-track-audio",
+              "type": "item.details",
+              "area": "inspector",
+              "visibleIf": "$state.section === 'timeline' && $state.eventId !== '' && $state.timelineMode === 'alignment' && $state.trackClip != null && $state.trackClip.recording_id === $state.selectedTrack && $state.trackClip.event_id === $state.eventId",
+              "dataSource": {
+                "kind": "static",
+                "value": "$state.trackClip"
+              },
+              "inputs": {
+                "mediaKey": "audio",
+                "mediaKindKey": "kind",
+                "presentation": "media",
+                "fields": [
+                  {
+                    "key": "title",
+                    "label": "Микрофон"
+                  },
+                  {
+                    "key": "interval",
+                    "label": "Интервал"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "meeting-new-section",
+              "type": "input.commandBar",
+              "area": "inspector",
+              "visibleIf": "$state.section === 'timeline' && $state.eventId !== '' && $state.timelineMode === 'section' && $state.timelineSection !== ''",
+              "inputs": {
+                "variant": "toolbar",
+                "buttons": [
+                  {
+                    "id": "add",
+                    "label": "Новая секция"
+                  }
+                ]
+              },
+              "actions": [
+                {
+                  "on": "click:add",
+                  "type": "updateState",
+                  "params": {
+                    "timelineSection": ""
+                  }
+                }
+              ]
+            },
+            {
+              "id": "meeting-section-new",
+              "type": "ui.form",
+              "title": "Новая секция",
+              "area": "inspector",
+              "visibleIf": "$state.section === 'timeline' && $state.eventId !== '' && $state.timelineMode === 'section' && $state.timelineSection === ''",
+              "inputs": {
+                "fields": [
+                  {
+                    "id": "section_title",
+                    "type": "text",
+                    "label": "Название",
+                    "required": true
+                  },
+                  {
+                    "id": "first",
+                    "type": "text",
+                    "label": "Начало по шкале",
+                    "required": true,
+                    "placeholder": "00:02:31.020"
+                  },
+                  {
+                    "id": "last",
+                    "type": "text",
+                    "label": "Конец по шкале",
+                    "required": true,
+                    "placeholder": "00:05:31.020"
+                  },
+                  {
+                    "id": "places",
+                    "type": "text",
+                    "label": "Локации через запятую",
+                    "required": true,
+                    "placeholder": "Сцена, Стол 2"
+                  }
+                ],
+                "submitLabel": "Сохранить секцию",
+                "recordsPath": "event_record",
+                "selectedStateKey": "eventId"
+              },
+              "actions": [
+                {
+                  "on": "submit",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.save_section",
+                  "params": {
+                    "event_id": "$state.eventId",
+                    "revision": "$event.record.revision",
+                    "title": "$event.values.section_title",
+                    "first": "$event.values.first",
+                    "last": "$event.values.last",
+                    "places": "$event.values.places"
+                  },
+                  "resultStateKey": "savedSection",
+                  "invalidates": [
+                    "meeting.timeline",
+                    "meeting.jobs",
+                    "meeting.transcript"
+                  ]
+                },
+                {
+                  "on": "submit",
+                  "type": "updateState",
+                  "params": {
+                    "timelineSection": "$state.savedSection.section_id"
+                  }
+                }
+              ],
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.events",
+                "invalidationTags": [
+                  "meeting.timeline"
+                ],
+                "params": {
+                  "event_id": "$state.eventId",
+                  "section_id": "$state.timelineSection",
+                  "track_id": "$state.selectedTrack"
+                },
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              }
+            },
+            {
+              "id": "meeting-section-edit",
+              "type": "ui.form",
+              "title": "Границы и локации секции",
+              "area": "inspector",
+              "visibleIf": "$state.section === 'timeline' && $state.eventId !== '' && $state.timelineMode === 'section' && $state.timelineSection !== ''",
+              "inputs": {
+                "fields": [
+                  {
+                    "id": "section_title",
+                    "type": "text",
+                    "label": "Название",
+                    "required": true
+                  },
+                  {
+                    "id": "first",
+                    "type": "text",
+                    "label": "Начало по шкале",
+                    "required": true,
+                    "placeholder": "00:02:31.020"
+                  },
+                  {
+                    "id": "last",
+                    "type": "text",
+                    "label": "Конец по шкале",
+                    "required": true,
+                    "placeholder": "00:05:31.020"
+                  },
+                  {
+                    "id": "places",
+                    "type": "text",
+                    "label": "Локации через запятую",
+                    "required": true,
+                    "placeholder": "Сцена, Стол 2"
+                  }
+                ],
+                "submitLabel": "Сохранить секцию",
+                "recordsPath": "section_record",
+                "selectedStateKey": "timelineSection"
+              },
+              "actions": [
+                {
+                  "on": "submit",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.save_section",
+                  "params": {
+                    "event_id": "$state.eventId",
+                    "revision": "$event.record.revision",
+                    "section_id": "$event.record.id",
+                    "title": "$event.values.section_title",
+                    "first": "$event.values.first",
+                    "last": "$event.values.last",
+                    "places": "$event.values.places"
+                  },
+                  "invalidates": [
+                    "meeting.timeline",
+                    "meeting.jobs",
+                    "meeting.transcript"
+                  ]
+                }
+              ],
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.events",
+                "invalidationTags": [
+                  "meeting.timeline"
+                ],
+                "params": {
+                  "event_id": "$state.eventId",
+                  "section_id": "$state.timelineSection",
+                  "track_id": "$state.selectedTrack"
+                },
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              }
+            },
+            {
+              "id": "meeting-process-all",
+              "type": "ui.form",
+              "title": "Распознавание и диаризация",
+              "area": "inspector",
+              "visibleIf": "$state.section === 'timeline' && $state.eventId !== ''",
+              "inputs": {
+                "fields": [
+                  {
+                    "id": "profile",
+                    "type": "select",
+                    "label": "Профиль CPU",
+                    "optionsDataSource": {
+                      "kind": "skill",
+                      "name": "meeting_transcription_skill.snapshot",
+                      "invalidationTags": [
+                        "meeting.jobs"
+                      ],
+                      "resultPath": "profiles",
+                      "cacheTtlMs": 0,
+                      "maxRequestHz": 4,
+                      "preserveLastValue": true
+                    },
+                    "optionValuePath": "value",
+                    "optionLabelPaths": [
+                      "label"
+                    ],
+                    "required": true,
+                    "defaultValue": "gigaam-v4-nemotron3-q8-cpu-v1"
+                  }
+                ],
+                "submitLabel": "Поставить все записи в очередь",
+                "recordsPath": "event_record",
+                "selectedStateKey": "eventId"
+              },
+              "actions": [
+                {
+                  "on": "submit",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.process_event",
+                  "params": {
+                    "event_id": "$state.eventId",
+                    "profile": "$event.values.profile"
+                  },
+                  "resultStateKey": "queueNote",
+                  "invalidates": [
+                    "meeting.timeline",
+                    "meeting.jobs",
+                    "meeting.transcript"
+                  ]
+                },
+                {
+                  "on": "submit",
+                  "type": "updateState",
+                  "params": {
+                    "section": "jobs"
+                  }
+                }
+              ],
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.events",
+                "invalidationTags": [
+                  "meeting.timeline"
+                ],
+                "params": {
+                  "event_id": "$state.eventId",
+                  "section_id": "$state.timelineSection",
+                  "track_id": "$state.selectedTrack"
+                },
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              }
             },
             {
               "id": "meeting-jobs",
@@ -67,8 +1167,12 @@
                 "kind": "skill",
                 "name": "meeting_transcription_skill.snapshot",
                 "resultPath": "jobs",
-                "invalidationTags": ["meeting.jobs"],
-                "preserveLastValue": true
+                "invalidationTags": [
+                  "meeting.jobs"
+                ],
+                "preserveLastValue": true,
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4
               },
               "inputs": {
                 "rowKey": "id",
@@ -79,18 +1183,85 @@
                 "compactPresentation": "cards",
                 "emptyText": "Выберите локальную запись и поставьте её в очередь.",
                 "columns": [
-                  {"key": "title", "label": "Запись"},
-                  {"key": "interval", "label": "Интервал"},
-                  {"key": "channel", "label": "Канал"},
-                  {"key": "status", "label": "Состояние"}
+                  {
+                    "key": "title",
+                    "label": "Запись"
+                  },
+                  {
+                    "key": "interval",
+                    "label": "Интервал"
+                  },
+                  {
+                    "key": "model",
+                    "label": "Распознавание"
+                  },
+                  {
+                    "key": "channel",
+                    "label": "Канал"
+                  },
+                  {
+                    "key": "status",
+                    "label": "Состояние"
+                  }
                 ],
                 "buttons": [
-                  {"id": "resume", "label": "Продолжить", "visibleIf": "$event.state === 'failed' || $event.state === 'cancelled'"}
+                  {
+                    "id": "resume",
+                    "label": "Продолжить",
+                    "visibleIf": "$event.state === 'failed' || $event.state === 'cancelled'"
+                  },
+                  {
+                    "id": "open",
+                    "label": "Стенограмма",
+                    "visibleIf": "$event.state === 'succeeded'"
+                  }
                 ]
               },
               "actions": [
-                {"on": "select", "type": "updateState", "params": {"jobId": "$event.id", "replyId": 0, "speakerId": 0, "replyCursor": ""}},
-                {"on": "click:resume", "type": "callSkill", "target": "meeting_transcription_skill.resume", "params": {"job_id": "$event.id", "revision": "$event.revision"}, "invalidates": ["meeting.jobs"]}
+                {
+                  "on": "select",
+                  "type": "updateState",
+                  "params": {
+                    "jobId": "$event.id",
+                    "reviewEventId": "",
+                    "reviewSection": "",
+                    "replyId": 0,
+                    "speakerId": 0,
+                    "replyCursor": "",
+                    "onlyReview": false,
+                    "canEdit": false,
+                    "clip": null
+                  }
+                },
+                {
+                  "on": "click:resume",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.resume",
+                  "params": {
+                    "job_id": "$event.id",
+                    "revision": "$event.revision"
+                  },
+                  "invalidates": [
+                    "meeting.jobs"
+                  ]
+                },
+                {
+                  "on": "click:open",
+                  "type": "updateState",
+                  "params": {
+                    "jobId": "$event.id",
+                    "reviewEventId": "",
+                    "reviewSection": "",
+                    "compareShown": false,
+                    "section": "transcript",
+                    "replyId": 0,
+                    "speakerId": 0,
+                    "replyCursor": "",
+                    "onlyReview": false,
+                    "canEdit": false,
+                    "clip": null
+                  }
+                }
               ]
             },
             {
@@ -101,13 +1272,31 @@
               "dataSource": {
                 "kind": "skill",
                 "name": "meeting_transcription_skill.snapshot",
-                "params": {"job_id": "$state.jobId"},
+                "params": {
+                  "job_id": "$state.jobId"
+                },
                 "resultPath": "task",
-                "invalidationTags": ["meeting.jobs"]
+                "invalidationTags": [
+                  "meeting.jobs"
+                ],
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": true
               },
               "inputs": {},
               "actions": [
-                {"on": "cancel", "type": "callSkill", "target": "meeting_transcription_skill.cancel", "params": {"run_id": "$event.run_id", "revision": "$event.revision"}, "invalidates": ["meeting.jobs"]}
+                {
+                  "on": "cancel",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.cancel",
+                  "params": {
+                    "run_id": "$event.run_id",
+                    "revision": "$event.revision"
+                  },
+                  "invalidates": [
+                    "meeting.jobs"
+                  ]
+                }
               ]
             },
             {
@@ -124,56 +1313,546 @@
                     "type": "select",
                     "label": "Локальная запись",
                     "required": true,
-                    "optionsDataSource": {"kind": "skill", "name": "meeting_transcription_skill.snapshot", "resultPath": "recordings", "invalidationTags": ["meeting.jobs"]},
+                    "optionsDataSource": {
+                      "kind": "skill",
+                      "name": "meeting_transcription_skill.snapshot",
+                      "resultPath": "recordings",
+                      "invalidationTags": [
+                        "meeting.jobs"
+                      ],
+                      "cacheTtlMs": 0,
+                      "maxRequestHz": 4,
+                      "preserveLastValue": true
+                    },
                     "optionValuePath": "value",
-                    "optionLabelPaths": ["label"]
+                    "optionLabelPaths": [
+                      "label"
+                    ]
                   },
-                  {"id": "start_s", "type": "number", "label": "Начало, с", "min": 0, "defaultValue": 0},
-                  {"id": "end_s", "type": "number", "label": "Конец, с", "min": 0, "placeholder": "До конца записи"},
+                  {
+                    "id": "start_s",
+                    "type": "number",
+                    "label": "Начало, с",
+                    "min": 0,
+                    "defaultValue": 0
+                  },
+                  {
+                    "id": "end_s",
+                    "type": "number",
+                    "label": "Конец, с",
+                    "min": 0,
+                    "placeholder": "До конца записи"
+                  },
                   {
                     "id": "channel",
                     "type": "select",
                     "label": "Канал",
                     "defaultValue": "mix",
                     "options": [
-                      {"value": "mix", "label": "Смесь"},
-                      {"value": "left", "label": "Левый"},
-                      {"value": "right", "label": "Правый"}
+                      {
+                        "value": "mix",
+                        "label": "Смесь"
+                      },
+                      {
+                        "value": "left",
+                        "label": "Левый"
+                      },
+                      {
+                        "value": "right",
+                        "label": "Правый"
+                      }
                     ]
+                  },
+                  {
+                    "id": "profile",
+                    "type": "select",
+                    "label": "Профиль CPU",
+                    "optionsDataSource": {
+                      "kind": "skill",
+                      "name": "meeting_transcription_skill.snapshot",
+                      "invalidationTags": [
+                        "meeting.jobs"
+                      ],
+                      "resultPath": "profiles",
+                      "cacheTtlMs": 0,
+                      "maxRequestHz": 4,
+                      "preserveLastValue": true
+                    },
+                    "optionValuePath": "value",
+                    "optionLabelPaths": [
+                      "label"
+                    ],
+                    "defaultValue": "gigaam-v4-nemotron3-q8-cpu-v1",
+                    "required": true
                   }
                 ]
               },
               "actions": [
                 {
-                  "on": "submit", "type": "callSkill", "target": "meeting_transcription_skill.enqueue",
-                  "params": {"recording_id": "$event.values.recording_id", "start_s": "$event.values.start_s", "end_s": "$event.values.end_s", "channel": "$event.values.channel"},
+                  "on": "submit",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.enqueue",
+                  "params": {
+                    "recording_id": "$event.values.recording_id",
+                    "start_s": "$event.values.start_s",
+                    "end_s": "$event.values.end_s",
+                    "channel": "$event.values.channel",
+                    "profile": "$event.values.profile"
+                  },
                   "resultStateKey": "meetingEnqueue",
-                  "invalidates": ["meeting.jobs", "meeting.transcript"]
+                  "invalidates": [
+                    "meeting.jobs",
+                    "meeting.transcript"
+                  ]
                 },
-                {"on": "submit", "type": "updateState", "params": {"jobId": "$state.meetingEnqueue.job_id", "replyId": 0, "speakerId": 0, "replyCursor": ""}}
+                {
+                  "on": "submit",
+                  "type": "updateState",
+                  "params": {
+                    "jobId": "$state.meetingEnqueue.job_id",
+                    "reviewEventId": "",
+                    "reviewSection": "",
+                    "replyId": 0,
+                    "speakerId": 0,
+                    "replyCursor": "",
+                    "onlyReview": false,
+                    "canEdit": false,
+                    "clip": null
+                  }
+                }
               ]
+            },
+            {
+              "id": "meeting-editor-section",
+              "title": "Секция",
+              "type": "input.selector",
+              "area": "main",
+              "visibleIf": "$state.section === 'transcript' && $state.reviewEventId !== '' && $state.reviewSection !== ''",
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.events",
+                "invalidationTags": [
+                  "meeting.timeline"
+                ],
+                "params": {
+                  "event_id": "$state.reviewEventId"
+                },
+                "resultPath": "sections",
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              },
+              "inputs": {
+                "label": "Секция",
+                "value": "$state.reviewSection",
+                "optionsOnly": true
+              },
+              "actions": [
+                {
+                  "on": "change",
+                  "type": "updateState",
+                  "params": {
+                    "reviewSection": "$event.value",
+                    "reviewLocation": "",
+                    "reviewSource": "",
+                    "replyId": 0,
+                    "speakerId": 0,
+                    "replyCursor": "",
+                    "onlyReview": false,
+                    "canEdit": false,
+                    "clip": null
+                  }
+                }
+              ]
+            },
+            {
+              "id": "meeting-editor-location",
+              "title": "Локация",
+              "type": "input.selector",
+              "area": "main",
+              "visibleIf": "$state.section === 'transcript' && $state.reviewEventId !== '' && $state.reviewSection !== ''",
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.discussion",
+                "invalidationTags": [
+                  "meeting.timeline",
+                  "meeting.jobs"
+                ],
+                "params": {
+                  "event_id": "$state.reviewEventId",
+                  "section_id": "$state.reviewSection",
+                  "location": "$state.reviewLocation",
+                  "recording_id": "$state.reviewSource",
+                  "profile": "$state.reviewProfile"
+                },
+                "resultPath": "places",
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              },
+              "inputs": {
+                "label": "Локация",
+                "value": "$state.reviewLocation",
+                "optionsOnly": true
+              },
+              "actions": [
+                {
+                  "on": "change",
+                  "type": "updateState",
+                  "params": {
+                    "reviewLocation": "$event.value",
+                    "reviewSource": "",
+                    "replyId": 0,
+                    "speakerId": 0,
+                    "replyCursor": "",
+                    "onlyReview": false,
+                    "canEdit": false,
+                    "clip": null
+                  }
+                }
+              ]
+            },
+            {
+              "id": "meeting-editor-source",
+              "title": "Микрофон",
+              "type": "input.selector",
+              "area": "main",
+              "visibleIf": "$state.section === 'transcript' && $state.reviewEventId !== '' && $state.reviewSection !== ''",
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.discussion",
+                "invalidationTags": [
+                  "meeting.timeline",
+                  "meeting.jobs"
+                ],
+                "params": {
+                  "event_id": "$state.reviewEventId",
+                  "section_id": "$state.reviewSection",
+                  "location": "$state.reviewLocation",
+                  "recording_id": "$state.reviewSource",
+                  "profile": "$state.reviewProfile"
+                },
+                "resultPath": "sources",
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              },
+              "inputs": {
+                "label": "Микрофон",
+                "value": "$state.reviewSource",
+                "optionsOnly": true
+              },
+              "actions": [
+                {
+                  "on": "change",
+                  "type": "updateState",
+                  "params": {
+                    "reviewSource": "$event.value",
+                    "replyId": 0,
+                    "speakerId": 0,
+                    "replyCursor": "",
+                    "onlyReview": false,
+                    "canEdit": false,
+                    "clip": null
+                  }
+                }
+              ]
+            },
+            {
+              "id": "meeting-editor-profile",
+              "title": "Распознавание",
+              "type": "input.selector",
+              "area": "main",
+              "visibleIf": "$state.section === 'transcript' && $state.reviewEventId !== '' && $state.reviewSection !== ''",
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.snapshot",
+                "invalidationTags": [
+                  "meeting.jobs"
+                ],
+                "resultPath": "profiles",
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": true
+              },
+              "inputs": {
+                "label": "Распознавание",
+                "value": "$state.reviewProfile",
+                "optionsOnly": true
+              },
+              "actions": [
+                {
+                  "on": "change",
+                  "type": "updateState",
+                  "params": {
+                    "reviewProfile": "$event.value",
+                    "replyId": 0,
+                    "speakerId": 0,
+                    "replyCursor": "",
+                    "onlyReview": false,
+                    "canEdit": false,
+                    "clip": null
+                  }
+                }
+              ]
+            },
+            {
+              "id": "meeting-editor-context",
+              "type": "item.details",
+              "area": "main",
+              "visibleIf": "$state.section === 'transcript' && $state.reviewEventId !== '' && $state.reviewSection !== ''",
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.discussion",
+                "invalidationTags": [
+                  "meeting.timeline",
+                  "meeting.jobs"
+                ],
+                "params": {
+                  "event_id": "$state.reviewEventId",
+                  "section_id": "$state.reviewSection",
+                  "location": "$state.reviewLocation",
+                  "recording_id": "$state.reviewSource",
+                  "profile": "$state.reviewProfile"
+                },
+                "resultPath": "info",
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              },
+              "inputs": {
+                "fields": [
+                  {
+                    "key": "title",
+                    "label": "Секция"
+                  },
+                  {
+                    "key": "interval",
+                    "label": "Время мероприятия"
+                  },
+                  {
+                    "key": "location",
+                    "label": "Локация"
+                  },
+                  {
+                    "key": "source",
+                    "label": "Микрофон"
+                  },
+                  {
+                    "key": "coverage",
+                    "label": "Доступный звук"
+                  },
+                  {
+                    "key": "state",
+                    "label": "Состояние"
+                  },
+                  {
+                    "key": "model",
+                    "label": "Модель"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "meeting-editor-progress",
+              "type": "feedback.taskProgress",
+              "area": "main",
+              "visibleIf": "$state.section === 'transcript' && $state.reviewEventId !== '' && $state.reviewSection !== ''",
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.discussion",
+                "invalidationTags": [
+                  "meeting.timeline",
+                  "meeting.jobs"
+                ],
+                "params": {
+                  "event_id": "$state.reviewEventId",
+                  "section_id": "$state.reviewSection",
+                  "location": "$state.reviewLocation",
+                  "recording_id": "$state.reviewSource",
+                  "profile": "$state.reviewProfile"
+                },
+                "resultPath": "task",
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              },
+              "inputs": {},
+              "actions": [
+                {
+                  "on": "cancel",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.cancel",
+                  "params": {
+                    "run_id": "$event.run_id",
+                    "revision": "$event.revision"
+                  },
+                  "invalidates": [
+                    "meeting.timeline",
+                    "meeting.jobs",
+                    "meeting.transcript"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "meeting-editor-actions",
+              "type": "input.commandBar",
+              "area": "main",
+              "visibleIf": "$state.section === 'transcript' && $state.reviewEventId !== '' && $state.reviewSection !== ''",
+              "inputs": {
+                "variant": "toolbar",
+                "buttons": [
+                  {
+                    "id": "timeline",
+                    "label": "На шкале"
+                  },
+                  {
+                    "id": "compare",
+                    "label": "Сравнить модели"
+                  }
+                ]
+              },
+              "actions": [
+                {
+                  "on": "click:timeline",
+                  "type": "updateState",
+                  "params": {
+                    "section": "timeline",
+                    "timelineSection": "$state.reviewSection",
+                    "timelineMode": "section"
+                  }
+                },
+                {
+                  "on": "click:compare",
+                  "type": "updateState",
+                  "params": {
+                    "compareShown": true
+                  }
+                }
+              ]
+            },
+            {
+              "id": "meeting-play-window",
+              "type": "ui.form",
+              "title": "Звук секции",
+              "area": "inspector",
+              "visibleIf": "$state.section === 'transcript' && $state.reviewEventId !== '' && $state.reviewSection !== ''",
+              "inputs": {
+                "fields": [
+                  {
+                    "id": "at",
+                    "type": "text",
+                    "label": "Время мероприятия",
+                    "placeholder": "С начала секции"
+                  }
+                ],
+                "submitLabel": "Открыть звук"
+              },
+              "actions": [
+                {
+                  "on": "submit",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.preview_section",
+                  "params": {
+                    "event_id": "$state.reviewEventId",
+                    "section_id": "$state.reviewSection",
+                    "location": "$state.reviewLocation",
+                    "recording_id": "$state.reviewSource",
+                    "profile": "$state.reviewProfile",
+                    "at": "$event.values.at"
+                  },
+                  "resultStateKey": "clip",
+                  "resultPath": "clip"
+                }
+              ]
+            },
+            {
+              "id": "meeting-section-audio",
+              "type": "item.details",
+              "area": "inspector",
+              "visibleIf": "$state.section === 'transcript' && $state.reviewEventId !== '' && $state.reviewSection !== '' && $state.clip != null",
+              "dataSource": {
+                "kind": "static",
+                "value": "$state.clip"
+              },
+              "inputs": {
+                "mediaKey": "audio",
+                "mediaKindKey": "kind",
+                "presentation": "media",
+                "fields": [
+                  {
+                    "key": "interval",
+                    "label": "Время мероприятия"
+                  }
+                ]
+              }
             },
             {
               "id": "meeting-review-controls",
               "type": "input.commandBar",
               "area": "main",
-              "visibleIf": "$state.section === 'transcript' && $state.jobId !== ''",
+              "visibleIf": "$state.section === 'transcript' && ($state.reviewEventId !== '' || $state.jobId !== '')",
               "inputs": {
                 "variant": "toolbar",
                 "buttons": [
-                  {"id": "all", "label": "Все реплики", "visibleIf": "$state.onlyReview"},
-                  {"id": "review", "label": "На проверку", "visibleIf": "!$state.onlyReview"},
-                  {"id": "md", "label": "Markdown", "icon": "download-outline"},
-                  {"id": "json", "label": "JSON", "icon": "download-outline"},
-                  {"id": "vtt", "label": "WebVTT", "icon": "download-outline"}
+                  {
+                    "id": "all",
+                    "label": "Все реплики",
+                    "visibleIf": "$state.onlyReview"
+                  },
+                  {
+                    "id": "review",
+                    "label": "На проверку",
+                    "visibleIf": "!$state.onlyReview"
+                  },
+                  {
+                    "id": "md",
+                    "label": "Скачать .md",
+                    "icon": "download-outline"
+                  }
                 ]
               },
               "actions": [
-                {"on": "click:all", "type": "updateState", "params": {"onlyReview": false, "replyCursor": "", "replyId": 0}},
-                {"on": "click:review", "type": "updateState", "params": {"onlyReview": true, "replyCursor": "", "replyId": 0}},
-                {"on": "click:md", "type": "callSkill", "target": "meeting_transcription_skill.export_job", "params": {"job_id": "$state.jobId", "format_name": "md"}, "openResultUrl": true, "resultUrlTarget": "_self", "resultWithAuth": true, "resultDownload": true},
-                {"on": "click:json", "type": "callSkill", "target": "meeting_transcription_skill.export_job", "params": {"job_id": "$state.jobId", "format_name": "json"}, "openResultUrl": true, "resultUrlTarget": "_self", "resultWithAuth": true, "resultDownload": true},
-                {"on": "click:vtt", "type": "callSkill", "target": "meeting_transcription_skill.export_job", "params": {"job_id": "$state.jobId", "format_name": "vtt"}, "openResultUrl": true, "resultUrlTarget": "_self", "resultWithAuth": true, "resultDownload": true}
+                {
+                  "on": "click:all",
+                  "type": "updateState",
+                  "params": {
+                    "onlyReview": false,
+                    "replyCursor": "",
+                    "replyId": 0
+                  }
+                },
+                {
+                  "on": "click:review",
+                  "type": "updateState",
+                  "params": {
+                    "onlyReview": true,
+                    "replyCursor": "",
+                    "replyId": 0
+                  }
+                },
+                {
+                  "on": "click:md",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.export_job",
+                  "params": {
+                    "job_id": "$state.jobId",
+                    "event_id": "$state.reviewEventId",
+                    "section_id": "$state.reviewSection",
+                    "location": "$state.reviewLocation",
+                    "recording_id": "$state.reviewSource",
+                    "profile": "$state.reviewProfile",
+                    "format_name": "md"
+                  },
+                  "openResultUrl": true,
+                  "resultUrlTarget": "_self",
+                  "resultWithAuth": true,
+                  "resultDownload": true,
+                  "invalidates": [
+                    "meeting.exports"
+                  ]
+                }
               ]
             },
             {
@@ -181,12 +1860,28 @@
               "type": "ui.table",
               "area": "main",
               "title": "Реплики",
-              "visibleIf": "$state.section === 'transcript' && $state.jobId !== ''",
+              "visibleIf": "$state.section === 'transcript' && ($state.reviewEventId !== '' || $state.jobId !== '')",
               "dataSource": {
                 "kind": "skill",
                 "name": "meeting_transcription_skill.transcript",
-                "params": {"job_id": "$state.jobId", "cursor": "$state.replyCursor", "only_review": "$state.onlyReview"},
-                "invalidationTags": ["meeting.transcript", "meeting.jobs"]
+                "params": {
+                  "job_id": "$state.jobId",
+                  "cursor": "$state.replyCursor",
+                  "only_review": "$state.onlyReview",
+                  "event_id": "$state.reviewEventId",
+                  "section_id": "$state.reviewSection",
+                  "location": "$state.reviewLocation",
+                  "recording_id": "$state.reviewSource",
+                  "profile": "$state.reviewProfile"
+                },
+                "invalidationTags": [
+                  "meeting.timeline",
+                  "meeting.jobs",
+                  "meeting.transcript"
+                ],
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
               },
               "inputs": {
                 "rowKey": "id",
@@ -198,13 +1893,36 @@
                 "compactPresentation": "cards",
                 "emptyText": "На этой странице пока нет реплик.",
                 "columns": [
-                  {"key": "time", "label": "Время", "mono": true},
-                  {"key": "speaker", "label": "Говорящий"},
-                  {"key": "text", "label": "Реплика", "overflow": "wrap"},
-                  {"key": "review", "label": "Проверка"}
+                  {
+                    "key": "time",
+                    "label": "Время",
+                    "mono": true
+                  },
+                  {
+                    "key": "speaker",
+                    "label": "Говорящий"
+                  },
+                  {
+                    "key": "text",
+                    "label": "Реплика",
+                    "overflow": "wrap"
+                  },
+                  {
+                    "key": "review",
+                    "label": "Проверка"
+                  }
                 ]
               },
-              "actions": [{"on": "select", "type": "updateState", "params": {"replyId": "$event.id"}}]
+              "actions": [
+                {
+                  "on": "select",
+                  "type": "updateState",
+                  "params": {
+                    "replyId": "$event.id",
+                    "canEdit": "$event.can_edit"
+                  }
+                }
+              ]
             },
             {
               "id": "meeting-listen",
@@ -216,13 +1934,34 @@
                 "kind": "skill",
                 "name": "meeting_transcription_skill.listen",
                 "resultPath": "clip",
-                "params": {"job_id": "$state.jobId", "reply_id": "$state.replyId"}
+                "params": {
+                  "job_id": "$state.jobId",
+                  "reply_id": "$state.replyId",
+                  "event_id": "$state.reviewEventId",
+                  "section_id": "$state.reviewSection",
+                  "location": "$state.reviewLocation",
+                  "recording_id": "$state.reviewSource",
+                  "profile": "$state.reviewProfile"
+                },
+                "invalidationTags": [
+                  "meeting.timeline",
+                  "meeting.jobs",
+                  "meeting.transcript"
+                ],
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
               },
               "inputs": {
                 "mediaKey": "audio",
                 "mediaKindKey": "kind",
                 "presentation": "media",
-                "fields": [{"key": "interval", "label": "Интервал"}]
+                "fields": [
+                  {
+                    "key": "interval",
+                    "label": "Интервал"
+                  }
+                ]
               }
             },
             {
@@ -230,31 +1969,86 @@
               "type": "ui.form",
               "area": "inspector",
               "title": "Проверка реплики",
-              "visibleIf": "$state.section === 'transcript' && $state.replyId > 0",
+              "visibleIf": "$state.section === 'transcript' && $state.replyId > 0 && $state.canEdit",
               "dataSource": {
                 "kind": "skill",
                 "name": "meeting_transcription_skill.reply",
-                "params": {"job_id": "$state.jobId", "reply_id": "$state.replyId"},
-                "invalidationTags": ["meeting.transcript"]
+                "params": {
+                  "job_id": "$state.jobId",
+                  "reply_id": "$state.replyId",
+                  "event_id": "$state.reviewEventId",
+                  "section_id": "$state.reviewSection",
+                  "location": "$state.reviewLocation",
+                  "recording_id": "$state.reviewSource",
+                  "profile": "$state.reviewProfile"
+                },
+                "invalidationTags": [
+                  "meeting.timeline",
+                  "meeting.jobs",
+                  "meeting.transcript"
+                ],
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
               },
               "inputs": {
                 "selectedStateKey": "replyId",
                 "recordsPath": "records",
                 "submitLabel": "Сохранить реплику",
                 "fields": [
-                  {"id": "text", "type": "textarea", "label": "Текст"},
+                  {
+                    "id": "text",
+                    "type": "textarea",
+                    "label": "Текст"
+                  },
                   {
                     "id": "speaker_id",
                     "type": "select",
                     "label": "Говорящий",
-                    "optionsDataSource": {"kind": "skill", "name": "meeting_transcription_skill.transcript", "params": {"job_id": "$state.jobId"}, "resultPath": "speaker_options", "invalidationTags": ["meeting.transcript"]},
+                    "optionsDataSource": {
+                      "kind": "skill",
+                      "name": "meeting_transcription_skill.transcript",
+                      "params": {
+                        "job_id": "$state.jobId",
+                        "event_id": "$state.reviewEventId",
+                        "section_id": "$state.reviewSection",
+                        "location": "$state.reviewLocation",
+                        "recording_id": "$state.reviewSource",
+                        "profile": "$state.reviewProfile"
+                      },
+                      "resultPath": "speaker_options",
+                      "invalidationTags": [
+                        "meeting.timeline",
+                        "meeting.jobs",
+                        "meeting.transcript"
+                      ],
+                      "cacheTtlMs": 0,
+                      "maxRequestHz": 4,
+                      "preserveLastValue": false
+                    },
                     "optionValuePath": "value",
-                    "optionLabelPaths": ["label"]
+                    "optionLabelPaths": [
+                      "label"
+                    ]
                   }
                 ]
               },
               "actions": [
-                {"on": "submit", "type": "callSkill", "target": "meeting_transcription_skill.edit_reply", "params": {"job_id": "$event.record.job_id", "reply_id": "$event.record.id", "revision": "$event.record.revision", "text": "$event.values.text", "speaker_id": "$event.values.speaker_id"}, "invalidates": ["meeting.transcript"]}
+                {
+                  "on": "submit",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.edit_reply",
+                  "params": {
+                    "job_id": "$event.record.job_id",
+                    "reply_id": "$event.record.id",
+                    "revision": "$event.record.revision",
+                    "text": "$event.values.text",
+                    "speaker_id": "$event.values.speaker_id"
+                  },
+                  "invalidates": [
+                    "meeting.transcript"
+                  ]
+                }
               ]
             },
             {
@@ -262,22 +2056,49 @@
               "type": "ui.table",
               "area": "main",
               "title": "Говорящие",
-              "visibleIf": "$state.section === 'speakers' && $state.jobId !== ''",
+              "visibleIf": "$state.section === 'speakers' && ($state.reviewEventId !== '' || $state.jobId !== '')",
               "dataSource": {
                 "kind": "skill",
                 "name": "meeting_transcription_skill.transcript",
-                "params": {"job_id": "$state.jobId"},
+                "params": {
+                  "job_id": "$state.jobId",
+                  "event_id": "$state.reviewEventId",
+                  "section_id": "$state.reviewSection",
+                  "location": "$state.reviewLocation",
+                  "recording_id": "$state.reviewSource",
+                  "profile": "$state.reviewProfile"
+                },
                 "resultPath": "speakers",
-                "invalidationTags": ["meeting.transcript", "meeting.jobs"]
+                "invalidationTags": [
+                  "meeting.timeline",
+                  "meeting.jobs",
+                  "meeting.transcript"
+                ],
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
               },
               "inputs": {
                 "rowKey": "id",
                 "selectedStateKey": "speakerId",
                 "selectionIndicator": "radio",
-                "columns": [{"key": "name", "label": "Имя"}],
+                "columns": [
+                  {
+                    "key": "name",
+                    "label": "Имя"
+                  }
+                ],
                 "emptyText": "Метки появятся после завершения обработки."
               },
-              "actions": [{"on": "select", "type": "updateState", "params": {"speakerId": "$event.id"}}]
+              "actions": [
+                {
+                  "on": "select",
+                  "type": "updateState",
+                  "params": {
+                    "speakerId": "$event.id"
+                  }
+                }
+              ]
             },
             {
               "id": "meeting-edit-speaker",
@@ -288,30 +2109,295 @@
               "dataSource": {
                 "kind": "skill",
                 "name": "meeting_transcription_skill.transcript",
-                "params": {"job_id": "$state.jobId"},
-                "invalidationTags": ["meeting.transcript"]
+                "params": {
+                  "job_id": "$state.jobId",
+                  "event_id": "$state.reviewEventId",
+                  "section_id": "$state.reviewSection",
+                  "location": "$state.reviewLocation",
+                  "recording_id": "$state.reviewSource",
+                  "profile": "$state.reviewProfile"
+                },
+                "invalidationTags": [
+                  "meeting.timeline",
+                  "meeting.jobs",
+                  "meeting.transcript"
+                ],
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
               },
               "inputs": {
                 "selectedStateKey": "speakerId",
                 "recordsPath": "speakers",
                 "submitLabel": "Сохранить метку",
                 "fields": [
-                  {"id": "name", "type": "text", "label": "Имя"},
+                  {
+                    "id": "name",
+                    "type": "text",
+                    "label": "Имя"
+                  },
                   {
                     "id": "into_id",
                     "type": "select",
                     "label": "Объединить с",
                     "defaultValue": 0,
-                    "optionsDataSource": {"kind": "skill", "name": "meeting_transcription_skill.transcript", "params": {"job_id": "$state.jobId"}, "resultPath": "merge_options", "invalidationTags": ["meeting.transcript"]},
+                    "optionsDataSource": {
+                      "kind": "skill",
+                      "name": "meeting_transcription_skill.transcript",
+                      "params": {
+                        "job_id": "$state.jobId",
+                        "event_id": "$state.reviewEventId",
+                        "section_id": "$state.reviewSection",
+                        "location": "$state.reviewLocation",
+                        "recording_id": "$state.reviewSource",
+                        "profile": "$state.reviewProfile"
+                      },
+                      "resultPath": "merge_options",
+                      "invalidationTags": [
+                        "meeting.timeline",
+                        "meeting.jobs",
+                        "meeting.transcript"
+                      ],
+                      "cacheTtlMs": 0,
+                      "maxRequestHz": 4,
+                      "preserveLastValue": false
+                    },
                     "optionValuePath": "value",
-                    "optionLabelPaths": ["label"]
+                    "optionLabelPaths": [
+                      "label"
+                    ]
                   }
                 ]
               },
               "actions": [
-                {"on": "submit", "type": "callSkill", "target": "meeting_transcription_skill.edit_speaker", "params": {"job_id": "$state.jobId", "speaker_id": "$event.record.id", "revision": "$event.record.revision", "name": "$event.values.name", "into_id": "$event.values.into_id"}, "invalidates": ["meeting.transcript", "meeting.jobs"]},
-                {"on": "submit", "type": "updateState", "params": {"speakerId": 0}}
+                {
+                  "on": "submit",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.edit_speaker",
+                  "params": {
+                    "job_id": "$event.record.job_id",
+                    "speaker_id": "$event.record.id",
+                    "revision": "$event.record.revision",
+                    "name": "$event.values.name",
+                    "into_id": "$event.values.into_id"
+                  },
+                  "invalidates": [
+                    "meeting.transcript",
+                    "meeting.jobs"
+                  ]
+                },
+                {
+                  "on": "submit",
+                  "type": "updateState",
+                  "params": {
+                    "speakerId": 0
+                  }
+                }
               ]
+            },
+            {
+              "id": "meeting-compare-profile",
+              "title": "Модель для сравнения",
+              "type": "input.selector",
+              "area": "main",
+              "visibleIf": "$state.section === 'transcript' && $state.reviewEventId !== '' && $state.reviewSection !== '' && $state.compareShown",
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.snapshot",
+                "invalidationTags": [
+                  "meeting.jobs"
+                ],
+                "resultPath": "profiles",
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": true
+              },
+              "inputs": {
+                "label": "Модель для сравнения",
+                "value": "$state.comparisonProfile",
+                "optionsOnly": true
+              },
+              "actions": [
+                {
+                  "on": "change",
+                  "type": "updateState",
+                  "params": {
+                    "comparisonProfile": "$event.value"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "meeting-comparison",
+              "type": "ui.table",
+              "title": "Результат второй модели",
+              "area": "main",
+              "visibleIf": "$state.section === 'transcript' && $state.reviewEventId !== '' && $state.reviewSection !== '' && $state.compareShown",
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.comparison",
+                "invalidationTags": [
+                  "meeting.timeline",
+                  "meeting.jobs",
+                  "meeting.transcript"
+                ],
+                "params": {
+                  "event_id": "$state.reviewEventId",
+                  "section_id": "$state.reviewSection",
+                  "location": "$state.reviewLocation",
+                  "recording_id": "$state.reviewSource",
+                  "profile": "$state.reviewProfile",
+                  "comparison_profile": "$state.comparisonProfile"
+                },
+                "resultPath": "items",
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              },
+              "inputs": {
+                "rowKey": "id",
+                "compactPresentation": "cards",
+                "emptyText": "Запустите обе модели для выбранной записи. Сравнение использует одну шкалу.",
+                "columns": [
+                  {
+                    "key": "time",
+                    "label": "Время",
+                    "mono": true
+                  },
+                  {
+                    "key": "speaker",
+                    "label": "Говорящий"
+                  },
+                  {
+                    "key": "text",
+                    "label": "Реплика"
+                  }
+                ]
+              },
+              "actions": []
+            },
+            {
+              "id": "meeting-text-versions",
+              "type": "ui.table",
+              "title": "Версии прогона",
+              "area": "main",
+              "visibleIf": "$state.section === 'versions' && ($state.reviewEventId !== '' || $state.jobId !== '')",
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.versions",
+                "invalidationTags": [
+                  "meeting.timeline",
+                  "meeting.jobs",
+                  "meeting.transcript"
+                ],
+                "params": {
+                  "job_id": "$state.jobId",
+                  "event_id": "$state.reviewEventId",
+                  "section_id": "$state.reviewSection",
+                  "location": "$state.reviewLocation",
+                  "recording_id": "$state.reviewSource",
+                  "profile": "$state.reviewProfile"
+                },
+                "resultPath": "items",
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              },
+              "inputs": {
+                "rowKey": "id",
+                "compactPresentation": "cards",
+                "emptyText": "Именованные редакции появятся после сохранения.",
+                "columns": [
+                  {
+                    "key": "title",
+                    "label": "Версия"
+                  },
+                  {
+                    "key": "saved",
+                    "label": "Сохранена"
+                  }
+                ],
+                "buttons": [
+                  {
+                    "id": "restore",
+                    "label": "Восстановить новой версией"
+                  }
+                ]
+              },
+              "actions": [
+                {
+                  "on": "click:restore",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.restore_version",
+                  "params": {
+                    "job_id": "$event.job_id",
+                    "revision": "$event.current_revision",
+                    "version": "$event.id"
+                  },
+                  "invalidates": [
+                    "meeting.timeline",
+                    "meeting.jobs",
+                    "meeting.transcript"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "meeting-text-version-save",
+              "type": "ui.form",
+              "title": "Сохранить версию текста",
+              "area": "inspector",
+              "visibleIf": "$state.section === 'versions' && ($state.reviewEventId !== '' || $state.jobId !== '')",
+              "inputs": {
+                "fields": [
+                  {
+                    "id": "title",
+                    "type": "text",
+                    "label": "Название версии",
+                    "required": true
+                  }
+                ],
+                "submitLabel": "Сохранить версию",
+                "recordsPath": "records",
+                "selectedStateKey": "versionRecord"
+              },
+              "actions": [
+                {
+                  "on": "submit",
+                  "type": "callSkill",
+                  "target": "meeting_transcription_skill.save_version",
+                  "params": {
+                    "job_id": "$event.record.job_id",
+                    "revision": "$event.record.revision",
+                    "title": "$event.values.title"
+                  },
+                  "invalidates": [
+                    "meeting.timeline",
+                    "meeting.jobs",
+                    "meeting.transcript"
+                  ]
+                }
+              ],
+              "dataSource": {
+                "kind": "skill",
+                "name": "meeting_transcription_skill.versions",
+                "invalidationTags": [
+                  "meeting.timeline",
+                  "meeting.jobs",
+                  "meeting.transcript"
+                ],
+                "params": {
+                  "job_id": "$state.jobId",
+                  "event_id": "$state.reviewEventId",
+                  "section_id": "$state.reviewSection",
+                  "location": "$state.reviewLocation",
+                  "recording_id": "$state.reviewSource",
+                  "profile": "$state.reviewProfile"
+                },
+                "cacheTtlMs": 0,
+                "maxRequestHz": 4,
+                "preserveLastValue": false
+              }
             }
           ]
         }

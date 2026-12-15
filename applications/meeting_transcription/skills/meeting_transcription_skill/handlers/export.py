@@ -7,10 +7,11 @@ from tempfile import NamedTemporaryFile
 
 
 def timestamp(milliseconds: int, *, fractions: bool = True) -> str:
-    seconds, remainder = divmod(milliseconds, 1000)
+    sign = "−" if milliseconds < 0 else ""
+    seconds, remainder = divmod(abs(milliseconds), 1000)
     minutes, seconds = divmod(seconds, 60)
     hours, minutes = divmod(minutes, 60)
-    full = f"{hours:02}:{minutes:02}:{seconds:02}"
+    full = f"{sign}{hours:02}:{minutes:02}:{seconds:02}"
     return f"{full}.{remainder:03}" if fractions else full
 
 
@@ -32,7 +33,16 @@ def document(data: dict, format_name: str) -> str:
             indent=2,
         ) + "\n"
     if format_name == "md":
-        lines = [f"# {recording['title']}", ""]
+        scope = data.get("scope")
+        lines = [f"# {scope['title'] if scope else recording['title']}", ""]
+        if scope:
+            lines.extend([
+                f"{scope['event_title']} · {scope['location']}",
+                f"{timestamp(scope['start_ms'])}–{timestamp(scope['end_ms'])} по шкале мероприятия",
+                f"Источник · {recording['title']}",
+                f"Распознавание · {scope['model']}",
+                "Диаризация · Nemotron 3 Diarization · GGUF Q8_0", "",
+            ])
         for reply in data["replies"]:
             speaker = reply["speaker_name"] or "Говорящий не установлен"
             body = reply["text"] or "[Не разобрано]"

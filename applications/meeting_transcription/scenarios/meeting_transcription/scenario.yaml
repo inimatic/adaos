@@ -1,8 +1,8 @@
 id: meeting_transcription
 name: meeting_transcription
-version: 0.1.0
+version: 0.2.0
 title: Расшифровка встреч
-description: Длительная обработка записей и просмотр стенограммы с говорящими.
+description: Общая шкала записей мероприятия и проверка стенограмм его секций.
 type: desktop
 supported_locales: [ru]
 depends: [meeting_transcription_skill]
@@ -12,6 +12,8 @@ runtime:
     optional: []
 ui:
   manifest: webui.json
+runtime_data_policy:
+  enforcement: strict
 trigger: manual
 vars: {}
 steps: []

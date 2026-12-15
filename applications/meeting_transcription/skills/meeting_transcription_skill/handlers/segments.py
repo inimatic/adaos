@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from itertools import groupby
 import re
@@ -8,6 +9,8 @@ import re
 
 WINDOW_MS = 24_000
 CONTEXT_MS = 1_200
+GAP_REVIEW_MS = 2_000
+MISSING_TURN_MS = 800
 REVIEW_LABELS = {
     "overlap": "Одновременная речь",
     "speaker_boundary": "Неясный говорящий",
@@ -72,6 +75,13 @@ def words_from_result(result, start_ms: int, end_ms: int) -> list[Word]:
                 words.append(Word(match[0], first, last))
         if len(words) == len(decoded.split()):
             return words
+    timed_segments = [
+        Word(segment.text.strip(), start_ms + segment.t0_ms, min(end_ms, start_ms + segment.t1_ms), True)
+        for segment in getattr(result, "segments", ())
+        if segment.text.strip() and 0 <= segment.t0_ms < segment.t1_ms and start_ms + segment.t0_ms < end_ms
+    ]
+    if timed_segments:
+        return timed_segments
     return [Word(result.text.strip(), start_ms, end_ms, True)] if result.text.strip() else []
 
 
@@ -129,16 +139,60 @@ def build_replies(words: list[Word], voices: list[Voice], start_ms: int, end_ms:
                 current["text"] += " " + word.text
                 current["end_ms"] = max(current["end_ms"], word.end_ms)
                 current["words"].append([word.text, word.start_ms, word.end_ms])
-    for voice in voices:
-        first = max(voice.start_ms, start_ms)
-        last = min(voice.end_ms, end_ms)
-        if last - first >= 800 and not any(word.start_ms < last and word.end_ms > first for word in words):
-            replies.append({
-                "start_ms": first,
-                "end_ms": last,
-                "speaker_id": voice.speaker_id,
-                "flags": ["asr_gap"],
+    return sorted(replies, key=lambda reply: (reply["start_ms"], reply["end_ms"]))
+
+
+def _merge_intervals(intervals: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for first, last in sorted(intervals):
+        if merged and first <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], last))
+        else:
+            merged.append((first, last))
+    return merged
+
+
+def _uncovered_speech(voices: list[Voice], coverage: list[tuple[int, int]]) -> Iterator[tuple[int, int]]:
+    word_ends = [last for _, last in coverage]
+    for first, last in _merge_intervals((voice.start_ms, voice.end_ms) for voice in voices):
+        for index in range(bisect_right(word_ends, first), len(coverage)):
+            word_start, word_end = coverage[index]
+            if word_start >= last:
+                break
+            if first < word_start:
+                yield first, word_start
+            first = max(first, word_end)
+        if first < last:
+            yield first, last
+
+
+def build_gap_replies(replies: list[dict], voices: list[Voice], start_ms: int, end_ms: int) -> list[dict]:
+    """Use word timings from all windows to flag speech for editorial review."""
+    voices = [
+        Voice(max(start_ms, voice.start_ms), min(end_ms, voice.end_ms), voice.speaker_id)
+        for voice in _intersect(start_ms, end_ms, voices)
+    ]
+    coverage = _merge_intervals((first, last) for reply in replies for _, first, last in reply["words"])
+    gaps = []
+    for first, last in _uncovered_speech(voices, coverage):
+        if last - first < MISSING_TURN_MS:
+            continue
+        turns = _intersect(first, last, voices)
+        if last - first < GAP_REVIEW_MS and not any(
+            first <= voice.start_ms and voice.end_ms <= last and voice.end_ms - voice.start_ms >= MISSING_TURN_MS
+            for voice in turns
+        ):
+            continue
+        for start in range(first, last, WINDOW_MS):
+            stop = min(start + WINDOW_MS, last)
+            speakers = {voice.speaker_id for voice in _intersect(start, stop, turns)}
+            flags = ["asr_gap"] if len(speakers) == 1 else ["asr_gap", "speaker_boundary"]
+            gaps.append({
+                "start_ms": start,
+                "end_ms": stop,
+                "speaker_id": next(iter(speakers)) if len(speakers) == 1 else None,
+                "flags": flags,
                 "text": "",
                 "words": [],
             })
-    return sorted(replies, key=lambda reply: (reply["start_ms"], reply["end_ms"]))
+    return gaps

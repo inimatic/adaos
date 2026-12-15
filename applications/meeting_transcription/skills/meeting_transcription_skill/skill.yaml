@@ -1,5 +1,5 @@
 name: meeting_transcription_skill
-version: 0.1.0
+version: 0.2.0
 description: Очередь CPU-распознавания, диаризация и редактирование стенограммы.
 entry: handlers/main.py
 default_tool: snapshot
@@ -20,6 +20,189 @@ lifecycle:
   drain: drain
   dispose: drain
   rehydrate: rehydrate
+data_lifecycle:
+  schema: adaos.skill.data_lifecycle.v1
+  execution: native_tools
+  coordination_files: [worker.lock, alignment-worker.lock]
+  reconstructible_directories: [models, recording_stage]
+  databases:
+    - path: transcription.sqlite3
+      migrations:
+        - version: 1
+          name: Установить схему записей и стенограмм
+          idempotent: true
+          statements:
+            - |-
+                CREATE TABLE IF NOT EXISTS recordings (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, file_name TEXT NOT NULL,
+                    duration_ms INTEGER NOT NULL, channels INTEGER NOT NULL, sample_rate INTEGER NOT NULL,
+                    bytes INTEGER NOT NULL, created REAL NOT NULL
+                )
+            - |-
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY, recording_id TEXT NOT NULL REFERENCES recordings(id),
+                    start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, channel TEXT NOT NULL,
+                    profile TEXT NOT NULL, state TEXT NOT NULL, stage TEXT NOT NULL,
+                    processed_ms INTEGER NOT NULL DEFAULT 0, voices TEXT, error TEXT,
+                    cancel_requested INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1,
+                    created REAL NOT NULL, updated REAL NOT NULL
+                )
+            - |-
+                CREATE TABLE IF NOT EXISTS windows (
+                    job_id TEXT NOT NULL REFERENCES jobs(id), number INTEGER NOT NULL, payload TEXT NOT NULL,
+                    PRIMARY KEY (job_id, number)
+                )
+            - |-
+                CREATE TABLE IF NOT EXISTS speakers (
+                    job_id TEXT NOT NULL REFERENCES jobs(id), id INTEGER NOT NULL, name TEXT NOT NULL,
+                    merged_into INTEGER, PRIMARY KEY (job_id, id)
+                )
+            - |-
+                CREATE TABLE IF NOT EXISTS replies (
+                    job_id TEXT NOT NULL REFERENCES jobs(id), id INTEGER NOT NULL, speaker_id INTEGER,
+                    start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, text TEXT NOT NULL, original_text TEXT NOT NULL,
+                    words TEXT NOT NULL, flags TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 0,
+                    revision INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (job_id, id)
+                )
+            - |-
+                CREATE TABLE IF NOT EXISTS exports (
+                    digest TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id), filename TEXT NOT NULL
+                )
+            - |-
+                CREATE TABLE IF NOT EXISTS text_versions (
+                    job_id TEXT NOT NULL REFERENCES jobs(id), revision INTEGER NOT NULL,
+                    title TEXT NOT NULL, created REAL NOT NULL, payload TEXT NOT NULL,
+                    PRIMARY KEY (job_id, revision)
+                )
+            - |-
+                CREATE TABLE IF NOT EXISTS meeting_events (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+                    created REAL NOT NULL
+                )
+            - |-
+                CREATE TABLE IF NOT EXISTS meeting_tracks (
+                    event_id TEXT NOT NULL REFERENCES meeting_events(id), recording_id TEXT NOT NULL REFERENCES recordings(id),
+                    location TEXT NOT NULL, role TEXT NOT NULL, offset_ms INTEGER, scale REAL NOT NULL DEFAULT 1,
+                    sync_note TEXT NOT NULL DEFAULT '', PRIMARY KEY (event_id, recording_id)
+                )
+            - |-
+                CREATE UNIQUE INDEX IF NOT EXISTS meeting_reference ON meeting_tracks(event_id) WHERE role='reference'
+            - |-
+                CREATE TABLE IF NOT EXISTS meeting_sections (
+                    id TEXT PRIMARY KEY, event_id TEXT NOT NULL REFERENCES meeting_events(id),
+                    title TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, locations TEXT NOT NULL,
+                    UNIQUE (event_id, title, start_ms, end_ms, locations)
+                )
+            - |-
+                CREATE TABLE IF NOT EXISTS meeting_alignment_jobs (
+                    event_id TEXT PRIMARY KEY REFERENCES meeting_events(id), event_revision INTEGER NOT NULL,
+                    state TEXT NOT NULL, note TEXT NOT NULL, done INTEGER NOT NULL, total INTEGER NOT NULL,
+                    updated REAL NOT NULL
+                )
+data_routes:
+  - surface: widget:meeting-timeline
+    route: tool
+    tool: events
+    owner: meeting_transcription_skill
+    first_paint: Название раздела и состояние загрузки.
+    recovery: Повторное чтение с тем же идентификатором мероприятия.
+    guard_visibility: Видимое состояние ошибки загрузки и действие повтора.
+    budget: {max_payload_bytes: 1048576}
+    read_policy:
+      mode: cache_first
+      triggers: &meeting_read [mount, state_dependency_changed, targeted_invalidation, reconnect]
+      cache_ttl_ms: 0
+      max_request_hz: 4
+      preserve_last_value: false
+      invalidation_tags: [meeting.timeline]
+  - surface: widget:meeting-jobs
+    route: tool
+    tool: snapshot
+    first_paint: Название очереди и состояние подключения.
+    recovery: Чтение последнего состояния сохранённого задания.
+    guard_visibility: Последнее известное состояние и признак потери связи.
+    budget: {max_payload_bytes: 1048576}
+    read_policy:
+      mode: cache_first
+      triggers: *meeting_read
+      cache_ttl_ms: 0
+      max_request_hz: 4
+      preserve_last_value: true
+      invalidation_tags: [meeting.jobs]
+  - surface: widget:meeting-editor-context
+    route: tool/details
+    tool: discussion
+    first_paint: Выбранная секция и состояние загрузки.
+    recovery: Повторное чтение с текущей секцией и локацией.
+    guard_visibility: Состояние готовности выбранного микрофона.
+    budget: {max_payload_bytes: 262144}
+    read_policy: &meeting_context
+      mode: cache_first
+      triggers: *meeting_read
+      cache_ttl_ms: 0
+      max_request_hz: 4
+      preserve_last_value: false
+      invalidation_tags: [meeting.timeline, meeting.jobs]
+  - surface: widget:meeting-replies
+    route: tool
+    tool: transcript
+    first_paint: Заголовок стенограммы и загрузка страницы.
+    recovery: Повторное чтение выбранной страницы с текущими фильтрами.
+    guard_visibility: Сообщение о недоступной странице и возможность повторить.
+    budget: {max_payload_bytes: 3500000, max_items: 50}
+    read_policy: &meeting_review
+      mode: cache_first
+      triggers: *meeting_read
+      cache_ttl_ms: 0
+      max_request_hz: 4
+      preserve_last_value: false
+      invalidation_tags: [meeting.timeline, meeting.jobs, meeting.transcript]
+  - surface: widget:meeting-edit-reply
+    route: tool/details
+    tool: reply
+    first_paint: Раздел проверки выбранной реплики.
+    recovery: Чтение текущей ревизии выбранной реплики.
+    guard_visibility: Сообщение о недоступности или конфликте ревизии.
+    budget: {max_payload_bytes: 65000, max_items: 1}
+    read_policy: *meeting_review
+  - surface: widget:meeting-listen
+    route: tool/details
+    tool: listen
+    first_paint: Состояние загрузки звукового фрагмента.
+    recovery: Повторное чтение отрывка выбранной реплики.
+    guard_visibility: Сообщение о недоступности звука.
+    budget: {max_payload_bytes: 2600000, max_items: 1}
+    read_policy: *meeting_review
+  - surface: widget:meeting-text-versions
+    route: tool
+    tool: versions
+    first_paint: Видна история редакций и состояние её загрузки.
+    recovery: Чтение списка сохранённых редакций выбранного прогона.
+    guard_visibility: Пустое состояние или сообщение о недоступности списка.
+    budget: {max_payload_bytes: 262144}
+    read_policy: *meeting_review
+  - surface: widget:meeting-comparison
+    route: tool
+    tool: comparison
+    first_paint: Выбранная вторая модель и пустая таблица.
+    recovery: Чтение того же микрофона и интервала с выбранной моделью.
+    guard_visibility: Состояние ожидания готового прогона.
+    budget: {max_payload_bytes: 3500000, max_items: 50}
+    read_policy: *meeting_review
+  - surface: widget:meeting-track-audio
+    route: tool/details
+    tool: preview_track
+    first_paint: Выбор позиции в записи.
+    recovery: Повторное прослушивание с той же позиции.
+    guard_visibility: Сообщение о недоступности звука или выходе за границы записи.
+    budget: {max_payload_bytes: 1300000, max_items: 1}
+    read_policy:
+      mode: explicit
+      triggers: [explicit_refresh]
+      cache_ttl_ms: 0
+      max_request_hz: 2
+      preserve_last_value: false
+      invalidation_tags: [meeting.timeline]
 tools:
   - name: snapshot
     entry: handlers.main:snapshot
@@ -46,6 +229,7 @@ tools:
         start_s: {type: number, minimum: 0}
         end_s: {type: [number, 'null'], minimum: 0}
         channel: {enum: [mix, left, right]}
+        profile: &profile {enum: [gigaam-v4-nemotron3-q8-cpu-v1, whisper-large-v3-nemotron3-cpu-v1]}
     output_schema: {type: object, required: [ok, job_id]}
   - name: cancel
     entry: handlers.main:cancel
@@ -85,6 +269,11 @@ tools:
         job_id: {type: string, maxLength: 32}
         only_review: {type: boolean}
         cursor: {type: string, pattern: '^([0-9]{1,8})?$'}
+        event_id: &optional_id {type: string, pattern: '^([0-9a-f]{32})?$'}
+        section_id: *optional_id
+        location: &location {type: string, maxLength: 120}
+        profile: *profile
+        recording_id: {type: string, pattern: '^([0-9a-f]{64})?$'}
     output_schema: {type: object, required: [ok, items, total, speakers, speaker_options, merge_options]}
   - name: reply
     entry: handlers.main:reply
@@ -97,6 +286,11 @@ tools:
       properties:
         job_id: {type: string, maxLength: 32}
         reply_id: {type: integer, minimum: 0}
+        event_id: *optional_id
+        section_id: *optional_id
+        location: *location
+        profile: *profile
+        recording_id: &optional_rec {type: string, pattern: '^([0-9a-f]{64})?$'}
     output_schema: {type: object, required: [ok, records]}
   - name: listen
     entry: handlers.main:listen
@@ -139,16 +333,20 @@ tools:
     output_schema: *result
   - name: export_job
     entry: handlers.main:export_job
-    description: Подготовить снимок текущей редакции стенограммы к скачиванию.
+    description: Подготовить Markdown текущей редакции или выбранной секции.
     side_effects: local_write
     permissions: [workspace.write, storage.blob]
     input_schema:
       type: object
-      required: [job_id, format_name]
       additionalProperties: false
       properties:
-        job_id: *job
-        format_name: {enum: [md, json, vtt]}
+        job_id: *optional_id
+        format_name: {const: md}
+        event_id: *optional_id
+        section_id: *optional_id
+        location: *location
+        profile: *profile
+        recording_id: *optional_rec
     output_schema: {type: object, required: [ok, url, filename]}
   - name: read_export
     entry: handlers.main:read_export
@@ -178,3 +376,250 @@ tools:
     permissions: [workspace.write]
     input_schema: *lifecycle_input
     output_schema: {type: object, required: [ok, rehydrated]}
+  - name: events
+    entry: handlers.event_tools:events
+    description: Прочитать мероприятия, шкалу, секции и локации.
+    side_effects: none
+    permissions: [workspace.read]
+    input_schema:
+      type: object
+      additionalProperties: false
+      properties:
+        event_id: *optional_id
+        section_id: *optional_id
+        track_id: *optional_rec
+    output_schema: *result
+  - name: create_event
+    entry: handlers.event_tools:create_event
+    description: Создать мероприятие.
+    side_effects: local_write
+    permissions: [workspace.write]
+    input_schema:
+      type: object
+      required: [title]
+      additionalProperties: false
+      properties:
+        title: &title {type: string, minLength: 1, maxLength: 120}
+    output_schema: *result
+  - name: bind_recording
+    entry: handlers.event_tools:bind_recording
+    description: Назначить роль и локацию локальной записи.
+    side_effects: local_write
+    permissions: [workspace.write]
+    input_schema:
+      type: object
+      required: [event_id, revision, recording_id, location]
+      additionalProperties: false
+      properties:
+        event_id: *job
+        revision: *revision
+        recording_id: &recording {type: string, pattern: '^[0-9a-f]{64}$'}
+        location: &track_locations {type: string, maxLength: 2500}
+        role: &track_role {enum: [main, backup]}
+    output_schema: *result
+  - name: upload_media
+    entry: handlers.event_tools:upload_media
+    description: Принять один аудиофайл или видеоконтейнер через форму.
+    side_effects: local_write
+    permissions: [workspace.write, storage.blob]
+    application_access: {permission: workspace.write}
+    input_schema:
+      type: object
+      required: [filename, field_id, media_type, size_bytes, digest]
+      additionalProperties: false
+      properties:
+        filename: {type: string}
+        field_id: {type: string}
+        media_type: {type: string}
+        size_bytes: {type: integer, minimum: 1, maximum: 67108864}
+        digest: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
+        webspace_id: {type: string}
+    output_schema:
+      type: object
+      required: [schema, binding_id, provider_id, owner_ref, ref, key, digest, size_bytes, media_type, logical_name, field_id, filename]
+  - name: read_media
+    entry: handlers.event_tools:read_media
+    description: Проверить право чтения вложения приложения.
+    side_effects: read_only
+    permissions: [workspace.read, storage.blob]
+    application_access: {permission: workspace.read}
+    input_schema:
+      type: object
+      required: [ref]
+      additionalProperties: false
+      properties:
+        ref: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
+        field_id: {type: string}
+        webspace_id: {type: string}
+    output_schema: {type: object, required: [ok, ref]}
+  - name: bind_upload
+    entry: handlers.event_tools:bind_upload
+    description: Добавить загруженный файл к мероприятию.
+    side_effects: local_write
+    permissions: [workspace.write]
+    input_schema:
+      type: object
+      required: [event_id, revision, attachment, location]
+      additionalProperties: false
+      properties:
+        event_id: *job
+        revision: *revision
+        attachment: {type: string, maxLength: 2048}
+        location: *track_locations
+        role: *track_role
+    output_schema: *result
+  - name: align_event
+    entry: handlers.event_tools:align_event
+    description: Найти общие звуковые участки записей и сохранить проверенные сдвиги.
+    side_effects: local_write
+    permissions: [workspace.write]
+    input_schema:
+      type: object
+      required: [event_id, revision]
+      additionalProperties: false
+      properties:
+        event_id: *job
+        revision: *revision
+    output_schema: *result
+  - name: set_alignment
+    entry: handlers.event_tools:set_alignment
+    description: Задать начало файла в общем времени и поправку дрейфа.
+    side_effects: local_write
+    permissions: [workspace.write]
+    input_schema:
+      type: object
+      required: [event_id, revision, recording_id, offset]
+      additionalProperties: false
+      properties:
+        event_id: *job
+        revision: *revision
+        recording_id: *recording
+        offset: &clock {type: string, maxLength: 28}
+        drift_ms_per_hour: {type: number, minimum: -36000, maximum: 36000}
+    output_schema: *result
+  - name: save_section
+    entry: handlers.event_tools:save_section
+    description: Сохранить общие границы секции и список её локаций.
+    side_effects: local_write
+    permissions: [workspace.write]
+    input_schema:
+      type: object
+      required: [event_id, revision, title, first, last, places]
+      additionalProperties: false
+      properties:
+        event_id: *job
+        revision: *revision
+        title: *title
+        first: *clock
+        last: *clock
+        places: {type: string, maxLength: 2500}
+        section_id: *optional_id
+    output_schema: *result
+  - name: process_event
+    entry: handlers.event_tools:process_event
+    description: Поставить записи мероприятия в локальную очередь с выбранной моделью.
+    side_effects: local_write
+    permissions: [workspace.write]
+    input_schema:
+      type: object
+      required: [event_id]
+      additionalProperties: false
+      properties:
+        event_id: *job
+        profile: *profile
+    output_schema: *result
+  - name: discussion
+    entry: handlers.event_tools:discussion
+    description: Источник, границы, модель и готовность обсуждения.
+    side_effects: none
+    permissions: [workspace.read]
+    input_schema:
+      type: object
+      additionalProperties: false
+      properties: &discussion
+        event_id: *optional_id
+        section_id: *optional_id
+        location: *location
+        profile: *profile
+        recording_id: *optional_rec
+    output_schema: *result
+  - name: preview_section
+    entry: handlers.event_tools:preview_section
+    description: Короткое прослушивание звука микрофона внутри секции.
+    side_effects: none
+    permissions: [workspace.read]
+    input_schema:
+      type: object
+      required: [event_id, section_id]
+      additionalProperties: false
+      properties:
+        <<: *discussion
+        at: *clock
+    output_schema: *result
+  - name: preview_track
+    entry: handlers.event_tools:preview_track
+    description: Прослушать выбранный микрофон по времени мероприятия или файла.
+    side_effects: read_only
+    permissions: [workspace.read]
+    application_access: {permission: workspace.read}
+    input_schema:
+      type: object
+      required: [event_id, recording_id, at]
+      additionalProperties: false
+      properties:
+        event_id: *job
+        recording_id: *recording
+        at: *clock
+    output_schema: {type: object, required: [ok, clip]}
+  - name: versions
+    entry: handlers.event_tools:versions
+    description: Прочитать именованные редакции текущего прогона.
+    side_effects: none
+    permissions: [workspace.read]
+    input_schema:
+      type: object
+      additionalProperties: false
+      properties:
+        <<: *discussion
+        job_id: *optional_id
+    output_schema: *result
+  - name: comparison
+    entry: handlers.event_tools:comparison
+    description: Второй результат распознавания того же микрофона и времени.
+    side_effects: none
+    permissions: [workspace.read]
+    input_schema:
+      type: object
+      additionalProperties: false
+      properties:
+        <<: *discussion
+        comparison_profile: *profile
+    output_schema: *result
+  - name: save_version
+    entry: handlers.event_tools:save_version
+    description: Сохранить исправления под именем.
+    side_effects: local_write
+    permissions: [workspace.write]
+    input_schema:
+      type: object
+      required: [job_id, revision]
+      additionalProperties: false
+      properties:
+        job_id: *job
+        revision: *revision
+        title: {type: string, maxLength: 120}
+    output_schema: *result
+  - name: restore_version
+    entry: handlers.event_tools:restore_version
+    description: Восстановить сохранённую редакцию.
+    side_effects: local_write
+    permissions: [workspace.write]
+    input_schema:
+      type: object
+      required: [job_id, revision, version]
+      additionalProperties: false
+      properties:
+        job_id: *job
+        revision: *revision
+        version: *revision
+    output_schema: *result

@@ -13,9 +13,12 @@ from adaos.sdk.data import blob
 from adaos.sdk.skill_env import skill_data_root_path
 
 from .audio import preview_bytes
+from .alignment_jobs import work_alignments
 from .engine import CpuEngine
 from .export import document, timestamp
-from .segments import REVIEW_LABELS
+from .models import DIAR, PROFILE, PROFILES
+from .review_scope import resolve_discussion
+from .segments import CONTEXT_MS, REVIEW_LABELS
 from .store import Store
 from .worker import work
 
@@ -44,6 +47,7 @@ def _store() -> Store:
 def _monitor(store: Store, stop: threading.Event) -> None:
     engine = CpuEngine(store.root / "models")
     while not stop.is_set():
+        work_alignments(store, stop)
         work(store, engine, stop)
         stop.wait(1)
 
@@ -136,6 +140,7 @@ def snapshot(job_id: str = "") -> dict:
             "interval": f"{timestamp(row['start_ms'], fractions=False)} – {timestamp(row['end_ms'], fractions=False)}",
             "channel": {"mix": "Смесь", "left": "Левый", "right": "Правый"}[row["channel"]],
             "state": row["state"], "revision": row["revision"],
+            "model": PROFILES.get(row["profile"], (row["profile"],))[0],
         }
         for row in store.jobs()
     ]
@@ -144,15 +149,21 @@ def snapshot(job_id: str = "") -> dict:
         for row in store.recordings()
     ]
     job = store.job(job_id) if job_id else None
-    return {"ok": True, "recordings": recordings, "jobs": jobs, "task": _task(job) if job else None}
+    models = store.root / "models"
+    profiles = []
+    for profile, (title, weights) in PROFILES.items():
+        available = (models / weights).is_file() and (models / DIAR).is_file()
+        profiles.append({"value": profile, "label": title if available else f"{title} · нужны веса", "available": available})
+    return {"ok": True, "recordings": recordings, "jobs": jobs, "task": _task(job) if job else None, "profiles": profiles}
 
 
 @tool(summary="Поставить выбранную запись или фрагмент в локальную очередь.", side_effects="local_write")
-def enqueue(recording_id: str, start_s: float = 0, end_s: float | None = None, channel: str = "mix") -> dict:
+def enqueue(recording_id: str, start_s: float = 0, end_s: float | None = None, channel: str = "mix",
+            profile: str = PROFILE) -> dict:
     access.require("workspace.write")
     store = _store()
-    CpuEngine(store.root / "models").check()
-    job_id = store.enqueue(recording_id, round(start_s * 1000), None if end_s is None else round(end_s * 1000), channel)
+    CpuEngine(store.root / "models", profile=profile).check()
+    job_id = store.enqueue(recording_id, round(start_s * 1000), None if end_s is None else round(end_s * 1000), channel, profile)
     _start(store)
     return {"ok": True, "job_id": job_id}
 
@@ -168,21 +179,28 @@ def cancel(run_id: str, revision: int) -> dict:
 def resume(job_id: str, revision: int) -> dict:
     access.require("workspace.write")
     store = _store()
-    CpuEngine(store.root / "models").check()
+    CpuEngine(store.root / "models", profile=store.job(job_id)["profile"]).check()
     store.requeue(job_id, revision)
     _start(store)
     return {"ok": True}
 
 
 @tool(summary="Прочитать страницу реплик и список говорящих.", side_effects="none")
-def transcript(job_id: str = "", only_review: bool = False, cursor: str = "") -> dict:
+def transcript(job_id: str = "", only_review: bool = False, cursor: str = "", event_id: str = "",
+               section_id: str = "", location: str = "", profile: str = PROFILE, recording_id: str = "") -> dict:
     access.require("workspace.read")
+    store = _store()
+    discussion = resolve_discussion(store, event_id, section_id, location, profile, recording_id)
+    if event_id:
+        job_id = discussion.job_id if discussion else ""
     if not job_id:
         return {"ok": True, "items": [], "total": 0, "speakers": [], "speaker_options": [], "merge_options": []}
     offset = int(cursor or 0)
-    data = _store().transcript(job_id, only_review=only_review, offset=offset, limit=PAGE_SIZE)
-    speakers = [{**row, "revision": data["job"]["revision"]} for row in data["speakers"]]
+    data = store.transcript(job_id, only_review=only_review, offset=offset, limit=PAGE_SIZE,
+                            bounds=discussion.bounds if discussion else None)
+    speakers = [{**row, "job_id": job_id, "revision": data["job"]["revision"]} for row in data["speakers"]]
     choices = [{"value": row["id"], "label": row["name"]} for row in speakers]
+    rows = [discussion.project(row) for row in data["replies"]] if discussion else data["replies"]
     return {
         "ok": True, "total": data["total"], "speakers": speakers,
         "cursor": cursor, "limit": PAGE_SIZE,
@@ -191,21 +209,30 @@ def transcript(job_id: str = "", only_review: bool = False, cursor: str = "") ->
         "merge_options": [{"value": 0, "label": "Отдельная метка"}, *choices],
         "items": [
             {
-                "id": row["id"], "time": timestamp(row["start_ms"], fractions=False),
+                "id": row["id"], "time": timestamp(row["start_ms"]),
                 "speaker": row["speaker_name"] or "—", "text": row["text"] or "[Не разобрано]",
-                "review": ("Проверено" if row["verified"] else ", ".join(REVIEW_LABELS[flag] for flag in row["flags"])),
+                "review": ("Граница секции" if row.get("cut") else "Проверено" if row["verified"]
+                           else ", ".join(REVIEW_LABELS[flag] for flag in row["flags"])),
+                "can_edit": not row.get("cut", False),
             }
-            for row in data["replies"]
+            for row in rows
         ],
     }
 
 
 @tool(summary="Открыть текст и ревизию выбранной реплики.", side_effects="none")
-def reply(job_id: str = "", reply_id: int = 0) -> dict:
+def reply(job_id: str = "", reply_id: int = 0, event_id: str = "", section_id: str = "",
+          location: str = "", profile: str = PROFILE, recording_id: str = "") -> dict:
     access.require("workspace.read")
+    store = _store()
+    discussion = resolve_discussion(store, event_id, section_id, location, profile, recording_id)
+    if event_id:
+        job_id = discussion.job_id if discussion else ""
     if not job_id or not reply_id:
         return {"ok": True, "records": []}
-    row = _store().reply(job_id, reply_id)
+    row = store.reply(job_id, reply_id)
+    if discussion and discussion.project(row)["cut"]:
+        return {"ok": True, "records": []}
     return {
         "ok": True, "records": [{
             "id": row["id"], "job_id": job_id, "revision": row["revision"],
@@ -215,22 +242,31 @@ def reply(job_id: str = "", reply_id: int = 0) -> dict:
 
 
 @tool(summary="Прочитать короткий звуковой фрагмент выбранной реплики.", side_effects="none")
-def listen(job_id: str = "", reply_id: int = 0) -> dict:
+def listen(job_id: str = "", reply_id: int = 0, event_id: str = "", section_id: str = "",
+           location: str = "", profile: str = PROFILE, recording_id: str = "") -> dict:
     access.require("workspace.read")
+    store = _store()
+    discussion = resolve_discussion(store, event_id, section_id, location, profile, recording_id)
+    if event_id:
+        job_id = discussion.job_id if discussion else ""
     if not job_id or not reply_id:
         return {"ok": True, "clip": None}
-    store = _store()
     row = store.reply(job_id, reply_id)
     recording = store.recording(store.job(job_id)["recording_id"])
-    first = max(0, row["start_ms"] - 250)
-    last = min(recording["duration_ms"], row["end_ms"] + 250, first + 30_000)
+    padding = CONTEXT_MS if "asr_gap" in row["flags"] else 250
+    from_ms, to_ms = discussion.bounds if discussion else (0, recording["duration_ms"])
+    first = max(from_ms, row["start_ms"] - padding)
+    last = min(to_ms, row["end_ms"] + padding, first + 30_000)
+    if first >= last:
+        return {"ok": True, "clip": None}
     content = preview_bytes(store.recording_path(recording), first, last)
     return {
         "ok": True,
         "clip": {
             "kind": "audio",
             "audio": "data:audio/wav;base64," + b64encode(content).decode("ascii"),
-            "interval": f"{timestamp(first)} – {timestamp(last)}",
+            "interval": (f"{timestamp(discussion.clock.meeting(first))} – {timestamp(discussion.clock.meeting(last))}"
+                         if discussion else f"{timestamp(first)} – {timestamp(last)}"),
         },
     }
 
@@ -250,12 +286,24 @@ def edit_speaker(job_id: str, speaker_id: int, revision: int, name: str = "", in
 
 
 @tool(summary="Подготовить скачивание стенограммы.", side_effects="local_write")
-def export_job(job_id: str, format_name: str) -> dict:
+def export_job(job_id: str = "", format_name: str = "md", event_id: str = "", section_id: str = "",
+               location: str = "", profile: str = PROFILE, recording_id: str = "") -> dict:
     access.require("workspace.write")
+    if format_name != "md":
+        raise ValueError("Стенограмма выгружается в Markdown")
     store = _store()
-    data = store.transcript(job_id)
+    discussion = resolve_discussion(store, event_id, section_id, location, profile, recording_id)
+    if event_id and discussion is None:
+        raise ValueError("У секции пока нет готовой стенограммы")
+    if discussion:
+        job_id = discussion.job_id
+    data = store.transcript(job_id, bounds=discussion.bounds if discussion else None)
+    if discussion:
+        data["scope"] = discussion.metadata
+        data["replies"] = [discussion.project(row) for row in data["replies"]]
     content = document(data, format_name).encode("utf-8")
-    filename = f"transcript-{job_id[:8]}-r{data['job']['revision']}.{format_name}"
+    section = f"-{section_id[:8]}" if section_id else ""
+    filename = f"transcript{section}-{job_id[:8]}-r{data['job']['revision']}.{format_name}"
     receipt = blob.store("exports").put_bytes(filename, content, media_type=EXPORT_MIME[format_name])
     digest = receipt["digest"]
     store.retain_export(job_id, digest, filename)

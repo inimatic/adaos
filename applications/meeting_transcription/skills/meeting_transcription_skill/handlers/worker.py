@@ -14,7 +14,7 @@ from .store import Store
 def _process(store: Store, engine: CpuEngine, job_id: str, stop: threading.Event) -> None:
     job = store.job(job_id)
     if job["profile"] != PROFILE:
-        raise ValueError("Для продолжения задания нужна его исходная версия моделей")
+        engine = engine.for_profile(job["profile"])
     path = store.recording_path(store.recording(job["recording_id"]))
     start_ms, end_ms, channel = job["start_ms"], job["end_ms"], job["channel"]
     engine.check()
@@ -46,7 +46,7 @@ def _process(store: Store, engine: CpuEngine, job_id: str, stop: threading.Event
                 replies = build_replies(words, voices, first, last)
                 store.save_window(job_id, number, last - start_ms, replies)
     checkpoint()
-    store.finish(job_id, {voice.speaker_id for voice in voices}, len(windows))
+    store.finish(job_id, len(windows))
 
 
 def work(store: Store, engine: CpuEngine, stop: threading.Event, *, job_id: str | None = None) -> None:

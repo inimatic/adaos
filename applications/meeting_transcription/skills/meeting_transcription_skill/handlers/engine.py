@@ -6,20 +6,21 @@ from pathlib import Path
 import numpy as np
 
 from .audio import RATE, pcm_blocks, read_pcm
-from .models import ASR, DIAR, verify_models
+from .models import DIAR, PROFILE, PROFILES, WHISPER_PROFILE, verify_models
 from .segments import Voice, words_from_result
 
 
-PROFILE = "gigaam-v4-nemotron3-q8-cpu-v1"
-
-
 class CpuEngine:
-    def __init__(self, models: Path, threads: int = 2):
+    def __init__(self, models: Path, threads: int = 2, profile: str = PROFILE):
         self.models = models
         self.threads = threads
+        self.profile = profile
+
+    def for_profile(self, profile: str) -> CpuEngine:
+        return CpuEngine(self.models, self.threads, profile)
 
     def check(self) -> None:
-        verify_models(self.models)
+        verify_models(self.models, self.profile)
 
     def diarize(self, path: Path, start_ms: int, end_ms: int, channel: str, checkpoint) -> list[Voice]:
         from transcribe_cpp import Model, Nemotron3DiarDiarizeOptions
@@ -53,13 +54,18 @@ class CpuEngine:
 
     @contextmanager
     def recognition(self):
-        from transcribe_cpp import Model
+        from transcribe_cpp import Model, WhisperRunOptions
 
-        with Model(self.models / ASR, backend="cpu") as model:
+        _, weights = PROFILES[self.profile]
+        options = {"language": "ru", "timestamps": "token"}
+        if self.profile == WHISPER_PROFILE:
+            options["timestamps"] = "segment"
+            options["family"] = WhisperRunOptions(condition_on_prev_tokens=False, seed=4)
+        with Model(self.models / weights, backend="cpu") as model:
             with model.session(n_threads=self.threads) as session:
                 def recognize(path: Path, start_ms: int, end_ms: int, channel: str):
                     pcm = read_pcm(path, start_ms, end_ms, channel=channel)
-                    result = session.run(pcm, language="ru", timestamps="token")
+                    result = session.run(pcm, **options)
                     return words_from_result(result, start_ms, end_ms)
 
                 yield recognize

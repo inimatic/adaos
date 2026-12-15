@@ -11,6 +11,13 @@ from filelock import FileLock
 
 ASR = "gigaam-v4-e2e-rnnt-Q8_0.gguf"
 DIAR = "Nemotron-3-Diarization-Q8_0.gguf"
+WHISPER = "whisper-large-v3-Q5_K_M.gguf"
+PROFILE = "gigaam-v4-nemotron3-q8-cpu-v1"
+WHISPER_PROFILE = "whisper-large-v3-nemotron3-cpu-v1"
+PROFILES = {
+    PROFILE: ("GigaAM v4 E2E RNN-T · GGUF Q8_0", ASR),
+    WHISPER_PROFILE: ("Whisper large-v3 · GGUF Q5_K_M", WHISPER),
+}
 MODELS = {
     ASR: (
         "https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf/resolve/"
@@ -31,13 +38,18 @@ def _file_digest(file: Path, size: int, modified_ns: int) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def verify_models(directory: Path) -> None:
-    for name, (_, digest) in MODELS.items():
+def verify_models(directory: Path, profile: str = PROFILE) -> None:
+    if profile not in PROFILES:
+        raise ValueError("Профиль моделей не найден")
+    _, recognition = PROFILES[profile]
+    weights = {name: digest for name, (_, digest) in MODELS.items()}
+    weights[WHISPER] = "6053d0fd69a0fd48b8fea5ea7a52b9e0cde389343566fa30e453a1b2b258dc38"
+    for name in (recognition, DIAR):
         file = directory / name
         if not file.is_file():
-            raise ValueError(f"Подготовьте модель {name} командой provision")
+            raise ValueError(f"Подготовьте веса {name} в каталоге моделей этого приложения")
         stat = file.stat()
-        if _file_digest(file, stat.st_size, stat.st_mtime_ns) != digest:
+        if _file_digest(file, stat.st_size, stat.st_mtime_ns) != weights[name]:
             raise ValueError(f"Контрольная сумма модели {name} отличается от ожидаемой")
 
 
