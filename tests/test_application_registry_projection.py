@@ -1019,6 +1019,41 @@ def test_corrupt_snapshot_trust_is_retained_before_epoch_start_fails(tmp_path: P
     assert db_path.read_bytes() == original_bytes
 
 
+def test_registry_cli_preserves_only_the_addressed_invalid_snapshot(tmp_path: Path, monkeypatch) -> None:
+    import hashlib
+    from types import SimpleNamespace
+
+    from typer.testing import CliRunner
+
+    from adaos.apps.cli.commands import dev_project
+    from adaos.services.applications import registry_snapshot_evidence
+
+    state = tmp_path / "state"
+    service = ApplicationRegistryProjection(state)
+    service.root.mkdir(parents=True)
+    corrupt = b"not a SQLite database"
+    service.db_path.write_bytes(corrupt)
+    evidence = service.snapshot_trust_state()["snapshot_failure_evidence"]
+    monkeypatch.setattr(dev_project, "_shared_registry_state", lambda: state)
+    monkeypatch.setattr(registry_snapshot_evidence.shutil, "disk_usage", lambda path: SimpleNamespace(free=10 * 1024**3))
+
+    runner = CliRunner()
+    command = ["registry-preserve-invalid-snapshot", "--json", "--record-id"]
+    wrong = runner.invoke(dev_project.app, [*command, "sha256:" + "0" * 64])
+    assert wrong.exit_code == 2
+    result = runner.invoke(dev_project.app, [*command, evidence["record_id"]])
+    assert result.exit_code == 0, result.output
+    receipt = json.loads(result.output)
+    recovery = Path(receipt["recovery_path"])
+    assert recovery.is_relative_to(state / "private_recovery")
+    assert receipt["files"] == [{"file_name": service.db_path.name, "size_bytes": len(corrupt),
+                                 "content_digest": "sha256:" + hashlib.sha256(corrupt).hexdigest()}]
+    assert (recovery / service.db_path.name).read_bytes() == service.db_path.read_bytes() == corrupt
+    assert service.snapshot_trust_state()["projection_status"] == "invalid"
+    repeated = runner.invoke(dev_project.app, [*command, evidence["record_id"]])
+    assert repeated.exit_code == 0 and json.loads(repeated.output) == receipt
+
+
 def test_quick_check_integrity_failure_is_retained_without_mutating_database(
     tmp_path: Path,
 ) -> None:
