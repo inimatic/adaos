@@ -1505,3 +1505,45 @@ def test_unbound_desktop_observes_the_beta_it_will_open_not_its_old_stable_view(
     monkeypatch.setattr(runtime_placement, "is_workspace_deleted", lambda _: False)
     assert runtime_placement.attach_scenario_runtime(ctx, room, "editor", workspace=row, release_expectation=expectation)
     assert store.get_runtime_selection(room, app.application_id).release_digest == beta.release_digest
+
+
+def test_post_attach_observation_survives_neighbor_intent_and_publication(tmp_path, monkeypatch):
+    store, nav, ctx, _, value = fixture_state(tmp_path)
+    store.save_runtime_selection(selection(value, room="first", trial=False), expected_revision=0)
+
+    def observe():
+        return runtime_selection.addressed_scenario_release_observation(
+            ctx, "desktop", "editor", workspace_is_dev=False, observe_admission=True,
+        )
+
+    before = observe()
+    attached = selection(value, room="desktop", trial=False)
+    receipts = []
+    store.save_runtime_selection(attached, expected_revision=0, join_existing=True,
+                                 expected_edition_revision=before.channel.snapshot.edition_revision,
+                                 placement_receipts=receipts)
+    receipt, = receipts
+    committed = []
+    rechecks = []
+    navigation_type = type(nav)
+    current = navigation_type.catalog_cut_current
+    finish = navigation_type.finish_selection
+
+    def recheck(navigation, *args, **kwargs):
+        if not rechecks:
+            with monkeypatch.context() as paused:
+                paused.setattr(navigation_type, "finish_selection",
+                               lambda self, *facts, **options: committed.append((self, facts, options)))
+                store.save_runtime_selection(selection(value, room="neighbor", trial=False), expected_revision=0)
+        elif len(rechecks) == 1:
+            owner, facts, options = committed[0]
+            finish(owner, *facts, **options)
+        result = current(navigation, *args, **kwargs)
+        rechecks.append(result)
+        return result
+
+    monkeypatch.setattr(navigation_type, "catalog_cut_current", recheck)
+    post = observe()
+    assert before.matches_attachment(post, receipt)
+    assert rechecks == [False, False, True]
+    assert {item.webspace_id for item in post.channel.snapshot.placements} == {"first", "desktop", "neighbor"}

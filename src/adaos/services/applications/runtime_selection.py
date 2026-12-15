@@ -220,8 +220,8 @@ def addressed_runtime_authority_fingerprint(
             if observation.authority != authority:
                 raise TrialRuntimeUnavailable("Materialized runtime authority observation changed")
             # A native semantic witness is stronger than file timestamps.
-            # For a placed room it includes its own incarnation; logical
-            # first attachment still depends on the complete native cut.
+            # It includes the addressed placement incarnation or the
+            # exact edition awaiting its first attachment in this room.
             facts["native_authority_digest"] = observation.digest
         else:
             channel = ApplicationRuntimeChannel(state, app_id).path
@@ -873,10 +873,10 @@ def addressed_scenario_release_observation(ctx: AgentContext, webspace_id: str, 
     if workspace_is_dev is not False:
         return None
     navigation = ApplicationRegistryProjection(Path(ctx.paths.state_dir())).navigation
-    # A committed neighbor can advance the catalog cut during discovery.
-    # Repeat the complete addressed observation once before authorizing an
-    # effect so that neither attempt can disclose a stale owner witness.
-    for _ in range(2):
+    # One concurrent placement can advance the catalog cut twice, when
+    # recording its intent and when publishing it. Allow a fresh read after
+    # each change, with the same exact owner and admission checks.
+    for _ in range(3):
         observations: list[Any] = []
         authority_observations: list[RuntimeAuthorityObservation] = []
         authority = selected_application(
