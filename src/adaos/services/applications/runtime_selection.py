@@ -269,6 +269,17 @@ class RuntimeAuthorityObservation:
     # Only an exact native placement can use it at a later owner boundary.
     component_cut: tuple[int, str] | None = None
 
+    def _has_unplaced_edition(self) -> bool:
+        snapshot = self.channel.snapshot
+        return (isinstance(self.authority, SelectedRuntimeEdition)
+                and snapshot is not None and not snapshot.legacy
+                and snapshot.selected_edition == self.authority
+                and snapshot.placement(self.webspace_id) is None)
+
+    def matches_legacy_logical_digest(self, digest: str) -> bool:
+        """Qualify a previously issued whole-cut hint against the current owner."""
+        return self._has_unplaced_edition() and self._digest(scope_logical=False) == digest
+
     def matches_attachment(self, after: RuntimeAuthorityObservation, receipt: RuntimePlacementReceipt) -> bool:
         """Verify this Open's native placement against the current authority."""
         before_channel, after_channel = self.channel.snapshot, after.channel.snapshot
@@ -288,6 +299,9 @@ class RuntimeAuthorityObservation:
 
     @property
     def digest(self) -> str:
+        return self._digest(scope_logical=True)
+
+    def _digest(self, *, scope_logical: bool) -> str:
         snapshot = self.channel.snapshot
         authority = self.authority
         installation = self.installation
@@ -298,12 +312,16 @@ class RuntimeAuthorityObservation:
                 and snapshot.placement(self.webspace_id) == authority)
             else None
         )
-        # Only the exact currently placed native room gets the narrow
-        # identity. The logical, implicit, legacy and whole-cut lifecycle
-        # profiles retain their conservative placement-set witness.
+        scope_version = 1
+        placement_cut: dict[str, int | str] = {"placements_revision": snapshot.placements_revision} if snapshot is not None else {}
+        if room_generation is not None:
+            scope_version = 2
+            placement_cut = {"placement_generation": room_generation}
+        elif scope_logical and self._has_unplaced_edition():
+            scope_version = 3
+            placement_cut = {"placement_state": "unplaced"}
         return canonical_payload_digest({
-            "schema": ("adaos.application.runtime_authority_observation.v2" if room_generation is not None
-                       else "adaos.application.runtime_authority_observation.v1"),
+            "schema": f"adaos.application.runtime_authority_observation.v{scope_version}",
             "webspace_id": self.webspace_id,
             "component_ref": self.release.component_ref,
             "source_bytes_digest": self.release.source_bytes_digest,
@@ -311,8 +329,7 @@ class RuntimeAuthorityObservation:
                           else {"source": "implicit_installation", "application_id": authority.application_id,
                                 "release_digest": authority.release_digest, "runtime_root_ref": authority.runtime_root_ref}),
             "channel": ({"edition_revision": snapshot.edition_revision,
-                         **({"placement_generation": room_generation} if room_generation is not None
-                            else {"placements_revision": snapshot.placements_revision}),
+                         **placement_cut,
                          "selected_edition": snapshot.selected_edition.to_dict() if snapshot.selected_edition else None}
                         if snapshot is not None else None),
             "installation": ({"installation_id": installation.installation_id,
@@ -856,31 +873,37 @@ def addressed_scenario_release_observation(ctx: AgentContext, webspace_id: str, 
     if workspace_is_dev is not False:
         return None
     navigation = ApplicationRegistryProjection(Path(ctx.paths.state_dir())).navigation
-    observations: list[Any] = []
-    authority_observations: list[RuntimeAuthorityObservation] = []
-    authority = selected_application(
-        ctx, webspace_id, "scenario", scenario_id,
-        workspace_is_dev=False, require_addressed=True, component_observation=observations,
-        authority_observation=authority_observations,
-    )
-    if not observations:
-        raise TrialRuntimeUnavailable("Application component projection is not prepared")
-    cut = observations[0]
-    with read_phase("open_destination"):
-        authority = observed_scenario_open_authority(ctx, webspace_id, scenario_id, authority,
-            indexed_application_ids=cut.runtime_entrypoint_ids, authority_observation=authority_observations)
-    result = None
-    if authority is not None:
-        if len(authority_observations) != 1 or authority_observations[0].authority != authority:
-            raise TrialRuntimeUnavailable("Application Open authority observation is incomplete")
-        result = authority_observations[0]
-        if observe_admission:
-            with read_phase("runtime_admission"):
-                state = Path(ctx.paths.state_dir())
-                result = replace(result, admission_fact=result.admission(state, ApplicationStore(state)))
-    with read_phase("component_cut_recheck"):
-        if not navigation.catalog_cut_current(cut.generation, epoch_id=cut.epoch_id):
-            raise TrialRuntimeUnavailable("Application component projection changed")
+    # A committed neighbor can advance the catalog cut during discovery.
+    # Repeat the complete addressed observation once before authorizing an
+    # effect so that neither attempt can disclose a stale owner witness.
+    for _ in range(2):
+        observations: list[Any] = []
+        authority_observations: list[RuntimeAuthorityObservation] = []
+        authority = selected_application(
+            ctx, webspace_id, "scenario", scenario_id,
+            workspace_is_dev=False, require_addressed=True, component_observation=observations,
+            authority_observation=authority_observations,
+        )
+        if not observations:
+            raise TrialRuntimeUnavailable("Application component projection is not prepared")
+        cut = observations[0]
+        with read_phase("open_destination"):
+            authority = observed_scenario_open_authority(ctx, webspace_id, scenario_id, authority,
+                indexed_application_ids=cut.runtime_entrypoint_ids, authority_observation=authority_observations)
+        result = None
+        if authority is not None:
+            if len(authority_observations) != 1 or authority_observations[0].authority != authority:
+                raise TrialRuntimeUnavailable("Application Open authority observation is incomplete")
+            result = authority_observations[0]
+            if observe_admission:
+                with read_phase("runtime_admission"):
+                    state = Path(ctx.paths.state_dir())
+                    result = replace(result, admission_fact=result.admission(state, ApplicationStore(state)))
+        with read_phase("component_cut_recheck"):
+            if navigation.catalog_cut_current(cut.generation, epoch_id=cut.epoch_id):
+                break
+    else:
+        raise TrialRuntimeUnavailable("Application component projection changed")
     if discovery_cut_sink is not None:
         # A passive caller may recheck this discovery cut before disclosure.
         # Do not retain a logical precondition as the placed fast-path witness.

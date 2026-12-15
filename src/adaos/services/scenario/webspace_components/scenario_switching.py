@@ -521,7 +521,8 @@ class WebspaceScenarioSwitchingService:
                 open_digest = verified.digest
                 requested_runtime_authority = bound_runtime_authority or expectation.runtime_authority_digest
                 if requested_runtime_authority is not None and open_digest != requested_runtime_authority:
-                    matches = False
+                    matches = (bound_runtime_authority is None
+                               and verified.matches_legacy_logical_digest(requested_runtime_authority))
             elif expectation.runtime_authority_digest is not None or bound_runtime_authority is not None:
                 matches = False  # no typed owner observation can certify this precondition
             assert_current_navigation()

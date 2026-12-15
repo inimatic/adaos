@@ -141,7 +141,7 @@ class WebspaceRebuildService:
         if requested_action == "scenario_switch_rebuild":
             effective_switch_mode = "pointer_only"
         from adaos.services.yjs.projection_convergence import (
-            navigation_target, observed_room_projection, require_navigation_release_identity,
+            navigation_can_commit, navigation_target, observed_room_projection, require_navigation_release_identity,
         )
 
         bound_target = navigation_target(webspace_id, request_id) if requested_action == "scenario_switch_rebuild" else None
@@ -206,9 +206,29 @@ class WebspaceRebuildService:
                 # by a larger projection. A tiny interactive identity read must
                 # not sit behind either queue before cached materialization can
                 # even be addressed.
-                effective_materialization_identity = await operations.run_materialization_identity(
-                    _resolve_materialization_identity
-                )
+                from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+                try:
+                    effective_materialization_identity = await operations.run_materialization_identity(
+                        _resolve_materialization_identity
+                    )
+                except NavigationProjectionUnavailable as exc:
+                    if not release_bound or exc.reason_code not in {
+                        "desktop_catalog_changed_during_read", "desktop_catalog_projection_pending",
+                    }:
+                        raise
+                if (effective_materialization_identity is None and release_bound
+                        and navigation_can_commit(webspace_id, request_id)):
+                    # The complete identity gets one fresh observation before
+                    # any semantic work. Publication still checks the exact
+                    # bound release and caller against their current owners.
+                    identity_phases.clear()
+                    shared_projection_context.clear()
+                    retry_started = time.perf_counter()
+                    effective_materialization_identity = await operations.run_materialization_identity(
+                        _resolve_materialization_identity
+                    )
+                    operations.record_timing(timings_ms, "materialization_identity_retry", retry_started)
             except Exception as exc:
                 effective_materialization_identity = None
                 operations.log.warning(
@@ -237,11 +257,8 @@ class WebspaceRebuildService:
             snapshot_source="rebuild:running",
             rebuild_state=previous_status,
         )
-        if request_id and requested_action == "scenario_switch_rebuild":
-            from adaos.services.yjs.projection_convergence import navigation_can_commit
-
-            if not navigation_can_commit(webspace_id, request_id):
-                raise operations.stale_request_error_type(webspace_id, request_id, "newer_navigation")
+        if request_id and requested_action == "scenario_switch_rebuild" and not navigation_can_commit(webspace_id, request_id):
+            raise operations.stale_request_error_type(webspace_id, request_id, "newer_navigation")
         from adaos.services.yjs.projection_convergence import (
             navigation_commit_async, navigation_fenced_call, runtime_refresh_basis, runtime_refresh_status_write_async,
         )

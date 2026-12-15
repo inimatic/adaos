@@ -127,6 +127,30 @@ def test_placement_publication_keeps_another_webspace_resolvable(tmp_path, monke
     assert nav.desktop_inventory(webspace_id=right.webspace_id).selections == ()
 
 
+def test_scenario_open_reobserves_authority_after_neighbor_placement_commit(tmp_path, monkeypatch):
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+
+    store, nav, ctx, _, value = fixture_state(tmp_path)
+    left = store.save_runtime_selection(selection(value, trial=False), expected_revision=0)
+    right = selection(value, room="another-webspace", trial=False)
+    original = ApplicationNavigationProjection.catalog_cut_current
+    observed_generations = []
+
+    def advance_on_first_recheck(projection, generation, **scope):
+        observed_generations.append(generation)
+        if len(observed_generations) == 1:
+            store.save_runtime_selection(right, expected_revision=0)
+        return original(projection, generation, **scope)
+
+    monkeypatch.setattr(ApplicationNavigationProjection, "catalog_cut_current", advance_on_first_recheck)
+    result = runtime_selection.addressed_scenario_release_observation(
+        ctx, left.webspace_id, "editor", workspace_is_dev=False,
+    )
+    assert result.authority == left
+    assert len(observed_generations) == 2
+    assert observed_generations[0] < observed_generations[1] == nav.current_generation()
+
+
 def test_warm_exact_materialization_reuses_combined_registry_cut(tmp_path, monkeypatch):
     from contextlib import contextmanager
     from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
@@ -623,6 +647,7 @@ def test_exact_stable_open_uses_one_discovery_cut_and_one_final_fence(tmp_path, 
     assert reads == [True, True]
 
     # A change after authoritative hydration cannot certify the earlier cut.
+    # The fresh discovery encounters the matching pending owner obligation.
     get_installation = ApplicationStore.get_installation
     changed = False
 
@@ -635,7 +660,7 @@ def test_exact_stable_open_uses_one_discovery_cut_and_one_final_fence(tmp_path, 
         return result
 
     monkeypatch.setattr(ApplicationStore, "get_installation", concurrent_change)
-    with pytest.raises(TrialRuntimeUnavailable, match="projection changed"):
+    with pytest.raises(TrialRuntimeUnavailable, match="addressed_projection_pending"):
         runtime_selection.addressed_scenario_release_authority(ctx, "desktop", "editor", workspace_is_dev=False)
 
 
@@ -1040,9 +1065,14 @@ def test_exact_logical_open_can_bind_only_the_single_actual_attachment(tmp_path,
     before = observe()
     assert isinstance(before.authority, SelectedRuntimeEdition)
     expected = ApplicationReleaseExpectation(app.application_id, value.release_digest, before.digest)
+    legacy_digest = before._digest(scope_logical=False)
+    assert before.matches_legacy_logical_digest(legacy_digest)
     # Other placements can commit between observation, attachment and the
     # next read. The selected edition and this room define the native effect.
     store.save_runtime_selection(selection(value, room="another", trial=False), expected_revision=0)
+    current = observe()
+    assert current.digest == before.digest
+    assert not current.matches_legacy_logical_digest(legacy_digest)
     receipts = []
     assert runtime_placement.attach_scenario_runtime(ctx, "desktop", "editor", workspace=row,
         release_expectation=expected, open_observation=before, placement_receipts=receipts)
@@ -1062,7 +1092,7 @@ def test_exact_logical_open_can_bind_only_the_single_actual_attachment(tmp_path,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["placed_v1", "placed_v2", "logical_v2", "stale_v2", "untyped_v2"])
+@pytest.mark.parametrize("case", ["placed_v1", "placed_v2", "logical_v3", "logical_legacy", "stale_v2", "untyped_v2"])
 async def test_switch_admission_binds_native_witness_before_any_rebuild(tmp_path, monkeypatch, case):
     import asyncio
     from unittest.mock import Mock
@@ -1076,7 +1106,8 @@ async def test_switch_admission_binds_native_witness_before_any_rebuild(tmp_path
 
     store, nav, ctx, app, value = fixture_state(tmp_path)
     room = "bound-runtime-" + case.replace("_", "-")
-    first_room = "other" if case == "logical_v2" else room
+    logical = case in {"logical_v3", "logical_legacy"}
+    first_room = "other" if logical else room
     store.save_runtime_selection(selection(value, room=first_room, trial=False), expected_revision=0)
     with nav._write() as con:
         con.execute("UPDATE application_navigation_state SET epoch_id='switch-epoch' WHERE singleton=1")
@@ -1115,7 +1146,8 @@ async def test_switch_admission_binds_native_witness_before_any_rebuild(tmp_path
     options = dict(request_id=request_id, wait_for_rebuild=False, expected_application_id=app.application_id,
                    expected_release_digest=value.release_digest)
     if case != "placed_v1":
-        options["expected_runtime_authority_digest"] = "sha256:"+"f"*64 if case == "stale_v2" else before.digest
+        expected_digest = before._digest(scope_logical=False) if case == "logical_legacy" else before.digest
+        options["expected_runtime_authority_digest"] = "sha256:"+"f"*64 if case == "stale_v2" else expected_digest
     service = WebspaceScenarioSwitchingService()
     result = await service.switch(ops, room, "editor", **options)
     if case in {"stale_v2", "untyped_v2"}:
@@ -1129,8 +1161,8 @@ async def test_switch_admission_binds_native_witness_before_any_rebuild(tmp_path
     assert convergence.navigation_runtime_authority_digest(room, request_id) == after.digest
     assert after.component_cut is not None
     assert convergence.navigation_runtime_authority_component_cut(room, request_id) == after.component_cut
-    assert verify.call_count == (2 if case == "logical_v2" else 1)
-    assert (before.digest != after.digest) is (case == "logical_v2")
+    assert verify.call_count == (2 if logical else 1)
+    assert (before.digest != after.digest) is logical
     def identity(ref):
         return {"schema": "adaos.materialization.identity.v1", "webspace_id": room,
                 "scenario_id": "editor", "application_id": app.application_id,
