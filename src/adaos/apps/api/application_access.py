@@ -173,6 +173,10 @@ class ApplicationAccessAuditQueueDiagnostics(BaseModel):
     failed_total: int = Field(ge=0)
     inline_fallback_total: int = Field(ge=0)
     inline_fallback_failed_total: int = Field(ge=0)
+    last_queue_wait_ms: float | None = Field(default=None, ge=0)
+    max_queue_wait_ms: float | None = Field(default=None, ge=0)
+    last_batch_persist_ms: float | None = Field(default=None, ge=0)
+    max_batch_persist_ms: float | None = Field(default=None, ge=0)
 
 
 class ApplicationAccessInputCacheDiagnostics(BaseModel):

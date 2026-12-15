@@ -8,6 +8,7 @@ from queue import Empty, Full, Queue
 import secrets
 from threading import Lock, Thread
 import time
+from time import monotonic
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,7 +52,8 @@ def application_grant_set_digest(grants: tuple[ApplicationAccessGrant, ...]) -> 
 
 
 _log = logging.getLogger("adaos.applications.access")
-_DEFERRED_AUDIT_QUEUE: Queue[tuple[Any, dict[str, Any]]] = Queue(maxsize=2048)
+_DeferredAudit = tuple[Any, dict[str, Any], float]
+_DEFERRED_AUDIT_QUEUE: Queue[_DeferredAudit] = Queue(maxsize=2048)
 _DEFERRED_AUDIT_START_LOCK = Lock()
 _DEFERRED_AUDIT_THREAD: Thread | None = None
 _DEFERRED_AUDIT_STATS_LOCK = Lock()
@@ -62,6 +64,12 @@ _DEFERRED_AUDIT_STATS = {
     "inline_fallback_total": 0,
     "inline_fallback_failed_total": 0,
     "in_flight": 0,
+}
+_DEFERRED_AUDIT_TIMINGS: dict[str, float | None] = {
+    "last_queue_wait_ms": None,
+    "max_queue_wait_ms": None,
+    "last_batch_persist_ms": None,
+    "max_batch_persist_ms": None,
 }
 _DECISION_INPUT_CACHE_LOCK = Lock()
 _DECISION_INPUT_CACHE: dict[
@@ -250,15 +258,21 @@ def deferred_application_access_audit_queue_snapshot() -> dict[str, Any]:
             "inline_fallback_failed_total": _DEFERRED_AUDIT_STATS[
                 "inline_fallback_failed_total"
             ],
+            **_DEFERRED_AUDIT_TIMINGS,
         }
 
 
 def _persist_deferred_application_access_audit_batch(
-    batch: list[tuple[Any, dict[str, Any]]],
+    batch: list[_DeferredAudit],
 ) -> None:
+    if not batch:
+        return
+    started = monotonic()
+    oldest = min(enqueued_at for _, _, enqueued_at in batch)
+    wait_ms = round((started - oldest) * 1000, 3)
     grouped: dict[str, tuple[Any, list[dict[str, Any]]]] = {}
     failed = 0
-    for store, payload in batch:
+    for store, payload, _ in batch:
         try:
             key = str(store.root)
         except Exception:
@@ -287,12 +301,19 @@ def _persist_deferred_application_access_audit_batch(
             _update_deferred_application_access_audit_stats(
                 persisted_total=len(payloads)
             )
+    persist_ms = round((monotonic() - started) * 1000, 3)
+    with _DEFERRED_AUDIT_STATS_LOCK:
+        _DEFERRED_AUDIT_TIMINGS.update(
+            last_queue_wait_ms=wait_ms,
+            max_queue_wait_ms=max(wait_ms, _DEFERRED_AUDIT_TIMINGS["max_queue_wait_ms"] or 0.0),
+            last_batch_persist_ms=persist_ms,
+            max_batch_persist_ms=max(persist_ms, _DEFERRED_AUDIT_TIMINGS["max_batch_persist_ms"] or 0.0),
+        )
 
 
 def _run_deferred_application_access_audits() -> None:
     while True:
-        first_store, first_payload = _DEFERRED_AUDIT_QUEUE.get()
-        batch = [(first_store, first_payload)]
+        batch = [_DEFERRED_AUDIT_QUEUE.get()]
         _update_deferred_application_access_audit_stats(in_flight=1)
         # Collapse a first-paint fan-out into one sequence lock without adding
         # latency to the authorization decision or tool response.
@@ -323,7 +344,7 @@ def _defer_application_access_audit(store: Any, payload: Mapping[str, Any]) -> N
             _DEFERRED_AUDIT_THREAD.start()
     try:
         with _DEFERRED_AUDIT_STATS_LOCK:
-            _DEFERRED_AUDIT_QUEUE.put_nowait((store, dict(payload)))
+            _DEFERRED_AUDIT_QUEUE.put_nowait((store, dict(payload), monotonic()))
             _DEFERRED_AUDIT_STATS["enqueued_total"] += 1
     except Full:
         # Audit saturation must not silently discard an authorization event.
