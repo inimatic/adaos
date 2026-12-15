@@ -305,6 +305,30 @@ def test_native_runtime_requires_exact_release_and_lock(activation_record):
         NativeTrialRuntime.resolve(get_ctx(), "candidate-example", release.release_digest)
 
 
+def test_native_trial_checks_current_release_manifest_once(activation_record, monkeypatch):
+    from adaos.domain.artifact_release import ArtifactReleaseContractError, ProjectRelease
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+
+    _, release, _ = activation_record
+    document = release.to_dict()
+    original_seal = ProjectRelease.seal
+    sealed = []
+
+    def observe_seal(value):
+        sealed.append(value.release_digest)
+        return original_seal(value)
+
+    monkeypatch.setattr(ProjectRelease, "seal", observe_seal)
+    owner = get_ctx()
+    runtime = NativeTrialRuntime.resolve(owner, "candidate-example", release.release_digest)
+    assert sealed == [release.release_digest]
+
+    path = runtime.root / ".adaos/releases" / f"{release.release_digest.split(':')[-1]}.json"
+    atomic_write_json(path, {**document, "version": "0.2.0"})
+    with pytest.raises(ArtifactReleaseContractError, match="does not match ProjectRelease content"):
+        NativeTrialRuntime.resolve(owner, "candidate-example", release.release_digest)
+
+
 def test_native_trial_checks_migration_at_the_application_owning_its_project(activation_record, monkeypatch):
     from adaos.domain.application import Application, RuntimeSelection
     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict

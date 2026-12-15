@@ -205,7 +205,7 @@ class NativeTrialRuntime:
             raise TrialRuntimeUnavailable("Trial package references differ from WorkspaceLock")
         release_path = root / ".adaos/releases" / f"{release_digest.split(':')[-1]}.json"
         with read_phase("trial_release_manifest"):
-            release = ProjectRelease.from_mapping(json.loads(release_path.read_text(encoding="utf-8"))).seal()
+            release = ProjectRelease.from_mapping(json.loads(release_path.read_text(encoding="utf-8")))
         if release.release_digest != release_digest or any(item not in packages for item in release.components):
             raise TrialRuntimeUnavailable("Trial release differs from its locked packages")
         return cls(owner, candidate_id, release_digest, root, packages,
