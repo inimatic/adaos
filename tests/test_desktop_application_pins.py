@@ -473,6 +473,7 @@ def test_native_owner_pin_and_target_read_use_the_exact_current_release(prepared
 
     result = applications.set_home_pinned(app.application_id, pinned=True, webspace_id="desk")
     assert result["application_ref"] == "scenario:stable_screen"
+    assert result["application_release_digest"] == r.stable.release_digest
     assert result["pinned"] and result["projection_reconciled"]
     row = index.observe_workspace_manifest("desk")
     assert row.pinned_applications_overlay == ["scenario:private", "scenario:stable_screen"]
@@ -647,6 +648,7 @@ def test_native_mcp_home_batch_publishes_only_committed_room_changes(sdk_pin_bat
     assert {item['webspace_id']: (item['pinned'], item['application_ref']) for item in result['changed']} == {
         'desk': (False, alias), 'desk-second': (True, alias),
     }
+    assert {item['application_release_digest'] for item in result['changed']} == {r.stable.release_digest}
     version = version_at_write[0] + 1
     expected_order = ['scenario:neighbor', 'scenario:late', alias]
     assert len(events) == 2

@@ -4459,6 +4459,7 @@ def _uses_native_home_pins(application_id: str) -> bool:
 
 def _native_home_pin_result(application_id: str, webspace_id: str, choice: dict) -> dict[str, Any]:
     result = {"schema": "adaos.application.home_projection.v1", "application_id": application_id,
+              "application_release_digest": choice["application_release_digest"],
               "application_ref": choice["application_ref"], "webspace_id": webspace_id,
               "installed": True, "pinnable": True, "pinned": choice["pinned"], "status": "ready"}
     if "projection_reconciled" in choice:

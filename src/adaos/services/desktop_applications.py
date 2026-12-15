@@ -638,6 +638,7 @@ def _observe_desktop_application_choices(webspace_id: str, principal, *,
         # aliases. A later DEV declaration must not redefine pin authority.
         aliases = {entry['presentation_ref'] for entry in entrypoints}
         items.append({'application_id': app.application_id,
+                      'application_release_digest': release.release_digest,
                       'title': str((release.project_release.catalog or {}).get('title') or app.display.get('title') or app.slug),
                       'icon': (release.project_release.catalog or {}).get('icon') or app.display.get('icon') or 'apps-outline',
                       'application_ref': reference, 'aliases': sorted(aliases), 'pinned': bool(pins & aliases)})
