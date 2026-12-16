@@ -45,7 +45,7 @@ _bind_authoring(applications, observe=(
 ))
 _bind_authoring(automation, observe=(
     "standard_prompt_version", "control_reply", "get_clarification", "get_state",
-    "get_diagnostics", "retained_recovery_offer",
+    "get_diagnostics", "retained_recovery_offer", "trial_verification_evidence",
 ))
 _bind_authoring(development_sessions, observe=(
     "validate", "validate_feedback", "get", "list_sessions", "binding_for",

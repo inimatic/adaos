@@ -20,7 +20,7 @@ from adaos.domain.invocation import (
 )
 from adaos.domain.personalization_access import ScopeRef, SubjectRef
 from adaos.sdk import access
-from adaos.sdk.builder import preview, project_catalog, workflow
+from adaos.sdk.builder import automation, preview, project_catalog, workflow
 from adaos.sdk.core import authoring
 from adaos.sdk.developer import projects
 from adaos.services.agent_context import get_ctx, use_ctx
@@ -206,6 +206,30 @@ def test_trial_workbench_can_read_activity_projections(authoring_case):
         assert activity["subject_ref"] == experience["subject_ref"] == "project:fixture"
         assert activity["generation"] == experience["generation"] == 7
         assert experience["idea"]["request"] == "Review the design"
+        assert get_ctx() is case.trial
+
+
+def test_beta_access_review_can_read_saved_automation_evidence(authoring_case, monkeypatch):
+    case = authoring_case()
+
+    def projection(**scope):
+        assert get_ctx() is case.owner
+        assert scope == {"object_type": "scenario", "object_id": "fixture", "webspace_id": "desktop"}
+        return {"automation": {"task_id": "task-fixture", "status": "completed", "terminal": True},
+                "session": {"validation_scope": "whole_project"}}
+
+    service = SimpleNamespace(projection=projection)
+    monkeypatch.setattr(automation, "_service", lambda: service)
+
+    def read_evidence(bound_service, *, task_id, object_id):
+        assert bound_service is service
+        assert (task_id, object_id) == ("task-fixture", "fixture")
+        return {"status": "ready", "task_id": task_id}
+
+    monkeypatch.setattr(automation, "_sealed_trial_verification_evidence_for_task", read_evidence)
+    with accepted(case):
+        result = automation.trial_verification_evidence(object_type="scenario", object_id="fixture")
+        assert result == {"status": "ready", "task_id": "task-fixture"}
         assert get_ctx() is case.trial
 
 
