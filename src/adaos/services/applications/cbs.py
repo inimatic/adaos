@@ -681,7 +681,7 @@ class ApplicationCBSService:
                     {
                         "claim_kind": kind,
                         "status": explanation["status"],
-                        "claim_ref": claim.claim_ref,
+                        "claim_ref": explanation["claim_ref"],
                         "claim_digest": claim.digest,
                         "explanation": explanation,
                     }

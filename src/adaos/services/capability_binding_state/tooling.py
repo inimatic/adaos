@@ -8,6 +8,8 @@ closures, or switch workspace authority.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
+import re
 from typing import Any, Iterable, Mapping
 
 from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest
@@ -34,6 +36,10 @@ from adaos.services.artifact_pipeline.attestations import (
 
 PORTABLE_BUNDLE_PREDICATE = "https://adaos.dev/attestations/cbs-portable-bundle/v1"
 _PORTABLE_TYPES = (CapabilityContract, StateContract, BindingDefinition, EvidenceClaim)
+_INSPECTION_REF = re.compile(r"[a-z][a-z0-9.-]*:[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*")
+_INSPECTION_AUTHORITIES = frozenset({"application", "authority", "binding-instance", "node", "project", "scenario",
+                                     "service", "skill", "state-space", "subnet", "workspace"})
+_INSPECTION_LOCATORS = frozenset({"local-resource-registry", "prototype-resource"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,6 +256,38 @@ def contract_diff(
     }
 
 
+def _inspection_reference(value: str, prefixes: frozenset[str]) -> str | None:
+    return value if value.partition(":")[0] in prefixes and _INSPECTION_REF.fullmatch(value) else None
+
+
+def _inspection_observation(value: Mapping[str, Any]) -> dict[str, Any]:
+    kind = value["observation_kind"]
+    source = value["details"]
+    details = {}
+    if kind == "capacity":
+        details = {key: source[key] for key in ("used_bytes", "available_bytes")
+                   if type(source.get(key)) is int and source[key] >= 0}
+    elif kind == "backup":
+        ref = source.get("backup_ref")
+        if isinstance(ref, str) and _inspection_reference(ref, frozenset({"backup"})):
+            details["backup_ref"] = ref
+        digest = source.get("backup_digest")
+        if isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            details["backup_digest"] = digest
+        if type(source.get("restore_tested")) is bool:
+            details["restore_tested"] = source["restore_tested"]
+    record = {key: value[key] for key in ("observation_digest", "observation_kind", "status", "subject_revision_digest")}
+    if ref := _inspection_reference(value["observation_ref"], frozenset({"observation"})):
+        record["observation_ref"] = ref
+    try:
+        datetime.fromisoformat(value["observed_at"])
+    except ValueError:
+        pass
+    else:
+        record["observed_at"] = value["observed_at"]
+    return {**record, "details": details}
+
+
 def inspect_state_identity(
     state_space: StateSpace,
     *,
@@ -278,16 +316,17 @@ def inspect_state_identity(
         "revision_digest": state_space.digest,
         "state_contract_ref": state["state_contract_ref"],
         "state_contract_version": state["state_contract_version"],
-        "logical_owner_ref": state["logical_owner_ref"],
-        "lifecycle_authority_ref": state["lifecycle_authority_ref"],
         "custodian_binding_instance_ref": state["custodian_binding_instance_ref"],
-        "mutation_authority_ref": state["mutation_authority_ref"],
         "generation": state["generation"],
         "authority_epoch": state["authority_epoch"],
         "portability_class": state["portability_class"],
-        "locator_ref": state["locator_ref"],
-        "observations": latest,
+        "observations": {kind: _inspection_observation(item) for kind, item in latest.items()},
     }
+    for key in ("logical_owner_ref", "lifecycle_authority_ref", "mutation_authority_ref"):
+        if reference := _inspection_reference(state[key], _INSPECTION_AUTHORITIES):
+            result[key] = reference
+    if locator := _inspection_reference(state["locator_ref"], _INSPECTION_LOCATORS):
+        result["locator_ref"] = locator
     if binding_instance is not None:
         binding = binding_instance.to_dict()
         if binding_instance.stable_ref != state["custodian_binding_instance_ref"]:

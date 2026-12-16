@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.ports.resource_registry import MAX_REGISTRY_PAGE_ITEMS
 from adaos.services.artifact_pipeline.trial_activation import load_workspace_lock
 
 from .cbs import ApplicationCBSService
@@ -52,6 +53,37 @@ def _count(value: Any) -> int | None:
 
 def _digest(value: Any) -> str | None:
     return value if isinstance(value, str) and re.fullmatch(_DIGEST, value) else None
+
+
+def _capability_ref(value: Any) -> str | None:
+    return value if isinstance(value, str) and re.fullmatch(_CAPABILITY_REF, value) else None
+
+
+def browser_cbs_requirement_source(source: Mapping[str, Any]) -> dict[str, Any]:
+    requirements = source.get("requirements") or ()
+    return {
+        "compilation_digest": _digest(source.get("compilation_digest")),
+        "semantic_revision_digest": _digest(source.get("semantic_revision_digest")),
+        "requirements_total": _count(len(requirements)),
+        "requirements": [
+            {"requirement_digest": _digest(item.get("requirement_digest")),
+             "capability_ref": _capability_ref(item.get("capability_ref"))}
+            for item in requirements[:MAX_REGISTRY_PAGE_ITEMS]
+        ],
+    }
+
+
+def browser_cbs_admission(admission: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if admission is None:
+        return None
+    return {
+        "admission_digest": _digest(admission.get("admission_digest")),
+        "project_release_digest": _digest(admission.get("project_release_digest")),
+        "compilation_digest": _digest(admission.get("compilation_digest")),
+        "status": _one_of(admission.get("status"), _STAGE_STATES["resolution"]),
+        "requirements_total": _count(admission.get("requirements_total")),
+        "requirements_resolved": _count(admission.get("requirements_resolved")),
+    }
 
 
 def _object_schema(**properties: dict) -> dict:
@@ -177,7 +209,6 @@ def cbs_requirement_schema() -> dict[str, Any]:
 def _requirement_row(requirement: Mapping[str, Any], admission: Mapping[str, Any], basis: str,
                      resolution: Mapping[str, Any], plan: Mapping[str, Any], rejected: Mapping[str, Any]) -> dict[str, Any]:
     instances = resolution.get("binding_instances") or ()
-    capability = requirement.get("capability_ref")
     resolution_digest = _digest(resolution.get("resolution_digest"))
     if not (requirement_digest := _digest(requirement.get("requirement_digest"))):
         raise ValueError("Invalid native CBS requirement address")
@@ -193,7 +224,7 @@ def _requirement_row(requirement: Mapping[str, Any], admission: Mapping[str, Any
         reasons = ["production_resolution_absent"]
     return {
         "requirement_digest": requirement_digest,
-        "capability_ref": capability if isinstance(capability, str) and re.fullmatch(_CAPABILITY_REF, capability) else None,
+        "capability_ref": _capability_ref(requirement.get("capability_ref")),
         "status": status, "basis": basis, "reasons": reasons,
         "provenance": {
             "resolution_digest": resolution_digest,

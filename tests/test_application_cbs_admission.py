@@ -313,6 +313,48 @@ def test_native_cbs_reuses_verified_package_provider_contracts(tmp_path, monkeyp
     assert duplicate_reads == []
 
 
+def test_legacy_cbs_http_projects_an_exact_native_admission(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from adaos.apps.api import application_cbs
+    from adaos.services.agent_context import get_ctx
+
+    state = tmp_path / "state"
+    plan, packages = _release(tmp_path)
+    compilation = ApplicationCBSService(state).register(_compilation())
+    application_ref = compilation["application_ref"]
+    private_workspace = "trial:fixture-private-release-workspace"
+    native = NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW).admit(
+        application_ref=application_ref, compilation=compilation, release_plan=plan, package_store=packages,
+        workspace_ref=private_workspace,
+    )
+    assert native["status"] == "admitted" and native["workspace_ref"] == private_workspace
+
+    app = FastAPI()
+    app.include_router(application_cbs.router, prefix="/api")
+    app.dependency_overrides[get_ctx] = lambda: SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: state))
+    monkeypatch.setenv("ADAOS_TOKEN", "fixture-cbs-inspection-token")
+    monkeypatch.setattr("adaos.services.personalization_runtime.current_user_id", lambda: "fixture-owner")
+    with TestClient(app) as client:
+        route = f"/api/v1/applications/{application_ref}/cbs"
+        assert client.get(route).status_code == 401
+        response = client.get(route, headers={"X-AdaOS-Token": "fixture-cbs-inspection-token"})
+    assert response.status_code == 200 and private_workspace not in response.text
+    result = response.json()
+    assert result["requirement_source"] == result["compilation"]
+    assert result["compilation"]["requirements"] == [
+        {"requirement_digest": item["requirement_digest"], "capability_ref": item["capability_ref"]}
+        for item in compilation["requirements"]
+    ]
+    assert result["admission"] == {
+        "admission_digest": native["admission_digest"], "project_release_digest": native["project_release_digest"],
+        "compilation_digest": compilation["compilation_digest"], "status": "admitted",
+        "requirements_total": 2, "requirements_resolved": 2,
+    }
+    assert ApplicationCBSService(state).inspect_admission(application_ref) == native
+
+
 def test_native_cbs_admits_the_portable_state_contract_without_provisioning_a_space(tmp_path):
     from adaos.domain.capability_binding_state import StateContract
     from test_capability_binding_state_contracts import _state_contract

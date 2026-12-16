@@ -12,6 +12,7 @@ from adaos.apps.api.auth import require_token
 from adaos.domain.capability_binding_state import BindingInstance, StateSpace
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.applications.cbs import ApplicationCBSConflict, ApplicationCBSService
+from adaos.services.applications.cbs_browser import browser_cbs_admission, browser_cbs_requirement_source
 from adaos.services.builder.workflow import BuilderWorkflowError
 from adaos.services.capability_binding_state import (
     LocalIdentityConflict,
@@ -80,19 +81,20 @@ def inspect_application_cbs(
         compilation = service.inspect_requirement_source(application_ref)
         admission = service.inspect_admission(application_ref)
     except (ApplicationCBSConflict, BuilderWorkflowError, OSError, ValueError) as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="cbs_requirement_source_unavailable") from exc
     if compilation is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="CBS compilation not found")
+    source = browser_cbs_requirement_source(compilation)
     return {
         "ok": True,
-        "compilation": compilation,
-        "requirement_source": compilation,
+        "compilation": source,
+        "requirement_source": source,
         "requirement_source_kind": (
             "builder_compilation"
             if compilation.get("schema") == "adaos.builder.cbs_compilation.v1"
             else "portable_semantic_requirement_set"
         ),
-        "admission": admission,
+        "admission": browser_cbs_admission(admission),
         "activation_performed": False,
     }
 
@@ -144,7 +146,7 @@ def inspect_cbs_state_space(
     except HTTPException:
         raise
     except (LocalIdentityConflict, OSError, ValueError) as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="cbs_state_inspection_unavailable") from exc
     return {"ok": True, "inspection": inspection, "activation_performed": False}
 
 
