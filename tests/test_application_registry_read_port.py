@@ -184,6 +184,14 @@ def test_paired_desktop_resumes_a_complete_aggregate_catalog_snapshot(reader, au
     app = FastAPI()
     mount_runtime_routers(app)
     client = TestClient(app)
+    enrichment = []
+    enrich = sdk._enrich_application_models
+
+    def observe_enrichment(models, **kwargs):
+        enrichment.extend(model["application"]["application_id"] for model in models)
+        return enrich(models, **kwargs)
+
+    monkeypatch.setattr(sdk, "_enrich_application_models", observe_enrichment)
     options = {"view": "marketplace", "limit": 1}
     first = client.get(url + "/snapshot", headers=owner_headers, params=options)
     assert first.status_code == 200 and first.headers["Cache-Control"] == "private, no-store"
@@ -201,7 +209,14 @@ def test_paired_desktop_resumes_a_complete_aggregate_catalog_snapshot(reader, au
     assert second_page["pagination"] == {"has_more": False, "next_cursor": None}
     checkpoint = second_page["change_checkpoint"]
     assert checkpoint["collection_ref"] == "applications:public_aggregate_catalog"
+    installed = client.get(url + "/snapshot", headers=owner_headers)
+    assert installed.status_code == 200
+    installed_page = installed.json()
+    assert [item["resource_ref"] for item in installed_page["items"]] == ["application:alpha", "application:trial_app"]
+    assert installed_page["change_checkpoint"]["collection_ref"] == "applications:installed_aggregate_catalog"
+    assert enrichment == []
     reference = aggregate_page(reader, catalog_only=True)
+    assert enrichment == ["alpha", "beta"]
     assert [item.resource_ref for item in reference.records] == ["application:alpha", "application:beta"]
 
     private = reader.store.get_application("managed")

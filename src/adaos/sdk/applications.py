@@ -1869,6 +1869,7 @@ def _indexed_summary_page(
     installed_presentation: Mapping[str, Any] | None = None,
     candidate_ids: tuple[str, ...] | None = None,
     enrich: bool = True,
+    catalog_headers_only: bool = False,
 ):
     """One current Application membership cut, reused by SDK and registry port."""
     from adaos.services.applications.registry_catalog import CatalogSummaryPage
@@ -1925,7 +1926,10 @@ def _indexed_summary_page(
         if page.record_order:
             positions = {application_id: index for index, application_id in enumerate(page.record_order)}
             models.sort(key=lambda model: positions[model["application"]["application_id"]])
-        if models and enrich:
+        if models and catalog_headers_only:
+            _enrich_application_catalog_icons(models)
+            models = [_compact_catalog_output(model) for model in models]
+        elif models and enrich:
             models = _enrich_application_models(models, development={}, webspace_id=webspace_id, compact=True)
         if projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id, exact_application_id=address):
             return CatalogSummaryPage(tuple(models), page.epoch_id, page.generation,
@@ -2053,6 +2057,48 @@ def _application_component_inventory(model: Mapping[str, Any]) -> list[dict[str,
     return rows
 
 
+def _enrich_application_catalog_icons(models: Sequence[dict[str, Any]]) -> None:
+    try:
+        project_icons = {
+            str(item.get("id") or "").strip(): str(item.get("icon") or "").strip()
+            for item in ApplicationRegistryProjection(
+                _state_dir()
+            ).workspace_projects_by_ids(
+                [str((model.get("application") or {}).get("legacy_project_id") or "") for model in models],
+                include_hidden=True,
+            )
+            if str(item.get("id") or "").strip() and item.get('icon_defined', True)
+        }
+    except (OSError, RuntimeError, ValueError, AttributeError):
+        project_icons = {}
+    for model in models:
+        application = model.get("application") or {}
+        application_id = str(application.get("application_id") or "")
+        release_catalogs = [
+            (
+                ((model.get(field) or {}).get("project_release") or {}).get("catalog")
+                or {}
+            )
+            for field in ("active_release", "marketplace_release", "installed_release")
+        ]
+        release_icon = next(
+            (
+                str(catalog.get("icon") or "").strip()
+                for catalog in release_catalogs
+                if isinstance(catalog, Mapping)
+                and str(catalog.get("icon") or "").strip()
+            ),
+            "",
+        )
+        # Workspace compatibility rows already carry the exact projected
+        # Project icon. Do not rediscover their manifest or overwrite it
+        # with a synthetic default during enrichment.
+        if application.get("aggregate_backed") is not False or not model.get("icon"):
+            model.update(_catalog_icon(str((application.get('display') or {}).get('title') or application_id),
+                release_icon, (application.get('display') or {}).get('icon'),
+                project_icons.get(str(application.get('legacy_project_id') or '').strip(), '')))
+
+
 def _enrich_application_models(
     models: Sequence[dict[str, Any]],
     *,
@@ -2077,19 +2123,7 @@ def _enrich_application_models(
         for model in models
     ]
     placements = _execution_placement_index(application_ids)
-    try:
-        project_icons = {
-            str(item.get("id") or "").strip(): str(item.get("icon") or "").strip()
-            for item in ApplicationRegistryProjection(
-                _state_dir()
-            ).workspace_projects_by_ids(
-                [str((model.get("application") or {}).get("legacy_project_id") or "") for model in models],
-                include_hidden=True,
-            )
-            if str(item.get("id") or "").strip() and item.get('icon_defined', True)
-        }
-    except (OSError, RuntimeError, ValueError, AttributeError):
-        project_icons = {}
+    _enrich_application_catalog_icons(models)
     from adaos.services.contract_evolution.service import ContractEvolutionService
 
     posture_addresses = []
@@ -2105,29 +2139,6 @@ def _enrich_application_models(
         application = model.get("application") or {}
         application_id = str(application.get("application_id") or "")
         model["contract_evolution"] = posture
-        release_catalogs = [
-            (
-                ((model.get(field) or {}).get("project_release") or {}).get("catalog")
-                or {}
-            )
-            for field in ("active_release", "marketplace_release", "installed_release")
-        ]
-        release_icon = next(
-            (
-                str(catalog.get("icon") or "").strip()
-                for catalog in release_catalogs
-                if isinstance(catalog, Mapping)
-                and str(catalog.get("icon") or "").strip()
-            ),
-            "",
-        )
-        # Workspace compatibility rows already carry the exact projected
-        # Project icon. Do not rediscover their manifest or overwrite it
-        # with a synthetic default during enrichment.
-        if application.get("aggregate_backed") is not False or not model.get("icon"):
-            model.update(_catalog_icon(str((application.get('display') or {}).get('title') or application_id),
-                release_icon, (application.get('display') or {}).get('icon'),
-                project_icons.get(str(application.get('legacy_project_id') or '').strip(), '')))
         local_source = development.get(application_id)
         local = deepcopy(dict(local_source)) if local_source is not None else None
         if compact:

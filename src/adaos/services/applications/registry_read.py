@@ -406,6 +406,9 @@ class ApplicationRegistryReadProvider:
             if not 0 <= offset < 2**63 - 101:
                 return self._failure("resync_required", "registry_cursor_mismatch")
         unavailable_reason = "registry_profile_unprepared"
+        summary_options = (
+            {"catalog_headers_only": True} if aggregate_only and policy.visibility_ref == OWNER_APPLICATION_BROWSER else {}
+        )
         try:
             page = self.read_page(**options, offset=0 if aggregate_only else offset, limit=limit + 1,
                                   exact_application_id=exact_application_id,
@@ -414,7 +417,7 @@ class ApplicationRegistryReadProvider:
                                       not aggregate_only
                                       and (exact_resource_ref is None or exact_project_id is not None)
                                   ),
-                                  after_application_id=anchor)
+                                  after_application_id=anchor, **summary_options)
         except NavigationProjectionUnavailable as exc:
             page, unavailable_reason = None, exc.reason_code
         except (OSError, RuntimeError, ValueError):
