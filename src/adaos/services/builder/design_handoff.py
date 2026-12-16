@@ -27,7 +27,8 @@ _INSTRUCTIONS = {
 }
 
 
-def build_task(workflow: Mapping[str, Any], *, statement: str, locale: str) -> dict[str, Any]:
+def build_task(workflow: Mapping[str, Any], *, statement: str, locale: str,
+               bind_prototype_basis: bool = True) -> dict[str, Any]:
     """Keep the original user statement distinct from the designer's instructions."""
     scenario = workflow.get('object_id')
     generation = workflow.get('generation')
@@ -38,14 +39,22 @@ def build_task(workflow: Mapping[str, Any], *, statement: str, locale: str) -> d
     if not isinstance(statement, str) or not statement.strip():
         raise ValueError('The Prototype brief is required')
     language = 'ru' if locale.lower().startswith('ru') else 'en'
+    prototype = workflow.get('prototype') or {}
+    change = workflow.get('change') or {}
     source = {
         'schema': 'adaos.builder.design_task.v1',
         'project_ref': f'scenario:{scenario}',
         'workflow_generation': generation,
-        'base_revision': (workflow.get('prototype') or {}).get('head_revision'),
+        'base_revision': prototype.get('head_revision'),
         'locale': language,
         'statement': statement.strip(),
     }
+    if bind_prototype_basis:
+        source['prototype_basis_digest'] = digest({
+            'revision': prototype.get('head_revision'),
+            'publication_ref': prototype.get('publication_ref'),
+            'change': {key: change.get(key) for key in ('change_id', 'change_set_id', 'request', 'issues')},
+        })
     return {
         **source,
         'source_digest': digest(source),
@@ -58,7 +67,11 @@ def verify_task(task: Mapping[str, Any], workflow: Mapping[str, Any]) -> dict[st
     statement, locale = task.get('statement'), task.get('locale')
     if not isinstance(statement, str) or not isinstance(locale, str):
         raise ValueError('A complete design task is required')
-    expected = build_task(workflow, statement=statement, locale=locale)
+    has_basis = 'prototype_basis_digest' in task
+    # Navigation and read projections may increase the workflow generation.
+    # The retained revision and the originating change still govern the task.
+    basis = {**workflow, 'generation': task.get('workflow_generation')} if has_basis else workflow
+    expected = build_task(basis, statement=statement, locale=locale, bind_prototype_basis=has_basis)
     if dict(task) != expected:
         raise ValueError('The design task no longer matches the current Prototype request')
     return expected
