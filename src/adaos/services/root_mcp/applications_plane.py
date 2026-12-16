@@ -1960,7 +1960,7 @@ def contracts() -> list[RootMcpToolContract]:
                     "read": {**_registry_read_schema(),
                              "description": "Optional consistency constraint. at_least/exact require a cut from the same query. The response returns the current membership cut."},
                     "aggregate_only": {"type": "boolean", "default": False,
-                                       "description": "Unfiltered aggregate change profile: use with cursor and include_projects=true, without other filters or webspace_id."},
+                                       "description": "Aggregate change snapshot. Use cursor and include_projects=true. installed_only can select installed Applications and locally selected Betas. Omit other filters and webspace_id."},
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
@@ -2012,7 +2012,9 @@ def contracts() -> list[RootMcpToolContract]:
         RootMcpToolContract(
             id="applications.changes", title="Observe committed Application changes",
             surface=RootMcpSurface.OPERATIONS, stability="experimental",
-            summary="Read bounded ordered aggregate-catalog invalidations after the cut from applications.list (aggregate_only=true). Re-read upserts with applications.show (view=summary); this is not a lifecycle operation log. On resync, start a new snapshot.",
+            summary=("Read ordered invalidations for the aggregate or installed catalog identified by the cut from applications.list. "
+                     "An installed batch can return zero changes and advance its checkpoint. Continue with next_cut and has_more. "
+                     "Re-read upserts with applications.show (view=summary). On resync, start a snapshot for the same catalog."),
             input_schema=schema_object(properties={
                 "after": _registry_cut_schema(),
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_REGISTRY_CHANGE_BATCH_ITEMS, "default": DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS},

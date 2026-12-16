@@ -34,6 +34,10 @@ def registry_sdk(monkeypatch):
     def call(tool_id, *, arguments, capability_profile, actor, **_kwargs):
         calls.append((tool_id, arguments, capability_profile, actor))
         if tool_id == "applications.list":
+            collection = "applications:catalog"
+            if arguments.get("aggregate_only"):
+                collection = ("applications:installed_aggregate_catalog" if arguments.get("installed_only")
+                              else "applications:aggregate_catalog")
             return {
                 "response": {
                     "ok": True,
@@ -44,11 +48,7 @@ def registry_sdk(monkeypatch):
                             "cut": arguments["read"].get("cut")
                             or {
                                 "authority_ref": "subnet:local",
-                                "collection_ref": (
-                                    "applications:aggregate_catalog"
-                                    if arguments.get("aggregate_only")
-                                    else "applications:catalog"
-                                ),
+                                "collection_ref": collection,
                                 "token": "current-cut-token",
                             },
                         },
@@ -206,14 +206,15 @@ def test_sdk_catalog_entry_rejects_out_of_range_id_before_root_call(registry_sdk
     assert calls == []
 
 
-def test_sdk_catalog_change_snapshot_uses_the_owner_change_profile(registry_sdk):
+@pytest.mark.parametrize("installed_only", [False, True])
+def test_sdk_catalog_change_snapshot_uses_the_owner_change_profile(registry_sdk, installed_only):
     calls, capabilities = registry_sdk
 
-    response = applications.read_application_catalog_change_snapshot(limit=25)
+    response = applications.read_application_catalog_change_snapshot(limit=25, installed_only=installed_only)
 
     assert response["ok"] is True
     assert response["result"]["page"]["cut"]["collection_ref"] == (
-        "applications:aggregate_catalog"
+        "applications:installed_aggregate_catalog" if installed_only else "applications:aggregate_catalog"
     )
     assert calls == [
         (
@@ -221,7 +222,7 @@ def test_sdk_catalog_change_snapshot_uses_the_owner_change_profile(registry_sdk)
             {
                 "view": "summary",
                 "read": {"mode": "current"},
-                "installed_only": False,
+                "installed_only": installed_only,
                 "catalog_only": False,
                 "available_only": False,
                 "include_projects": True,
@@ -506,6 +507,7 @@ def test_sdk_application_change_contracts_match_root_mcp_bounds():
     assert snapshot_input["limit"]["default"] == DEFAULT_REGISTRY_PAGE_ITEMS
     assert snapshot_input["cursor"]["maxLength"] == root_list_input["cursor"]["maxLength"] == MAX_REGISTRY_CURSOR_LENGTH
     assert snapshot_input["read"]["default"] == {"mode": "current"}
+    assert snapshot_input["installed_only"]["type"] == root_list_input["installed_only"]["type"] == "boolean"
 
     root_change = root["applications.changes"]
     changes_input = changes["input_schema"]["properties"]

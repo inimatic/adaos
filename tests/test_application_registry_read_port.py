@@ -945,6 +945,70 @@ def test_committed_aggregate_changes_are_ordered_bounded_and_resume_from_exact_c
     assert stale_exact.status == "resync_required" and not stale_exact.records
 
 
+def test_installed_aggregate_changes_remove_uninstalled_apps_and_keep_local_beta_members(reader, monkeypatch):
+    r = reader
+    installed = aggregate_page(r, installed_only=True)
+    all_apps = aggregate_page(r)
+    assert installed.status == "ready" and installed.cut.collection_ref == "applications:installed_aggregate_catalog"
+    assert {record.resource_ref for record in installed.records} == {"application:alpha", "application:trial_app"}
+    assert {record.resource_ref for record in all_apps.records} == {
+        "application:alpha", "application:beta", "application:managed", "application:trial_app",
+    }
+    assert aggregate_page(r, installed_only=True, read=RegistryReadConstraint("exact", all_apps.cut)).status == "resync_required"
+    assert r.provider.changes(after=replace(all_apps.cut, collection_ref=installed.cut.collection_ref),
+                              actor=r.actor, scope=r.scope, limit=1).status == "resync_required"
+
+    beta = r.store.get_application("beta")
+    r.store.save_application(replace(beta, revision=2), expected_revision=1)
+    alpha_installation = r.store.get_installation("alpha")
+    r.store.save_installation(replace(alpha_installation, status="removed", revision=2), expected_revision=1)
+    beta_installation = r.store.get_installation("beta")
+    r.store.save_installation(replace(beta_installation, status="active", revision=2), expected_revision=1)
+
+    def changes(cut):
+        return r.provider.changes(after=cut, actor=r.actor, scope=r.scope, limit=1)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(r.provider, "read_page", lambda **_: pytest.fail("incremental changes hydrated a snapshot"))
+        first = changes(installed.cut)
+        assert first.status == "ready" and first.has_more and not first.changes and first.next_cut != installed.cut
+        second = changes(first.next_cut)
+        assert [(row.resource_ref, row.kind) for row in second.changes] == [("application:alpha", "remove")]
+        third = changes(second.next_cut)
+        assert [(row.resource_ref, row.kind) for row in third.changes] == [("application:beta", "upsert")]
+        assert not third.has_more
+    current = aggregate_page(r, installed_only=True, read=RegistryReadConstraint("at_least", installed.cut))
+    assert current.cut == third.next_cut
+    assert {record.resource_ref for record in current.records} == {"application:beta", "application:trial_app"}
+    assert "application:alpha" in {record.resource_ref for record in aggregate_page(r).records}
+    r.policy["revision"] = "new-visibility"
+    hidden = changes(current.cut)
+    assert hidden.status == "resync_required" and not hidden.changes
+
+
+def test_installed_change_gap_after_old_writer_requires_resync_only_for_that_profile(reader):
+    import sqlite3
+
+    r = reader
+    installed = aggregate_page(r, installed_only=True)
+    complete = aggregate_page(r)
+    alpha = r.store.get_application("alpha")
+    r.store.save_application(replace(alpha, revision=2), expected_revision=1)
+    # An older writer preserves the aggregate event and has no installed membership witness.
+    with sqlite3.connect(r.projection.db_path) as con:
+        con.execute("DROP TABLE application_catalog_installed_membership")
+    missing = r.provider.changes(after=installed.cut, actor=r.actor, scope=r.scope, limit=4)
+    assert missing.status == "resync_required" and not missing.changes and missing.next_cut is None
+    aggregate = r.provider.changes(after=complete.cut, actor=r.actor, scope=r.scope, limit=4)
+    assert [(row.resource_ref, row.kind) for row in aggregate.changes] == [("application:alpha", "upsert")]
+
+    fresh = aggregate_page(r, installed_only=True)
+    assert r.provider.changes(after=fresh.cut, actor=r.actor, scope=r.scope, limit=4).status == "ready"
+    r.store.save_application(replace(alpha, revision=3), expected_revision=2)
+    restored = r.provider.changes(after=fresh.cut, actor=r.actor, scope=r.scope, limit=4)
+    assert [(row.resource_ref, row.revision) for row in restored.changes] == [("application:alpha", 3)]
+
+
 def test_change_obligation_before_effect_does_not_emit_a_false_event(reader):
     r = reader
     first = aggregate_page(r)
@@ -1129,25 +1193,32 @@ def test_mcp_list_and_show_apply_explicit_read_constraints(catalog, monkeypatch)
     assert not rebuilt_show.ok and rebuilt_show.error.code == "registry_resync_required"
 
 
-def test_mcp_native_change_tool_consumes_the_same_authorized_aggregate_cut(catalog, monkeypatch):
+@pytest.mark.parametrize("installed_only", [False, True])
+def test_mcp_native_change_tool_consumes_the_same_authorized_aggregate_cut(catalog, monkeypatch, installed_only):
     store, projection, _ = catalog
     _mcp_fixture(catalog, monkeypatch)
     auth = {"method": "owner_token", "actor": "owner:fixture", "owner_id": "fixture"}
     def call(tool, arguments):
         return mcp_service.invoke_tool(tool, actor=auth["actor"], auth_method=auth["method"],
             auth_context=auth, scope={"subnet_id": "publisher"}, arguments=arguments)
-    snapshot = call("applications.list", {"cursor": "", "aggregate_only": True, "include_projects": True, "limit": 100})
+    snapshot = call("applications.list", {"cursor": "", "aggregate_only": True, "include_projects": True,
+                                          "installed_only": installed_only, "limit": 100})
     assert snapshot.ok, snapshot.to_dict()
     cut = snapshot.result["page"]["cut"]
-    assert cut["collection_ref"] == "applications:aggregate_catalog"
+    collection = "applications:installed_aggregate_catalog" if installed_only else "applications:aggregate_catalog"
+    assert cut["collection_ref"] == collection
     assert not snapshot.result["page"]["has_more"]
-    app = store.get_application("alpha")
-    store.save_application(replace(app, revision=2), expected_revision=1)
+    if installed_only:
+        installation = store.get_installation("alpha")
+        store.save_installation(replace(installation, status="removed", revision=2), expected_revision=1)
+        expected = ("application:alpha", "remove", 1)
+    else:
+        app = store.get_application("alpha")
+        store.save_application(replace(app, revision=2), expected_revision=1)
+        expected = ("application:alpha", "upsert", 2)
     batch = call("applications.changes", {"after": cut, "limit": 10})
     assert batch.ok, batch.to_dict()
-    assert [(row["resource_ref"], row["kind"], row["revision"]) for row in batch.result["changes"]] == [
-        ("application:alpha", "upsert", 2),
-    ]
+    assert [(row["resource_ref"], row["kind"], row["revision"]) for row in batch.result["changes"]] == [expected]
     assert not batch.result["has_more"]
     empty = call("applications.changes", {"after": batch.result["next_cut"], "limit": 10})
     assert empty.ok and empty.result["changes"] == []
@@ -1261,8 +1332,9 @@ def test_sdk_registry_reads_cross_authenticated_local_root_ingress(catalog, monk
     assert not unverified.result
 
 
+@pytest.mark.parametrize("installed_only", [False, True])
 def test_sdk_application_read_crosses_local_http_and_root_dispatcher(
-    catalog, monkeypatch
+    catalog, monkeypatch, installed_only,
 ):
     from fastapi.testclient import TestClient
 
@@ -1320,10 +1392,11 @@ def test_sdk_application_read_crosses_local_http_and_root_dispatcher(
         ("applications.list", "ApplicationsCatalogReader", "skill:mail_reader")
     ]
 
-    snapshot = sdk.read_application_catalog_change_snapshot(limit=1)
+    snapshot = sdk.read_application_catalog_change_snapshot(limit=1, installed_only=installed_only)
     assert snapshot["ok"] is True
     snapshot_cut = snapshot["result"]["page"]["cut"]
-    assert snapshot_cut["collection_ref"] == "applications:aggregate_catalog"
+    collection = "applications:installed_aggregate_catalog" if installed_only else "applications:aggregate_catalog"
+    assert snapshot_cut["collection_ref"] == collection
     assert requests[1] == (
         "applications.list",
         "ApplicationsCatalogReader",
@@ -1340,6 +1413,7 @@ def test_sdk_application_read_crosses_local_http_and_root_dispatcher(
             limit=1,
             cursor=next_cursor,
             read={"mode": "exact", "cut": snapshot_cut},
+            installed_only=installed_only,
         )
         assert snapshot["ok"] is True
         assert snapshot["result"]["page"]["cut"] == snapshot_cut
@@ -1347,17 +1421,23 @@ def test_sdk_application_read_crosses_local_http_and_root_dispatcher(
             item["application"]["application_id"]
             for item in snapshot["result"]["applications"]
         )
-    assert len(snapshot_ids) == 4
-    assert len(set(snapshot_ids)) == 4
+    expected_ids = ["alpha", "trial_app"] if installed_only else ["alpha", "beta", "managed", "trial_app"]
+    assert snapshot_ids == expected_ids
 
-    alpha = store.get_application("alpha")
-    store.save_application(replace(alpha, revision=2), expected_revision=1)
+    if installed_only:
+        installation = store.get_installation("alpha")
+        store.save_installation(replace(installation, status="removed", revision=2), expected_revision=1)
+        expected_change = ("application:alpha", "remove", 1)
+    else:
+        alpha = store.get_application("alpha")
+        store.save_application(replace(alpha, revision=2), expected_revision=1)
+        expected_change = ("application:alpha", "upsert", 2)
     changes = sdk.read_application_catalog_changes(snapshot_cut, limit=10)
     assert changes["ok"] is True
     assert [
         (item["resource_ref"], item["kind"], item["revision"])
         for item in changes["result"]["changes"]
-    ] == [("application:alpha", "upsert", 2)]
+    ] == [expected_change]
     assert requests[-1] == (
         "applications.changes",
         "ApplicationsCatalogReader",

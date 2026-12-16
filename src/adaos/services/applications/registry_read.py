@@ -39,6 +39,7 @@ from .registry_navigation import NavigationProjectionUnavailable
 
 _COLLECTION = "applications:catalog"
 _AGGREGATE_COLLECTION = "applications:aggregate_catalog"
+_INSTALLED_AGGREGATE_COLLECTION = "applications:installed_aggregate_catalog"
 _CBS_COLLECTION = "applications:cbs_lifecycle"
 _CBS_REQUIREMENTS_COLLECTION = "applications:cbs_requirements"
 _CBS_REQUIREMENTS_NAMESPACE = "application.registry.cbs-requirements.v1"
@@ -70,7 +71,7 @@ _BROWSER_ATTENTION_FILTERS = ("all", "current", "action_required", "progressing"
 
 def application_registry_read_profile() -> dict[str, Any]:
     """One description shared by the actual provider, Root and SDK discovery."""
-    return describe_current_registry_profile(
+    profile = describe_current_registry_profile(
         provider="applications", resource_kind="application", capability="applications.read",
         collection=_COLLECTION, change_collection=_AGGREGATE_COLLECTION,
         snapshot_query={"view": "summary", "aggregate_only": True, "include_projects": True,
@@ -82,6 +83,11 @@ def application_registry_read_profile() -> dict[str, Any]:
                   "independently_hydrated_placement_state", "independently_hydrated_home_state",
                   "execution_and_data_readiness"),
     )
+    changes = profile["changes"]
+    return {**profile, "installed_changes": {
+        **changes, "collection_ref": _INSTALLED_AGGREGATE_COLLECTION, "filtered": True,
+        "snapshot_query": {**changes["snapshot_query"], "installed_only": True},
+    }}
 
 
 def federated_release_read_profile() -> dict[str, Any]:
@@ -262,11 +268,10 @@ class ApplicationRegistryReadProvider:
         if type(aggregate_only) is not bool:
             raise ValueError("invalid_registry_filter")
         if aggregate_only and (not options["include_projects"] or any(options[field] for field in (
-            "installed_only", "catalog_only", "available_only", "owner_application_id", "query", "webspace_id",
+            "catalog_only", "available_only", "owner_application_id", "query", "webspace_id",
         ))):
-            # First change profile is deliberately the complete local
-            # aggregate collection. Filtered visibility/removal streams and
-            # legacy Project alias transitions need their own policy proof.
+            # The journal records aggregate and installed membership. Other
+            # filters and legacy aliases have different membership witnesses.
             raise ValueError("unsupported_registry_change_profile")
         if aggregate_only and offset:
             raise ValueError("aggregate_registry_requires_cursor")
@@ -295,14 +300,14 @@ class ApplicationRegistryReadProvider:
             options["attention"] = attention
         return {**options, "installed_presentation": presentation}
 
-    def _change_binding(self, actor: ActorContext, scope: ScopeRef, visibility: str) -> dict[str, Any]:
-        return {"profile": _AGGREGATE_COLLECTION, "actor": actor.to_dict(), "scope": scope.to_dict(),
+    def _change_binding(self, actor: ActorContext, scope: ScopeRef, visibility: str, collection: str) -> dict[str, Any]:
+        return {"profile": collection, "actor": actor.to_dict(), "scope": scope.to_dict(),
                 "visibility": visibility, "authority": self.authority_ref}
 
     def _change_cut(self, *, sequence: int, epoch: str, binding: Mapping[str, Any]) -> RegistryCut:
         token = self.cursor_codec.encode(namespace=_CHANGE_NAMESPACE, offset=sequence, query=binding,
                                          field_mask="aggregate-membership", content_digest=epoch)
-        return RegistryCut(self.authority_ref, _AGGREGATE_COLLECTION, token)
+        return RegistryCut(self.authority_ref, str(binding["profile"]), token)
 
     def _current_cut(
         self, *, generation: int, epoch: str, binding: Mapping[str, Any],
@@ -351,7 +356,9 @@ class ApplicationRegistryReadProvider:
             return self._failure("unsupported", "registry_retained_snapshot_unavailable")
         options = dict(options)
         aggregate_only = options.pop("aggregate_only")
-        collection = _AGGREGATE_COLLECTION if aggregate_only else _COLLECTION
+        collection = _COLLECTION
+        if aggregate_only:
+            collection = _INSTALLED_AGGREGATE_COLLECTION if options["installed_only"] else _AGGREGATE_COLLECTION
         if read.cut is not None and (read.cut.authority_ref, read.cut.collection_ref) != (self.authority_ref, collection):
             return self._failure("resync_required", "registry_cut_mismatch")
         if aggregate_only and (self.cursor_codec is None or self.cursor_codec.decode_position is None):
@@ -406,7 +413,7 @@ class ApplicationRegistryReadProvider:
         if aggregate_only:
             if not page.change_epoch_id:
                 return self._failure("unavailable", "registry_change_profile_unprepared")
-            change_binding = self._change_binding(actor, scope, policy.visibility_ref)
+            change_binding = self._change_binding(actor, scope, policy.visibility_ref, collection)
             try:
                 cut = self._change_cut(sequence=page.change_sequence, epoch=page.change_epoch_id, binding=change_binding)
                 if read.cut is not None:
@@ -930,11 +937,14 @@ class ApplicationRegistryReadProvider:
         policy = self._policy(actor, scope)
         if not policy.allowed:
             return RegistryChangeBatch("denied", after=after, reason_code="registry_access_denied")
-        if (after.authority_ref, after.collection_ref) != (self.authority_ref, _AGGREGATE_COLLECTION):
+        if after.authority_ref != self.authority_ref or after.collection_ref not in {
+            _AGGREGATE_COLLECTION, _INSTALLED_AGGREGATE_COLLECTION,
+        }:
             return RegistryChangeBatch("unsupported", after=after, reason_code="registry_change_profile_unsupported")
         if self.cursor_codec is None or type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:
             return RegistryChangeBatch("unsupported", after=after, reason_code="registry_change_request_unsupported")
-        binding = self._change_binding(actor, scope, policy.visibility_ref)
+        binding = self._change_binding(actor, scope, policy.visibility_ref, after.collection_ref)
+        installed_only = after.collection_ref == _INSTALLED_AGGREGATE_COLLECTION
         try:
             sequence = self.cursor_codec.decode(after.token, namespace=_CHANGE_NAMESPACE, query=binding,
                                                 field_mask="aggregate-membership", content_digest=None)
@@ -944,7 +954,7 @@ class ApplicationRegistryReadProvider:
             return RegistryChangeBatch("unavailable", after=after, reason_code="registry_cursor_unavailable")
         unavailable_reason = "registry_change_profile_unprepared"
         try:
-            batch = self.read_changes(after=sequence, limit=limit)
+            batch = self.read_changes(after=sequence, limit=limit, **({"installed_only": True} if installed_only else {}))
         except NavigationProjectionUnavailable as exc:
             batch, unavailable_reason = None, exc.reason_code
         except (OSError, RuntimeError, ValueError):
@@ -967,8 +977,9 @@ class ApplicationRegistryReadProvider:
             next_cut = self._change_cut(sequence=batch.next_sequence, epoch=batch.epoch_id, binding=binding)
         except (OSError, RuntimeError, ValueError):
             return RegistryChangeBatch("unavailable", after=after, reason_code="registry_cursor_unavailable")
+        event_profile = {"collection": after.collection_ref} if installed_only else {}
         changes = tuple(RegistryChange(
-            event_ref=canonical_payload_digest({"epoch": batch.epoch_id, "sequence": item.sequence}),
+            event_ref=canonical_payload_digest({"epoch": batch.epoch_id, "sequence": item.sequence, **event_profile}),
             resource_ref=f"application:{item.application_id}", kind=item.kind, revision=item.revision,
         ) for item in batch.changes)
         return RegistryChangeBatch("ready", after=after, next_cut=next_cut, changes=changes, has_more=batch.has_more)

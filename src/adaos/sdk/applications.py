@@ -1914,9 +1914,10 @@ def _indexed_summary_page(
     raise NavigationProjectionUnavailable("catalog_changed_during_read")
 
 
-def _current_catalog_changes(*, after: int, limit: int):
+def _current_catalog_changes(*, after: int, limit: int, installed_only: bool = False):
     """Private current aggregate change read for the authorized registry port."""
-    return ApplicationRegistryProjection(_state_dir()).navigation.catalog_changes(after=after, limit=limit)
+    return ApplicationRegistryProjection(_state_dir()).navigation.catalog_changes(after=after, limit=limit,
+                                                                                 installed_only=installed_only)
 
 
 def _marketplace_listing(application: Mapping[str, Any]) -> dict[str, Any]:
@@ -2672,9 +2673,11 @@ def read_application_catalog_change_snapshot(
     ] = _DEFAULT_REGISTRY_READ,
     limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
     cursor: Annotated[str, {"maxLength": MAX_REGISTRY_CURSOR_LENGTH}] = "",
+    installed_only: bool = False,
 ) -> ApplicationCatalogPageEnvelope:
-    """Start or continue the unfiltered snapshot consumed by catalog changes.
+    """Start or continue the aggregate snapshot consumed by catalog changes.
 
+    ``installed_only`` follows installed Applications and locally selected Betas.
     Read all pages at the returned cut before applying the incremental change
     feed. An empty cursor starts the snapshot; after a page with ``has_more``,
     continue with its ``next_cursor`` and exact ``page.cut``.
@@ -2685,12 +2688,14 @@ def read_application_catalog_change_snapshot(
         )
     if not isinstance(cursor, str) or len(cursor) > MAX_REGISTRY_CURSOR_LENGTH:
         raise ValueError(f"cursor must be an opaque string of at most {MAX_REGISTRY_CURSOR_LENGTH} characters")
+    if type(installed_only) is not bool:
+        raise ValueError("installed_only must be a boolean")
     return _call_application_registry_tool(
         "applications.list",
         arguments={
             "view": "summary",
             "read": _registry_read_payload(read),
-            "installed_only": False,
+            "installed_only": installed_only,
             "catalog_only": False,
             "available_only": False,
             "include_projects": True,
@@ -2723,7 +2728,11 @@ def read_application_catalog_changes(
     *,
     limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_CHANGE_BATCH_ITEMS}] = DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
 ) -> ApplicationCatalogChangesEnvelope:
-    """Read bounded catalog invalidations after a complete snapshot cut."""
+    """Read bounded catalog invalidations after a complete snapshot cut.
+
+    An installed-catalog batch can advance ``next_cut`` while returning no
+    changes. Continue with the returned cut and follow ``has_more``.
+    """
     if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:
         raise ValueError(
             f"limit must be an integer from 1 through {MAX_REGISTRY_CHANGE_BATCH_ITEMS}"
