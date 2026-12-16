@@ -19,6 +19,7 @@ from adaos.services.agent_context import get_ctx
 from adaos.services.applications.member_invocation import (
     MEMBER_AUTHORIZATION_METHOD, MEMBER_EXECUTION_AUTHORIZATION_METHOD, MEMBER_EXECUTION_VERSION,
 )
+from adaos.services.bootstrap_runtime.route_http_auth import is_authenticated_root_loopback
 from adaos.services.subnet.link_manager import get_hub_link_manager
 from adaos.services.storage.owner_protocol import StorageOwnerUnavailable
 
@@ -188,8 +189,9 @@ async def subnet_ws(websocket: WebSocket) -> None:
     expected = conf.token or "dev-local-token"
     paired = bool(token and token.startswith(MEMBER_LINK_BEARER_PREFIX))
     if paired:
-        protected = (websocket.scope.get("scheme") == "wss"
-                     and websocket.headers.get("authorization", "").lower().startswith("bearer "))
+        protected = (websocket.headers.get("authorization", "").lower().startswith("bearer ") and (
+            websocket.scope.get("scheme") == "wss" or is_authenticated_root_loopback(websocket, conf.token)
+        ))
     else:
         protected = token == expected
     if not protected:

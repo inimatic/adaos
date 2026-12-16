@@ -8,6 +8,7 @@ import pytest
 from fastapi.websockets import WebSocketDisconnect
 
 from adaos.services import access_links
+from adaos.services.bootstrap_runtime.route_http_auth import ROUTED_MEMBER_CREDENTIAL_HEADER, local_member_link_headers
 from adaos.services.subnet import link_ws, member_rpc
 
 
@@ -79,6 +80,48 @@ class _FakeManager:
         assert kwargs.get("expected_link") is not None
         self._events.append(f"unregister:{node_id}")
         return {"ok": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route, expected", [
+    ("private", "accepted"),
+    ("public", "invalid_token"),
+    ("other_node", "device_invalid_member_credential"),
+    ("replaced", "device_invalid_member_credential"),
+    ("legacy", "observed"),
+])
+async def test_root_member_route_uses_the_current_native_pairing(monkeypatch, route, expected):
+    conf = SimpleNamespace(role="hub", token="fixture-core-control", node_id="hub-1", subnet_id="subnet-1")
+    websocket = _FakeWebSocket()
+    websocket.scope = {"scheme": "ws"}
+    websocket.client = SimpleNamespace(host="192.0.2.1" if route == "public" else "127.0.0.1")
+    websocket._messages[0]["application_execution_version"] = link_ws.MEMBER_EXECUTION_VERSION
+    member = "different-member" if route == "other_node" else "member-1"
+    if route == "legacy":
+        websocket.headers = {"x-adaos-token": conf.token}
+    else:
+        credential = access_links.issue_member_link_bearer(member, conf.subnet_id)
+        if route == "replaced":
+            access_links.issue_member_link_bearer(member, conf.subnet_id)
+        trusted = {ROUTED_MEMBER_CREDENTIAL_HEADER: credential, "x-adaos-route-authenticated": "1",
+                   "x-adaos-route-principal": "verified"}
+        websocket.headers = {key.lower(): value for key, value in local_member_link_headers(
+            trusted, token_local=conf.token,
+        ).items()}
+    events = []
+    manager = _FakeManager(websocket, events)
+    monkeypatch.setattr(link_ws, "get_ctx", lambda: SimpleNamespace(config=conf))
+    monkeypatch.setattr(link_ws, "get_hub_link_manager", lambda: manager)
+
+    await link_ws.subnet_ws(websocket)
+
+    ack = websocket.sent[0]
+    if expected in {"accepted", "observed"}:
+        assert ack["ok"] and events[0] == "register:member-1"
+        assert (ack.get("application_execution_version") == link_ws.MEMBER_EXECUTION_VERSION) == (expected == "accepted")
+    else:
+        assert ack == {"t": "hello.ack", "ok": False, "error": expected}
+        assert websocket.closed == [1008] and events == []
 
 
 @pytest.mark.asyncio

@@ -28,6 +28,7 @@ from adaos.services.applications.member_invocation import (
     MEMBER_AUTHORIZATION_METHOD, MEMBER_DISPATCH_CHECK_METHOD, MEMBER_EXECUTION_AUTHORIZATION_METHOD,
     MEMBER_EXECUTION_METHOD, MEMBER_EXECUTION_VERSION, MEMBER_OUTCOME_METHOD,
 )
+from adaos.services.bootstrap_runtime.route_http_auth import ROUTED_MEMBER_CREDENTIAL_HEADER
 from adaos.services.core_slots import active_slot_manifest, slot_status
 from adaos.services.core_update import read_last_result as read_core_update_last_result
 from adaos.services.core_update import read_status as read_core_update_status
@@ -189,11 +190,11 @@ def _connect_paired_member(ws_url: str, **kwargs: Any):
             # The WebSocket library traces handshake headers at DEBUG.
             return level >= logging.INFO and super().isEnabledFor(level)
 
-    class DirectMemberConnect(connect):
+    class PairedMemberConnect(connect):
         def process_redirect(self, exc: Exception) -> Exception:
             return exc  # A node credential belongs only to the Hub selected during pairing.
 
-    return DirectMemberConnect(ws_url, proxy=None, logger=MemberTransportLogger(_log, {}), **kwargs)
+    return PairedMemberConnect(ws_url, proxy=None, logger=MemberTransportLogger(_log, {}), **kwargs)
 
 
 def _env_flag_default_enabled(name: str) -> bool:
@@ -1690,7 +1691,14 @@ class MemberLinkClient:
                         tls.load_verify_locations(cafile=str(ca_path))
                     connect = _connect_paired_member
                     connect_options["ssl"] = tls
-                    headers = [("Authorization", f"Bearer {pairing.bearer}")]
+                    if pairing.routed:
+                        await self._maybe_refresh_member_session(conf)
+                        routing_token = load_member_hub_token()
+                        if not routing_token:
+                            raise RuntimeError("member_link_routing_session_required")
+                        headers = [("X-AdaOS-Token", routing_token), (ROUTED_MEMBER_CREDENTIAL_HEADER, pairing.bearer)]
+                    else:
+                        headers = [("Authorization", f"Bearer {pairing.bearer}")]
                 else:
                     await self._maybe_refresh_member_session(conf)
                     headers = [("X-AdaOS-Token", _resolve_member_hub_token(conf))]

@@ -269,6 +269,94 @@ async def test_route_media_file_waits_for_root_credit_without_blocking_dispatch(
 
 
 @pytest.mark.asyncio
+async def test_member_pairing_crosses_the_addressed_root_tunnel(monkeypatch):
+    import socket
+
+    from fastapi import FastAPI
+    import uvicorn
+
+    from adaos.services.access_links import issue_member_link_bearer, member_connection_identity_current
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.bootstrap_runtime.route_http_auth import ROUTED_MEMBER_CREDENTIAL_HEADER
+    from adaos.services.subnet import link_ws
+
+    owner = get_ctx()
+    owner.config = SimpleNamespace(role="hub", subnet_id="sn_pair", node_id="hub-1", token="fixture-core-control")
+    credential = issue_member_link_bearer("member-1", owner.config.subnet_id)
+    registered = asyncio.Future()
+
+    async def register(node_id, websocket, **facts):
+        registered.set_result((node_id, facts))
+        return websocket
+
+    async def observe(*_args, **_kwargs):
+        return {"ok": True}
+
+    manager = SimpleNamespace(register=register, unregister=observe, refresh_member_after_connect=observe)
+    monkeypatch.setattr(link_ws, "get_hub_link_manager", lambda: manager)
+    app = FastAPI()
+    app.include_router(link_ws.router)
+    server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="warning"))
+
+    published = asyncio.Queue()
+    subscriptions = {}
+
+    async def publish(subject, body):
+        await published.put((subject, json.loads(body)))
+
+    async def subscribe(subject, *, cb):
+        subscriptions[subject] = cb
+        return SimpleNamespace(subject=subject, cb=cb)
+
+    service = SimpleNamespace(_log=logging.getLogger(__name__), _route_policy=HubRouteProxyPolicy(),
+                              _mark_hub_root_authority_ready=lambda: None, ctx=owner)
+    runtime = NatsRouteTunnelRuntime(service, rate_limited_log=lambda *_args, **_kwargs: None, is_ready=lambda: True)
+    workers = []
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        monkeypatch.setenv("ADAOS_RUNTIME_PORT", str(listener.getsockname()[1]))
+        running = asyncio.create_task(server.serve(sockets=[listener]))
+        try:
+            async with asyncio.timeout(5):
+                while not server.started:
+                    await asyncio.sleep(0.01)
+            await runtime.install(nc=SimpleNamespace(publish=publish, flush=observe, _pending_data_size=0),
+                                  subscribe=subscribe, sub_workers=workers, hub_id="sn_pair",
+                                  candidate_passive_mode=False, runtime_instance="active",
+                                  hub_nats_verbose=False, hub_nats_quiet=True)
+            callback = subscriptions["route.v2.to_hub.sn_pair.*"]
+            subject = "route.v2.to_hub.sn_pair.sn_pair--credential"
+
+            async def send(payload):
+                await callback(SimpleNamespace(subject=subject, data=json.dumps(payload).encode("utf-8")))
+
+            await send({"t": "open", "path": "/ws/subnet", "headers": {
+                ROUTED_MEMBER_CREDENTIAL_HEADER: credential, "x-adaos-route-authenticated": "1",
+                "x-adaos-route-principal": "verified",
+            }})
+            reply = "route.v2.to_browser.sn_pair.sn_pair--credential"
+            assert await asyncio.wait_for(published.get(), 5) == (reply, {"t": "open_ack"})
+            await send({"t": "frame", "kind": "text", "data": json.dumps({
+                "t": "hello", "node_id": "member-1", "subnet_id": "sn_pair",
+                "application_execution_version": link_ws.MEMBER_EXECUTION_VERSION,
+            })})
+            reply_subject, frame = await asyncio.wait_for(published.get(), 5)
+            ack = json.loads(frame["data"])
+            assert reply_subject == reply and ack["ok"] and ack["member_identity_version"] == 1
+            assert ack["application_execution_version"] == link_ws.MEMBER_EXECUTION_VERSION
+            node_id, facts = await asyncio.wait_for(registered, 5)
+            assert node_id == "member-1"
+            assert member_connection_identity_current(node_id, owner.config.subnet_id, facts["identity_verifier"])
+        finally:
+            await runtime.close()
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            server.should_exit = True
+            await asyncio.wait_for(running, 5)
+
+
+@pytest.mark.asyncio
 async def test_candidate_route_runtime_stays_passive_without_subscribing() -> None:
     subscriptions: list[str] = []
     service = SimpleNamespace(

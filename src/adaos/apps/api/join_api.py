@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from adaos.apps.api.auth import require_token
 from adaos.services.access_links import MemberLinkPairingDenied, issue_member_link_bearer
 from adaos.services.agent_context import get_ctx
+from adaos.services.bootstrap_runtime.route_http_auth import is_authenticated_root_loopback
 from adaos.services.join_codes import (
     JoinCodeConsumed,
     JoinCodeExpired,
@@ -89,7 +90,7 @@ async def join_consume(req: Request, payload: JoinConsumeRequest, response: Resp
         rec = await asyncio.to_thread(
             consume_join_code, code=code, subnet_id=conf.subnet_id,
             member_node_id=payload.node_id if payload.member_identity_version == 1 else None,
-            protected_transport=req.url.scheme == "https", ctx=get_ctx(),
+            protected_transport=req.url.scheme == "https" or is_authenticated_root_loopback(req, conf.token), ctx=get_ctx(),
         )
     except JoinCodeNotFound:
         raise HTTPException(status_code=404, detail="join-code not found") from None

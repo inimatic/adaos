@@ -23,6 +23,7 @@ class MemberLinkPairing:
     hub_url: str
     hub_node_id: str
     bearer: str = field(repr=False)
+    routed: bool = False
 
 
 def _state_path() -> Path:
@@ -257,6 +258,7 @@ def save_node_runtime_state(
                 "hub_url": member_link_pairing.hub_url,
                 "hub_node_id": member_link_pairing.hub_node_id,
                 "bearer": member_link_pairing.bearer,
+                **({"routed": True} if member_link_pairing.routed else {}),
             }
         elif member_link_pairing is None or (role is not _UNSET and role != "member"):
             payload.pop("member_link_pairing", None)
@@ -294,10 +296,11 @@ def load_member_link_pairing() -> MemberLinkPairing | None:
     pairing = load_node_runtime_state().get("member_link_pairing")
     if pairing is None:
         return None
-    if not isinstance(pairing, dict) or not all(isinstance(pairing.get(key), str) and pairing[key]
-                                                for key in ("hub_url", "hub_node_id", "bearer")):
+    if (not isinstance(pairing, dict) or not isinstance(pairing.get("routed", False), bool)
+            or not all(isinstance(pairing.get(key), str) and pairing[key] for key in ("hub_url", "hub_node_id", "bearer"))):
         raise ValueError("member_link_pairing_invalid")
-    return MemberLinkPairing(pairing["hub_url"], pairing["hub_node_id"], pairing["bearer"])
+    return MemberLinkPairing(pairing["hub_url"], pairing["hub_node_id"], pairing["bearer"],
+                             routed=pairing.get("routed") is True)
 
 
 def load_member_hub_token() -> str | None:
