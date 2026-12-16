@@ -673,6 +673,21 @@ class WebDesktopService:
             return WebDesktopInstalled(apps=[], widgets=[])
         return overlay_installed
 
+    def observe_application_home(self, webspace_id: str) -> WebDesktopSnapshot:
+        """Read the Home Application fields from one durable Workspace row."""
+        row = workspace_index.observe_workspace_manifest(self._resolve_webspace(webspace_id))
+        overlay = row.desktop_overlay if row else {}
+        installed = overlay.get("installed", {})
+        return WebDesktopSnapshot(
+            installed=WebDesktopInstalled(
+                apps=_iter_ids(installed.get("apps")), widgets=_iter_ids(installed.get("widgets")),
+                removed_apps=_iter_ids(installed.get("removedApps")),
+                removed_widgets=_iter_ids(installed.get("removedWidgets")),
+            ),
+            pinned_applications=workspace_index.effective_application_pins(overlay),
+            pinned_widgets=[], topbar=[], page_schema={},
+        )
+
     def get_pinned_widgets(self, webspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
         webspace = self._resolve_webspace(webspace_id)
         items, has_overlay = self._read_overlay_pinned_widgets(webspace)

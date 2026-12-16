@@ -17,11 +17,13 @@ from adaos.services.root_mcp import opaque_cursor, service as mcp_service
 from adaos.services.root_mcp.registry_read import (
     current_application_registry_reader, current_subnet_node_registry_reader, verified_registry_ingress,
 )
+from adaos.services.workspaces import index as workspace_index
 from test_application_registry_catalog import catalog, ready  # synthetic owner fixture
 from test_application_registry_navigation import application
 from test_desktop_access_ingress import authority, credential
 
 _ACTUAL_APPLICATION_ENRICHMENT = sdk._enrich_application_models
+_OBSERVE_WORKSPACE_MANIFEST = workspace_index.observe_workspace_manifest
 
 
 @pytest.fixture
@@ -427,6 +429,93 @@ def test_paired_installed_cursor_tracks_workspace_compatibility_and_installed_me
         authority.access.revoke_session("session-" + owner.id, actor=owner)
         denied = client.post(route + "/changes", headers=paired, json={"after": batch.json()["next_cut"]})
         assert denied.status_code == 403 and "changes" not in denied.json()
+
+
+def test_catalog_home_observation_tracks_only_the_current_workspace_pins(reader, authority, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from adaos.apps.api import desktop_application_registry as api
+    from adaos.apps.api.router_registry import mount_runtime_routers
+
+    room, other_room = "catalog-home", "another-catalog-home"
+    monkeypatch.setattr(api, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(api, "current_subnet_id", lambda: "subnet")
+    monkeypatch.setattr(sdk, "_enrich_application_models", _ACTUAL_APPLICATION_ENRICHMENT)
+    home_reads = []
+
+    def observe_home(workspace_id):
+        home_reads.append(workspace_id)
+        return _OBSERVE_WORKSPACE_MANIFEST(workspace_id)
+
+    monkeypatch.setattr(workspace_index, "observe_workspace_manifest", observe_home)
+    for workspace in (room, other_room):
+        workspace_index.ensure_workspace(workspace)
+    alpha_ref = "scenario:alpha_screen"
+    workspace_index.set_workspace_installed_overlay(room, {"apps": [alpha_ref]})
+    alpha = reader.store.get_application("alpha")
+    reader.store.save_application(replace(alpha, revision=2, display={"title": "A Alpha"}), expected_revision=1)
+    beta = reader.store.get_application("beta")
+    reader.store.save_application(replace(beta, visibility="public", revision=2), expected_revision=1)
+    reader.store.set_channel("beta", "stable", reader.store.get_installation("beta").installed_release_digest,
+                             expected_release_digest=None)
+    app = FastAPI()
+    mount_runtime_routers(app)
+    client = TestClient(app)
+    owner = authority.access.owner
+    paired = {"X-AdaOS-Desktop-Credential": credential(authority, owner)}
+    route = f"/api/node/yjs/webspaces/{room}/application-registry/catalog"
+    other_route = route.replace(room, other_room)
+
+    def open_page(route, view, **options):
+        response = client.get(route, headers=paired, params={"view": view, "sort": "application", "limit": 1,
+            "observe_changes": True, "observe_home_pins": True, **options})
+        assert response.status_code == 200, response.json()
+        return response.json()
+
+    def changes(route, cut):
+        return client.post(route + "/changes", headers=paired, json={"after": cut})
+
+    views = {"installed": "applications:installed_catalog_observation",
+             "marketplace": "applications:marketplace_catalog_observation"}
+    snapshots = {}
+    for view, collection in views.items():
+        home_reads.clear()
+        snapshots[view] = current = open_page(route, view)
+        assert home_reads == [room]
+        assert current["items"][0]["application"]["application_id"] == "alpha"
+        assert current["items"][0]["home"]["pinned"] is True
+        assert current["observation_cut"]["collection_ref"] == collection
+    other = open_page(other_route, "marketplace")["observation_cut"]
+    public = client.get(route + "/snapshot", headers=paired, params={"view": "marketplace"})
+    public_cut = public.json()["change_checkpoint"]
+    assert public_cut["collection_ref"] == "applications:public_aggregate_catalog"
+    assert open_page(route, "marketplace", observe_home_pins=False)["observation_cut"] == public_cut
+
+    workspace_index.set_workspace_icon_order_overlay(room, [alpha_ref])
+    workspace_index.set_workspace_pinned_applications_overlay(room, [alpha_ref])  # Same effective legacy pin.
+    for current in snapshots.values():
+        retained = changes(route, current["observation_cut"])
+        assert retained.status_code == 200 and retained.json()["next_cut"] == current["observation_cut"]
+        assert retained.json()["changes"] == []
+
+    workspace_index.set_workspace_pinned_applications_overlay(room, [])
+    for view, current in snapshots.items():
+        previous = current["observation_cut"]
+        assert changes(other_route, previous).status_code == 409
+        retired = changes(route, previous)
+        assert retired.status_code == 409 and retired.json()["detail"]["status"] == "resync_required"
+        new_page = open_page(route, view)
+        assert new_page["items"][0]["home"]["pinned"] is False
+        assert new_page["observation_cut"] != previous
+        assert new_page["pagination"]["next_cursor"] == current["pagination"]["next_cursor"]
+        following = open_page(route, view, cursor=current["pagination"]["next_cursor"])
+        assert following["items"][0]["application"]["application_id"] != "alpha"
+    assert changes(other_route, other).json()["next_cut"] == other
+    assert changes(route, public_cut).json()["next_cut"] == public_cut
+    current = open_page(route, "marketplace")["observation_cut"]
+    authority.access.revoke_session("session-" + owner.id, actor=owner)
+    denied = changes(route, current)
+    assert denied.status_code == 403 and "changes" not in denied.json()
 
 
 def test_browser_dashboard_exports_exact_versions_and_status_without_control_authority(reader, authority, monkeypatch):

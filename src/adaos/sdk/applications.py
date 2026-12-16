@@ -11,6 +11,7 @@ from copy import deepcopy
 from functools import lru_cache
 import json
 from pathlib import Path
+import sqlite3
 from typing import Annotated, Any, Iterable, Literal, NotRequired, Required, TypedDict
 import uuid
 
@@ -928,9 +929,11 @@ def _durable_home_snapshot(webspace_id: str) -> WebDesktopSnapshot:
     """
 
     desktop = WebDesktopService()
+    observe = getattr(desktop, "observe_application_home", None)
+    if callable(observe):
+        return observe(webspace_id)
     # Lightweight test doubles and third-party adapters predating durable
-    # overlays may expose only the legacy aggregate read. Core production
-    # services always take the overlay-only branch below.
+    # overlays may expose individual fields or the legacy aggregate read.
     if not hasattr(desktop, "get_installed") or not hasattr(
         desktop, "get_pinned_applications"
     ):
@@ -1871,6 +1874,7 @@ def _indexed_summary_page(
     enrich: bool = True,
     catalog_headers_only: bool = False,
     catalog_cards_only: bool = False,
+    include_home_pin_digest: bool = False,
 ):
     """One current Application membership cut, reused by SDK and registry port."""
     from adaos.services.applications.registry_catalog import CatalogSummaryPage
@@ -1927,16 +1931,28 @@ def _indexed_summary_page(
         if page.record_order:
             positions = {application_id: index for index, application_id in enumerate(page.record_order)}
             models.sort(key=lambda model: positions[model["application"]["application_id"]])
+        home_options = {}
+        pin_digest = None
+        if include_home_pin_digest:
+            if not webspace_id:
+                raise NavigationProjectionUnavailable("workspace_home_pins_unavailable")
+            try:
+                home_snapshot = _durable_home_snapshot(webspace_id)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                raise NavigationProjectionUnavailable("workspace_home_pins_unavailable") from exc
+            home_options["home_snapshot"] = home_snapshot
+            pin_digest = workspace_index.application_pin_digest(home_snapshot.pinned_applications)
         if models and catalog_headers_only:
             _enrich_application_catalog_icons(models)
             models = [_compact_catalog_output(model) for model in models]
         elif models and enrich:
             models = _enrich_application_models(models, development={}, webspace_id=webspace_id,
-                                                compact=True, catalog_cards_only=catalog_cards_only)
+                                                compact=True, catalog_cards_only=catalog_cards_only, **home_options)
         if projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id, exact_application_id=address):
             return CatalogSummaryPage(tuple(models), page.epoch_id, page.generation,
                                       page.change_epoch_id, page.change_sequence,
-                                      workspace_project_generation=page.workspace_project_generation)
+                                      workspace_project_generation=page.workspace_project_generation,
+                                      home_pin_digest=pin_digest)
     raise NavigationProjectionUnavailable("catalog_changed_during_read")
 
 
@@ -2111,19 +2127,21 @@ def _enrich_application_models(
     webspace_id: str | None,
     compact: bool = False,
     catalog_cards_only: bool = False,
+    home_snapshot: Any = _HOME_SNAPSHOT_UNSET,
 ) -> list[dict[str, Any]]:
     webspace = str(webspace_id or "").strip()
-    home_snapshot: Any = None
-    if webspace:
-        try:
+    if home_snapshot is _HOME_SNAPSHOT_UNSET:
+        home_snapshot = None
+        if webspace:
             # Application projections only need durable installed/pinned
             # identities.  Reading the complete live YDoc here can block an
             # otherwise local applications.show call behind materialization
             # ownership and makes the detail pane time out while the eventual
             # server response is still successful.
-            home_snapshot = _durable_home_snapshot(webspace)
-        except (OSError, RuntimeError, ValueError):
-            home_snapshot = None
+            try:
+                home_snapshot = _durable_home_snapshot(webspace)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                pass
     application_ids = [
         str((model.get("application") or {}).get("application_id") or "").strip()
         for model in models

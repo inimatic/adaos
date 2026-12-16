@@ -21,6 +21,7 @@ from adaos.domain.personalization_access import Grant, GrantConstraint, ScopeRef
 from adaos.services.application_launcher_events import (
     APPLICATION_CATALOG_CHANGED_TOPICS,
     APPLICATION_LAUNCHER_ACCESS_CHANGED_TOPIC,
+    WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC,
 )
 from adaos.services.application_operation_projection import APPLICATION_DASHBOARD_CHANGED_TOPIC
 from adaos.services.personalization_access import PersonalizationAccessService, PersonalizationAccessError
@@ -376,6 +377,14 @@ class DesktopAccessService:
         if not self.is_owner_session(principal):
             raise CallerAccessDenied("owner_desktop_session_required")
         self.require_attachment(principal, desktop_id)
+
+    def require_application_catalog_attachment(self, principal: DesktopPrincipal, desktop_id: str) -> None:
+        if principal.session_id:
+            self.require_owner_session_attachment(principal, desktop_id)
+        elif principal.actor == self.access.owner:
+            self.require_attachment(principal, desktop_id)
+        else:
+            raise CallerAccessDenied("desktop_access_denied")
 
     def filter_catalog(self, principal: DesktopPrincipal, items: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
         return self.observe_catalog_policy(principal).filter_items(items)
@@ -982,6 +991,12 @@ def desktop_event_allowed(principal: DesktopPrincipal | None, message: Mapping[s
             subject_ref = payload.get("subject_ref") if isinstance(payload, Mapping) else None
             with policy.access.read_batch():
                 return any(subject.ref() == subject_ref for subject in policy._subjects(principal))
+        if kind == WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC:
+            webspace_id = payload.get("webspace_id") if isinstance(payload, Mapping) else None
+            if not isinstance(webspace_id, str) or not webspace_id.strip():
+                return False
+            policy.require_application_catalog_attachment(principal, webspace_id)
+            return True
         if kind == APPLICATION_DASHBOARD_CHANGED_TOPIC or kind in APPLICATION_CATALOG_CHANGED_TOPICS.values():
             with policy.access.read_batch():
                 subject, _ = policy.invocation_subject(principal)
@@ -996,6 +1011,8 @@ def desktop_event_message(principal: DesktopPrincipal | None, message: dict[str,
     if not desktop_event_allowed(principal, message):
         return None
     kind = message.get("kind") or message.get("type")
+    if kind == WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC:
+        return {**message, "payload": {"webspace_id": message["payload"]["webspace_id"]}}
     if kind == APPLICATION_LAUNCHER_ACCESS_CHANGED_TOPIC or kind in APPLICATION_CATALOG_CHANGED_TOPICS.values():
         return {**message, "payload": {}}
     return message

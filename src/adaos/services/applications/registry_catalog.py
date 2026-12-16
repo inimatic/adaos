@@ -51,6 +51,7 @@ class CatalogSummaryPage:
     change_epoch_id: str = ""
     change_sequence: int = 0
     workspace_project_generation: int | None = None
+    home_pin_digest: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

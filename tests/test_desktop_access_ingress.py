@@ -25,7 +25,7 @@ def authority(tmp_path, monkeypatch):
     monkeypatch.setenv('ADAOS_TOKEN', 'owner-node-secret')
     from adaos.services.workspaces import index
     monkeypatch.setattr(index, 'get_workspace', lambda target: SimpleNamespace(workspace_id=target))
-    monkeypatch.setattr(index, 'observe_workspace_manifest', lambda target: SimpleNamespace(workspace_id=target))
+    monkeypatch.setattr(index, 'observe_workspace_manifest', lambda target: index.WebspaceManifest(target, '', 1))
     monkeypatch.setattr(index, 'workspace_exists', lambda target: True)
     monkeypatch.setattr(index, 'existing_workspace_ids', lambda targets: set(targets))
     return policy
@@ -530,6 +530,28 @@ def test_launcher_change_reaches_the_current_subject_without_access_metadata(aut
     assert message["payload"] == {"subject_ref": visitor.ref()}
     authority.access.revoke_session(session.id, actor=owner.actor)
     assert desktop_event_message(paired, message) is None
+
+
+def test_home_pin_wake_discloses_only_the_verified_owner_attachment(authority, monkeypatch):
+    from adaos.services.application_launcher_events import WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC
+    from adaos.services.desktop_access import desktop_event_message
+    from adaos.services.workspaces import index
+
+    owner = DesktopPrincipal(authority.access.owner)
+    visitor = DesktopPrincipal(SubjectRef("user", "visitor"))
+    authority.share(owner, "b", visitor.actor)
+    session = SubjectRef("session", "home-pin-owner")
+    authority.access.put_session(SessionKey(session_id=session.id, key_id="paired", subject=owner.actor))
+    paired = DesktopPrincipal(session, session.id)
+    monkeypatch.setattr(index, "workspace_exists", lambda ident: ident == "b")
+    kind = WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC
+    hint = {"kind": kind, "payload": {"webspace_id": "b", "application_id": "private"}}
+    assert desktop_event_message(paired, hint) == {"kind": kind, "payload": {"webspace_id": "b"}}
+    assert desktop_event_message(paired, {"kind": kind, "payload": {"webspace_id": "c"}}) is None
+    assert desktop_event_message(paired, {"kind": kind}) is None
+    assert desktop_event_message(visitor, hint) is None
+    authority.access.revoke_session(session.id, actor=owner.actor)
+    assert desktop_event_message(paired, hint) is None
 
 
 def test_raw_ws_p2p_commands_cannot_wrap_system_events_or_spoof_target(authority):

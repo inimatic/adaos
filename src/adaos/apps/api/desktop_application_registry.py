@@ -19,7 +19,7 @@ from adaos.ports.resource_registry import (
 )
 from adaos.services.applications.presentation import browser_application_card
 from adaos.services.applications.registry_read import (
-    ApplicationRegistryReadProvider, INSTALLED_BROWSER_OBSERVATION_COLLECTION,
+    ApplicationRegistryReadProvider, BROWSER_CATALOG_OBSERVATION_COLLECTIONS,
     OWNER_APPLICATION_BROWSER, OWNER_DESKTOP_DASHBOARD_CONTROLS,
     application_registry_read_profile,
 )
@@ -40,9 +40,8 @@ _CATALOG_SNAPSHOTS = {
     "installed": _READ_PROFILE["installed_changes"],
     "marketplace": _READ_PROFILE["public_catalog_changes"],
 }
-_CATALOG_CHANGE_COLLECTIONS = frozenset(profile["collection_ref"] for profile in _CATALOG_SNAPSHOTS.values()) | {
-    INSTALLED_BROWSER_OBSERVATION_COLLECTION,
-}
+_CATALOG_CHANGE_COLLECTIONS = frozenset(profile["collection_ref"] for profile in _CATALOG_SNAPSHOTS.values()) | frozenset(
+    BROWSER_CATALOG_OBSERVATION_COLLECTIONS)
 
 
 def _reader(
@@ -59,12 +58,7 @@ def _reader(
         if (actor, scope) != (requested_actor, requested_scope):
             return RegistryPolicyObservation(False)
         try:
-            if principal.session_id:
-                policy.require_owner_session_attachment(principal, webspace_id)
-            elif principal.actor == policy.access.owner:
-                policy.require_attachment(principal, webspace_id)
-            else:
-                return RegistryPolicyObservation(False)
+            policy.require_application_catalog_attachment(principal, webspace_id)
         except CallerAccessDenied:
             return RegistryPolicyObservation(False)
         visibility = (OWNER_DESKTOP_DASHBOARD_CONTROLS if view == "desktop_dashboard" and principal.session_id is None
@@ -82,12 +76,13 @@ def _read(
     principal: DesktopPrincipal, webspace_id: str, *,
     query: dict[str, Any] | None = None, application_id: str | None = None, view: str = "summary",
     observe_changes: bool = False,
+    observe_home_pins: bool = False,
 ) -> RegistryPage[dict[str, Any]]:
     provider, actor, scope = _reader(principal, webspace_id, view=view)
     kwargs = {"actor": actor, "scope": scope, "read": RegistryReadConstraint()}
     if application_id is not None:
         return provider.get(f"application:{application_id}", view=view, **kwargs)
-    return provider.query(query or {}, observe_changes=observe_changes, **kwargs)
+    return provider.query(query or {}, observe_changes=observe_changes, observe_home_pins=observe_home_pins, **kwargs)
 
 
 def _principal() -> DesktopPrincipal:
@@ -117,6 +112,7 @@ async def desktop_application_catalog(
     sort: Literal["", "application", "updated"] = "",
     attention: Annotated[str, Query(max_length=32)] = "all",
     observe_changes: bool = False,
+    observe_home_pins: bool = False,
 ) -> JSONResponse:
     query: dict[str, Any] = {"webspace_id": webspace_id, "limit": limit, "cursor": cursor}
     if view != "marketplace" and installed != "all":
@@ -132,7 +128,8 @@ async def desktop_application_catalog(
         query.update(view=view, title=title, sort=sort or "updated")
     else:
         query["installed_only"] = True
-    page = await asyncio.to_thread(_read, _principal(), webspace_id, query=query, observe_changes=observe_changes)
+    page = await asyncio.to_thread(_read, _principal(), webspace_id, query=query, observe_changes=observe_changes,
+                                   observe_home_pins=observe_home_pins)
     _require_ready(page)
     items = ([record.value for record in page.records] if view == "developments" or attention != "all"
              else [browser_application_card(record.value) for record in page.records])

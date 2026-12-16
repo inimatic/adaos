@@ -138,6 +138,33 @@ def test_revoked_desktop_permission_blocks_pin_writes(pins):
     assert pins.writes == []
 
 
+def test_pin_notification_is_scoped_to_the_committed_effect(pins, monkeypatch):
+    from adaos.services import application_launcher_events as events
+
+    notices = []
+
+    def observe(workspace_id):
+        row = index.observe_workspace_manifest(workspace_id)
+        notices.append((workspace_id, row.pinned_applications_overlay))
+
+    monkeypatch.setattr(events, 'publish_workspace_application_pins_changed', observe)
+    desktop_applications.set_desktop_application_pins('desk', ['allowed'], pins.user)
+    assert notices == [('desk', ['scenario:private', 'scenario:allowed'])]
+    index.set_workspace_icon_order_overlay('desk', ['scenario:allowed'])
+    index.set_workspace_pinned_applications_overlay('desk', ['scenario:allowed', 'scenario:private'])
+    assert len(notices) == 1
+
+    before = index.observe_workspace_manifest('desk')
+    absent = replace(before, workspace_id='absent-desk')
+    with pytest.raises(index.WorkspaceOverlayConflict):
+        index.patch_existing_workspace_overlays([
+            (before, lambda overlay: overlay['desktop'].update(pinnedApplications=[])),
+            (absent, lambda overlay: None),
+        ])
+    assert index.observe_workspace_manifest('desk') == before
+    assert len(notices) == 1
+
+
 def test_legacy_pin_refs_cannot_bypass_application_access(pins):
     from adaos.services.policy.caller import verified_caller
     with verified_caller(pins.user.actor):

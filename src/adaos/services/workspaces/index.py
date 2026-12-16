@@ -1118,6 +1118,24 @@ def observe_workspace_manifest(workspace_id: str) -> Optional[WebspaceManifest]:
     return _row_from_db(row) if row is not None else None
 
 
+def effective_application_pins(desktop_overlay: dict[str, Any]) -> list[str]:
+    """Use legacy installed identities until Home has an explicit pin list."""
+    if "pinnedApplications" in desktop_overlay:
+        return desktop_overlay["pinnedApplications"]
+    return desktop_overlay.get("installed", {}).get("apps", [])
+
+
+def application_pin_digest(pins: Iterable[str]) -> str:
+    from adaos.domain.artifact_release import canonical_payload_digest
+
+    return canonical_payload_digest(sorted(set(pins)))
+
+
+def observe_workspace_application_pin_digest(workspace_id: str) -> str:
+    row = observe_workspace_manifest(workspace_id)
+    return application_pin_digest(effective_application_pins(row.desktop_overlay if row else {}))
+
+
 def get_workspace(workspace_id: str) -> Optional[WebspaceManifest]:
     workspace_id = _normalize_workspace_id(workspace_id)
     sql = get_ctx().sql
@@ -1523,7 +1541,17 @@ def set_workspace_manifest(
         catalog_version = _bump_workspace_catalog_version(con)
         con.commit()
     _emit_workspace_event("workspace.manifest.changed", updated, catalog_version=catalog_version)
+    _emit_application_pin_change(current, updated)
     return updated
+
+
+def _emit_application_pin_change(before: WebspaceManifest, after: WebspaceManifest) -> None:
+    if before.ui_overlay_json == after.ui_overlay_json:
+        return
+    if set(effective_application_pins(before.desktop_overlay)) != set(effective_application_pins(after.desktop_overlay)):
+        from adaos.services.application_launcher_events import publish_workspace_application_pins_changed
+
+        publish_workspace_application_pins_changed(after.workspace_id)
 
 
 class WorkspaceOverlayConflict(ValueError):
@@ -1536,7 +1564,7 @@ def patch_existing_workspace_overlays(
     """Apply addressed overlay patches in one transaction on the Workspace owner."""
     if not patches:
         return
-    updated = []
+    updated: dict[str, tuple[WebspaceManifest, WebspaceManifest]] = {}
     with get_ctx().sql.connect() as con:
         _ensure_schema(con)
         con.execute("BEGIN IMMEDIATE")
@@ -1557,11 +1585,13 @@ def patch_existing_workspace_overlays(
                 continue
             con.execute("UPDATE y_workspaces SET ui_overlay_json=? WHERE workspace_id=?", (next_overlay, workspace_id))
             revision = con.execute("SELECT selection_revision FROM y_workspaces WHERE workspace_id=?", (workspace_id,)).fetchone()[0]
-            updated.append(replace(current, ui_overlay_json=next_overlay, selection_revision=revision))
+            previous = updated[workspace_id][0] if workspace_id in updated else current
+            updated[workspace_id] = (previous, replace(current, ui_overlay_json=next_overlay, selection_revision=revision))
         catalog_version = _bump_workspace_catalog_version(con) if updated else None
         con.commit()
-    for row in updated:
+    for before, row in updated.values():
         _emit_workspace_event("workspace.manifest.changed", row, catalog_version=catalog_version)
+        _emit_application_pin_change(before, row)
 
 
 def set_display_name(workspace_id: str, display_name: Optional[str]) -> WebspaceManifest:

@@ -42,6 +42,11 @@ _AGGREGATE_COLLECTION = "applications:aggregate_catalog"
 _INSTALLED_AGGREGATE_COLLECTION = "applications:installed_aggregate_catalog"
 _PUBLIC_AGGREGATE_COLLECTION = "applications:public_aggregate_catalog"
 INSTALLED_BROWSER_OBSERVATION_COLLECTION = "applications:installed_catalog_observation"
+MARKETPLACE_BROWSER_OBSERVATION_COLLECTION = "applications:marketplace_catalog_observation"
+BROWSER_CATALOG_OBSERVATION_COLLECTIONS = {
+    INSTALLED_BROWSER_OBSERVATION_COLLECTION: _INSTALLED_AGGREGATE_COLLECTION,
+    MARKETPLACE_BROWSER_OBSERVATION_COLLECTION: _PUBLIC_AGGREGATE_COLLECTION,
+}
 _FILTERED_AGGREGATE_COLLECTIONS = {
     _INSTALLED_AGGREGATE_COLLECTION: "installed_only",
     _PUBLIC_AGGREGATE_COLLECTION: "catalog_only",
@@ -322,6 +327,10 @@ class ApplicationRegistryReadProvider:
                                          field_mask="aggregate-membership", content_digest=epoch)
         return RegistryCut(self.authority_ref, str(binding["profile"]), token)
 
+    @staticmethod
+    def _browser_observation_epoch(epoch: str, workspace_projects: int | None, home_pins: str) -> str:
+        return canonical_payload_digest({"journal": epoch, "workspace_projects": workspace_projects, "home_pins": home_pins})
+
     def _filtered_continuation_cut(
         self, prior_token: str, current: RegistryCut, *, sequence: int, epoch: str,
         binding: Mapping[str, Any], actor: ActorContext, scope: ScopeRef,
@@ -391,6 +400,7 @@ class ApplicationRegistryReadProvider:
         exact_project_id: str | None = None,
         exact_resource_ref: str | None = None,
         observe_changes: bool = False,
+        observe_home_pins: bool = False,
     ) -> RegistryPage[dict[str, Any]]:
         if read.mode == "last_known":
             return self._failure("unsupported", "registry_retained_snapshot_unavailable")
@@ -452,6 +462,14 @@ class ApplicationRegistryReadProvider:
         summary_options = {}
         if policy.visibility_ref == OWNER_APPLICATION_BROWSER and exact_resource_ref is None:
             summary_options["catalog_headers_only" if aggregate_only else "catalog_cards_only"] = True
+        browser_collection = None
+        if observe_changes and browser_continuation and scope.kind == "webspace":
+            if installed_continuation:
+                browser_collection = INSTALLED_BROWSER_OBSERVATION_COLLECTION
+            elif observe_home_pins and change_collection == _PUBLIC_AGGREGATE_COLLECTION:
+                browser_collection = MARKETPLACE_BROWSER_OBSERVATION_COLLECTION
+        if browser_collection is not None:
+            summary_options["include_home_pin_digest"] = True
         try:
             page = self.read_page(**options, offset=0 if aggregate_only else offset, limit=limit + 1,
                                   exact_application_id=exact_application_id,
@@ -490,12 +508,13 @@ class ApplicationRegistryReadProvider:
                 change_cut = self._change_cut(sequence=page.change_sequence, epoch=page.change_epoch_id, binding=change_binding)
                 if observe_changes and browser_continuation:
                     observation_cut = change_cut
-                    if installed_continuation:
-                        observation_binding = self._change_binding(
-                            actor, scope, policy.visibility_ref, INSTALLED_BROWSER_OBSERVATION_COLLECTION,
-                        )
-                        observation_cut = self._change_cut(sequence=page.change_sequence,
-                            epoch=f"{page.change_epoch_id}:{page.workspace_project_generation}", binding=observation_binding)
+                    if browser_collection is not None:
+                        if page.home_pin_digest is None:
+                            return self._failure("unavailable", "workspace_home_pins_unavailable")
+                        observation_binding = self._change_binding(actor, scope, policy.visibility_ref, browser_collection)
+                        epoch = self._browser_observation_epoch(page.change_epoch_id,
+                            page.workspace_project_generation if installed_continuation else None, page.home_pin_digest)
+                        observation_cut = self._change_cut(sequence=page.change_sequence, epoch=epoch, binding=observation_binding)
                 if aggregate_only and read.cut is not None:
                     prior = self.cursor_codec.decode(read.cut.token, namespace=_CHANGE_NAMESPACE, query=change_binding,
                         field_mask="aggregate-membership", content_digest=page.change_epoch_id)
@@ -585,7 +604,8 @@ class ApplicationRegistryReadProvider:
                             observation_cut=observation_cut)
 
     def query(self, request: Mapping[str, Any], *, actor: ActorContext, scope: ScopeRef,
-              read: RegistryReadConstraint, observe_changes: bool = False) -> RegistryPage[dict[str, Any]]:
+              read: RegistryReadConstraint, observe_changes: bool = False,
+              observe_home_pins: bool = False) -> RegistryPage[dict[str, Any]]:
         policy = self._policy(actor, scope)
         if not policy.allowed:
             return self._failure("denied", "registry_access_denied")
@@ -606,7 +626,8 @@ class ApplicationRegistryReadProvider:
             return self._failure("unsupported" if code.startswith("unsupported_") else "invalid", code)
         if "attention" in options:
             return self._query_installed_attention(options, actor=actor, scope=scope, read=read, policy=policy)
-        return self._read(options, actor=actor, scope=scope, read=read, policy=policy, observe_changes=observe_changes)
+        return self._read(options, actor=actor, scope=scope, read=read, policy=policy,
+                          observe_changes=observe_changes, observe_home_pins=observe_home_pins)
 
     def _query_installed_attention(
         self, options: dict[str, Any], *, actor: ActorContext, scope: ScopeRef,
@@ -1030,17 +1051,18 @@ class ApplicationRegistryReadProvider:
         policy = self._policy(actor, scope)
         if not policy.allowed:
             return RegistryChangeBatch("denied", after=after, reason_code="registry_access_denied")
+        observed_membership = BROWSER_CATALOG_OBSERVATION_COLLECTIONS.get(after.collection_ref)
         includes_workspace = after.collection_ref == INSTALLED_BROWSER_OBSERVATION_COLLECTION
-        if includes_workspace and (policy.visibility_ref != OWNER_APPLICATION_BROWSER or scope.kind != "webspace"):
+        if observed_membership and (policy.visibility_ref != OWNER_APPLICATION_BROWSER or scope.kind != "webspace"):
             return RegistryChangeBatch("denied", after=after, reason_code="registry_access_denied")
-        if after.authority_ref != self.authority_ref or (not includes_workspace and after.collection_ref not in {
+        if after.authority_ref != self.authority_ref or (not observed_membership and after.collection_ref not in {
             _AGGREGATE_COLLECTION, *_FILTERED_AGGREGATE_COLLECTIONS,
         }):
             return RegistryChangeBatch("unsupported", after=after, reason_code="registry_change_profile_unsupported")
         if self.cursor_codec is None or type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:
             return RegistryChangeBatch("unsupported", after=after, reason_code="registry_change_request_unsupported")
         binding = self._change_binding(actor, scope, policy.visibility_ref, after.collection_ref)
-        membership_collection = _INSTALLED_AGGREGATE_COLLECTION if includes_workspace else after.collection_ref
+        membership_collection = observed_membership or after.collection_ref
         membership_filter = _FILTERED_AGGREGATE_COLLECTIONS.get(membership_collection)
         try:
             sequence = self.cursor_codec.decode(after.token, namespace=_CHANGE_NAMESPACE, query=binding,
@@ -1050,6 +1072,7 @@ class ApplicationRegistryReadProvider:
         except (OSError, RuntimeError):
             return RegistryChangeBatch("unavailable", after=after, reason_code="registry_cursor_unavailable")
         unavailable_reason = "registry_change_profile_unprepared"
+        home_pin_digest = None
         try:
             filters = {membership_filter: True} if membership_filter is not None else {}
             if includes_workspace:
@@ -1059,16 +1082,24 @@ class ApplicationRegistryReadProvider:
             batch, unavailable_reason = None, exc.reason_code
         except (OSError, RuntimeError, ValueError):
             batch, unavailable_reason = None, "registry_change_read_failed"
+        if batch is not None and observed_membership:
+            from adaos.services.workspaces.index import observe_workspace_application_pin_digest
+
+            try:
+                home_pin_digest = observe_workspace_application_pin_digest(scope.id)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                batch, unavailable_reason = None, "workspace_home_pins_unavailable"
         if failure := self._visibility_failure(actor, scope, policy):
             status, reason = failure
             return RegistryChangeBatch(status, after=after, reason_code=reason)
         if batch is None:
             return RegistryChangeBatch("unavailable", after=after, reason_code=unavailable_reason)
         epoch = batch.epoch_id
-        if includes_workspace:
-            if batch.workspace_project_generation is None:
-                return RegistryChangeBatch("unavailable", after=after, reason_code="workspace_project_catalog_unprepared")
-            epoch = f"{epoch}:{batch.workspace_project_generation}"
+        if includes_workspace and batch.workspace_project_generation is None:
+            return RegistryChangeBatch("unavailable", after=after, reason_code="workspace_project_catalog_unprepared")
+        if home_pin_digest is not None:
+            epoch = self._browser_observation_epoch(epoch,
+                batch.workspace_project_generation if includes_workspace else None, home_pin_digest)
         try:
             self.cursor_codec.decode(after.token, namespace=_CHANGE_NAMESPACE, query=binding,
                                      field_mask="aggregate-membership", content_digest=epoch)
