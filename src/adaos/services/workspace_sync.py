@@ -22,6 +22,7 @@ from adaos.services.workspace_registry import (
     rebuild_workspace_registry,
     registry_pattern_set,
     resolve_registry_payload_install_name,
+    workspace_registry_install_name,
     workspace_registry_is_git_tracked,
     write_workspace_registry,
 )
@@ -610,18 +611,11 @@ def _materialized_authoritative_registry_entries(
     raw_entries = registry_payload.get(kind)
     if not isinstance(raw_entries, list):
         return entries
-    registry_dict = dict(registry_payload)
     for raw_entry in raw_entries:
         if not isinstance(raw_entry, Mapping):
             continue
         entry = dict(raw_entry)
-        identity = str(entry.get("id") or entry.get("name") or "").strip()
-        install_name, _matched = resolve_registry_payload_install_name(
-            registry_dict,
-            kind=kind,
-            name_or_id=identity,
-        )
-        install_name = str(install_name or "").strip()
+        install_name = workspace_registry_install_name(entry, kind=kind)
         if not install_name or not _ARTIFACT_NAME_RE.fullmatch(install_name):
             continue
         artifact_dir = (root / kind / install_name).resolve()
