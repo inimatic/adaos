@@ -1416,7 +1416,7 @@ class ApplicationRegistryProjection:
         allow_reuse: bool = True,
         validator_version: str = APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
     ) -> dict[str, Any]:
-        return self._rebuild_project_manifests(
+        result = self._rebuild_project_manifests(
             projects_root,
             parser=parser,
             schema_bytes=schema_bytes,
@@ -1429,6 +1429,11 @@ class ApplicationRegistryProjection:
             application_source_kind=WORKSPACE_PROJECT_SOURCE_KIND,
             manifest_source_kind=WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND,
         )
+        if result.get("status") == "completed":
+            from .application_launcher_events import publish_application_catalog_changed
+
+            publish_application_catalog_changed(self.state_dir, ("installed",))
+        return result
 
     def _rebuild_project_manifests(
         self,
@@ -1748,6 +1753,9 @@ class ApplicationRegistryProjection:
         self._refresh_project_manifest(path, parser=parser, schema_bytes=schema_bytes,
                                        application_source_kind=WORKSPACE_PROJECT_SOURCE_KIND,
                                        manifest_source_kind=WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)
+        from .application_launcher_events import publish_application_catalog_changed
+
+        publish_application_catalog_changed(self.state_dir, ("installed",))
 
     def _refresh_project_manifest(
         self, path: Path, *, parser: Callable[[bytes, bytes], Mapping[str, Any]], schema_bytes: bytes,

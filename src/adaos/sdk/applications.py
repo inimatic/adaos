@@ -1940,10 +1940,12 @@ def _indexed_summary_page(
     raise NavigationProjectionUnavailable("catalog_changed_during_read")
 
 
-def _current_catalog_changes(*, after: int, limit: int, installed_only: bool = False, catalog_only: bool = False):
+def _current_catalog_changes(*, after: int, limit: int, installed_only: bool = False, catalog_only: bool = False,
+                             include_workspace_projects: bool = False):
     """Private current aggregate change read for the authorized registry port."""
     return ApplicationRegistryProjection(_state_dir()).navigation.catalog_changes(
         after=after, limit=limit, installed_only=installed_only, catalog_only=catalog_only,
+        include_workspace_projects=include_workspace_projects,
     )
 
 

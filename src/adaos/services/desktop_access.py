@@ -18,7 +18,10 @@ from typing import Any, Iterable, Mapping, TYPE_CHECKING
 
 from adaos.domain.invocation import InvocationPrincipal
 from adaos.domain.personalization_access import Grant, GrantConstraint, ScopeRef, SubjectRef
-from adaos.services.application_launcher_events import APPLICATION_LAUNCHER_ACCESS_CHANGED_TOPIC
+from adaos.services.application_launcher_events import (
+    APPLICATION_CATALOG_CHANGED_TOPICS,
+    APPLICATION_LAUNCHER_ACCESS_CHANGED_TOPIC,
+)
 from adaos.services.application_operation_projection import APPLICATION_DASHBOARD_CHANGED_TOPIC
 from adaos.services.personalization_access import PersonalizationAccessService, PersonalizationAccessError
 from adaos.services.policy.caller import CallerAccessDenied
@@ -979,7 +982,7 @@ def desktop_event_allowed(principal: DesktopPrincipal | None, message: Mapping[s
             subject_ref = payload.get("subject_ref") if isinstance(payload, Mapping) else None
             with policy.access.read_batch():
                 return any(subject.ref() == subject_ref for subject in policy._subjects(principal))
-        if kind == APPLICATION_DASHBOARD_CHANGED_TOPIC:
+        if kind == APPLICATION_DASHBOARD_CHANGED_TOPIC or kind in APPLICATION_CATALOG_CHANGED_TOPICS.values():
             with policy.access.read_batch():
                 subject, _ = policy.invocation_subject(principal)
             return subject == policy.access.owner
@@ -992,7 +995,8 @@ def desktop_event_allowed(principal: DesktopPrincipal | None, message: Mapping[s
 def desktop_event_message(principal: DesktopPrincipal | None, message: dict[str, Any]) -> dict[str, Any] | None:
     if not desktop_event_allowed(principal, message):
         return None
-    if (message.get("kind") or message.get("type")) == APPLICATION_LAUNCHER_ACCESS_CHANGED_TOPIC:
+    kind = message.get("kind") or message.get("type")
+    if kind == APPLICATION_LAUNCHER_ACCESS_CHANGED_TOPIC or kind in APPLICATION_CATALOG_CHANGED_TOPICS.values():
         return {**message, "payload": {}}
     return message
 

@@ -221,8 +221,10 @@ def test_paired_desktop_resumes_a_complete_aggregate_catalog_snapshot(reader, au
     assert [item.resource_ref for item in reference.records] == ["application:alpha", "application:beta"]
 
     market_options = {**options, "sort": "application"}
-    market_first = client.get(url, headers=owner_headers, params=market_options)
+    market_first = client.get(url, headers=owner_headers, params={**market_options, "observe_changes": True})
     assert market_first.status_code == 200 and market_first.json()["pagination"]["has_more"]
+    observed_market = market_first.json()["observation_cut"]
+    assert observed_market == checkpoint
     market_cursor = market_first.json()["pagination"]["next_cursor"]
     market_next = {**market_options, "cursor": market_cursor}
     market_second = client.get(url, headers=owner_headers, params=market_next)
@@ -377,8 +379,10 @@ def test_paired_installed_cursor_tracks_workspace_compatibility_and_installed_me
     route = "/api/node/yjs/webspaces/catalog-room/application-registry/catalog"
     query = {"view": "installed", "sort": "application", "limit": 1}
     with TestClient(app) as client:
-        first = client.get(route, headers=paired, params=query)
+        first = client.get(route, headers=paired, params={**query, "observe_changes": True})
         assert first.status_code == 200 and first.json()["pagination"]["has_more"]
+        observation = first.json()["observation_cut"]
+        assert observation["collection_ref"] == "applications:installed_catalog_observation"
         continuation = {**query, "cursor": first.json()["pagination"]["next_cursor"]}
         original_page = client.get(route, headers=paired, params=continuation)
         assert original_page.status_code == 200
@@ -388,6 +392,9 @@ def test_paired_installed_cursor_tracks_workspace_compatibility_and_installed_me
         reader.store.save_application(replace(outside, revision=2, display={"title": "Updated elsewhere"}), expected_revision=1)
         retained = client.get(route, headers=paired, params=continuation)
         assert retained.status_code == 200 and retained.json() == original_page.json()
+        empty = client.post(route + "/changes", headers=paired, json={"after": observation})
+        assert empty.status_code == 200 and empty.json()["changes"] == []
+        assert empty.json()["next_cut"] != observation
 
         entry = _project("legacy_a", "scenario:legacy_a")
         entry["catalog"]["title"] = "A compatibility edition"
@@ -398,7 +405,9 @@ def test_paired_installed_cursor_tracks_workspace_compatibility_and_installed_me
         rejected = client.get(route, headers=paired, params=continuation)
         assert rejected.status_code == 409
         assert rejected.json()["detail"]["reason_code"] == "registry_workspace_project_cut_changed"
-        fresh = client.get(route, headers=paired, params=query)
+        stale_observation = client.post(route + "/changes", headers=paired, json={"after": empty.json()["next_cut"]})
+        assert stale_observation.status_code == 409 and stale_observation.json()["detail"]["status"] == "resync_required"
+        fresh = client.get(route, headers=paired, params={**query, "observe_changes": True})
         assert fresh.status_code == 200 and fresh.json()["items"][0]["application"]["application_id"] == "legacy_a"
         next_query = {**query, "cursor": fresh.json()["pagination"]["next_cursor"]}
         assert client.get(route, headers=paired, params=next_query).status_code == 200
@@ -406,6 +415,9 @@ def test_paired_installed_cursor_tracks_workspace_compatibility_and_installed_me
         alpha = reader.store.get_application("alpha")
         reader.store.save_application(replace(alpha, revision=2), expected_revision=1)
         assert client.get(route, headers=paired, params=next_query).status_code == 409
+        batch = client.post(route + "/changes", headers=paired, json={"after": fresh.json()["observation_cut"]})
+        assert batch.status_code == 200
+        assert [(change["resource_ref"], change["revision"]) for change in batch.json()["changes"]] == [("application:alpha", 2)]
 
 
 def test_browser_dashboard_exports_exact_versions_and_status_without_control_authority(reader, authority, monkeypatch):
@@ -1311,26 +1323,37 @@ def test_change_obligation_before_effect_does_not_emit_a_false_event(reader):
 
 
 def test_change_and_projection_apply_share_one_commit_after_owner_effect(reader, monkeypatch):
+    from adaos.services import application_launcher_events
     from adaos.services.applications import registry_changes
     from test_application_registry_operations import operation
 
     r = reader
     first = aggregate_page(r)
+    notifications = []
+
+    def observe_commit(_state_dir, views):
+        committed = r.provider.changes(after=first.cut, actor=r.actor, scope=r.scope, limit=4)
+        notifications.append((views, committed.status, [item.revision for item in committed.changes]))
+
+    monkeypatch.setattr(application_launcher_events, "publish_application_catalog_changed", observe_commit)
     value = r.store.get_application("alpha")
     with monkeypatch.context() as patch:
         patch.setattr(registry_changes, "append_catalog_change",
                       lambda *_: (_ for _ in ()).throw(RuntimeError("fixture interrupted projection append")))
         assert r.store.save_application(replace(value, revision=2), expected_revision=1).revision == 2
     assert r.store.get_application("alpha").revision == 2
+    assert notifications == []
     assert r.provider.changes(after=first.cut, actor=r.actor, scope=r.scope, limit=4).status == "unavailable"
     assert r.projection.navigation.recover_pending(r.store, older_than_seconds=0)["recovered"] == 1
     batch = r.provider.changes(after=first.cut, actor=r.actor, scope=r.scope, limit=4)
     assert batch.status == "ready" and [(item.resource_ref, item.revision) for item in batch.changes] == [("application:alpha", 2)]
+    assert notifications == [(('installed', 'marketplace'), 'ready', [2])]
     # Operation status is a different owner observation, not catalog
     # membership invalidation or a second acceptance effect.
     r.store.put_operation(operation("fixture-operation", app_id="alpha", day=1))
     empty = r.provider.changes(after=batch.next_cut, actor=r.actor, scope=r.scope, limit=4)
     assert empty.status == "ready" and not empty.changes and empty.next_cut == batch.next_cut
+    assert len(notifications) == 1
 
 
 def test_change_retention_epoch_and_policy_require_resync_without_leaking_events(reader, monkeypatch):

@@ -19,7 +19,8 @@ from adaos.ports.resource_registry import (
 )
 from adaos.services.applications.presentation import browser_application_card
 from adaos.services.applications.registry_read import (
-    ApplicationRegistryReadProvider, OWNER_APPLICATION_BROWSER, OWNER_DESKTOP_DASHBOARD_CONTROLS,
+    ApplicationRegistryReadProvider, INSTALLED_BROWSER_OBSERVATION_COLLECTION,
+    OWNER_APPLICATION_BROWSER, OWNER_DESKTOP_DASHBOARD_CONTROLS,
     application_registry_read_profile,
 )
 from adaos.services.bootstrap import load_config
@@ -39,7 +40,9 @@ _CATALOG_SNAPSHOTS = {
     "installed": _READ_PROFILE["installed_changes"],
     "marketplace": _READ_PROFILE["public_catalog_changes"],
 }
-_CATALOG_CHANGE_COLLECTIONS = frozenset(profile["collection_ref"] for profile in _CATALOG_SNAPSHOTS.values())
+_CATALOG_CHANGE_COLLECTIONS = frozenset(profile["collection_ref"] for profile in _CATALOG_SNAPSHOTS.values()) | {
+    INSTALLED_BROWSER_OBSERVATION_COLLECTION,
+}
 
 
 def _reader(
@@ -78,12 +81,13 @@ def _reader(
 def _read(
     principal: DesktopPrincipal, webspace_id: str, *,
     query: dict[str, Any] | None = None, application_id: str | None = None, view: str = "summary",
+    observe_changes: bool = False,
 ) -> RegistryPage[dict[str, Any]]:
     provider, actor, scope = _reader(principal, webspace_id, view=view)
     kwargs = {"actor": actor, "scope": scope, "read": RegistryReadConstraint()}
     if application_id is not None:
         return provider.get(f"application:{application_id}", view=view, **kwargs)
-    return provider.query(query or {}, **kwargs)
+    return provider.query(query or {}, observe_changes=observe_changes, **kwargs)
 
 
 def _principal() -> DesktopPrincipal:
@@ -112,6 +116,7 @@ async def desktop_application_catalog(
     installed: Literal["", "all", "true", "false"] = "all",
     sort: Literal["", "application", "updated"] = "",
     attention: Annotated[str, Query(max_length=32)] = "all",
+    observe_changes: bool = False,
 ) -> JSONResponse:
     query: dict[str, Any] = {"webspace_id": webspace_id, "limit": limit, "cursor": cursor}
     if view != "marketplace" and installed != "all":
@@ -127,14 +132,17 @@ async def desktop_application_catalog(
         query.update(view=view, title=title, sort=sort or "updated")
     else:
         query["installed_only"] = True
-    page = await asyncio.to_thread(_read, _principal(), webspace_id, query=query)
+    page = await asyncio.to_thread(_read, _principal(), webspace_id, query=query, observe_changes=observe_changes)
     _require_ready(page)
     items = ([record.value for record in page.records] if view == "developments" or attention != "all"
              else [browser_application_card(record.value) for record in page.records])
-    return JSONResponse({
+    payload = {
         "items": items,
         "pagination": {"cursor": cursor, "next_cursor": page.next_cursor, "has_more": page.next_cursor is not None},
-    }, headers=_NO_STORE)
+    }
+    if page.observation_cut is not None:
+        payload["observation_cut"] = asdict(page.observation_cut)
+    return JSONResponse(payload, headers=_NO_STORE)
 
 
 @router.get("/catalog/snapshot")

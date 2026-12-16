@@ -633,6 +633,7 @@ class ApplicationNavigationProjection:
         return row is not None and row[0] == intent.token
 
     def _finish(self, intent: NavigationIntent, apply) -> bool:
+        catalog_views = ()
         try:
             with self._write() as con:
                 if not self._owns_intent(con, intent):
@@ -648,8 +649,8 @@ class ApplicationNavigationProjection:
                 if launcher_fact and application_launcher_witness(con, intent.application_id) != launcher_before:
                     advance_desktop_cut(con)
                 if launcher_fact:
-                    append_catalog_change(con, intent.application_id, catalog_before,
-                                          catalog_header_witness(con, intent.application_id))
+                    catalog_views = append_catalog_change(con, intent.application_id, catalog_before,
+                                                          catalog_header_witness(con, intent.application_id))
                 if intent.fact in _CATALOG_FACTS:
                     # Preserve a monotonic address even when an owner change
                     # returns the header payload to its former value.
@@ -662,7 +663,6 @@ class ApplicationNavigationProjection:
                 con.execute("DELETE FROM application_navigation_intent WHERE application_id=? AND fact=?",
                             (intent.application_id, intent.fact))
                 self._advance(con, intent.fact)
-            return True
         except Exception:
             # The caller has already durably committed its domain effect.
             # Never report it as a failed mutation or clear its dirty intent
@@ -670,6 +670,11 @@ class ApplicationNavigationProjection:
             _log.warning("Application registry projection pending app=%s fact=%s",
                          intent.application_id, intent.fact, exc_info=True)
             return False
+        if catalog_views:
+            from adaos.services.application_launcher_events import publish_application_catalog_changed
+
+            publish_application_catalog_changed(self.registry.state_dir, catalog_views)
+        return True
 
     def begin_definition(self, application_id: str, value: Application | None) -> NavigationIntent:
         refs = _definition_refs(value)
@@ -1631,7 +1636,8 @@ class ApplicationNavigationProjection:
                 return "preparing"
             return "compatibility"
 
-    def catalog_changes(self, *, after: int, limit: int, installed_only: bool = False, catalog_only: bool = False):
+    def catalog_changes(self, *, after: int, limit: int, installed_only: bool = False, catalog_only: bool = False,
+                        include_workspace_projects: bool = False):
         """One bounded committed aggregate-catalog change slice."""
         from .registry_changes import read_catalog_changes
 
@@ -1643,10 +1649,14 @@ class ApplicationNavigationProjection:
                        else self._catalog_projection_pending(con))
             if pending:
                 raise NavigationProjectionUnavailable("catalog_projection_pending")
-            return read_catalog_changes(
+            batch = read_catalog_changes(
                 con, state, after=after, limit=max(1, min(int(limit), MAX_REGISTRY_CHANGE_BATCH_ITEMS)),
                 installed_only=installed_only, catalog_only=catalog_only,
             )
+            if include_workspace_projects:
+                generation = self.registry._project_source_generation(con, WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)
+                return replace(batch, workspace_project_generation=generation)
+            return batch
 
     @staticmethod
     def _launcher_cut(con: sqlite3.Connection, state: sqlite3.Row, *, space: str,

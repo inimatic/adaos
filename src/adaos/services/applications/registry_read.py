@@ -41,6 +41,7 @@ _COLLECTION = "applications:catalog"
 _AGGREGATE_COLLECTION = "applications:aggregate_catalog"
 _INSTALLED_AGGREGATE_COLLECTION = "applications:installed_aggregate_catalog"
 _PUBLIC_AGGREGATE_COLLECTION = "applications:public_aggregate_catalog"
+INSTALLED_BROWSER_OBSERVATION_COLLECTION = "applications:installed_catalog_observation"
 _FILTERED_AGGREGATE_COLLECTIONS = {
     _INSTALLED_AGGREGATE_COLLECTION: "installed_only",
     _PUBLIC_AGGREGATE_COLLECTION: "catalog_only",
@@ -389,6 +390,7 @@ class ApplicationRegistryReadProvider:
         exact_application_id: str | None = None,
         exact_project_id: str | None = None,
         exact_resource_ref: str | None = None,
+        observe_changes: bool = False,
     ) -> RegistryPage[dict[str, Any]]:
         if read.mode == "last_known":
             return self._failure("unsupported", "registry_retained_snapshot_unavailable")
@@ -479,12 +481,21 @@ class ApplicationRegistryReadProvider:
                     return self._failure("resync_required", "registry_workspace_project_cut_changed")
                 prior_content = prior_content.removeprefix(workspace_prefix)
         change_cut = None
+        observation_cut = None
         if change_collection is not None:
             if not page.change_epoch_id:
                 return self._failure("unavailable", "registry_change_profile_unprepared")
             change_binding = self._change_binding(actor, scope, policy.visibility_ref, change_collection)
             try:
                 change_cut = self._change_cut(sequence=page.change_sequence, epoch=page.change_epoch_id, binding=change_binding)
+                if observe_changes and browser_continuation:
+                    observation_cut = change_cut
+                    if installed_continuation:
+                        observation_binding = self._change_binding(
+                            actor, scope, policy.visibility_ref, INSTALLED_BROWSER_OBSERVATION_COLLECTION,
+                        )
+                        observation_cut = self._change_cut(sequence=page.change_sequence,
+                            epoch=f"{page.change_epoch_id}:{page.workspace_project_generation}", binding=observation_binding)
                 if aggregate_only and read.cut is not None:
                     prior = self.cursor_codec.decode(read.cut.token, namespace=_CHANGE_NAMESPACE, query=change_binding,
                         field_mask="aggregate-membership", content_digest=page.change_epoch_id)
@@ -570,10 +581,11 @@ class ApplicationRegistryReadProvider:
                     return self._failure("unavailable", "registry_cursor_unavailable")
             except (OSError, RuntimeError, ValueError):
                 return self._failure("unavailable", "registry_cursor_unavailable")
-        return RegistryPage("ready", cut=cut, records=records, next_cursor=next_cursor, position=offset)
+        return RegistryPage("ready", cut=cut, records=records, next_cursor=next_cursor, position=offset,
+                            observation_cut=observation_cut)
 
     def query(self, request: Mapping[str, Any], *, actor: ActorContext, scope: ScopeRef,
-              read: RegistryReadConstraint) -> RegistryPage[dict[str, Any]]:
+              read: RegistryReadConstraint, observe_changes: bool = False) -> RegistryPage[dict[str, Any]]:
         policy = self._policy(actor, scope)
         if not policy.allowed:
             return self._failure("denied", "registry_access_denied")
@@ -594,7 +606,7 @@ class ApplicationRegistryReadProvider:
             return self._failure("unsupported" if code.startswith("unsupported_") else "invalid", code)
         if "attention" in options:
             return self._query_installed_attention(options, actor=actor, scope=scope, read=read, policy=policy)
-        return self._read(options, actor=actor, scope=scope, read=read, policy=policy)
+        return self._read(options, actor=actor, scope=scope, read=read, policy=policy, observe_changes=observe_changes)
 
     def _query_installed_attention(
         self, options: dict[str, Any], *, actor: ActorContext, scope: ScopeRef,
@@ -1018,14 +1030,18 @@ class ApplicationRegistryReadProvider:
         policy = self._policy(actor, scope)
         if not policy.allowed:
             return RegistryChangeBatch("denied", after=after, reason_code="registry_access_denied")
-        if after.authority_ref != self.authority_ref or after.collection_ref not in {
+        includes_workspace = after.collection_ref == INSTALLED_BROWSER_OBSERVATION_COLLECTION
+        if includes_workspace and (policy.visibility_ref != OWNER_APPLICATION_BROWSER or scope.kind != "webspace"):
+            return RegistryChangeBatch("denied", after=after, reason_code="registry_access_denied")
+        if after.authority_ref != self.authority_ref or (not includes_workspace and after.collection_ref not in {
             _AGGREGATE_COLLECTION, *_FILTERED_AGGREGATE_COLLECTIONS,
-        }:
+        }):
             return RegistryChangeBatch("unsupported", after=after, reason_code="registry_change_profile_unsupported")
         if self.cursor_codec is None or type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:
             return RegistryChangeBatch("unsupported", after=after, reason_code="registry_change_request_unsupported")
         binding = self._change_binding(actor, scope, policy.visibility_ref, after.collection_ref)
-        membership_filter = _FILTERED_AGGREGATE_COLLECTIONS.get(after.collection_ref)
+        membership_collection = _INSTALLED_AGGREGATE_COLLECTION if includes_workspace else after.collection_ref
+        membership_filter = _FILTERED_AGGREGATE_COLLECTIONS.get(membership_collection)
         try:
             sequence = self.cursor_codec.decode(after.token, namespace=_CHANGE_NAMESPACE, query=binding,
                                                 field_mask="aggregate-membership", content_digest=None)
@@ -1036,6 +1052,8 @@ class ApplicationRegistryReadProvider:
         unavailable_reason = "registry_change_profile_unprepared"
         try:
             filters = {membership_filter: True} if membership_filter is not None else {}
+            if includes_workspace:
+                filters["include_workspace_projects"] = True
             batch = self.read_changes(after=sequence, limit=limit, **filters)
         except NavigationProjectionUnavailable as exc:
             batch, unavailable_reason = None, exc.reason_code
@@ -1046,9 +1064,14 @@ class ApplicationRegistryReadProvider:
             return RegistryChangeBatch(status, after=after, reason_code=reason)
         if batch is None:
             return RegistryChangeBatch("unavailable", after=after, reason_code=unavailable_reason)
+        epoch = batch.epoch_id
+        if includes_workspace:
+            if batch.workspace_project_generation is None:
+                return RegistryChangeBatch("unavailable", after=after, reason_code="workspace_project_catalog_unprepared")
+            epoch = f"{epoch}:{batch.workspace_project_generation}"
         try:
             self.cursor_codec.decode(after.token, namespace=_CHANGE_NAMESPACE, query=binding,
-                                     field_mask="aggregate-membership", content_digest=batch.epoch_id)
+                                     field_mask="aggregate-membership", content_digest=epoch)
         except (ValueError, TypeError):
             return RegistryChangeBatch("resync_required", after=after, reason_code="registry_change_epoch_changed")
         except (OSError, RuntimeError):
@@ -1056,10 +1079,10 @@ class ApplicationRegistryReadProvider:
         if batch.resync_required:
             return RegistryChangeBatch("resync_required", after=after, reason_code="registry_change_gap")
         try:
-            next_cut = self._change_cut(sequence=batch.next_sequence, epoch=batch.epoch_id, binding=binding)
+            next_cut = self._change_cut(sequence=batch.next_sequence, epoch=epoch, binding=binding)
         except (OSError, RuntimeError, ValueError):
             return RegistryChangeBatch("unavailable", after=after, reason_code="registry_cursor_unavailable")
-        event_profile = {"collection": after.collection_ref} if membership_filter is not None else {}
+        event_profile = {"collection": membership_collection} if membership_filter is not None else {}
         changes = tuple(RegistryChange(
             event_ref=canonical_payload_digest({"epoch": batch.epoch_id, "sequence": item.sequence, **event_profile}),
             resource_ref=f"application:{item.application_id}", kind=item.kind, revision=item.revision,

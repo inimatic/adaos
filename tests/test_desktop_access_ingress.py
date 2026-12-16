@@ -485,7 +485,9 @@ def test_bad_desktop_credential_never_falls_back_to_owner_node_token(authority, 
 
 
 def test_operation_dashboard_change_reaches_only_the_current_desktop_owner(authority):
+    from adaos.services.application_launcher_events import APPLICATION_CATALOG_CHANGED_TOPICS
     from adaos.services.application_operation_projection import APPLICATION_DASHBOARD_CHANGED_TOPIC
+    from adaos.services.desktop_access import desktop_event_message
 
     owner = DesktopPrincipal(authority.access.owner)
     visitor = DesktopPrincipal(SubjectRef("user", "visitor"))
@@ -498,8 +500,14 @@ def test_operation_dashboard_change_reaches_only_the_current_desktop_owner(autho
     assert desktop_event_allowed(owner, message)
     assert desktop_event_allowed(paired, message)
     assert not desktop_event_allowed(visitor, message)
+    catalog_hints = [{"kind": kind, "payload": {"application_id": "private"}}
+                     for kind in APPLICATION_CATALOG_CHANGED_TOPICS.values()]
+    for hint in catalog_hints:
+        assert desktop_event_message(paired, hint) == {"kind": hint["kind"], "payload": {}}
+        assert desktop_event_message(visitor, hint) is None
     authority.access.revoke_session(session.id, actor=owner.actor)
     assert not desktop_event_allowed(paired, message)
+    assert all(desktop_event_message(paired, hint) is None for hint in catalog_hints)
 
 
 def test_launcher_change_reaches_the_current_subject_without_access_metadata(authority):

@@ -267,6 +267,9 @@ class RegistryPage(Generic[T_co]):
     # Optional display position for existing offset-based consumers. This
     # is not a continuation token, resource revision or authority witness.
     position: int | None = None
+    # A reader can track invalidations of a visible page before traversing
+    # the complete collection. A replica still needs its complete snapshot.
+    observation_cut: RegistryCut | None = None
 
     def __post_init__(self) -> None:
         if self.status not in (
@@ -302,6 +305,11 @@ class RegistryPage(Generic[T_co]):
             raise ValueError("page continuation requires a collection cut")
         if self.status == "ready" and self.cut is None:
             raise ValueError("ready registry page requires a collection cut")
+        if self.observation_cut is not None and (
+            self.status != "ready" or not isinstance(self.observation_cut, RegistryCut)
+            or self.cut is None or self.observation_cut.authority_ref != self.cut.authority_ref
+        ):
+            raise ValueError("registry page observation requires a ready cut from the same authority")
         if self.position is not None and (
             type(self.position) is not int or self.position < 0 or self.status not in ("ready", "stale", "partial")
         ):

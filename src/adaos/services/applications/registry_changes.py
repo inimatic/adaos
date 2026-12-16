@@ -29,6 +29,7 @@ class CatalogChangeSlice:
     changes: tuple[CatalogChange, ...] = ()
     has_more: bool = False
     resync_required: bool = False
+    workspace_project_generation: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,20 +96,23 @@ def catalog_header_witness(con: sqlite3.Connection, application_id: str) -> Cata
 def append_catalog_change(
     con: sqlite3.Connection, application_id: str,
     before: CatalogHeaderWitness | None, after: CatalogHeaderWitness | None,
-) -> None:
+) -> tuple[str, ...]:
     if before == after:
-        return
+        return ()
     state = con.execute("SELECT ready,change_epoch_id,change_sequence FROM application_navigation_state WHERE singleton=1").fetchone()
     if state is None or state[0] != 1 or not state[1]:
-        return  # initial/repair rebuild establishes a fresh checkpoint
+        return ()  # initial/repair rebuild establishes a fresh checkpoint
     sequence = int(state[2]) + 1
     revision = after.revision if after is not None else before.revision
     con.execute("INSERT INTO application_catalog_change VALUES(?,?,?,?)",
                 (sequence, application_id, "upsert" if after is not None else "remove", revision))
-    for table, before_member, after_member in (
-        (_INSTALLED_MEMBERSHIP_TABLE, before and before.installed, after and after.installed),
-        (_PUBLIC_MEMBERSHIP_TABLE, before and before.in_public_catalog, after and after.in_public_catalog),
+    affected_views = []
+    for view, table, before_member, after_member in (
+        ("installed", _INSTALLED_MEMBERSHIP_TABLE, before and before.installed, after and after.installed),
+        ("marketplace", _PUBLIC_MEMBERSHIP_TABLE, before and before.in_public_catalog, after and after.in_public_catalog),
     ):
+        if before_member or after_member:
+            affected_views.append(view)
         statement = f"INSERT INTO {table} VALUES(?,?,?,?)"
         membership = (state[1], sequence, bool(before_member), bool(after_member))
         try:
@@ -122,6 +126,7 @@ def append_catalog_change(
                     (state[1], sequence - CHANGE_RETENTION, state[1]))
     con.execute("UPDATE application_navigation_state SET change_sequence=? WHERE singleton=1", (sequence,))
     con.execute("DELETE FROM application_catalog_change WHERE sequence<=?", (sequence - CHANGE_RETENTION,))
+    return tuple(affected_views)
 
 
 def read_catalog_changes(con: sqlite3.Connection, state: sqlite3.Row, *, after: int, limit: int,
