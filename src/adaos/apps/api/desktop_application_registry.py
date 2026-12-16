@@ -3,26 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import asdict
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from adaos.apps.api.desktop_access import current_verified_desktop_principal, require_desktop_caller
 from adaos.domain.personalization_access import ActorContext, ScopeRef, SubjectRef
 from adaos.ports.resource_registry import (
-    DEFAULT_REGISTRY_PAGE_ITEMS, MAX_REGISTRY_CURSOR_LENGTH, MAX_REGISTRY_PAGE_ITEMS,
-    RegistryCursorCodec, RegistryPage, RegistryPolicyObservation, RegistryReadConstraint,
+    DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS, DEFAULT_REGISTRY_PAGE_ITEMS, MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+    MAX_REGISTRY_CURSOR_LENGTH, MAX_REGISTRY_PAGE_ITEMS, RegistryChangeBatch, RegistryCursorCodec,
+    RegistryCut, RegistryPage, RegistryPolicyObservation, RegistryReadConstraint,
 )
 from adaos.services.applications.presentation import browser_application_card
 from adaos.services.applications.registry_read import (
     ApplicationRegistryReadProvider, OWNER_APPLICATION_BROWSER, OWNER_DESKTOP_DASHBOARD_CONTROLS,
+    application_registry_read_profile,
 )
 from adaos.services.bootstrap import load_config
 from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
 from adaos.services.personalization_runtime import current_subnet_id
 from adaos.services.policy.caller import CallerAccessDenied
-from adaos.services.root_mcp.opaque_cursor import decode_opaque_cursor, encode_opaque_cursor
+from adaos.services.root_mcp.opaque_cursor import decode_opaque_cursor, decode_opaque_cursor_position, encode_opaque_cursor
 
 
 router = APIRouter(
@@ -30,12 +34,17 @@ router = APIRouter(
     dependencies=[Depends(require_desktop_caller)],
 )
 _NO_STORE = {"Cache-Control": "private, no-store"}
+_READ_PROFILE = application_registry_read_profile()
+_CATALOG_SNAPSHOTS = {
+    "installed": _READ_PROFILE["installed_changes"],
+    "marketplace": _READ_PROFILE["public_catalog_changes"],
+}
+_CATALOG_CHANGE_COLLECTIONS = frozenset(profile["collection_ref"] for profile in _CATALOG_SNAPSHOTS.values())
 
 
-def _read(
-    principal: DesktopPrincipal, webspace_id: str, *,
-    query: dict[str, Any] | None = None, application_id: str | None = None, view: str = "summary",
-) -> RegistryPage[dict[str, Any]]:
+def _reader(
+    principal: DesktopPrincipal, webspace_id: str, *, view: str = "summary",
+) -> tuple[ApplicationRegistryReadProvider, ActorContext, ScopeRef]:
     if str(load_config().role or "").lower() != "hub":
         raise HTTPException(status_code=409, detail="hub_role_required")
     policy = DesktopAccessService()
@@ -61,8 +70,16 @@ def _read(
 
     provider = ApplicationRegistryReadProvider(
         authority_ref=ScopeRef("subnet", current_subnet_id()).ref(), authorize=authorize,
-        cursor_codec=RegistryCursorCodec(encode_opaque_cursor, decode_opaque_cursor),
+        cursor_codec=RegistryCursorCodec(encode_opaque_cursor, decode_opaque_cursor, decode_opaque_cursor_position),
     )
+    return provider, actor, scope
+
+
+def _read(
+    principal: DesktopPrincipal, webspace_id: str, *,
+    query: dict[str, Any] | None = None, application_id: str | None = None, view: str = "summary",
+) -> RegistryPage[dict[str, Any]]:
+    provider, actor, scope = _reader(principal, webspace_id, view=view)
     kwargs = {"actor": actor, "scope": scope, "read": RegistryReadConstraint()}
     if application_id is not None:
         return provider.get(f"application:{application_id}", view=view, **kwargs)
@@ -76,7 +93,7 @@ def _principal() -> DesktopPrincipal:
     return principal
 
 
-def _require_ready(page: RegistryPage[dict[str, Any]]) -> None:
+def _require_ready(page: RegistryPage[dict[str, Any]] | RegistryChangeBatch) -> None:
     if page.status == "ready":
         return
     code = {"denied": 403, "not_found": 404, "invalid": 422,
@@ -117,6 +134,56 @@ async def desktop_application_catalog(
     return JSONResponse({
         "items": items,
         "pagination": {"cursor": cursor, "next_cursor": page.next_cursor, "has_more": page.next_cursor is not None},
+    }, headers=_NO_STORE)
+
+
+@router.get("/catalog/snapshot")
+async def desktop_application_catalog_snapshot(
+    webspace_id: str,
+    view: Literal["installed", "marketplace"] = "installed",
+    limit: Annotated[int, Query(ge=1, le=MAX_REGISTRY_PAGE_ITEMS)] = DEFAULT_REGISTRY_PAGE_ITEMS,
+    cursor: Annotated[str, Query(max_length=MAX_REGISTRY_CURSOR_LENGTH)] = "",
+) -> JSONResponse:
+    """Traverse the current aggregate catalog and return its complete checkpoint."""
+    query = {**_CATALOG_SNAPSHOTS[view]["snapshot_query"], "limit": limit, "cursor": cursor}
+    page = await asyncio.to_thread(_read, _principal(), webspace_id, query=query)
+    _require_ready(page)
+    return JSONResponse({
+        "items": [{
+            "resource_ref": record.resource_ref, "revision": record.revision,
+            "application": browser_application_card(record.value)["application"],
+        } for record in page.records],
+        "pagination": {"next_cursor": page.next_cursor, "has_more": page.next_cursor is not None},
+        "change_checkpoint": asdict(page.cut) if page.next_cursor is None and page.cut is not None else None,
+    }, headers=_NO_STORE)
+
+
+class CatalogChangeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    after: dict[str, str] = Field(min_length=3, max_length=3)
+    limit: int = Field(default=DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS, ge=1, le=MAX_REGISTRY_CHANGE_BATCH_ITEMS)
+
+
+@router.post("/catalog/changes")
+async def desktop_application_catalog_changes(webspace_id: str, payload: CatalogChangeRequest) -> JSONResponse:
+    """Resume the verified Desktop's own aggregate membership observations."""
+    try:
+        after = RegistryCut.from_mapping(payload.after)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="invalid_registry_checkpoint", headers=_NO_STORE) from exc
+    if after.collection_ref not in _CATALOG_CHANGE_COLLECTIONS:
+        raise HTTPException(status_code=422, detail="unsupported_catalog_checkpoint", headers=_NO_STORE)
+
+    def observe(principal: DesktopPrincipal) -> RegistryChangeBatch:
+        provider, actor, scope = _reader(principal, webspace_id)
+        return provider.changes(after=after, actor=actor, scope=scope, limit=payload.limit)
+
+    batch = await asyncio.to_thread(observe, _principal())
+    _require_ready(batch)
+    return JSONResponse({
+        "after": asdict(batch.after), "next_cut": asdict(batch.next_cut),
+        "changes": [asdict(item) for item in batch.changes], "has_more": batch.has_more,
     }, headers=_NO_STORE)
 
 

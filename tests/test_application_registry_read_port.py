@@ -158,6 +158,82 @@ def test_browser_catalog_and_cbs_keep_owner_session_and_export_boundaries(reader
     assert rejected.status_code == 403 and "items" not in rejected.json() and secret not in rejected.text
 
 
+def test_paired_desktop_resumes_a_complete_aggregate_catalog_snapshot(reader, authority, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from adaos.apps.api import desktop_application_registry as api
+    from adaos.apps.api.router_registry import mount_runtime_routers
+    from adaos.services.desktop_access import DesktopPrincipal
+    from adaos.services.workspaces import index
+
+    beta = reader.store.get_application("beta")
+    release_digest = reader.store.get_installation("beta").installed_release_digest
+    reader.store.set_channel("beta", "stable", release_digest, expected_release_digest=None)
+    reader.store.save_application(replace(beta, visibility="public", revision=2), expected_revision=1)
+
+    room, other_room = "catalog-room", "another-catalog-room"
+    url = f"/api/node/yjs/webspaces/{room}/application-registry/catalog"
+    owner = authority.access.owner
+    guest = SubjectRef("user", "catalog-snapshot-guest")
+    authority.share(DesktopPrincipal(owner), room, guest)
+    owner_headers = {"X-AdaOS-Desktop-Credential": credential(authority, owner)}
+    guest_headers = {"X-AdaOS-Desktop-Credential": credential(authority, guest)}
+    monkeypatch.setattr(api, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(api, "current_subnet_id", lambda: "subnet")
+    monkeypatch.setattr(index, "workspace_exists", lambda ident: ident in {room, other_room})
+    app = FastAPI()
+    mount_runtime_routers(app)
+    client = TestClient(app)
+    options = {"view": "marketplace", "limit": 1}
+    first = client.get(url + "/snapshot", headers=owner_headers, params=options)
+    assert first.status_code == 200 and first.headers["Cache-Control"] == "private, no-store"
+    first_page = first.json()
+    assert first_page["change_checkpoint"] is None
+    assert first_page["items"][0]["resource_ref"] == "application:alpha"
+    assert set(first_page["items"][0]) == {"application", "resource_ref", "revision"}
+    cursor = first_page["pagination"]["next_cursor"]
+    assert client.get(url + "/snapshot", headers=owner_headers,
+                      params={"view": "installed", "limit": 1, "cursor": cursor}).status_code == 409
+    second = client.get(url + "/snapshot", headers=owner_headers, params={**options, "cursor": cursor})
+    assert second.status_code == 200
+    second_page = second.json()
+    assert second_page["items"][0]["resource_ref"] == "application:beta"
+    assert second_page["pagination"] == {"has_more": False, "next_cursor": None}
+    checkpoint = second_page["change_checkpoint"]
+    assert checkpoint["collection_ref"] == "applications:public_aggregate_catalog"
+    reference = aggregate_page(reader, catalog_only=True)
+    assert [item.resource_ref for item in reference.records] == ["application:alpha", "application:beta"]
+
+    private = reader.store.get_application("managed")
+    reader.store.save_application(replace(private, revision=2), expected_revision=1)
+    alpha = reader.store.get_application("alpha")
+    reader.store.save_application(replace(alpha, visibility="private", revision=2), expected_revision=1)
+    args = {"after": checkpoint, "limit": 1}
+    assert client.post(url + "/changes", json=args).status_code == 401
+    assert client.post(url + "/changes", headers=guest_headers, json=args).status_code == 403
+    assert client.post((url + "/changes").replace(room, other_room), headers=owner_headers, json=args).status_code == 409
+    assert client.get(url + "/snapshot", headers=owner_headers, params={**options, "cursor": cursor}).status_code == 409
+
+    with monkeypatch.context() as changes_only:
+        changes_only.setattr(sdk, "_indexed_summary_page", lambda **_: pytest.fail("change read hydrated a catalog page"))
+        empty = client.post(url + "/changes", headers=owner_headers, json=args)
+        assert empty.status_code == 200
+        assert empty.json()["changes"] == [] and empty.json()["has_more"] is True
+        resumed = empty.json()["next_cut"]
+        assert resumed != checkpoint
+        removal = client.post(url + "/changes", headers=owner_headers, json={"after": resumed, "limit": 1})
+        assert removal.status_code == 200 and removal.headers["Cache-Control"] == "private, no-store"
+    comparison = reader.provider.changes(after=reference.cut, actor=reader.actor, scope=reader.scope, limit=2)
+    event, = comparison.changes
+    assert removal.json()["changes"] == [{"resource_ref": "application:alpha", "kind": "remove",
+                                          "revision": 2, "event_ref": event.event_ref}]
+    assert removal.json()["has_more"] is False
+
+    authority.access.revoke_session("session-" + owner.id, actor=owner)
+    refused = client.post(url + "/changes", headers=owner_headers, json={"after": removal.json()["next_cut"]})
+    assert refused.status_code == 403 and "changes" not in refused.json()
+
+
 def test_installed_browser_searches_past_the_first_page_and_binds_the_continuation(reader, authority, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
