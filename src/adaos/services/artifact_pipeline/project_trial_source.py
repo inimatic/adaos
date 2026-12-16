@@ -1,4 +1,5 @@
 """Join the ordinary Builder Trial path to whole-Project source custody."""
+from collections.abc import Mapping
 import hashlib
 import json
 
@@ -95,6 +96,15 @@ def _retained_trial_operation(owner, sync, scope, basis):
     return min(matching, key=lambda operation: matching[operation]["sequence"], default=None)
 
 
+def _require_reviewed_project_manifest(frozen, project_id, decision):
+    if not isinstance(decision, Mapping) or "reviewed_project_manifest_digest" not in decision:
+        return
+    address = f"projects/{project_id}/project.yaml"
+    manifest = next((raw for path, raw in frozen.entries if path == address), None)
+    if manifest is None or "sha256:" + hashlib.sha256(manifest).hexdigest() != decision["reviewed_project_manifest_digest"]:
+        raise SourceSyncError("Project manifest differs from the access review for this Trial")
+
+
 def prepare_checkpointed_trial(owner, project_id, *, source_kind, source_name,
                                source_revision, change_ids, validation_evidence=None,
                                idempotency_key=None, **admission):
@@ -156,7 +166,9 @@ def prepare_checkpointed_trial(owner, project_id, *, source_kind, source_name,
                     kind, name = primary[0].split(":", 1)
                     primary_checkpoint = publication.load_pushed_source(kind, name)
                     _check_component(publication, frozen, kind, name, primary_checkpoint, primary_checkpoint.change_ids)
-                atomic_write_json(basis_path, basis)
+        _require_reviewed_project_manifest(frozen, project_id, admission.get("permission_decision"))
+        if not previous:
+            atomic_write_json(basis_path, basis)
         if not requested_basis and request_path != basis_path:
             atomic_write_json(request_path, basis)
         # The source writer owns durable capture, CAS, lost-reply and proof reads.
