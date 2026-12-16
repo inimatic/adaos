@@ -28,7 +28,7 @@ def test_native_guard_policy_authoring_preserves_every_other_obligation(native_p
         'builder_semantic_write_ref': 'command:complete', 'builder_semantic_write_property': 'guard.when.value',
         'builder_llm_model': 'gpt-5'})
     assert result['status'] == 'semantic_proposal_applied', result
-    assert json.loads((root/'semantic.webui.json').read_text()) == candidate
+    assert json.loads((root/'semantic.webui.json').read_text(encoding='utf-8')) == candidate
 
 
 @pytest.fixture
