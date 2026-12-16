@@ -1330,10 +1330,16 @@ class BuilderWorkbenchService:
         _schedule_projection_publish(self, source_id, preview_state=preview_state)
         return binding
 
-    def existing_preview_target(self, webspace_id: str) -> dict[str, Any] | None:
+    def existing_preview_target(
+        self, webspace_id: str, *, expected_source_webspace_id: str | None = None,
+    ) -> dict[str, Any] | None:
         """Read execution intent without creating topology or refreshing UI state."""
         incoming = self.relationships.get_incoming(safe_source_webspace_id(webspace_id))
         if incoming is None:
+            return None
+        # A self-hosting Preview can own Builder actions in its own workspace.
+        # The incoming relationship still owns the addressed Preview pin.
+        if expected_source_webspace_id is not None and incoming.source_webspace_id != expected_source_webspace_id:
             return None
         binding = _read_json(self.binding_path(incoming.source_webspace_id))
         if str(binding.get("preview_webspace_id") or binding.get("dev_webspace_id") or "") != webspace_id:

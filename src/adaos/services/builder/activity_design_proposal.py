@@ -561,9 +561,10 @@ def compile_design(task: Mapping[str, Any], proposal: Mapping[str, Any]) -> tupl
     if any(geometry.values()): activity["geometry"] = geometry
     proposal_digest = digest(proposal)
     capabilities = sorted({row["capability_ref"] for row in rows})
+    from .viewport_policy import workspace_design_viewports
+
     context = {"schema": "adaos.builder.interface_context.v1", "authority": "admitted_prototype_design", "surface": "workspace",
-        "viewports": [{"id":"wide", "viewport_width_px":1440, "shell_reserved_px":0,"page_gutter_px":16,"usable_width_px":1408,"region_gap_px":8},
-                      {"id":"compact","viewport_width_px":390,"shell_reserved_px":0,"page_gutter_px":12,"usable_width_px":366,"region_gap_px":6}],
+        "viewports": workspace_design_viewports(),
         "layout": {"pattern":"workbench", "density":"comfortable", "content_width":"fluid", "scroll":"regions", "regions":regions,
                    **({"workspace":{"mode_switcher":mode,"groups":groups,"compact_peers":peers}} if mode or groups or peers else {}),
                    "activity":activity},

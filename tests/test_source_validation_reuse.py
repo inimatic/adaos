@@ -197,3 +197,28 @@ def test_failed_package_record_is_rerun_while_unchanged_package_is_reused(source
     (directory/'receipt.json').write_text(json.dumps(receipt))
     assert validation.validate_restored_project(**args)['status']=='passed'
     assert calls == ['worker','worker']
+
+
+def test_published_releases_with_the_same_source_each_run_their_tests(source, tmp_path, monkeypatch):
+    workspace, _, _ = source
+    calls = []
+
+    def run(root, *, log_path, **_kwargs):
+        calls.append(root.name)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text('verified tests\n')
+        return {'suite': Result('suite', 'passed')}
+
+    monkeypatch.setattr(validation, 'validation_environment', lambda **_options: {'fixture': 'same-environment'})
+    monkeypatch.setattr(validation, 'run_tests', run)
+    args = dict(workspace=workspace, project_id='demo', snapshot_digest=capture_project(workspace, 'demo').digest,
+                state_root=tmp_path / 'validation')
+    first_digest = 'sha256:' + 'a' * 64
+    second_digest = 'sha256:' + 'b' * 64
+    first = validation.validate_restored_project(**args, published_release_digest=first_digest)
+    second = validation.validate_restored_project(**args, published_release_digest=second_digest)
+    assert first['identity']['published_release_digest'] == first_digest
+    assert second['identity']['published_release_digest'] == second_digest
+    assert calls == ['worker', 'worker']
+    assert validation.validate_restored_project(**args, published_release_digest=second_digest)['reused'] is True
+    assert calls == ['worker', 'worker']

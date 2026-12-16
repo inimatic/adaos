@@ -17,6 +17,19 @@ def _owner_caller(user_ref):
     return verified_caller(SubjectRef("user", user_ref.removeprefix("user:")), ScopeRef("skill", "builder_skill"))
 
 
+def _initialize_prototype_canvas(project_ref, change_ref, actor):
+    from adaos.sdk.core.authoring import _authoring_context
+    from .prototype_history import PrototypeHistoryService
+    from .workflow import BuilderWorkflowService
+
+    kind, _, identity = (project_ref or "").partition(":")
+    if kind != "scenario" or not (change_ref or "").startswith("change:"):
+        return None
+    with _authoring_context("builder.dialogue.initialize_prototype_canvas", effect="primary"):
+        return PrototypeHistoryService(BuilderWorkflowService.from_context()).initialize_canvas(
+            identity, change_id=change_ref.removeprefix("change:"), actor=actor)
+
+
 def _choice_still_offered(decision, action, original):
     from adaos.sdk import development_tickets
     from adaos.sdk.developer import compositions
@@ -367,8 +380,12 @@ def _start_discussion_change(choice, app, change_id, review):
     from adaos.sdk.developer import prompt_context
     from .semantic_request_scope import confirmed_decision
     frame = workflow.get_interaction_frame(kind, identity, locale=choice["locale"])
+    if frame["context"].get("change_ref") != "change:" + change_id:
+        return {"status": "input_required", "reason_code": "review_current_discussion"}
     revision = frame["context"].get("prototype_revision")
-    if not revision or frame["context"].get("change_ref") != "change:" + change_id:
+    if revision is None:
+        revision = _initialize_prototype_canvas(choice["project_ref"], "change:" + change_id, choice["user_ref"])
+    if revision is None:
         return {"status": "input_required", "reason_code": "prototype_revision_required"}
     profile = (prompt_context.get(kind, identity) or {}).get("llm_profile") or {}
     fields = {"resource_ref": "builder_ai_resource_ref", "binding_ref": "builder_ai_expected_binding",
@@ -388,7 +405,10 @@ def _start_discussion_change(choice, app, change_id, review):
     # The brief is a deterministic derivative of the exact reviewed scope.
     # Implementation-only items remain in the Change for the later handoff.
     from .discussion import prototype_execution_brief
-    statement = prototype_execution_brief(review["items"], choice["locale"])
+    statement = prototype_execution_brief(
+        review["items"], choice["locale"],
+        create_first=frame["status"].get("prototype_review") in {"no_revision", "scaffold_only"},
+    )
     edit = {**choice, "operation": "builder.prototype.edit", "input_text": statement,
             "change_ref": "change:" + change_id, "prototype_revision": revision}
     with confirmed_decision(edit):
@@ -426,9 +446,16 @@ def handle_confirmed_action(response_id, apply, *, expected_operation=None):
         raise
     if not dispatch or dispatch["status"] != "dispatching":
         return read_confirmed_action(response_id)
+    initial_canvas_revision = None
     try:
-        with _owner_caller(choice["user_ref"]), confirmed_decision(choice):
-            receipt = apply(choice)
+        with _owner_caller(choice["user_ref"]):
+            if choice["operation"] == "builder.prototype.edit" and choice.get("prototype_revision") is None:
+                initial_canvas_revision = _initialize_prototype_canvas(
+                    choice.get("project_ref"), choice.get("change_ref"), choice["user_ref"])
+                if initial_canvas_revision is not None:
+                    choice = {**choice, "prototype_revision": initial_canvas_revision}
+            with confirmed_decision(choice):
+                receipt = apply(choice)
         status = receipt["status"]
         if status not in {"succeeded", "dispatched", "input_required", "rejected", "outcome_unknown"}:
             raise ValueError("A Builder action requires an observed owner result")
@@ -437,6 +464,8 @@ def handle_confirmed_action(response_id, apply, *, expected_operation=None):
         if not isinstance(receipt.get(key), str) or not 1 <= len(receipt[key].strip()) <= 240:
             raise ValueError("A Builder action requires a bounded owner reference or reason")
         outcome = {key: receipt[key], "operation": choice["operation"], "target_ref": choice["target_ref"]}
+        if status == "dispatched" and initial_canvas_revision is not None:
+            outcome["base_revision"] = initial_canvas_revision
         question = receipt.get("message")
         if status == "input_required" and isinstance(question, str) and question.strip():
             outcome["requested_input"] = question.strip()[:1000]

@@ -93,7 +93,10 @@ def project_builder_activity(workflow: Mapping[str, Any], *, subject_ref: str, c
         show("idea", "working" if current == "idea" else "unknown",
              "Clarify the idea", "Уточните замысел", "change")
 
-    if rows["prototype"]["status"] == "accepted":
+    prototype_status = rows["prototype"]["status"]
+    if prototype_status == "not_required":
+        show("prototype", "not_started", "Prototype not required", "Прототип не требуется", "prototype")
+    elif prototype_status == "accepted":
         show("prototype", "completed", "Design accepted", "Дизайн принят", "prototype")
     elif prototype.get("head_revision"):
         # A revision exists, but Preview readiness and acceptance are separate.
@@ -105,13 +108,19 @@ def project_builder_activity(workflow: Mapping[str, Any], *, subject_ref: str, c
     auto_status = rows["automation"]["status"]
     build_status = {
         "completed": ("completed", "Implementation recorded", "Реализация зафиксирована"),
-        "failed": ("failed", "Implementation failed", "Ошибка создания"),
-        "cancelled": ("blocked", "Operation stopped", "Создание остановлено"),
+        "failed": ("failed", "Automation failed", "Ошибка автоматизации"),
+        "cancelled": ("blocked", "Automation stopped", "Автоматизация остановлена"),
         "working": ("working", "Creating application", "Создаётся приложение"),
         "running": ("working", "Creating application", "Создаётся приложение"),
-        "queued": ("waiting", "Waiting to create", "Ожидает создания"),
+        "queued": ("waiting", "Automation queued", "Автоматизация в очереди"),
     }.get(auto_status, ("not_started", "Not started", "Не начато") if auto_status == "not_started"
           else ("unknown", "Status not established", "Состояние не установлено"))
+    if current == "build" and auto_status == "not_started":
+        if prototype_status == "not_required" and not rows["automation"]["disabled"]:
+            build_status = ("ready", "Ready to start", "Можно начать создание")
+        elif (prototype_status == "accepted" and change_id and acceptance.get("change_id") == change_id
+              and acceptance.get("revision") == prototype.get("head_revision")):
+            build_status = ("ready", "Design approved · ready to start", "Прототип согласован · можно запустить автоматизацию")
     if clarification_pending and current == "build" and auto_status not in {"completed", "failed", "cancelled"}:
         build_status = ("waiting", "Needs clarification", "Нужны уточнения")
     show("build", *build_status, "automation")
@@ -123,8 +132,10 @@ def project_builder_activity(workflow: Mapping[str, Any], *, subject_ref: str, c
         show("try", "ready", "Private Beta prepared", "Приватная Beta подготовлена", "verification", "trial")
     elif trial_status == "unknown":
         show("try", "unknown", "Trial result unknown", "Результат проверки неизвестен", "verification", "trial")
-    elif trial_status in {"checkpoint", "activating", "prepared"}:
-        show("try", "waiting", "Preparing private Beta", "Подготовка приватной Beta", "verification", "trial")
+    elif trial_status == "checkpoint":
+        show("try", "ready", "Ready to prepare Beta", "Можно подготовить Beta", "verification", "trial")
+    elif trial_status in {"activating", "prepared"}:
+        show("try", "working", "Preparing private Beta", "Готовится приватная Beta", "verification", "trial")
     elif rows["verification"]["status"] == "reviewing":
         show("try", "waiting", "Review verification", "Проверьте результат", "verification", "trial")
     else:

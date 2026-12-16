@@ -1385,10 +1385,10 @@ def test_specification_delta_is_canonical_scoped_and_not_implicitly_accepted(
         )
 
 
-@pytest.mark.parametrize("human_preview", [False, True])
+@pytest.mark.parametrize("review_path", ["delegated_human", "autonomous_agent", "human_wide", "human_no_views"])
 def test_strict_prototype_acceptance_requires_current_behavior_and_visual_evidence(
     workflow_project: tuple[BuilderWorkflowService, Path],
-    human_preview: bool,
+    review_path: str,
 ) -> None:
     service, root = workflow_project
     webui = {
@@ -1511,12 +1511,13 @@ def test_strict_prototype_acceptance_requires_current_behavior_and_visual_eviden
     with pytest.raises(BuilderWorkflowError, match="evidence changed"):
         service.accept_prototype("scenario", "recipes", **browser_report, review_evidence_ref="artifact://other")
     reviewer = {"kind": "human", "id": "user:owner"}
-    if human_preview:
+    if review_path.startswith("human_"):
         from adaos.services.builder.human_review import accept_reviewed_preview, review_plan
 
         plan = review_plan(service, "scenario", "recipes")
         observed = {"operation_id": "preview-exact", "revision": "001", "ui_digest": "sha256:" + "b" * 64,
-                    "viewports": {"wide": {"width": 1440, "height": 680}, "compact": {"width": 390, "height": 460}}}
+                    "viewports": {"wide": {"width": 1440, "height": 680}, "compact": {"width": 390, "height": 460},
+                                  "medium": {"width": 900, "height": 460}}}
         owner = {"status": "ready", "operation_id": "preview-exact", "destination": {
             "expected_scenario_id": "recipes", "expected_revision": "001", "preview_stage": "prototype",
             "expected_ui_digest": observed["ui_digest"],
@@ -1531,16 +1532,23 @@ def test_strict_prototype_acceptance_requires_current_behavior_and_visual_eviden
         with pytest.raises(BuilderWorkflowError, match="checklist changed"):
             accept_reviewed_preview(service, "scenario", "recipes", recorded_preview=observed,
                                     **{**inputs, "plan_digest": "sha256:" + "c" * 64})
-        accepted = accept_reviewed_preview(service, "scenario", "recipes", **inputs, recorded_preview=observed)
-        reference = accepted["acceptance"]["behavior_checks"][0]["evidence_refs"][0]
+        observations = {"wide": observed["viewports"]["wide"]} if review_path == "human_wide" else {}
+        accepted = accept_reviewed_preview(service, "scenario", "recipes", **inputs,
+            recorded_preview={**observed, "viewports": observations})
+        reference = accepted["acceptance"]["owner_review_ref"]
         artifact = ContextControlService(state_dir=service.state_dir).get_artifact(reference)
         assert artifact["schema"] == "adaos.builder.prototype_human_review.v1"
-        assert artifact["viewports"] == observed["viewports"]
-        assert {row["evidence_ref"] for row in accepted["acceptance"]["visual_checks"]} == {reference}
+        assert artifact["viewports"] == observations
+        assert accepted["acceptance"]["behavior_checks"] == []
+        assert {row["breakpoint"]: row["viewport"] for row in accepted["acceptance"]["visual_checks"]} == observations
+        assert service.require_current_prototype_acceptance("scenario", "recipes") == accepted["acceptance"]
     else:
+        if review_path == "autonomous_agent":
+            reviewer = browser_report["reviewer"]
         accepted = service.accept_prototype("scenario", "recipes", **{**browser_report, "reviewer": reviewer},
             review_evidence_ref=proof["ref"])
-    assert accepted["acceptance"]["reviewer"]["id"] == "user:owner"
+        assert "owner_review_ref" not in accepted["acceptance"]
+    assert accepted["acceptance"]["reviewer"] == reviewer
 
     workflow = accepted["workflow"]
     assert workflow["prototype"]["acceptance"]["revision"] == "001"
@@ -1800,6 +1808,7 @@ def test_prototype_acceptance_loads_and_binds_declared_locale_assets(
         }},
         "recorded_preview": {"operation_id": "preview-exact", "revision": "001", "ui_digest": preview_digest,
                              "viewports": {"compact": {"width": 390, "height": 844},
+                                           "medium": {"width": 900, "height": 900},
                                            "wide": {"width": 1440, "height": 900}}},
     }
     retained_locale = changed_locale.read_text(encoding="utf-8")

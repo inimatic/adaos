@@ -12,6 +12,7 @@ from jsonschema import Draft202012Validator
 
 INPUT_DEFINITIONS = {
     "visual.imageCompare": "imageCompareInputs",
+    "visual.intervalTimeline": "intervalTimelineInputs",
     "layout.group": "groupInputs",
     "feedback.taskProgress": "taskProgressInputs",
     "visual.workspacePreview": "workspacePreviewInputs",
@@ -295,11 +296,15 @@ def widget_input_findings(document: Mapping[str, Any]) -> list[dict[str, Any]]:
                             report(at + ".inputs.fieldStack", "fieldStack is an explicit presentation, exclusive with statusStrip.")
                     children = item.get("children")
                     if children is not None:
-                        if item.get("type") != "layout.group" or not isinstance(children, list) or len(children) > 100:
-                            report(at + ".children", "Only layout.group owns children, with at most 100 direct children.")
+                        is_preview = item.get("type") == "visual.workspacePreview"
+                        if item.get("type") not in {"layout.group", "visual.workspacePreview"} or not isinstance(children, list) or len(children) > 100:
+                            report(at + ".children", "Only a group or a Preview can own up to 100 direct children.")
                         else:
                             for i, child in enumerate(children):
-                                widget(child, f"{at}.children[{i}]", level + 1)
+                                child_path = f"{at}.children[{i}]"
+                                if is_preview and (not isinstance(child, Mapping) or child.get("slot") != "header"):
+                                    report(child_path + ".slot", "A Preview child must use the header slot.")
+                                widget(child, child_path, level + 1)
 
                 for index, item in enumerate(value["widgets"]):
                     widget(item, f"{path}.widgets[{index}]", 0)

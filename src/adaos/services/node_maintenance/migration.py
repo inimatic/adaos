@@ -158,8 +158,11 @@ class StorageMigration:
             reasons.append("This recovery owner has no relocation writer and restore adapter")
         if role == "application_recovery":
             from adaos.services.applications.recovery_storage import recovery_adapters_ready
+            from adaos.services.applications.recovery_rotation import RecoveryRotation
             if not recovery_adapters_ready():
                 reasons.append("The running Core has not loaded the recovery writer and restore adapters; apply them at the next planned Core restart")
+            if RecoveryRotation(self.locations.base).has_quarantine():
+                reasons.append("Finish or restore the current Application recovery quarantine before moving its volume")
         if not selected.get("desired_path") or selected["desired_path"] == str(source):
             reasons.append("Save a different desired location first")
         target = self.locations.validate_destination(role, selected.get("desired_path") or str(source))
@@ -261,6 +264,10 @@ class StorageMigration:
             admission = (ApplicationRecoveryStorage(self.locations.base).exclusive()
                          if plan["role"] == "application_recovery" else nullcontext())
             with mutation_lock(lock, timeout_s=2), admission:
+                if plan["role"] == "application_recovery":
+                    from adaos.services.applications.recovery_rotation import RecoveryRotation
+                    if RecoveryRotation(self.locations.base).has_quarantine():
+                        raise ValueError("The Application recovery quarantine changed after migration review")
                 old = read(gate)
                 if old and old.get("status") not in TERMINAL and old["job_id"] != plan_digest:
                     raise ValueError("Another migration owns the source")

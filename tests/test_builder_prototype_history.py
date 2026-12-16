@@ -7,6 +7,43 @@ import pytest
 from adaos.services.builder.prototype_history import PrototypeHistoryService
 
 
+def test_initialize_first_canvas_preserves_the_reviewed_change(tmp_path):
+    from adaos.services.builder.prototype_stage import empty_canvas_widget
+    from adaos.services.builder.workflow import BuilderWorkflowService
+
+    scenarios = tmp_path / 'scenarios'
+    source = scenarios / 'example'
+    source.mkdir(parents=True)
+    (source / 'scenario.yaml').write_text('id: example\nversion: 0.1.0\n', encoding='utf-8')
+    webui = {'schema': 'adaos.webui.v1', 'generated_by': 'scenario_default', 'ui': {'application': {
+        'desktop': {'pageSchema': {'id': 'example', 'widgets': [empty_canvas_widget()]}},
+    }}}
+    path = source / 'webui.json'
+    bytes_before = json.dumps(webui).encode()
+    path.write_bytes(bytes_before)
+    workflow = BuilderWorkflowService(dev_scenarios_root=scenarios, dev_skills_root=tmp_path / 'skills',
+                                      state_dir=tmp_path / 'state')
+    workflow.transition('scenario', 'example', 'plan_change_set', metadata={
+        'change_set_id': 'CH-PM', 'request': 'Plan the launch', 'source_message_ids': ['m.original'],
+        'issues': [{'issue_id': 'pm', 'title': 'Review the launch', 'lane': 'prototype',
+                    'acceptance_criteria': ['The launch plan is visible.']}],
+    })
+    before = workflow.lifecycle_state('scenario', 'example')['change']
+    history = PrototypeHistoryService(workflow)
+
+    assert history.initialize_canvas('example', change_id='another-change', actor='user:owner') is None
+    assert not (source / 'ui_revisions').exists()
+    assert history.initialize_canvas('example', change_id='CH-PM', actor='user:owner') == '001'
+    assert history.initialize_canvas('example', change_id='CH-PM', actor='user:owner') is None
+    state = workflow.lifecycle_state('scenario', 'example')
+    assert state['prototype']['head_revision'] == '001'
+    assert state['prototype']['acceptance'] is None
+    assert state['change']['issues'] == before['issues']
+    assert state['change']['source_message_ids'] == before['source_message_ids']
+    assert history.read('scenario', 'example', '001')['after_webui'] == webui
+    assert path.read_bytes() == bytes_before
+
+
 def history_service(tmp_path, *, current='008'):
     source = tmp_path / 'scenarios' / 'example'
     revisions = source / 'ui_revisions'

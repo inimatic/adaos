@@ -17,6 +17,7 @@ from adaos.services.artifact_pipeline.trial_activation import (
 )
 from adaos.services.skill.runtime_env import SkillRuntimeEnvironment
 from .data_lifecycle import LocalApplicationDataLifecycle, OwnedDataComponent
+from .recovery_storage import ApplicationRecoveryStorage
 from .runtime_channel import ApplicationRuntimeChannel
 from .store import ApplicationStore
 
@@ -736,7 +737,8 @@ def promote_with_local_data(owner, candidate_id, promote):
     if prior_transition:
         webspace_id = prior_transition["intent"]["target"].get("webspace_id")
     if prior_transition and prior_transition.get("completed"):
-        if not result_path.is_file():
+        result = ApplicationRecoveryStorage(lifecycle.private).replay_document(result_path)
+        if result is None:
             raise RuntimeChannelConflict(
                 "Completed Stable adoption has no publication result"
             )
@@ -750,7 +752,6 @@ def promote_with_local_data(owner, candidate_id, promote):
             webspace_id=webspace_id,
             publish=reject_duplicate_publication,
         )
-        result = json.loads(result_path.read_text(encoding="utf-8"))
         return {
             **result,
             "data_transition": transition,

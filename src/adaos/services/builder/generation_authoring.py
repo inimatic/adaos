@@ -42,7 +42,7 @@ def _unaccepted_initial_canvas(workflow, scope, head):
     except (OSError, ValueError):
         return False
     webui = initial["after_webui"]
-    return (webui.get("generated_by") == "builder_skill" and current_revision == revision
+    return (webui.get("generated_by") in {"builder_skill", "scenario_default"} and current_revision == revision
             and is_initial_canvas(webui) and is_initial_canvas(current)
             and _canvas_with_localized_title(current) == _canvas_with_localized_title(webui))
 

@@ -102,6 +102,14 @@ class CheckoutRuntimeSource:
     def identity(self) -> dict[str, str]:
         return {"mode": CHECKOUT_SOURCE_MODE, "repo_root": str(self.repo_root), "python": str(self.python)}
 
+    def runtime_receipt(self, source: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            **self.identity(),
+            "commit": source.get("commit"),
+            "version": source.get("version"),
+            "source_dirty": source.get("source_dirty"),
+        }
+
     def environment(self, base: Mapping[str, str]) -> dict[str, str]:
         env = dict(base)
         for key in (
@@ -129,6 +137,7 @@ class CheckoutRuntimeSource:
 
         A cold start exercises the API import in the serving child. Its
         native dependency and checkout identity checks still run here.
+        The running child supplies the build metadata for its boot.
         """
         started = time.perf_counter()
         resolved = self.resolve(self.repo_root, self.python)
@@ -177,7 +186,7 @@ class CheckoutRuntimeSource:
                     break
             source = payload.get("source") or {}
             if (completed.returncode != 0 or payload.get("ok") is not True
-                    or source.get("mode") != CHECKOUT_SOURCE_MODE or not source.get("commit")
+                    or source.get("mode") != CHECKOUT_SOURCE_MODE
                     or source.get("slot") is not None):
                 # Report import provenance without publishing exception text
                 # or any environment/credential values from the child.
@@ -190,5 +199,4 @@ class CheckoutRuntimeSource:
                 verify_api_import, (native_finished - native_started) * 1000,
                 (finished - native_finished) * 1000, (finished - started) * 1000,
             )
-            return {**resolved.identity(), "commit": source["commit"],
-                    "version": source.get("version"), "source_dirty": source.get("source_dirty")}
+            return resolved.identity()

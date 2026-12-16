@@ -1995,7 +1995,7 @@
         "help_text": { "$ref": "#/$defs/localizedText" },
         "placeholder": { "$ref": "#/$defs/localizedText" },
         "value_type": {
-          "enum": ["short_text", "long_text", "number", "date", "boolean", "choice", "multi_choice", "attachment"]
+          "enum": ["short_text", "long_text", "number", "date", "boolean", "choice", "multi_choice", "attachment", "audio_timeline"]
         },
         "required": { "type": "boolean" },
         "editable": { "type": "boolean" },
@@ -2199,7 +2199,8 @@
       "properties": {
         "source_field_ref": { "$ref": "#/$defs/id" },
         "kind_field_ref": { "type": ["string", "null"] },
-        "poster_field_ref": { "type": ["string", "null"] }
+        "poster_field_ref": { "type": ["string", "null"] },
+        "timeline_field_ref": { "type": ["string", "null"], "description": "Read-only audio_timeline field for the playable source interval of a details view." }
       }
     },
     "relatedRecordPrecondition": {

@@ -37,6 +37,7 @@ from adaos.sdk.core.authoring import bind_authoring_operations as _bind_authorin
 for _module in (issues, lifecycle, review, source_recovery, sources):
     _bind_authoring(_module)
 _bind_authoring(artifacts, observe=("project_source_status", "get_draft"))
+# The publisher lookup may migrate a legacy subnet alias.
 _bind_authoring(applications, exclude=("verify_candidate_access",), observe=(
     "list_planning_applications", "get_work_plan",
     "compare_editions", "read_edition_source", "project_access_contract",
@@ -90,7 +91,9 @@ _bind_authoring(observability, (
     "retain_llm_evidence", "read_llm_evidence", "configure_usd_budget", "usd_budget"),
     observe=("read_llm_evidence", "usd_budget"))
 _bind_authoring(ui_studio, (
-    "create", "benchmark", "propose", "select", "stage", "preview"))
+    "state", "activity_layout_offer",
+    "create", "benchmark", "propose", "select", "stage", "preview"),
+    observe=("state", "activity_layout_offer"))
 # submit_request/candidate_status, conversations and application data runtimes
 # deliberately keep the invoking Trial context and its exact execution package.
 

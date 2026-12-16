@@ -9,6 +9,7 @@ from dataclasses import asdict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from collections.abc import Callable
+from functools import partial
 import hashlib
 from importlib import metadata
 import json
@@ -117,33 +118,35 @@ def _dependency_inventory(distributions) -> list[list[str]]:
     return sorted(rows)
 
 
-def validation_environment() -> dict:
-    """Bind reuse to interpreter, installed dependencies, Core code and config.
+def validation_environment(*, bind_core_inputs: bool = True) -> dict:
+    """Bind test evidence to the selected execution environment.
 
     Core can be an editable checkout: its package version alone is insufficient.
     Do not retain environment values or credentials in an evidence receipt.
     """
     source = Path(__file__).resolve().parents[2]
-    build_configuration = {}
-    if source.parent.name == 'src':
-        from adaos.services.bootstrap_update import core_build_inputs
-        repo = source.parent.parent
-        for path in core_build_inputs(repo):
-            if path.is_file():
-                build_configuration[path.relative_to(repo).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
     config = _process_env()
     distributions = (metadata.distributions() if _TEST_DEPENDENCY_PATHS is None
                      else metadata.distributions(path=_TEST_DEPENDENCY_PATHS))
-    return {"schema": "adaos.project.source_test_environment.v1",
+    environment = {"schema": "adaos.project.source_test_environment.v1",
             "python": sys.version, "interpreter": sys.executable,
-            "platform": platform.platform(), "core_digest": _core_input_digest(source),
-            "core_build_configuration_digest": canonical_payload_digest(build_configuration),
+            "platform": platform.platform(),
             "dependencies": _dependency_inventory(distributions),
             "configuration_digest": canonical_payload_digest(config)}
+    if bind_core_inputs:
+        build_configuration = {}
+        if source.parent.name == 'src':
+            from adaos.services.bootstrap_update import core_build_inputs
+            repo = source.parent.parent
+            for path in core_build_inputs(repo):
+                if path.is_file():
+                    build_configuration[path.relative_to(repo).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+        environment["core_digest"] = _core_input_digest(source)
+        environment["core_build_configuration_digest"] = canonical_payload_digest(build_configuration)
+    return environment
 
 
-def _assert_environment(expected: dict, checkpoint: str) -> None:
-    observed = validation_environment()
+def _assert_environment(expected: dict, observed: dict, checkpoint: str) -> None:
     if observed != expected:
         changed = sorted(key for key in expected.keys() | observed.keys() if expected.get(key) != observed.get(key))
         _LOG.warning("Frozen Project validation inputs changed checkpoint=%s fields=%s", checkpoint, ",".join(changed))
@@ -177,7 +180,8 @@ def _verified_package(row: dict, *, ref: str, identity_key: str, root: Path) -> 
 def validate_restored_project(*, workspace: Path, project_id: str,
                               snapshot_digest: str, state_root: Path,
                               timeout_seconds: int = 600,
-                              max_wall_seconds: int = 3600) -> dict:
+                              max_wall_seconds: int = 3600,
+                              published_release_digest: str | None = None) -> dict:
     """Run every owned test package with an inherited, bounded test allowance.
 
     A successful, unchanged full closure may be reused after restart. Failed,
@@ -199,9 +203,14 @@ def validate_restored_project(*, workspace: Path, project_id: str,
     test_plan = {"schema": "adaos.project.test_plan.v1",
                  "suites": [member["ref"] for member in suites], "complete_suite": True}
     test_env = _process_env()
+    observe_environment = validation_environment
+    if published_release_digest is not None:
+        observe_environment = partial(validation_environment, bind_core_inputs=False)
     identity = {"schema": "adaos.project.source_validation.v1", "project_id": project_id,
                 "source_snapshot_digest": snapshot_digest, "test_plan": test_plan,
-                "environment": validation_environment()}
+                "environment": observe_environment()}
+    if published_release_digest is not None:
+        identity["published_release_digest"] = published_release_digest
     key = canonical_payload_digest(identity).removeprefix("sha256:")
     root = Path(state_root) / "source-validation" / key
     receipt_path = root / "receipt.json"
@@ -252,7 +261,7 @@ def validate_restored_project(*, workspace: Path, project_id: str,
                 raise SourceValidationUnavailable("Frozen test process unavailable; inspect retained private logs") from None
             if capture_project(workspace, project_id).digest != before.digest:
                 raise SourceValidationError("Test package changed its frozen source; its result cannot be reused")
-            _assert_environment(identity['environment'], "package result")
+            _assert_environment(identity['environment'], observe_environment(), "package result")
             row = {"ref": member["ref"], "identity_digest": key,
                    "results": [asdict(r) for r in results.values()], "log": log_name,
                    "log_sha256": hashlib.sha256((root / log_name).read_bytes()).hexdigest()}
@@ -260,7 +269,7 @@ def validate_restored_project(*, workspace: Path, project_id: str,
             atomic_write_json(row_path, row)
             rows.append(row)
         unchanged = capture_project(workspace, project_id).digest == before.digest
-        _assert_environment(identity['environment'], "aggregate")
+        _assert_environment(identity['environment'], observe_environment(), "aggregate")
         passed = (unchanged and bool(rows) and all(row["results"] and
                   all(r["status"] == "passed" for r in row["results"]) for row in rows))
         receipt = {"identity": identity, "status": "passed" if passed else "failed",

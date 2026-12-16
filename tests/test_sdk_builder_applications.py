@@ -364,6 +364,55 @@ def test_builder_application_create_uses_bounded_composition_and_core(monkeypatc
     assert created[0][1]["entrypoints"][0]["presentation"] == "scenario:applications"
 
 
+def test_register_project_draft_reuses_exact_source_and_publisher(monkeypatch, tmp_path: Path) -> None:
+    from adaos.sdk import access
+
+    service = ApplicationService(ApplicationStore(tmp_path))
+    coordinator = ApplicationDevelopmentCoordinator(tmp_path)
+    monkeypatch.setattr(applications, "_application_service", lambda: service)
+    monkeypatch.setattr(applications, "_coordinator", lambda: coordinator)
+    monkeypatch.setattr(applications, "_local_subnet_ref", lambda: "subnet:home")
+    monkeypatch.setattr(access, "require", lambda capability: capability == "applications.develop")
+    monkeypatch.setattr(access, "caller", lambda: {"kind": "user", "id": "owner"})
+    monkeypatch.setattr(access, "invocation", lambda: {"idempotency_key": "draft-request"})
+    monkeypatch.setattr(applications, "publisher_context", lambda: {
+        "publisher_ref": "subnet:home", "display_name": "Home Lab", "subnet_short_ref": "home",
+        "home_zone": "local", "trust_relation": "local", "release_key_ref": "artifact-signing:home:key",
+        "release_key_fingerprint": "sha256:" + "f" * 64,
+    })
+    source = {
+        "id": "product", "manifest_digest": "sha256:" + "e" * 64,
+        "components": {"owned": [{"ref": "scenario:presenter", "role": "primary"}]},
+        "entrypoints": [{"id": "main", "presentation": "scenario:presenter"}],
+        "catalog": {"title": "Product", "description": ""},
+    }
+    monkeypatch.setattr(compositions, "get", lambda project: source)
+    monkeypatch.setattr(compositions, "project_for_component", lambda ref: {
+        "id": "product", "primary_ref": "scenario:presenter",
+    })
+    monkeypatch.setattr(compositions, "create_with_primary_component", lambda *a, **k: pytest.fail("must reuse source"))
+
+    with pytest.raises(ValueError, match="selected primary component"):
+        applications.register_project_draft("product", primary_ref="scenario:other", source_webspace_id="dev1")
+    result = applications.register_project_draft("product", primary_ref="scenario:presenter", source_webspace_id="dev1")
+    assert result["status"] == "succeeded"
+    app = service.store.get_application("product")
+    assert app.visibility == "private" and app.entrypoints[0]["presentation_ref"] == "scenario:presenter"
+    operation = coordinator.get(result["operation_id"])
+    assert operation["intent"]["existing_project_digest"] == source["manifest_digest"]
+    assert applications._replay_development_operation(operation)["duplicate"] is True
+    assert applications.register_project_draft("product", primary_ref="scenario:presenter", source_webspace_id="dev1") == {
+        "status": "succeeded", "application_id": "product",
+    }
+    assert len(coordinator.list("product")) == 1
+    source["manifest_digest"] = "sha256:" + "a" * 64
+    with pytest.raises(ValueError, match="Project changed"):
+        applications._replay_development_operation(operation)
+    monkeypatch.setattr(applications, "_local_subnet_ref", lambda: "subnet:other")
+    with pytest.raises(PermissionError, match="local publisher"):
+        applications.register_project_draft("product", primary_ref="scenario:presenter", source_webspace_id="dev1")
+
+
 def test_create_trial_derives_and_persists_sealed_automation_evidence(
     monkeypatch,
 ) -> None:

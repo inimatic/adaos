@@ -13656,13 +13656,21 @@ Summarize behavior and checks. The worker records results, provenance and commit
         if not manifest_paths:
             return
         baseline = cls._baseline_commit(workspace)
-        from adaos.services.builder.ui_change_authorization import authorized_ui_change
+        from adaos.services.builder.ui_change_authorization import authorized_ui_change, webui_source_revision
         target = dict(assignment.get('target') or {})
         artifacts = dict(dict(assignment.get('realize_request') or {}).get('artifacts') or {})
-        ui_authorization = (authorized_ui_change(assignment.get('constraints') or {},
-            project_id=str(target.get('id') or ''),
-            prototype_revision=_accepted_prototype_revision(artifacts))
-            if target.get('type') == 'scenario' else None)
+        constraints = assignment.get('constraints') or {}
+        ui_authorization = None
+        if target.get('type') == 'scenario' and constraints.get('ui_change_authorization'):
+            scenario_id = str(target.get('id') or '')
+            revision = _accepted_prototype_revision(artifacts)
+            if not revision:
+                webui = f"scenarios/{scenario_id}/webui.json"
+                try:
+                    revision = webui_source_revision(_git(["show", f"{baseline}:{webui}"], cwd=workspace))
+                except (RuntimeError, ValueError, UnicodeError):
+                    revision = ""
+            ui_authorization = authorized_ui_change(constraints, project_id=scenario_id, prototype_revision=revision)
         output = _git(
             ["diff", "--numstat", baseline, "--", *manifest_paths], cwd=workspace
         )

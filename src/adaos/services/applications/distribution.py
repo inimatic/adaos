@@ -132,6 +132,7 @@ class ApplicationDistributionService:
         from adaos.domain.artifact_release import canonical_payload_digest
         if (receipt.get("schema") != "adaos.application.test_acceptance.v1"
                 or receipt.get("status") != "passed"
+                or receipt.get("published_release_digest") != candidate.release_digest
                 or receipt.get("receipt_digest") != canonical_payload_digest(unsigned)
                 or any(receipt.get(key) != getattr(candidate, key)
                        for key in ("candidate_id", "project_id", "package_digest", "release_digest"))):
@@ -650,7 +651,6 @@ class ApplicationDistributionService:
                 if not channels.get("stable"):
                     raise ApplicationDistributionError("public prerelease requires the first stable release")
             candidate, plan = self._candidate_plan(application_id, candidate_id, publisher_ref)
-            test_acceptance = self._require_candidate_tests(candidate)
             bounded_report_ids = tuple(
                 sorted({str(item).strip() for item in addresses_report_ids if str(item).strip()})
             )
@@ -670,7 +670,6 @@ class ApplicationDistributionService:
                 self.prepare_candidate_distribution(candidate_id)
             _, binding = self._provenance(plan)
             operation = self._operation(application_id, candidate, binding)
-            operation["test_acceptance"] = test_acceptance
             release = self._release_projection(
                 application_id, publisher_ref, candidate, plan, binding,
                 bounded_report_ids,
@@ -679,8 +678,9 @@ class ApplicationDistributionService:
                 release,
                 stage="publication" if mode == "prerelease" else "trial",
             )
-            release = self._register_release(release)
             self._ensure_uploaded(operation, plan)
+            operation["test_acceptance"] = self._require_candidate_tests(candidate)
+            release = self._register_release(release)
             publication: dict[str, Any] = {"mode": mode, "release": release.to_dict()}
             if mode == "prerelease":
                 if self.prepare_prerelease_catalog is None:
@@ -776,7 +776,6 @@ class ApplicationDistributionService:
                 }
             if not isinstance(trial, Mapping) or trial.get("status") != "completed":
                 raise ApplicationDistributionError("stable promotion requires a completed Trial publication")
-            operation["test_acceptance"] = self._require_candidate_tests(candidate)
             stable_state = (operation.get("publications") or {}).get("stable")
             stable_already_moved = (
                 channels.get("stable") == candidate.release_digest
@@ -792,6 +791,7 @@ class ApplicationDistributionService:
                         raise ApplicationDistributionError("later stable must promote the exact current prerelease")
             retire_prerelease = trial.get("mode") == "prerelease"
             self._ensure_uploaded(operation, plan)
+            operation["test_acceptance"] = self._require_candidate_tests(candidate)
             try:
                 existing_release = self.applications.store.get_release(application_id, candidate.release_digest)
                 addresses_report_ids = existing_release.addresses_report_ids

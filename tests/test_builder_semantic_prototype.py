@@ -4435,6 +4435,33 @@ def test_media_binding_renders_actual_media_and_resolves_only_explicit_samples()
     assert candidate["resources"][0]["records"][0]["values"][index] == "sample://image"
 
 
+def test_audio_timeline_binding_preserves_source_clock_and_waveform_through_compilation() -> None:
+    brief, semantic = _multi_resource_fixture()
+    candidate = _multi_resource_candidate(semantic)
+    details = next(view for view in candidate["views"] if view["role"] == "details")
+    details["media"] = {"source_field_ref": "evidence", "kind_field_ref": None,
+                        "poster_field_ref": None, "timeline_field_ref": "audio-chart"}
+    resource = candidate["resources"][0]
+    resource["fields"].append({"id": "audio-chart", "label": {"en": "Audio timeline", "ru": "Шкала записи"}, "value_type": "audio_timeline",
+                               "required": False, "editable": False, "options": [], "visible_when": None})
+    source_index = next(i for i, field in enumerate(resource["fields"]) if field["id"] == "evidence")
+    timeline = {"start_ms": 91_000, "end_ms": 92_000, "peaks": [0.2, 0.5, 0.1],
+                "markers": [{"start_ms": 91_200, "end_ms": 91_600}]}
+    for record in resource["records"]:
+        record["values"][source_index] = "https://example.test/recording.mp3"
+        record["values"].append(timeline)
+    compiled = compile_semantic_prototype_candidate(candidate, brief=brief)
+    page = compiled["webui"]["ui"]["application"]["desktop"]["pageSchema"]
+    widget = next(item for item in page["widgets"] if item["id"] == details["id"])
+    assert widget["type"] == "item.details"
+    assert widget["inputs"]["mediaKey"] == "evidence" and widget["inputs"]["mediaTimelineKey"] == "audio-chart"
+    assert compiled["prototype_resources"][0]["records"][0]["audio-chart"] == timeline
+
+    timeline["end_ms"] = timeline["start_ms"]
+    with pytest.raises(BuilderWorkflowError, match="invalid audio_timeline"):
+        compile_semantic_prototype_candidate(candidate, brief=brief)
+
+
 def test_query_empty_proof_has_no_records_and_requires_a_reachable_filter() -> None:
     brief, semantic = _multi_resource_fixture()
     view = semantic["views"][0]

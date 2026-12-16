@@ -828,6 +828,58 @@ def get_review_preview(
         raise HTTPException(status_code=409, detail={"code": "review_preview_unavailable", "message": str(exc)}) from exc
 
 
+class PrototypeViewportRequest(BaseModel):
+    preview_webspace_id: str = Field(min_length=1, max_length=128)
+    revision: str = Field(min_length=1, max_length=128)
+    ui_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    operation_id: str | None = Field(default=None, max_length=128)
+    width: int = Field(strict=True, ge=240, le=10000)
+    height: int = Field(strict=True, ge=240, le=10000)
+
+
+def _prototype_views(request: Request, preview_webspace_id: str, revision: str, ui_digest: str,
+                     operation_id: str | None, *, width: int | None = None, height: int | None = None) -> dict:
+    from adaos.services.builder.human_review import owner_observation, review_viewports, reviewable_preview
+    from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    actor = request.state.adaos_verified_caller
+    if actor.kind != "user":
+        raise HTTPException(status_code=403, detail="prototype_reviewer_required")
+    principal = getattr(request.state, "adaos_desktop_principal", None) or DesktopPrincipal(actor)
+    workbench, workflow = _get_workbench_service(), _get_workflow_service()
+    try:
+        policy = DesktopAccessService()
+        relation = workbench.relationships.require_preview_target(preview_webspace_id)
+        source = relation.source_webspace_id
+        policy.require(principal, source, administer=True)
+        policy.require_attachment(principal, source)
+        policy.require_attachment(principal, preview_webspace_id)
+        preview, plan = reviewable_preview(workbench, workflow, source)
+        evidence = preview["evidence"]
+        if (preview["preview_webspace_id"] != preview_webspace_id or evidence["revision"] != revision
+                or evidence["ui_digest"] != ui_digest or operation_id and evidence["operation_id"] != operation_id):
+            raise ValueError("The Prototype Preview changed. Open the reviewed edition again")
+        observations = review_viewports(workflow.state_dir, source, owner_observation(preview), plan, actor.ref(),
+                                        width=width, height=height)
+        return {"ok": True, "review": observations}
+    except CallerAccessDenied as exc:
+        raise HTTPException(status_code=403, detail="prototype_review_access_denied") from exc
+    except (ValueError, BuilderWorkflowError) as exc:
+        raise HTTPException(status_code=409, detail={"code": "prototype_review_unavailable", "message": str(exc)}) from exc
+
+
+@router.get("/workbench/prototype-views")
+def get_reviewed_prototype_views(request: Request, preview_webspace_id: str, revision: str,
+                                 ui_digest: str, operation_id: str | None = None) -> dict:
+    return _prototype_views(request, preview_webspace_id, revision, ui_digest, operation_id)
+
+
+@router.post("/workbench/prototype-views")
+def record_reviewed_prototype_view(request: Request, body: PrototypeViewportRequest) -> dict:
+    return _prototype_views(request, **body.model_dump())
+
+
 @router.get("/workbench/context-inspector")
 def get_workbench_context_inspector(
     webspace_id: str | None = None,

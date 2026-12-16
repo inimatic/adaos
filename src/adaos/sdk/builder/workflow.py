@@ -440,19 +440,28 @@ def confirm_prototype_review(object_type: str, object_id: str, *, plan_digest: s
                              preview_review: Mapping[str, Any]) -> dict[str, Any]:
     """Record the current user's checks of an exact live Preview."""
     from adaos.sdk import access
-    from adaos.sdk.builder.preview import inspection_projection
+    from adaos.sdk.builder.preview import canonical_source_webspace_id, inspection_projection
     from adaos.sdk.core.authoring import _require_authoring_access
-    from adaos.services.builder.human_review import accept_reviewed_preview
+    from adaos.services.builder.human_review import accept_reviewed_preview, preview_identity, review_plan, review_viewports
+    from adaos.services.builder.workflow import BuilderWorkflowError
 
     _require_authoring_access(effect="mutate")
     actor = access.current_user()
     room = str((access.invocation() or {}).get("webspace_id") or "").strip()
     if not actor or not room:
         raise PermissionError("Prototype confirmation requires an authenticated user and desktop")
-    return accept_reviewed_preview(_service(), object_type, object_id,
-        reviewer={"id": "user:" + actor["id"], "kind": "human"}, plan_digest=plan_digest,
-        confirmed=confirmed, recorded_preview=preview_review,
-        owner_preview=inspection_projection(object_id, source_webspace_id=room))
+    owner_preview = inspection_projection(object_id, source_webspace_id=room)
+    if owner_preview.get("status") != "ready":
+        raise BuilderWorkflowError("Open this exact Prototype in Preview before confirming it")
+    if any(preview_review.get(key) != value for key, value in preview_identity(owner_preview).items()):
+        raise BuilderWorkflowError("The confirmed views belong to another Preview")
+    service = _service()
+    reviewer = "user:" + actor["id"]
+    plan = review_plan(service, object_type, object_id)
+    recorded = review_viewports(service.state_dir, canonical_source_webspace_id(room), owner_preview, plan, reviewer)
+    return accept_reviewed_preview(service, object_type, object_id,
+        reviewer={"id": reviewer, "kind": "human"}, plan_digest=plan_digest,
+        confirmed=confirmed, recorded_preview=recorded, owner_preview=owner_preview)
 
 
 def accept_prototype(

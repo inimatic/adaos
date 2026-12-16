@@ -21,7 +21,7 @@ from adaos.domain.invocation import (
 from adaos.domain.personalization_access import ScopeRef, SubjectRef
 from adaos.sdk import access
 from adaos.sdk.builder import applications as builder_applications
-from adaos.sdk.builder import automation, preview, project_catalog, workflow
+from adaos.sdk.builder import automation, preview, project_catalog, ui_studio, workflow
 from adaos.sdk.core import authoring
 from adaos.sdk.developer import compositions, projects
 from adaos.services.agent_context import get_ctx, use_ctx
@@ -236,6 +236,19 @@ def test_beta_access_review_can_read_saved_automation_evidence(authoring_case, m
         result = automation.trial_verification_evidence(object_type="scenario", object_id="fixture")
         assert result == {"status": "ready", "task_id": "task-fixture"}
         assert get_ctx() is case.trial
+
+
+def test_trial_can_read_ui_studio_for_the_selected_scenario(authoring_case):
+    case = authoring_case()
+
+    with accepted(case):
+        state = ui_studio.state("scenario", "fixture")
+        assert state["project_ref"] == "scenario:fixture"
+        assert state["status"] == "not_started"
+        assert ui_studio.activity_layout_offer("scenario", "fixture") is None
+        assert get_ctx() is case.trial
+        with pytest.raises(CallerAccessDenied, match="effect_ceiling"):
+            ui_studio.create({})
 
 
 def test_legacy_beta_preparation_from_admitted_external_write(authoring_case, monkeypatch):

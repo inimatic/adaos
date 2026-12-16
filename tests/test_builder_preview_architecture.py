@@ -122,6 +122,41 @@ def test_candidate_materialization_falls_back_from_dormant_self_host(tmp_path):
     assert service.resolve_candidate_materialization_host("desktop-dev") == "desktop-dev"
 
 
+@pytest.mark.asyncio
+async def test_automation_observation_uses_the_parent_of_a_self_hosting_preview(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+
+    from adaos.apps.api import node_api
+
+    registry = WebspaceRelationshipRegistry(_Sql(tmp_path / "relations.db"))
+    registry.sql.workspace("dev1")
+    relation, _ = registry.ensure("dev1", purpose=BUILDER_SELF_HOST, scenario_id="builder")
+    preview = relation.target_webspace_id
+    registry.sql.workspace(preview, kind="dev", scenario="recipes")
+    service = BuilderWorkbenchService(state_dir=tmp_path / "state", relationship_registry=registry)
+    service.set_preview_target(source_webspace_id="dev1", target={
+        "object_type": "scenario", "object_id": "builder", "scenario_id": "builder",
+        "stage": "automation", "revision": "task.validated", "follow_active": False,
+    })
+    assert service.resolve_source_webspace_id(preview) == preview
+
+    monkeypatch.setattr(BuilderWorkbenchService, "from_context", lambda: service)
+    monkeypatch.setattr(node_api, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(node_api, "describe_webspace_rebuild_state", lambda _: {"status": "idle"})
+
+    async def observe(source, revision="task.validated"):
+        return await node_api.node_yjs_builder_materialization_observe(
+            preview, node_api.BuilderRevisionMaterializationRequest(
+                scenario_id="builder", revision=revision, preview_stage="automation", source_webspace_id=source,
+            ),
+        )
+
+    assert (await observe("dev1"))["status"] == "not_observed"
+    for source, revision in ((preview, "task.validated"), ("dev1", "task.previous")):
+        with pytest.raises(HTTPException, match="builder_preview_target_changed"):
+            await observe(source, revision)
+
+
 def test_exact_builder_self_preview_requires_its_own_paired_host_and_scenario(tmp_path, monkeypatch):
     from adaos.services.builder.workflow import BuilderWorkflowService
 

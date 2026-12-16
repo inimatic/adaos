@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from typing import Callable
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 import hashlib
 import json
@@ -24,6 +24,7 @@ import uuid
 from adaos.domain.relational_storage import RelationalMigration
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock, replace_with_retry, sync_directory
 from .recovery_storage import ApplicationRecoveryStorage, recovery_access
+from .recovery_budget import reserve_recovery
 
 
 _SCHEMA_LOCKS_GUARD = threading.Lock()
@@ -96,7 +97,8 @@ def _integrity(connection: sqlite3.Connection, *, deadline: float | None = None)
 
 
 def _backup(source: Path, target: Path, *, policy: SQLiteTransitionPolicy = DEFAULT_POLICY,
-            deadline: float | None = None, admit_write: Callable[[Path, int], None] | None = None) -> None:
+            deadline: float | None = None, admit_write: Callable[[Path, int], None] | None = None,
+            recovery_storage: ApplicationRecoveryStorage | None = None) -> None:
     deadline = deadline if deadline is not None else time.monotonic() + policy.operation_timeout_seconds
 
     def progress(_status, remaining, total):
@@ -117,12 +119,17 @@ def _backup(source: Path, target: Path, *, policy: SQLiteTransitionPolicy = DEFA
             raise OSError("Insufficient free disk space for the SQLite snapshot and reserve")
         if admit_write is not None:
             admit_write(target, _backup_write_envelope(target, admitted_source_bytes, page_size))
-        _integrity(original, deadline=deadline)
-        with closing(sqlite3.connect(target, timeout=1)) as copied:
-            original.backup(copied, pages=256, progress=progress, sleep=0.01)
-            _integrity(copied, deadline=deadline)
-        if admit_write is not None:
-            admit_write(target, 0)
+        reservation = (reserve_recovery(recovery_storage, target,
+                                        _backup_write_envelope(target, admitted_source_bytes, page_size))
+                       if recovery_storage is not None and target.is_relative_to(recovery_storage.logical_root)
+                       else nullcontext())
+        with reservation:
+            _integrity(original, deadline=deadline)
+            with closing(sqlite3.connect(target, timeout=1)) as copied:
+                original.backup(copied, pages=256, progress=progress, sleep=0.01)
+                _integrity(copied, deadline=deadline)
+            if admit_write is not None:
+                admit_write(target, 0)
     with target.open("r+b") as stream:
         os.fsync(stream.fileno())
 
@@ -268,7 +275,9 @@ class SQLiteDataTransition:
             raise ValueError("Snapshot requires distinct existing source and private destination")
         identity = {"kind": "snapshot", "operation_key": operation_key,
                     "source": str(source.relative_to(self.root))}
-        return self._build(destination, identity, lambda target: _backup(source, target, policy=self.policy, admit_write=self.admit_write))
+        return self._build(destination, identity, lambda target: _backup(
+            source, target, policy=self.policy, admit_write=self.admit_write,
+            recovery_storage=ApplicationRecoveryStorage(self.root)))
 
     @recovery_access
     def migrate(self, snapshot: Path, destination: Path, *, snapshot_digest: str,
@@ -284,12 +293,16 @@ class SQLiteDataTransition:
 
         def build(target):
             deadline = time.monotonic() + self.policy.operation_timeout_seconds
-            _backup(snapshot, target, policy=self.policy, deadline=deadline, admit_write=self.admit_write)
+            storage = ApplicationRecoveryStorage(self.root)
+            _backup(snapshot, target, policy=self.policy, deadline=deadline, admit_write=self.admit_write,
+                    recovery_storage=storage)
             if self.admit_write is not None:
                 # A declared migration may grow to its cap and needs rollback
                 # journal space as well; do not infer safety from source size.
                 self.admit_write(target, self.policy.max_database_bytes)
-            with closing(sqlite3.connect(target, isolation_level=None)) as connection:
+            growth = _MAX_MIGRATION_GROWTH_BYTES if ordered else 0
+            with reserve_recovery(storage, target, growth + 2 * target.stat().st_size), \
+                    closing(sqlite3.connect(target, isolation_level=None)) as connection:
                 page_size = connection.execute("PRAGMA page_size").fetchone()[0]
                 existing_pages = connection.execute("PRAGMA page_count").fetchone()[0]
                 growth_pages = (_MAX_MIGRATION_GROWTH_BYTES + page_size - 1) // page_size

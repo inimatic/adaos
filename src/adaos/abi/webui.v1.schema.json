@@ -202,9 +202,32 @@
     },
     "tableDisplayInputs": {
       "type": "object", "additionalProperties": true,
-      "properties": {"columns": {"if": {"type": "array"}, "then": {"items": {
+      "properties": {"timedText": {"$ref": "#/$defs/timedTextRows"}, "serverSearch": {"type": "boolean"}, "columns": {"if": {"type": "array"}, "then": {"items": {
         "if": {"type": "object"}, "then": {"properties": {"valueLabelI18n": {"$ref": "#/$defs/choiceValueLabelTexts"}}}
       }}}}
+    },
+    "timedTextRows": {
+      "type": "object", "additionalProperties": false,
+      "required": ["timeKey", "textKey"],
+      "properties": {
+        "timeKey": {"$ref": "#/$defs/fieldPath"}, "textKey": {"$ref": "#/$defs/fieldPath"},
+        "speakerKey": {"$ref": "#/$defs/fieldPath"}, "badgeKey": {"$ref": "#/$defs/fieldPath"},
+        "startKey": {"$ref": "#/$defs/fieldPath"}, "endKey": {"$ref": "#/$defs/fieldPath"},
+        "positionStateKey": {"$ref": "#/$defs/fieldPath"},
+        "scrollTargetKey": {"$ref": "#/$defs/fieldPath"}
+      },
+      "dependentRequired": { "positionStateKey": ["startKey", "endKey"] }
+    },
+    "intervalTimelineInputs": {
+      "type": "object", "additionalProperties": false,
+      "required": ["positionStateKey"],
+      "properties": {
+        "positionStateKey": {"$ref": "#/$defs/fieldPath"},
+        "selectedLaneStateKey": {"$ref": "#/$defs/fieldPath"},
+        "selectedRangeStateKey": {"$ref": "#/$defs/fieldPath"},
+        "anchorLaneStateKey": {"$ref": "#/$defs/fieldPath"},
+        "showRanges": {"type": "boolean"}
+      }
     },
     "i18nDataParameter": {
       "oneOf": [
@@ -705,6 +728,7 @@
         "visual.imageCompare",
         "visual.metricTile",
         "visual.metricChart",
+        "visual.intervalTimeline",
         "visual.geoMap",
         "visual.municipalMap",
         "visual.multiMetricArc",
@@ -1107,10 +1131,12 @@
           }
         },
         {"if": {"properties": {"type": {"const": "visual.imageCompare"}}}, "then": {"properties": {"inputs": {"$ref": "#/$defs/imageCompareInputs"}}}},
+        {"if": {"properties": {"type": {"const": "visual.intervalTimeline"}}}, "then": {"required": ["dataSource", "inputs"], "properties": {"inputs": {"$ref": "#/$defs/intervalTimelineInputs"}}}},
         {"if": {"properties": {"type": {"const": "layout.group"}}}, "then": {"properties": {"inputs": {"$ref": "#/$defs/groupInputs"}}}},
         {"if": {"properties": {"type": {"const": "feedback.taskProgress"}}}, "then": {"properties": {"inputs": {"$ref": "#/$defs/taskProgressInputs"}}}},
         {"if": {"required": ["inputs"], "properties": {"type": {"const": "ui.chat"}, "inputs": {"required": ["draftOnly"]}}}, "then": {"properties": {"inputs": {"$ref": "#/$defs/chatInputs"}}}},
-        {"if": {"not": {"properties": {"type": {"const": "layout.group"}}}}, "then": {"not": {"required": ["children"]}}}
+        {"if": {"properties": {"type": {"const": "visual.workspacePreview"}}}, "then": {"properties": {"children": {"items": {"required": ["slot"], "properties": {"slot": {"const": "header"}}}}}}},
+        {"if": {"not": {"properties": {"type": {"enum": ["layout.group", "visual.workspacePreview"]}}}}, "then": {"not": {"required": ["children"]}}}
       ]
     },
 
@@ -1630,7 +1656,8 @@
         {"if": {"properties": {"type": {"const": "visual.imageCompare"}}}, "then": {"properties": {"inputs": {"$ref": "#/$defs/imageCompareInputs"}}}},
         {"if": {"properties": {"type": {"const": "layout.group"}}}, "then": {"properties": {"inputs": {"$ref": "#/$defs/groupInputs"}}}},
         {"if": {"properties": {"type": {"const": "feedback.taskProgress"}}}, "then": {"properties": {"inputs": {"$ref": "#/$defs/taskProgressInputs"}}}},
-        {"if": {"not": {"properties": {"type": {"const": "layout.group"}}}}, "then": {"not": {"required": ["children"]}}}
+        {"if": {"properties": {"type": {"const": "visual.workspacePreview"}}}, "then": {"properties": {"children": {"items": {"required": ["slot"], "properties": {"slot": {"const": "header"}}}}}}},
+        {"if": {"not": {"properties": {"type": {"enum": ["layout.group", "visual.workspacePreview"]}}}}, "then": {"not": {"required": ["children"]}}}
       ]
     },
 
@@ -1712,8 +1739,9 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "surface": { "enum": ["plain", "outlined", "card", "emphasized"] },
+        "surface": { "enum": ["plain", "outlined", "card", "emphasized", "document"] },
         "headingSize": { "enum": ["compact", "section", "page"] },
+        "descriptionPlacement": { "enum": ["body", "header"], "description": "Place short supporting copy under its heading in a shared header." },
         "description": { "type": "string", "maxLength": 1200 },
         "description_i18n": { "$ref": "#/$defs/i18nTextSpec" },
         "advice": { "type": "string", "maxLength": 1200, "description": "Supplemental help, separate from essential description. The renderer may disclose it locally at constrained width." },
@@ -1723,6 +1751,7 @@
             "row",
             "stack",
             "grid",
+            "split",
             "section",
             "disclosure"
           ]
@@ -1774,7 +1803,7 @@
         "viewportReviewStateKey": {
           "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$",
           "not": { "enum": ["constructor", "prototype"] },
-          "description": "Opt in to compact and wide manual viewport review for the exact live Preview. Store the user's confirmed dimensions under this page state key. The data do not admit an application or change its lifecycle."
+          "description": "Opt in to the Core-supported manual review widths for the exact live Preview. This page state key records observed dimensions independently of any lifecycle decision."
         }
       },
       "oneOf": [
@@ -3081,6 +3110,11 @@
         "fields": { "type": "array", "items": { "type": "object", "additionalProperties": true,
           "properties": {"unobservedText": {"type": "string"}, "unobservedText_i18n": {"$ref": "#/$defs/i18nTextSpec"},
             "valueLabelI18n": {"$ref": "#/$defs/choiceValueLabelTexts"}} } },
+        "mediaTimelineKey": { "$ref": "#/$defs/fieldPath", "description": "Optional path to the selected audio record's adaos.ui.audio_timeline.v1 value. Requires mediaKey. Shows a waveform, timed marks, absolute seek and local transport controls." },
+        "mediaSeekStateKey": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$", "description": "Page-state input with an absolute timestamp in milliseconds, or null. Seeks within the loaded audio timeline locally." },
+        "mediaFocusStateKey": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$", "description": "Page-state input range {start_ms,end_ms} on the audio timeline. Highlights the selected interval and uses it for repeat." },
+        "mediaPositionStateKey": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$", "description": "Page-state output for the current position in milliseconds, emitted at 200 ms intervals. Keep this key out of the media read parameters." },
+        "mediaTransportActions": { "type": "boolean", "description": "Place declared details commands alongside the audio transport controls." },
         "imageKey": { "$ref": "#/$defs/fieldPath" },
         "initialsKey": { "$ref": "#/$defs/fieldPath" },
         "imageAltKey": { "$ref": "#/$defs/fieldPath" },
@@ -3091,6 +3125,8 @@
         }
       },
       "allOf": [{ "if": { "required": ["selectionMatch"] }, "then": { "required": ["selectedStateKey"] } },
+        { "if": { "required": ["mediaTimelineKey"] }, "then": { "required": ["mediaKey"], "properties": { "mediaKey": { "$ref": "#/$defs/fieldPath" } } } },
+        { "if": { "anyOf": [{ "required": ["mediaSeekStateKey"] }, { "required": ["mediaFocusStateKey"] }, { "required": ["mediaPositionStateKey"] }, { "required": ["mediaTransportActions"] }] }, "then": { "required": ["mediaTimelineKey"] } },
         {"not": {"required": ["statusStrip", "fieldStack"]}},
         {"if": {"required": ["presentation"], "properties": {"presentation": {"const": "reading"}}},
          "then": {"not": {"anyOf": [{"required": ["statusStrip"]}, {"required": ["fieldStack"]}]}}},
@@ -3315,6 +3351,8 @@
         "helpText": { "type": "string" },
         "hint": { "type": "string" },
         "placeholder": { "type": "string" },
+        "fillFromState": { "type": "object", "additionalProperties": false, "required": ["key", "label"],
+          "properties": { "key": { "$ref": "#/$defs/fieldPath" }, "label": { "type": "string", "minLength": 1 } } },
         "content": { "type": "string" },
         "text": { "type": "string" },
         "body": { "type": "string" },

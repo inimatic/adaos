@@ -237,6 +237,12 @@ class ApplicationLifecycleOperations:
 
     def _reference_index(self, candidate_ids, *, activations=None, ignore_operation=None,
                          selected_editions=None) -> dict[str, list[str]]:
+        return self.reference_index(self.state, self.workspace, self.store, candidate_ids, activations=activations,
+                                    ignore_operation=ignore_operation, selected_editions=selected_editions)
+
+    @staticmethod
+    def reference_index(state, workspace, store, candidate_ids, *, activations=None, ignore_operation=None,
+                        selected_editions=None, as_of=None) -> dict[str, list[str]]:
         """One metadata scan per inventory page; mutations always take a fresh scan."""
         import re
         refs = {candidate_id: [] for candidate_id in candidate_ids}
@@ -244,13 +250,13 @@ class ApplicationLifecycleOperations:
         if not refs:
             return refs
         if selected_editions is None:
-            selected_editions = self.store.list_selected_runtime_editions()
+            selected_editions = store.list_selected_runtime_editions()
         for selection in selected_editions:
             candidate_id = targets.get(selection.runtime_root_ref)
             if candidate_id:
                 refs[candidate_id].append(f"selected_edition:{selection.application_id}")
         # Pending transitions can reference an unselected target or rollback source.
-        root = self.state / "applications/runtime_channels"
+        root = state / "applications/runtime_channels"
         for path in root.glob("*.sqlite3"):
             with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.25)) as db:
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE name='transitions'").fetchone():
@@ -262,15 +268,16 @@ class ApplicationLifecycleOperations:
                         for root_ref, candidate_id in targets.items():
                             if root_ref in intent:
                                 refs[candidate_id].append(f"pending_transition:{operation_id}")
-        store = TrialActivationStore(self.state / "artifact_pipeline/trial-activations")
-        activations = store.list_all() if activations is None else activations
+        activation_store = TrialActivationStore(state / "artifact_pipeline/trial-activations")
+        if activations is None:
+            activations = activation_store.list_all()
         by_id = {}
         for other in activations:
             other_id = str((other.get("candidate_ref") or {}).get("candidate_id") or "")
             if not other_id:
                 continue
             by_id[other_id] = other
-            other_root = trial_workspace_root(self.workspace, other_id)
+            other_root = trial_workspace_root(workspace, other_id)
             marker = other.get("lifecycle_deletion")
             if marker:
                 operation_id = str(marker.get("operation_id") or "")
@@ -279,7 +286,7 @@ class ApplicationLifecycleOperations:
                         if candidate_id != other_id:
                             refs[candidate_id].append(f"unresolved_archive:{other_id}")
                     continue
-                other_root = self.state / "artifact_pipeline/trial-deletions" / operation_id / "runtime"
+                other_root = state / "artifact_pipeline/trial-deletions" / operation_id / "runtime"
                 if not other_root.is_dir() or other_root.absolute() != other_root.resolve():
                     for candidate_id in refs:
                         if candidate_id != other_id:
@@ -293,14 +300,17 @@ class ApplicationLifecycleOperations:
                 candidate_id = targets.get(source.get("runtime_root_ref"))
                 if candidate_id and candidate_id != other_id:
                     refs[candidate_id].append(f"retained_data_source:{other_id}")
-        for op in self.store.list_operations():
+        for op in store.list_operations():
             if op.operation_id != ignore_operation and op.status in {"planned", "applying", "unknown", "reconciling"}:
+                expiry = op.plan.get("expires_at")
+                if as_of is not None and op.status == "planned" and expiry and datetime.fromisoformat(expiry) <= as_of:
+                    continue
                 intent = json.dumps(op.plan)
                 for candidate_id in refs:
                     if candidate_id in intent:
                         refs[candidate_id].append(f"operation:{op.operation_id}")
         for candidate_id in refs:
-            activation = by_id.get(candidate_id) or store.load(candidate_id) or {}
+            activation = by_id.get(candidate_id) or activation_store.load(candidate_id) or {}
             if activation.get("retention_holds") or activation.get("legal_hold"):
                 refs[candidate_id].append("explicit_retention_hold")
         return {candidate_id: sorted(set(values)) for candidate_id, values in refs.items()}
@@ -667,6 +677,11 @@ class ApplicationLifecycleOperations:
                     except (OSError, ValueError, RuntimeError, sqlite3.Error):
                         retained = {"unconfirmed": True}
                     if retained is None or retained.get("aborted"):
+                        from .recovery_budget import RecoveryCapacityError
+                        if isinstance(exc, RecoveryCapacityError):
+                            return self.service._transition_operation(applying, "failed", result={"ok": False,
+                                "error": {"code": "RecoveryCapacityDeferred", "required_bytes": exc.required_bytes,
+                                          "available_bytes": exc.available_bytes}}).to_dict()
                         return self.service._transition_operation(applying, "failed", result={"ok": False,
                             "error": {"code": "RuntimeSelectionPreconditionFailed", "type": type(exc).__name__}}).to_dict()
                 result = dict(applying.result)
@@ -728,7 +743,7 @@ class ApplicationLifecycleOperations:
         return release
 
     def _preflight_finalization(self, operation):
-        """Verify the exact Beta, Workspace and test evidence before publication effects."""
+        """Verify the exact Beta and test the published package before Stable cutover."""
         from .publication_readiness import verify_candidate_publication_tests
         from .trial_runtime import reviewed_beta_runtime
 

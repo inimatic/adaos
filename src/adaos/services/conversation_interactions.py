@@ -1685,7 +1685,13 @@ def submit_response(
     semantic = _validate(INTERACTION_SCHEMA, interaction)
     if transport_verified is False and _is_frozen_semantic_options(semantic):
         raise ConversationInteractionError("semantic options require a verified conversation transport")
-    if (semantic.get("metadata", {}).get("decision_authority") or {}).get("kind") == "domain_record":
+    domain_record = (semantic.get("metadata", {}).get("decision_authority") or {}).get("kind") == "domain_record"
+    prototype_review = False
+    if domain_record and semantic["owner"] == "core:builder-prototype-review":
+        from adaos.services.builder.prototype_review_actions import owns, validate_decision
+
+        prototype_review = owns(semantic)
+    if domain_record and not prototype_review:
         raise ConversationInteractionError("Open the reviewed result to record a verdict with its owner")
     timestamp = now or _now()
     request_digest = "sha256:" + hashlib.sha256(
@@ -1892,6 +1898,9 @@ def submit_response(
         # A plain reply can point back to the question. Recording it as a
         # rejected answer would invalidate the buttons the user can still use.
         raise TrustedChoiceRequired("Choose an action on the current question to record your decision")
+    if prototype_review:
+        validate_decision(semantic, actor_id, resolved_action, verified=bool(action_token) and transport_verified is not False,
+                          locale=str(((presentation or {}).get("metadata") or {}).get("locale") or "en"))
     valid, missing, reason = _validate_response_values(semantic, response_values)
     response_status = "partial" if valid and missing else ("answered" if valid else "rejected")
     response_metadata = copy.deepcopy(dict(metadata or {}))

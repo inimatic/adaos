@@ -2649,6 +2649,7 @@ async def _runtime_context(app: FastAPI):
     _schedule_startup_tail(_recover_personal_inference(), name="runtime-personal-inference-recovery")
 
     async def _recover_builder_reviews() -> None:
+        from adaos.services.builder.prototype_review_actions import reconcile as reconcile_prototype_reviews
         from adaos.services.component_updates import ComponentUpdateService
         await _wait_for_runtime_boot_task()
         ctx = get_ctx()
@@ -2669,6 +2670,10 @@ async def _runtime_context(app: FastAPI):
                     recover = False
                 except Exception:
                     logging.getLogger("adaos.builder.reviews").exception("Trial review recovery will retry")
+                try:
+                    await asyncio.to_thread(reconcile_prototype_reviews, ctx)
+                except Exception:
+                    logging.getLogger("adaos.builder.reviews").exception("Prototype review recovery will retry")
             await asyncio.sleep(30)
 
     _schedule_startup_tail(_recover_builder_reviews(), name="runtime-builder-review-delivery")

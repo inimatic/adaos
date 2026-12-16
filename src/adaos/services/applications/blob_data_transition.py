@@ -12,6 +12,7 @@ import uuid
 
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from .recovery_storage import ApplicationRecoveryStorage, recovery_access
+from .recovery_budget import reserve_recovery
 
 
 MAX_BLOB_OBJECT_BYTES = 512 * 1024 * 1024
@@ -132,15 +133,28 @@ class BlobDataTransition:
             destination.parent.mkdir(parents=True, exist_ok=True)
             temporary = self._path(destination.parent / f".{destination.name}.{uuid.uuid4().hex}.staging")
             started = time.monotonic()
+            original = self.inventory(source)
             try:
-                temporary.mkdir()
-                if source is not None:
-                    for entry in self.inventory(source)["entries"]:
+                storage = ApplicationRecoveryStorage(self.root)
+                with reserve_recovery(storage, destination, original["bytes"] + 65536 + 4096 * original["objects"]):
+                    temporary.mkdir()
+                    for entry in original["entries"]:
                         relative = Path(str(entry["path"]))
                         target = temporary / relative
                         target.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(source / relative, target)
+                        with (source / relative).open("rb") as stream, target.open("xb") as output:
+                            remaining = entry["bytes"]
+                            while remaining:
+                                block = stream.read(min(remaining, 1024**2))
+                                if not block:
+                                    raise ValueError("Blob source changed during snapshot")
+                                output.write(block)
+                                remaining -= len(block)
+                            if stream.read(1):
+                                raise ValueError("Blob source grew beyond its recovery reservation")
                 staged = self.inventory(temporary)
+                if staged["digest"] != original["digest"]:
+                    raise ValueError("Blob source changed during snapshot")
                 receipt = {
                     "ok": True,
                     "identity": identity,

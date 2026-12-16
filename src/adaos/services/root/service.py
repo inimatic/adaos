@@ -3231,6 +3231,11 @@ class RootDeveloperService:
             "replaces_candidate_id": stale_candidate_id,
         }
 
+    def publish_candidate_package(self, candidate_id: str, *, release_digest: str) -> str:
+        """Publish an immutable release plan and its packages before Application tests."""
+        publication = self._artifact_publication_service(self._load_config(), migrate_legacy_layouts=False)
+        return publication.publish_candidate_package(candidate_id, release_digest=release_digest)
+
     def promote_artifact_candidate(
         self,
         candidate_id: str,
@@ -3244,8 +3249,8 @@ class RootDeveloperService:
             raise RootServiceError("Candidate publication was not approved")
         publication = self._artifact_publication_service(self._load_config())
         publication.preflight_candidate_publication(candidate_id)
-        from adaos.services.applications.test_acceptance import qualify_candidate_tests
-        qualify_candidate_tests(self.ctx, publication.candidate_store.load(candidate_id))
+        from adaos.services.applications.test_acceptance import require_candidate_test_acceptance
+        require_candidate_test_acceptance(self.ctx, publication.candidate_store.load(candidate_id))
         publication.prepare_candidate_public_source(candidate_id)
         return promote_with_local_data(self.ctx, candidate_id, lambda: self._promote_artifact_candidate_source(
             candidate_id, permission_decision=permission_decision))

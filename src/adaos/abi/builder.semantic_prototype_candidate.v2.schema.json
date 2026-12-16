@@ -1915,8 +1915,21 @@
     "fieldValue": {
       "anyOf": [
         { "$ref": "#/$defs/scalar" },
-        { "type": "array", "maxItems": 20, "items": { "type": "string" } }
+        { "type": "array", "maxItems": 20, "items": { "type": "string" } },
+        { "$ref": "#/$defs/audioTimelineValue" }
       ]
+    },
+    "audioTimelineValue": {
+      "type": "object", "additionalProperties": false, "required": ["start_ms", "end_ms", "peaks"],
+      "properties": {
+        "start_ms": { "type": "integer" },
+        "end_ms": { "type": "integer" },
+        "peaks": { "type": "array", "items": { "type": "number" } },
+        "markers": { "type": "array", "items": {
+          "type": "object", "additionalProperties": false, "required": ["start_ms", "end_ms"],
+          "properties": { "start_ms": { "type": "integer" }, "end_ms": { "type": "integer" } }
+        } }
+      }
     },
     "localizedText": {
       "type": "object",
@@ -2022,7 +2035,7 @@
         "label": { "$ref": "#/$defs/localizedText" },
         "help_text": { "anyOf": [{ "$ref": "#/$defs/localizedText" }, { "type": "null" }] },
         "placeholder": { "anyOf": [{ "$ref": "#/$defs/localizedText" }, { "type": "null" }] },
-        "value_type": { "type": "string", "enum": ["short_text", "long_text", "markdown", "number", "date", "boolean", "choice", "multi_choice", "attachment", "attachments"] },
+        "value_type": { "type": "string", "enum": ["short_text", "long_text", "markdown", "number", "date", "boolean", "choice", "multi_choice", "attachment", "attachments", "audio_timeline"] },
         "required": { "type": "boolean" },
         "editable": { "type": "boolean" },
         "options": { "type": "array", "maxItems": 24, "items": { "$ref": "#/$defs/option" } },
@@ -2231,9 +2244,10 @@
       "properties": {
         "source_field_ref": { "$ref": "#/$defs/id" },
         "kind_field_ref": { "type": ["string", "null"] },
-        "poster_field_ref": { "type": ["string", "null"] }
+        "poster_field_ref": { "type": ["string", "null"] },
+        "timeline_field_ref": { "type": ["string", "null"], "description": "Read-only audio_timeline field for the playable source interval of a details view." }
       },
-      "description": "Details: render image/video/audio from a declared source field, with optional kind (image/video/audio) and poster fields. Collections: show source as a cover image. Null means text-only; a filename alone is not a viewer."
+      "description": "Details: render image/video/audio from a declared source field, with optional kind and poster fields. An audio timeline also binds timeline_field_ref from a read-only audio_timeline field. Collections show a cover image."
     },
     "guard": {
       "type": "object",

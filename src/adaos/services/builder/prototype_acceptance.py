@@ -118,18 +118,27 @@ def _checks(
     return checks
 
 
-def _visual_checks(values: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def _visual_checks(values: Sequence[Mapping[str, Any]], *, require_coverage: bool = True) -> list[dict[str, Any]]:
+    from .viewport_policy import review_viewport_profile
+
     checks = [copy.deepcopy(dict(item)) for item in values]
     breakpoints = {str(item.get("breakpoint") or "").strip(): item for item in checks}
     missing = sorted({"compact", "wide"} - set(breakpoints))
-    if missing:
+    if missing and require_coverage:
         raise BuilderWorkflowError(
             "prototype acceptance is missing visual evidence: " + ", ".join(missing)
         )
-    compact_width = int(dict(breakpoints["compact"].get("viewport") or {}).get("width") or 0)
-    wide_width = int(dict(breakpoints["wide"].get("viewport") or {}).get("width") or 0)
-    if compact_width > 768 or wide_width < 1024 or compact_width >= wide_width:
-        raise BuilderWorkflowError("prototype visual evidence does not cover compact and wide layouts")
+    if "medium" in breakpoints or not require_coverage:
+        for key, check in breakpoints.items():
+            viewport = dict(check.get("viewport") or {})
+            if review_viewport_profile(viewport.get("width"), viewport.get("height")) != key:
+                raise BuilderWorkflowError(f"prototype visual evidence does not cover the {key} layout")
+    else:
+        # Older delegated evidence used two reference widths.
+        compact_width = int(dict(breakpoints["compact"].get("viewport") or {}).get("width") or 0)
+        wide_width = int(dict(breakpoints["wide"].get("viewport") or {}).get("width") or 0)
+        if compact_width > 768 or wide_width < 1024 or compact_width >= wide_width:
+            raise BuilderWorkflowError("prototype visual evidence does not cover compact and wide layouts")
     return checks
 
 
@@ -201,7 +210,7 @@ def _review_evaluation(inputs: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def prototype_review_checklist(inputs: Mapping[str, Any]) -> list[str]:
-    """State exactly which behavior must be observed on the current edition."""
+    """List the behavior to exercise on the current edition."""
     return sorted(_required_behavior_ids(_review_evaluation(inputs), inputs["webui"]))
 
 
@@ -223,13 +232,14 @@ def assess_prototype(
     intent: Mapping[str, Any] | None = None,
     prototype_brief: Mapping[str, Any] | None = None,
     meaning_evidence: Mapping[str, Any] | None = None,
+    owner_review_ref: str | None = None,
 ) -> dict[str, Any]:
     """Validate observations against the executable prototype without recording a verdict."""
     evaluation = _evaluate_prototype(webui=webui, request=request, prototype_records=prototype_records,
         prototype_resource_snapshots=prototype_resource_snapshots, locale_dictionaries=locale_dictionaries,
         domain_packs=domain_packs, intent=intent, prototype_brief=prototype_brief, meaning_evidence=meaning_evidence)
-    checks = _checks(behavior_checks, required=_required_behavior_ids(evaluation, webui))
-    visuals = _visual_checks(visual_checks)
+    checks = _checks(behavior_checks, required=set() if owner_review_ref else _required_behavior_ids(evaluation, webui))
+    visuals = _visual_checks(visual_checks, require_coverage=not owner_review_ref)
     cbs_intent = prototype_cbs_intent(webui)
     if cbs_intent is not None:
         cbs_intent = validate_cbs_intent(cbs_intent)
@@ -250,6 +260,8 @@ def assess_prototype(
     }
     if cbs_intent is not None:
         payload["cbs_intent"] = cbs_intent
+    if owner_review_ref:
+        payload["owner_review_ref"] = owner_review_ref
     if meaning_evidence is not None:
         payload['admitted_meaning'] = copy.deepcopy(dict(meaning_evidence))
     schema = _schema("builder.prototype_acceptance.v1.schema.json")

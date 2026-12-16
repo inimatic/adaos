@@ -48,6 +48,14 @@ def compile_media(document: Mapping, webui: dict, resources: list[dict], source_
         if view["role"] == "details":
             inputs.update({"presentation": "section", "mediaKey": media["source_field_ref"],
                            "mediaKindKey": media.get("kind_field_ref"), "mediaPosterKey": media.get("poster_field_ref")})
+        timeline_ref = media.get("timeline_field_ref")
+        if timeline_ref:
+            if view["role"] != "details" or fields[view["resource_ref"]][timeline_ref]["value_type"] != "audio_timeline":
+                raise BuilderWorkflowError("An audio timeline requires an audio_timeline field and a details view")
+            inputs["mediaTimelineKey"] = timeline_ref
+            source_map.setdefault(f"field:{timeline_ref}", []).append(
+                f"ui.application.desktop.pageSchema.widgets.@{view['id']}.inputs.mediaTimelineKey"
+            )
         for ref in (media["source_field_ref"], media.get("poster_field_ref")):
             if not ref:
                 continue

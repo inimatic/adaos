@@ -150,6 +150,8 @@ _TURN_DECISIONS = {
                                       "ru": "Публичный поиск недоступен у выбранной модели. Другой тариф и действия приложения не запускались. Повторите поиск позже или выберите модель с поддержкой поиска."},
     "project_catalog_busy": {"en": "The application catalog is being updated. Your request is retained in Builder intake; its project could not be verified yet. No model or work was started. Repeat the request in the selected project when the catalog is ready.",
                              "ru": "Каталог приложений обновляется. Запрос сохранён во входящем диалоге Builder: пока нельзя проверить проект. Модель и работа не запускались. Повторите запрос в выбранном проекте, когда каталог будет готов."},
+    "selected_project_unavailable": {"en": "Builder could not open the selected application's chat. Your message is saved in Builder intake. Open the project from My Applications and try again. If you have just created it, complete its setup first.",
+                                     "ru": "Builder пока не может открыть чат выбранного приложения. Сообщение сохранено во входящем диалоге. Откройте проект через «Мои приложения» и повторите запрос. Если вы только что создали проект, сначала завершите создание."},
     "name_copy_target_and_language": {"en": 'Name one visible element in quotes and specify a language. For example: Suggest a shorter title for the view "Equipment" in English.',
                                      "ru": "Укажите одну видимую надпись в кавычках и язык. Например: Предложи короткое название для вида «Оборудование» на русском."},
     "copy_target_not_found": {"en": "I could not find that label in the current Prototype. Copy the visible text and say whether it is a view, section or field.",

@@ -65,6 +65,19 @@ def test_failure_and_clarification_are_not_successful_completion():
     assert observation["moments"]["build"]["status"] == "waiting"
 
 
+def test_approved_change_without_run_is_ready_to_start_automation():
+    state = owner(automation={}, delivery={}, workflow_description={"state": "automation_ready"})
+    state["prototype"]["acceptance"]["change_id"] = "change-3"
+    observation = project_builder_activity(state, subject_ref="project:sample")
+    assert observation["current_ref"] == "build"
+    assert observation["moments"]["prototype"]["completed"]
+    assert observation["moments"]["build"]["status"] == "ready"
+    assert not observation["moments"]["build"]["completed"]
+
+    state["prototype"]["acceptance"]["change_id"] = "change-2"
+    assert project_builder_activity(state, subject_ref="project:sample")["moments"]["build"]["status"] == "not_started"
+
+
 def test_exact_agreement_survives_implementation_failure_without_inventing_a_new_acceptance():
     state=owner(change={"change_id":"change-3","request":"Plan meals","status":"blocked","gate":"automation"},
         automation={"source_prototype_revision":"003","status":"failed","head_task_id":"task-3"},delivery={},

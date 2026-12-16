@@ -108,11 +108,15 @@ def test_web_deep_link_selected_project_wins_over_its_stale_topic(monkeypatch):
         return target
     monkeypatch.setattr(dialogue_ingress, "_confirmed_project_topic", resolve)
     metadata = {"builder_selected_target": {"object_type": "project", "object_id": "home_recipes"}}
+    denied = {"builder_selected_target": {"object_type": "project", "object_id": "foreign"}}
     with verified_caller(actor), verified_invocation(request_id="deep-link", idempotency_key="deep-link",
         webspace_id=ws, conversation_actor_id=actor.ref()):
         assert dialogue_ingress.route_thread(ws, cid, old, metadata) == target
-        assert dialogue_ingress.route_thread(ws, cid, old, {"builder_selected_target": {
-            "object_type": "project", "object_id": "foreign"}}) == links.builder_intake_thread(ws, actor.ref())
+        intake = dialogue_ingress.route_thread(ws, cid, old, denied)
+        assert intake == links.builder_intake_thread(ws, actor.ref())
+        assert denied["builder_route_resolution"] == "selected_project_unavailable"
+        assert not dialogue_ingress.verified_followup(ws, "Do work", "voice_chat", {
+            **denied, "source_message_id": dialog_source_message_id(ws), "thread_id": intake, "conversation_id": cid})
         address = {"conversation_id": cid, "webspace_id": ws, "owner": links.BUILDER_OWNER}
         store.upsert_conversation(**address)
         store.append_message(**address, thread_id=target, channel_id="builder", role="user", text="Approved ingress",

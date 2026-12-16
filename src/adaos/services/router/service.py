@@ -4928,6 +4928,14 @@ class RouterService:
                 )
                 return
             interaction_meta = interaction.get("metadata") if isinstance(interaction.get("metadata"), Mapping) else {}
+            if interaction_meta.get("pending_action_kind") == "builder.prototype.result_review":
+                from adaos.services.builder.prototype_review_actions import execute_response
+
+                try:
+                    await asyncio.to_thread(execute_response, interaction["interaction_id"], response["response_id"])
+                except Exception:
+                    logging.getLogger("adaos.router").exception("Prototype verdict dispatch will retry")
+                return
             if interaction_meta.get("pending_action_kind") == "builder_semantic_option_set":
                 from adaos.services.builder.semantic_admission import SemanticAdmissionService
                 from adaos.services.builder.semantic_options import execute_response
@@ -6084,6 +6092,10 @@ class RouterService:
                 from adaos.services.builder.surface import builder_turn_decision
                 refusal = builder_turn_decision("project_catalog_busy", language)
                 reason = "project_catalog_busy"
+            if channel_id == 'builder' and error_class == 'BuilderSelectedProjectUnavailable':
+                from adaos.services.builder.surface import builder_turn_decision
+                refusal = builder_turn_decision("selected_project_unavailable", language)
+                reason = "selected_project_unavailable"
             response = {
                 "id": _dialog_failure_id(webspace_id, channel_id, meta),
                 "from": "hub",
@@ -6562,7 +6574,6 @@ class RouterService:
             # Ensure voice chat history is updated even if io.out.chat.append routing breaks.
             ingress_id = None
             ingress_thread = None
-            ingress_catalog_busy = False
             if requested_dialog_channel_id == BUILDER_DIALOG_CHANNEL_ID:
                 from adaos.services.policy.invocation import dialog_source_message_id, current_invocation
                 # Do not trust a client-supplied historical author marker.
@@ -6585,7 +6596,6 @@ class RouterService:
                                                                   requested_topic, meta)
                     except MutationLockTimeout:
                         ingress_thread = retain_unresolved_route(ws, requested_topic, meta)
-                        ingress_catalog_busy = True
                     # All projections of this admitted message must use the
                     # owner-resolved topic, not a stale asynchronous UI binding.
                     meta["thread_id"] = ingress_thread
@@ -6643,9 +6653,13 @@ class RouterService:
                 pass
             _log_voice_phase("publish_user_echo")
 
-            if ingress_catalog_busy:
+            ingress_error = {
+                "registry_busy": "BuilderProjectCatalogBusy",
+                "selected_project_unavailable": "BuilderSelectedProjectUnavailable",
+            }.get(meta.get("builder_route_resolution")) if ingress_id else None
+            if ingress_error:
                 await _append_dialog_tool_failed(ws, BUILDER_DIALOG_CHANNEL_ID, meta, target_node_id,
-                                                 error_class="BuilderProjectCatalogBusy")
+                                                 error_class=ingress_error)
                 return
 
             async def dispatch_followup(utterance: str) -> bool:

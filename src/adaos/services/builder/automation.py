@@ -3528,6 +3528,7 @@ class BuilderAutomationService:
         mcp: Mapping[str, Any] | None = None,
         ui_change_authorization: Mapping[str, Any] | None = None,
         companion_manifest_changes: Mapping[str, Any] | None = None,
+        expected_prototype_acceptance_digest: str | None = None,
     ) -> dict[str, Any]:
         requested_object_type = str(object_type or "").strip().lower().rstrip("s")
         kind, project_id = self._project_ref(object_type, object_id)
@@ -3659,6 +3660,9 @@ class BuilderAutomationService:
                 project_id,
             )
         )
+        if (expected_prototype_acceptance_digest is not None
+                and (prototype_acceptance or {}).get("digest") != expected_prototype_acceptance_digest):
+            raise ValueError("Prototype approval changed before Automation started")
         # Compile and register the accepted semantic revision before any
         # implementation task is admitted. This is package-neutral evidence;
         # it does not resolve or activate a binding.
@@ -6550,11 +6554,13 @@ class BuilderAutomationService:
 
     def _admit_followup_ui_change(self, session: Mapping[str, Any], value: Mapping[str, Any]) -> dict[str, Any]:
         """Bind explicit UI authority without accepting/replacing a working Prototype."""
-        from .ui_change_authorization import admit_ui_change
+        from .ui_change_authorization import admit_ui_change, webui_source_revision
         if session.get("object_type") == "scenario":
-            return admit_ui_change(value, project_id=str(session["object_id"]),
-                prototype_revision=str(dict(session.get("prototype_acceptance") or {}).get("revision")
-                                       or session.get("source_prototype_version") or ""))
+            scenario_id = str(session["object_id"])
+            revision = str(dict(session.get("prototype_acceptance") or {}).get("revision") or "")
+            if not revision:
+                revision = webui_source_revision((self.dev_scenarios_root / scenario_id / "webui.json").read_bytes())
+            return admit_ui_change(value, project_id=scenario_id, prototype_revision=revision)
         project_ref = str(session.get("project_ref") or "")
         if session.get("object_type") != "skill" or not project_ref.startswith("project:"):
             raise ValueError("UI change authorization requires an owned application scenario")

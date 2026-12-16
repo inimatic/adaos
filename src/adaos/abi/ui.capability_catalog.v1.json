@@ -373,12 +373,14 @@
       "aliases": {"en": ["row", "stack", "composable group", "layout slots"], "ru": ["группа компонентов", "компоновка", "строка элементов"]},
       "kind": "component",
       "title": "Composable group",
-      "summary": "Compose existing widgets into a row, stack, adaptive grid, section or disclosure with header/body/footer slots.",
+      "summary": "Compose existing widgets into a row, stack, adaptive grid, split, section or disclosure with header/body/footer slots.",
       "manifest": {
         "widget_type": "layout.group",
         "input_schema": "webui.v1.schema.json#/$defs/groupInputs",
         "children": "Declare children as ordinary widget configurations, at most 100 per group and 8 levels deep. Each child has its own unique id, normal datasource/actions/visibleIf, area=content, optional slot=header|body|footer and sizing=content|fill. No executable HTML or CSS.",
-        "layout": "inputs.layout=row|stack|grid|section|disclosure; gap=none|xs|sm|md|lg. A grid uses columns=1..12 or responsive minItemWidthPx. expandedStateKey is local presentation state only.",
+        "heading": "Use descriptionPlacement=header for brief localized copy that identifies or explains the heading. Longer instructions belong in the body description.",
+        "layout": "inputs.layout=row|stack|grid|split|section|disclosure; gap=none|xs|sm|md|lg. A grid uses columns=1..12 or responsive minItemWidthPx. A split places primary content beside a narrower companion and stacks both at compact container widths. expandedStateKey is local presentation state only.",
+        "document": "inputs.surface=document adds a reading and editing surface that inherits the active system theme. Use ordinary child widgets and the existing action and data contracts.",
         "lifecycle": "Collapsed disclosure bodies are unmounted; normal scoped widget drafts survive in browser memory. Closing or opening never commits a form or starts a job."
       },
       "responsive": {
@@ -764,7 +766,7 @@
         "Free-form HTML is not supported."
       ],
       "postconditions": [
-        "Declared columns map to rendered cells in declaration order.",
+        "Declared columns map to rendered cells in declaration order. For narrated text use inputs.timedText={timeKey,textKey,speakerKey?,badgeKey?,startKey?,endKey?,positionStateKey?,scrollTargetKey?}. A timed-text read can return the id of a row to reveal at scrollTargetKey. For a server read that can land on any page, return page_index and previous_cursor with the usual next_cursor and limit. Use searchStateKey plus serverSearch for a paginated search executed by the declared, read-only data source.",
         "inputs.headerActions renders compact collection commands beside the heading; inputs.buttons renders explicit per-record commands in the trailing actions column.",
         "inputs.selectedStateKey plus selectionIndicator=radio exposes the selected record visually and with aria-selected. The radio marker selects without dispatching collectionRowActivated; activating the rest of the row may independently reveal a details widget whose inputs.activationSourceWidgetId matches this table id. relationshipEmphasis={stateKey,fieldKey} keeps the full collection visible while softly marking related rows.",
         "selectionIndicator=checkbox binds selectedStateKey to an array of scalar rowKey identities. A select action with type=mutateState and operations=[{op:toggleArrayItem,path:<selectedStateKey>,value:$event.id}] toggles membership. Positive maxSelected prevents adding a row beyond the limit while allowing removal; selectionLimitText supports {count}/{max}. Checkbox selection never emits collectionRowActivated or changes business data. Set layout.interaction.selection=multiple where appropriate.",
@@ -889,6 +891,7 @@
         "state_initialized_creation": "A form without dataSource hydrates fields from page state using each field's stateKey (alias state_key), defaulting to form.<widget.id>.<field.id>. Before opening a creation modal, updateState initializes draft-specific keys, including a selected parent, and clears old values. defaultValue/default/value are literals, not $state expressions. A dataSource form instead loads the selected record; it does not hydrate page-state fields, and an empty selected id ignores returned records. Use a separate state-initialized create form when parent defaults are needed. Show the parent caption through live choices or an explicitly bound read-only caption.",
         "state_commit": "A stateKey hydrates a local field but does not commit changes by default. inputs.autoCommit=true (alias commitOnChange=true) writes each editable change to that field's stateKey immediately, with number/integer values converted to numbers. Use this opt-in for local sidebar controls such as imageCompare.brushRadiusStateKey; a buttonless form otherwise leaves the editor radius unchanged. This updates only PageState and does not save records or call tools. Keep autoCommit off on forms whose draft must be submitted atomically through $event.values.",
         "draft_snapshot": "A selected-record form can opt into inputs.draftStateKey plus an explicit inputs.draftFields string array. It publishes a detached adaos.ui.form_draft.v1 PageState snapshot {scopeId,sourceId,revision,generation,version,ready,dirty,values}; only declared visible answer fields in draftFields are exported. Initial values, unsaved edits and restored record drafts are included without saving or submitting. ready means the selected record and fields are available, not validation or authorization. External commands must require ready and matching sourceId, retain their existing guards, and use owning tool validation. Values clear and ready=false during selection/loading gaps and disposal; superseded instances and late responses from another scope cannot overwrite a current publisher. Example: a toolbar calls mask analysis with goal=$state.retouch_goal_draft.values.target_area while the right-hand form declares draftStateKey=retouch_goal_draft and draftFields=[target_area].",
+        "fill_from_state": "A shortText field may declare fillFromState={key,label}. A button copies the current string at the PageState key into that field's draft when the user clicks it.",
         "modal_composition": "ui.application.modals is an object keyed by the literal modal id, never an array. Each modal value is a wrapper {title, presentation:{kind:'modal'}, schema:{id, layout, widgets:[...]}}. The nested schema is a complete page schema: its layout includes version:2 plus pattern, density, contentWidth, scroll, regions and interaction. Put ui.form and any companion command widgets inside modal.schema.widgets; a widget is not itself a modal definition. Open a local declared modal with {type:'navigateModal',params:{modalId:'<literal-id>'}}; target is not the modal id. Use navigate with params.to only for a declared public view.",
         "read_only_record": "inputs.readOnlyIf is evaluated against the stored selected record, not the draft or page state. The Prototype resource provider enforces the same declared read_only_when predicate before update/delete.",
         "live_choices": "A choice field may use optionsDataSource.kind=resourceQuery, optionValuePath and optionLabelPaths. Automation also admits kind=skill with name, params and invalidationTags, or kind=mcp with an admitted public Root MCP toolId, arguments, dryRun=true and resultPath; return an array or {items:[...]}. Related record invalidation refreshes options without resetting the draft; unavailable or malformed options block submission and expose retry. Prototype relationships validate current references atomically, including deletion of referenced targets. Collection filter options remain seed-based pending separate live-lookup qualification. Read-only captions in tables, list metadata and details support Resource Workbench sources; absent captions expose the canonical identity.",
@@ -923,12 +926,15 @@
         "en": [
           "details",
           "record",
-          "selected item"
+          "selected item",
+          "audio waveform"
         ],
         "ru": [
           "детали",
           "запись",
-          "выбранный элемент"
+          "выбранный элемент",
+          "аудиоволна",
+          "шкала записи"
         ]
       },
       "manifest": {
@@ -940,6 +946,7 @@
         "canonical_value_i18n": "inputs.fields[*].valueI18nPrefix",
         "value_labels": "Field entries support valueLabels as authored choice fallbacks, or optionsDataSource.kind=resourceQuery with optionValuePath and optionLabelPaths for live related-record captions. Unknown identities remain visible; labels do not mutate records.",
         "media": "inputs.mediaKey binds an image/video/audio source on the selected record. Optional mediaKindKey selects image, video or audio; mediaPosterKey binds a poster. inputs.imageKey binds a still image; imageShape=avatar presents compact profile imagery, with initialsKey as the bounded fallback when no image exists. Native controls, loading, unavailable and empty states are provided. A filename field without mediaKey or imageKey is not a viewer.",
+        "audio_timeline": "For audio, set mediaTimelineKey to a record field containing {start_ms,end_ms,peaks,markers?}. Endpoints use signed integer milliseconds on the same clock, spanning the playable source. peaks has 1–2048 real normalized amplitudes at equal intervals. Optional markers contains up to 256 {start_ms,end_ms} ranges on that clock. Supply peaks from the actual source. A declared seek action receives $event.position after a user seek or skip. mediaSeekStateKey seeks in the loaded window, mediaFocusStateKey highlights and repeats a range, and mediaPositionStateKey observes the playhead. mediaTransportActions places details commands next to transport and gives each command the exact playhead in $event.position. In a semantic details view use media.timeline_field_ref to bind a read-only audio_timeline field.",
         "commands": "Actions sharing named on=click:<command> execute in declaration order; awaited false/throw stops the sequence. Every visible item.details command requires label on one action step. Generic on=click actions remain independent. enabledIf guards the command; repeated clicks are blocked while it is pending. For keyed static details, command params should use $state.selectedId (or another page-state key); there is no implicit $record command context."
       },
       "data_shape": {
@@ -1288,6 +1295,7 @@
       },
       "manifest": {
         "widget_type": "visual.workspacePreview",
+        "composition": "Use sizing: fill in a bounded workspace region for a tall canvas. Existing widgets with slot: header share the Preview toolbar and retain their own actions and authorization.",
         "inputs": {
           "minHeight": "280–960 px, fixed legacy viewport",
           "viewportSize": "Optional bounded user-resizable height: minPx <= preferredPx <= maxPx, 280–960 px, optional remembered/scoped presentation preference. Mutually exclusive with minHeight."
@@ -1300,7 +1308,7 @@
         "kind": "exact_workspace_preview_observation"
       },
       "responsive": {
-        "contract": "inline responsive viewport with explicit unavailable state and opt-in bounded vertical resize without replacing the exact frame"
+        "contract": "responsive viewport with available-height filling or bounded vertical resize, a wrapping header and an explicit unavailable state; presentation changes preserve the exact frame"
       },
       "postconditions": [
         "Only the exact owner-approved selected revision is rendered; stale, missing, different owner and unavailable observations never substitute another target.",
@@ -1579,6 +1587,29 @@
       "postconditions": [
         "A non-empty numeric series produces a non-blank chart."
       ]
+    },
+    {
+      "id": "visual.intervalTimeline",
+      "kind": "component",
+      "title": "Interval timeline",
+      "summary": "Shows recording lanes, fixed markers and selectable sections on a shared signed time scale.",
+      "aliases": {"en": ["common timeline", "aligned tracks", "time ranges"], "ru": ["общая шкала времени", "сведение дорожек", "секции по времени"]},
+      "manifest": {"widget_type": "visual.intervalTimeline"},
+      "data_shape": {"kind": "object"},
+      "inputs": {
+        "positionStateKey": "State key for the cursor in signed integer milliseconds",
+        "selectedLaneStateKey": "Optional state key for a selected lane id",
+        "selectedRangeStateKey": "Optional state key for the range id to highlight and zoom to",
+        "anchorLaneStateKey": "Optional state key for the lane whose marker stays fixed",
+        "showRanges": "Show clickable section intervals above the lanes"
+      },
+      "guidance": {
+        "data": "Bind a projection with lanes[{id,label,caption?,start_ms,end_ms,mark_ms?}] and ranges[{id,start_ms,end_ms,label?,caption?}]. Endpoints and lane markers use the same event clock in signed integer milliseconds. Use null endpoints for an unplaced lane.",
+        "actions": "Use seek with $event.position and $event.time for the cursor. Use select:lane with $event.id for lane selection and select:range with $event.id, $event.start_ms and $event.time for section selection. Both time strings use signed HH:MM:SS.mmm. Keep durable edits in declared actions."
+      },
+      "events": ["seek", "select:lane", "select:range"],
+      "responsive": {"desktop": "shared axis and labeled lanes", "compact": "labels above lanes on the same axis"},
+      "postconditions": ["Aligned intervals share a coordinate system, and the selected range is visible across lanes."]
     },
     {
       "id": "visual.geoMap",

@@ -1173,11 +1173,10 @@ def test_observe_exact_automation_never_reapplies_and_prewarms_only_verified_own
     monkeypatch.setattr(
         "adaos.services.builder.workbench.BuilderWorkbenchService.from_context",
         lambda: SimpleNamespace(
-            existing_preview_target=lambda *_: {
+            existing_preview_target=lambda *_, **_options: {
                 "stage": "automation", "scenario_id": "recipes",
                 "revision": "task.new" if condition == "target_changed" else revision,
             },
-            resolve_source_webspace_id=lambda *_: "desktop",
         ),
     )
 

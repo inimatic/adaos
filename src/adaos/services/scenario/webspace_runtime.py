@@ -129,9 +129,12 @@ def _builder_publication_operations() -> BuilderPublicationOperations:
     )
 
 
-def _selected_preview_inputs(webspace_id: str, scenario_id: str | None) -> dict[str, Any]:
+def _selected_preview_inputs(
+    webspace_id: str, scenario_id: str | None, *, include_trial: bool = True,
+) -> dict[str, Any]:
     return _RUNTIME.builder_publication.selected_preview_inputs(
         webspace_id, scenario_id=scenario_id, operations=_builder_publication_operations(),
+        include_trial=include_trial,
     )
 
 
@@ -3815,7 +3818,7 @@ def _load_scenario_switch_content(scenario_id: str, *, space: str) -> Dict[str, 
 
 def _scenario_exists_in_webspace(scenario_id: str, *, space: str, webspace_id: str | None = None,
                                 require_admission: bool = False, workspace_is_dev: bool | None = None,
-                                bound_trial: RuntimeSelection | None = None) -> bool:
+                                bound_trial: RuntimeAuthorityObservation | None = None) -> bool:
     # The switch transaction has already classified the manifest. DEV uses
     # mutable development sources and need not rediscover production channels.
     if bound_trial is not None or (webspace_id and workspace_is_dev is not True):
@@ -10019,6 +10022,14 @@ async def _complete_scenario_switch_rebuild(
     from adaos.services.yjs.projection_convergence import fail_navigation_commit, navigation_fenced_call
 
     try:
+        # A browser can reopen the same DEV scenario without a revision in its
+        # URL. The paired workbench still owns any exact Preview selected there.
+        # Rebuild that selection if needed, just as on room bootstrap.
+        preview_inputs = (
+            await run_runtime_interactive(_selected_preview_inputs, webspace_id, scenario_id, include_trial=False)
+            if skill_source_mode == "dev" else {}
+        )
+        preview_inputs.pop("scenario_id", None)
         result = await rebuild_webspace_from_sources(
             webspace_id,
             action="scenario_switch_rebuild",
@@ -10030,6 +10041,7 @@ async def _complete_scenario_switch_rebuild(
             switch_mode=switch_mode,
             switch_timings_ms=switch_timings_ms,
             skill_source_mode=skill_source_mode,
+            **preview_inputs,
         )
     except (asyncio.CancelledError, Exception):
         if request_id:

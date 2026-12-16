@@ -1220,6 +1220,8 @@ try {
               || element.getAttribute('aria-disabled') === 'true'
               || element.classList.contains('item-disabled'),
             tabIndex: element.tabIndex,
+            // A native disabled button can still report tabIndex=0, but Tab skips it.
+            keyboardFocusable: !element.matches(':disabled') && element.tabIndex >= 0,
           }))
         return {
           current_scenario: window.__ADAOS_DEBUG_STATE__?.()?.sync?.materialization?.currentScenario || null,
@@ -1283,7 +1285,7 @@ try {
       if (diagnostics.current_items.some(item => item.ariaCurrent !== 'step' || Number.parseInt(item.weight, 10) < 600)) {
         sample.hard_failures.push('A current collection item lacks aria-current=step or a visible emphasis')
       }
-      if (diagnostics.disabled_items.some(item => !item.disabled || item.tabIndex >= 0)) {
+      if (diagnostics.disabled_items.some(item => !item.disabled || item.keyboardFocusable)) {
         sample.hard_failures.push('A disabled collection item remains enabled or keyboard-focusable')
       }
       if (diagnostics.current_items.length || diagnostics.disabled_items.length) {

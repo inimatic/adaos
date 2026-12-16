@@ -7321,6 +7321,22 @@ def test_followup_in_automation_phase_uses_iteration_without_reacceptance(
     assert service.get_session("scenario", "recipes")["iteration"] == 2
 
 
+def test_execute_keeps_the_reviewed_prototype_binding(tmp_path: Path, monkeypatch) -> None:
+    service = _service(tmp_path)
+    workflow = SimpleNamespace(
+        describe=lambda *_args: {"prototype": {"acceptance_required": True}},
+        require_current_prototype_acceptance=lambda *_args: {"digest": "sha256:" + "a" * 64},
+    )
+    monkeypatch.setattr(BuilderAutomationService, "_workflow", lambda self: workflow)
+    monkeypatch.setattr(BuilderAutomationService, "_submit", lambda *_args, **_kw: pytest.fail("stale approval submitted"))
+    with pytest.raises(ValueError, match="Prototype approval changed"):
+        service.start_from_execute(
+            object_type="scenario", object_id="recipes", implementation_brief="Implement the reviewed menu.",
+            expected_prototype_acceptance_digest="sha256:" + "b" * 64,
+        )
+    assert service.get_session("scenario", "recipes") is None
+
+
 def test_initial_automation_preflights_acceptance_before_session_mutation(
     tmp_path: Path,
     monkeypatch,

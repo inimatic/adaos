@@ -323,6 +323,39 @@ def registered_scratch_root(project, tmp_path, *, register=True, volume_id=None)
     return logical, physical.resolve()
 
 
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_external_archive_link_does_not_block_workspace_cleanup(project, tmp_path, kind):
+    _, scratch = registered_scratch_root(project, tmp_path)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    evidence = archive / "keep.txt"
+    evidence.write_text("retained", encoding="utf-8")
+    alias = scratch / "archived"
+    target = archive if kind == "directory" else evidence
+    if kind == "directory":
+        directory_link(target, alias)
+    else:
+        try:
+            alias.symlink_to(target)
+        except OSError as exc:
+            if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                pytest.skip("Windows file symlink privilege is unavailable")
+            raise
+
+    completed = scratch / "completed"
+    complete(completed)
+    preview = storage.maintain_workspace_storage(project)
+    assert preview["ok"]
+    assert preview["scratch_skipped"]["linked_scratch_requires_owner"] == 1
+    assert [item["path"] for item in preview["scratch_candidates"]] == [str(completed)]
+
+    result = storage.maintain_workspace_storage(project, apply=True)
+    assert result["ok"] and result["cleanup_job"]["status"] == "complete"
+    assert not completed.exists()
+    assert alias.resolve(strict=True) == target.resolve()
+    assert evidence.read_text(encoding="utf-8") == "retained"
+
+
 @pytest.mark.parametrize("registration", ["logical", "physical"])
 def test_registered_scratch_root_clean_worktree_removes_via_git(project, tmp_path, registration):
     logical, physical = registered_scratch_root(project, tmp_path)

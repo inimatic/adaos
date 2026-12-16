@@ -7794,10 +7794,9 @@ async def node_yjs_builder_materialization_observe(
         if payload.exact_preview_operation:
             latest = await exact_operation()
             return bool(operation_id and latest and latest.get("operation_id") == operation_id)
-        pin = await asyncio.to_thread(workbench.existing_preview_target, target)
-        source = str(payload.source_webspace_id or "").strip()
-        if source and await asyncio.to_thread(workbench.resolve_source_webspace_id, target) != source:
-            return False
+        pin = await asyncio.to_thread(
+            workbench.existing_preview_target, target, expected_source_webspace_id=source or None,
+        )
         return bool(
             isinstance(pin, Mapping)
             and pin.get("stage") == stage

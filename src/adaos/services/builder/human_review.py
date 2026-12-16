@@ -4,13 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timezone
+import json
+from pathlib import Path
 from typing import Any
 
 from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.context_control import ContextControlService
 from adaos.services.resources.prototype import prototype_webui_digest
 
 from .prototype_acceptance import prototype_review_checklist
+from .viewport_policy import review_viewport_profile, workspace_review_policy
 from .workflow import BuilderWorkflowError, BuilderWorkflowService
 
 
@@ -53,32 +57,86 @@ def review_plan(workflow: BuilderWorkflowService, object_type: str, object_id: s
             "webui_digest": prototype_webui_digest(source["webui"]),
             "resource_bundles_digest": canonical_payload_digest(bundles),
             "request_digest": canonical_payload_digest({"request": source["request"]}),
-            "checks": [_check_row(identity) for identity in identities]}
+            "checks": [_check_row(identity) for identity in identities],
+            "viewport_policy": workspace_review_policy()}
     return {**scope, "resources_digest": canonical_payload_digest(resources),
             "digest": canonical_payload_digest(scope)}
 
 
-def confirmed_viewports(value: Any) -> dict[str, dict[str, int]]:
-    if not isinstance(value, Mapping) or set(value) != {"wide", "compact"}:
-        raise BuilderWorkflowError("Confirm the compact and wide views of this Prototype")
+def observed_viewports(value: Any, policy: Mapping) -> dict[str, dict[str, int]]:
+    supported = {profile["id"] for profile in policy["profiles"]}
+    if not isinstance(value, Mapping) or not set(value) <= supported:
+        raise BuilderWorkflowError("The review contains an unsupported Prototype view")
     result = {}
-    for breakpoint, width_range in (("compact", (240, 768)), ("wide", (1024, 10000))):
-        viewport = value[breakpoint]
+    for breakpoint, viewport in value.items():
         if not isinstance(viewport, Mapping):
             raise BuilderWorkflowError(f"Confirm the {breakpoint} view of this Prototype")
         width, height = viewport.get("width"), viewport.get("height")
-        if (type(width) is not int or type(height) is not int or not width_range[0] <= width <= width_range[1]
-                or not 240 <= height <= 10000):
+        if review_viewport_profile(width, height) != breakpoint:
             raise BuilderWorkflowError(f"The confirmed {breakpoint} viewport is outside its size range")
         result[breakpoint] = {"width": width, "height": height}
     return result
+
+
+def reviewable_preview(workbench, workflow: BuilderWorkflowService, source: str) -> tuple[dict, dict]:
+    operation = workbench.reconciler.describe(source).get("operation_id")
+    preview = workbench.review_preview_destination(source, operation)
+    destination = preview["destination"]
+    if destination["preview_stage"] != "prototype":
+        raise BuilderWorkflowError("Open the Prototype awaiting design review")
+    plan = review_plan(workflow, "scenario", destination["expected_scenario_id"])
+    if plan["revision"] != destination["expected_revision"]:
+        raise BuilderWorkflowError("The selected Preview belongs to another review revision")
+    return preview, plan
+
+
+def preview_identity(preview: Mapping) -> dict[str, str]:
+    return {"operation_id": preview["operation_id"], "revision": preview["destination"]["expected_revision"],
+            "ui_digest": preview["destination"]["expected_ui_digest"]}
+
+
+def owner_observation(preview: Mapping) -> dict:
+    return {"status": "ready", "operation_id": preview["evidence"]["operation_id"],
+            "destination": preview["destination"]}
+
+
+def review_viewports(state_dir: Path, source: str, preview: Mapping, plan: Mapping, reviewer: str,
+                     *, width: int | None = None, height: int | None = None) -> dict:
+    """Share observations across the reviewer's windows for one exact Preview."""
+    identity = preview_identity(preview)
+    digest = canonical_payload_digest({"source": source, "reviewer": reviewer, "plan": plan["digest"], **identity})
+    path = state_dir / "builder" / "prototype_viewports" / (digest.removeprefix("sha256:") + ".json")
+
+    def read() -> dict[str, dict[str, int]]:
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))["viewports"]
+        except FileNotFoundError:
+            return {}
+
+    def projection(viewports: dict) -> dict:
+        policy = plan["viewport_policy"]
+        return {**identity, "plan_digest": plan["digest"], "viewports": viewports, "viewport_policy": policy,
+                "complete": all(profile["id"] in viewports for profile in policy["profiles"])}
+
+    if width is None and height is None:
+        return projection(read())
+    breakpoint = review_viewport_profile(width, height)
+    if breakpoint is None:
+        raise BuilderWorkflowError("Resize the Preview to a supported viewport before confirmation")
+    with mutation_lock(path.with_suffix(".lock"), timeout_s=10):
+        viewports = read()
+        measure = {"width": width, "height": height}
+        if viewports.get(breakpoint) != measure:
+            viewports[breakpoint] = measure
+            atomic_write_json(path, {"viewports": viewports})
+    return projection(viewports)
 
 
 def accept_reviewed_preview(workflow: BuilderWorkflowService, object_type: str, object_id: str, *,
                             reviewer: Mapping[str, str], plan_digest: str, confirmed: bool,
                             recorded_preview: Mapping[str, Any], owner_preview: Mapping[str, Any]) -> dict[str, Any]:
     if confirmed is not True or reviewer.get("kind") != "human":
-        raise BuilderWorkflowError("A human must confirm all listed checks")
+        raise BuilderWorkflowError("A human must confirm this exact Prototype")
     plan = review_plan(workflow, object_type, object_id)
     if plan["digest"] != plan_digest:
         # A form opened before the scope change still has its original full
@@ -92,22 +150,21 @@ def accept_reviewed_preview(workflow: BuilderWorkflowService, object_type: str, 
             or destination.get("expected_revision") != plan["revision"]
             or not destination.get("expected_ui_digest")):
         raise BuilderWorkflowError("Open this exact Prototype in Preview before confirming it")
-    identity = {"operation_id": owner_preview["operation_id"], "revision": plan["revision"],
-                "ui_digest": destination["expected_ui_digest"]}
+    identity = preview_identity(owner_preview)
     if any(recorded_preview.get(key) != value for key, value in identity.items()):
         raise BuilderWorkflowError("The confirmed viewports belong to another Preview. Review this edition again")
-    viewports = confirmed_viewports(recorded_preview.get("viewports"))
-    checks = [row["id"] for row in plan["checks"]]
-    observation = {"schema": "adaos.builder.prototype_human_review.v1", "reviewer": dict(reviewer),
+    viewports = observed_viewports(recorded_preview.get("viewports"), plan["viewport_policy"])
+    observation = {"schema": "adaos.builder.prototype_human_review.v1", "reviewer": dict(reviewer), "decision": "accepted",
                    "plan_digest": plan_digest, "project_ref": plan["project_ref"], "change_id": plan["change_id"],
-                   "resources_digest": plan["resources_digest"],
-                   "generation": plan["generation"], "preview": identity, "behavior_checks": checks,
-                   "viewports": viewports, "observed_at": datetime.now(timezone.utc).isoformat()}
+                   "resources_digest": plan["resources_digest"], "webui_digest": plan["webui_digest"],
+                   "generation": plan["generation"], "preview": identity,
+                   "suggested_checks": [row["id"] for row in plan["checks"]],
+                   "viewports": viewports, "viewport_policy": plan["viewport_policy"],
+                   "observed_at": datetime.now(timezone.utc).isoformat()}
     ref = ContextControlService(state_dir=workflow.state_dir).put_artifact(observation)["ref"]
     return workflow.accept_prototype(object_type, object_id, reviewer=reviewer,
         expected_generation=plan["generation"], expected_webui_digest=plan["webui_digest"],
         expected_resources_digest=plan["resources_digest"],
-        actor=reviewer["id"],
-        behavior_checks=[{"id": check, "status": "passed", "evidence_refs": [ref]} for check in checks],
+        actor=reviewer["id"], owner_review_ref=ref, behavior_checks=[],
         visual_checks=[{"breakpoint": breakpoint, "viewport": viewport, "status": "passed", "evidence_ref": ref}
                        for breakpoint, viewport in viewports.items()])

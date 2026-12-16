@@ -23,6 +23,9 @@ def _release_service_failure(error: Exception) -> RootHttpError | None:
 def retryable_finalization_error(error: Exception) -> bool:
     """Retry transport/storage interruptions, never a rejected business decision."""
     from .publication_readiness import PublicationPreconditionFailed
+    from .recovery_budget import RecoveryCapacityError
+    if isinstance(error, RecoveryCapacityError):
+        return True
     if isinstance(error, PublicationPreconditionFailed):
         # The accepted storage relocation owns the writer fence. Keep the exact
         # publication decision and observe admission again after its cutover.
@@ -47,8 +50,12 @@ def finalization_failure(error: Exception) -> dict:
     from adaos.services.artifact_pipeline.activation import SharedSkillConflict, WorkspaceSlotPackageConflict
     from .data_lifecycle import StableDataDiverged
     from .publication_readiness import PublicationPreconditionFailed
+    from .recovery_budget import RecoveryCapacityError
     cause = error
     for _ in range(8):
+        if isinstance(cause, RecoveryCapacityError):
+            return {"code": "RecoveryCapacityDeferred", "required_bytes": cause.required_bytes,
+                    "available_bytes": cause.available_bytes}
         if isinstance(cause, PublicationPreconditionFailed):
             return {'code': cause.code, **cause.evidence}
         if isinstance(cause, StableDataDiverged):

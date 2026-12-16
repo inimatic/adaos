@@ -6559,9 +6559,8 @@ class SupervisorManager:
         managed_cwd: str | None,
     ) -> tuple[str | None, str | None, bool | None]:
         if self.checkout_source:
-            # The actual checkout source + runtime instance receipt is verified
-            # from the serving process. A Windows venv wrapper can have a
-            # different executable path; do not invent an A/B match.
+            # The serving process proves its checkout runtime instance. A
+            # Windows venv wrapper can have a different executable path.
             return str(self.checkout_source.python), str(self.checkout_source.repo_root), None
         expected_executable = None
         expected_cwd = None
@@ -6618,16 +6617,18 @@ class SupervisorManager:
             "runtime_port": identity.get("runtime_port"),
             "source": dict(identity["source"]) if isinstance(identity.get("source"), dict) else {},
         }
-        if self.uses_checkout:
+        if self.checkout_source is not None:
             source = self._managed_runtime_api_identity["source"]
             self._managed_runtime_api_identity_verified = bool(
                 not reported_slot and reported_role == "active" and expected_instance_id
                 and reported_instance_id == expected_instance_id
                 and source.get("mode") == CHECKOUT_SOURCE_MODE
                 and self._managed_checkout_receipt
-                and source.get("commit") == self._managed_checkout_receipt.get("commit")
                 and identity.get("shared_state_write_authorized") is True
             )
+            if self._managed_runtime_api_identity_verified:
+                # Git metadata describes this boot of a mutable checkout.
+                self._managed_checkout_receipt = self.checkout_source.runtime_receipt(source)
             return self._managed_runtime_api_identity_verified
         if installed_package:
             proc = self._proc
@@ -7418,6 +7419,7 @@ class SupervisorManager:
                 api_confirmation.update({"elapsed_ms": round((time.monotonic() - confirmation_started) * 1000, 3),
                                          "error_type": api_probe.get("error_type")})
         api_ready = bool(api_probe.get("ready"))
+        previous_checkout_receipt = self._managed_checkout_receipt
         api_identity_matches = self._refresh_managed_runtime_api_identity(
             current_slot=current_slot,
             probe=api_probe,
@@ -7525,11 +7527,15 @@ class SupervisorManager:
             decision = {**decision, "api_confirmation": api_confirmation}
         if self.uses_checkout and decision and decision.get("reason") == "supervisor.runtime.slot_mismatch":
             decision = {**decision, "reason": "supervisor.runtime.checkout_source_mismatch",
-                        "message": "active runtime did not prove its admitted checkout source/instance"}
+                        "message": "active runtime did not prove its checkout instance and write authority"}
         runtime_state = "ready" if api_ready else ("starting" if listener_running else "spawned")
+        source_profile_update = {}
+        if self._managed_checkout_receipt != previous_checkout_receipt:
+            source_profile_update["source_profile"] = self.source_profile()
         self._publish_status_observation(
             reason="runtime_health_observation",
             fields={
+                **source_profile_update,
                 "active_slot": current_slot,
                 "runtime_url": runtime_url,
                 "runtime_port": runtime_port,

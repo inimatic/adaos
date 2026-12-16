@@ -3,7 +3,7 @@ import json
 import pytest
 
 from adaos.sdk.developer import ui
-from adaos.services.ui_widget_inputs import static_widget_data_findings
+from adaos.services.ui_widget_inputs import static_widget_data_findings, widget_input_findings
 from adaos.services.scenario.validation import _scenario_webui_contract_issues
 
 
@@ -48,3 +48,13 @@ def test_group_error_points_to_the_actual_child_record():
         document({'id':'request','status':'invalid'})['ui']['application']['desktop']['pageSchema']['widgets'][0]]}]}
     result=static_widget_data_findings(doc)
     assert result[0]['path']=='$.widgets[0].children[0].dataSource.value.status'
+
+
+def test_preview_composes_controls_in_its_header_only():
+    preview = {"id": "preview", "type": "visual.workspacePreview", "area": "main", "sizing": "fill"}
+    command = {"id": "approve", "type": "ui.actions", "area": "main", "slot": "header"}
+    document = {"widgets": [{**preview, "children": [command]}]}
+    assert not widget_input_findings(document)
+
+    command["slot"] = "body"
+    assert widget_input_findings(document)[0]["path"] == "$.widgets[0].children[0].slot"

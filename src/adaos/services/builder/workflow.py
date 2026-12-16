@@ -3181,13 +3181,14 @@ class BuilderWorkflowService:
         )
         if not acceptance:
             raise BuilderWorkflowError("Prototype acceptance evidence is required")
-        return admit_prototype_acceptance(
+        resources = self._prototype_resource_evidence(snapshots)
+        accepted = admit_prototype_acceptance(
             acceptance,
             expected_project_ref=f"{_kind(object_type)}:{_project_id(object_id)}",
             expected_change_id=str(change.get("change_id") or ""),
             expected_revision=revision,
             expected_webui_digest=webui_digest,
-            expected_prototype_resources=self._prototype_resource_evidence(snapshots),
+            expected_prototype_resources=resources,
             expected_automation_requirements=prototype_automation_requirements(webui),
             expected_cbs_intent=prototype_cbs_intent(webui),
             expected_admitted_meaning=self._prototype_acceptance_meaning(
@@ -3195,6 +3196,24 @@ class BuilderWorkflowService:
                 change_id=str(change.get('change_id') or '')
             ).get('meaning_evidence'),
         )
+        if reference := accepted.get("owner_review_ref"):
+            from adaos.services.context_control import ContextControlService
+
+            try:
+                review = ContextControlService(state_dir=self.state_dir).get_artifact(reference)
+            except (ValueError, FileNotFoundError) as exc:
+                raise BuilderWorkflowError("The owner's Prototype review receipt is unavailable") from exc
+            observed = {row["breakpoint"]: row["viewport"] for row in accepted["visual_checks"]}
+            if (not isinstance(review, Mapping)
+                    or review.get("schema") != "adaos.builder.prototype_human_review.v1"
+                    or review.get("decision") != "accepted"
+                    or any(review.get(key) != accepted[key] for key in ("project_ref", "change_id", "webui_digest", "reviewer"))
+                    or _mapping(review.get("preview")).get("revision") != revision
+                    or review.get("resources_digest") != canonical_payload_digest(resources)
+                    or review.get("viewports") != observed
+                    or any(row["evidence_ref"] != reference for row in accepted["visual_checks"])):
+                raise BuilderWorkflowError("The owner's review receipt does not match this Prototype acceptance")
+        return accepted
 
     def _initial_prototype_canvas(self, object_type, object_id):
         from .prototype_stage import is_initial_canvas
@@ -3266,11 +3285,13 @@ class BuilderWorkflowService:
         self, object_type: str, object_id: str, current: Mapping[str, Any], *, reviewer: Mapping[str, Any],
         behavior_checks: Sequence[Mapping[str, Any]], visual_checks: Sequence[Mapping[str, Any]],
         domain_packs: Sequence[str] | None = None,
+        owner_review_ref: str | None = None,
     ) -> dict[str, Any]:
         from .prototype_acceptance import assess_prototype
 
         return assess_prototype(**self._prototype_assessment_inputs(object_type, object_id, current, domain_packs=domain_packs),
-                                reviewer=reviewer, behavior_checks=behavior_checks, visual_checks=visual_checks)
+                                reviewer=reviewer, behavior_checks=behavior_checks, visual_checks=visual_checks,
+                                owner_review_ref=owner_review_ref)
 
     def stage_prototype_review_evidence(self, object_type, object_id, *, reviewer, behavior_checks, visual_checks,
                                         expected_generation, expected_change_id, expected_revision, expected_webui_digest):
@@ -3323,13 +3344,15 @@ class BuilderWorkflowService:
         review_evidence_ref: str | None = None,
         expected_webui_digest: str | None = None,
         expected_resources_digest: str | None = None,
+        owner_review_ref: str | None = None,
     ) -> dict[str, Any]:
         """Accept the exact executable prototype and advance its Change gate."""
         from .prototype_acceptance import acceptance_from_assessment
 
         current = self.describe(object_type, object_id)
         assessment = self._assess_prototype(object_type, object_id, current, reviewer=reviewer,
-            behavior_checks=behavior_checks, visual_checks=visual_checks, domain_packs=domain_packs)
+            behavior_checks=behavior_checks, visual_checks=visual_checks, domain_packs=domain_packs,
+            owner_review_ref=owner_review_ref)
         if expected_webui_digest is not None and assessment["webui_digest"] != expected_webui_digest:
             raise BuilderWorkflowError("The prototype content changed before confirmation")
         if (expected_resources_digest is not None

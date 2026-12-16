@@ -72,7 +72,9 @@ async def require_token(
                          # This exact read performs its own source and target
                          # Desktop owner checks in the Preview endpoint.
                          "/api/builder/workbench/review-preview"}
-        if request.method not in {"GET", "HEAD"} or request.url.path not in allowed_reads:
+        prototype_views = (request.url.path == "/api/builder/workbench/prototype-views"
+                           and request.method in {"GET", "POST"})
+        if not prototype_views and (request.method not in {"GET", "HEAD"} or request.url.path not in allowed_reads):
             raise HTTPException(status_code=403, detail="desktop_credential_scope_denied")
         request.state.adaos_verified_caller = principal.actor
         request.state.adaos_desktop_principal = principal

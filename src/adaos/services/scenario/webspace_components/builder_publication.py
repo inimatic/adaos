@@ -41,6 +41,7 @@ class WebspaceBuilderPublicationService:
         *,
         scenario_id: str | None,
         operations: BuilderPublicationOperations,
+        include_trial: bool = True,
     ) -> dict[str, Any]:
         """Recover a pinned source during room bootstrap or effective-branch repair."""
         from adaos.services.builder.workbench import BuilderWorkbenchService
@@ -49,6 +50,8 @@ class WebspaceBuilderPublicationService:
         if not target or target.get("stage") not in {"prototype", "automation", "trial"}:
             return {}
         stage = target["stage"]
+        if stage == "trial" and not include_trial:
+            return {}
         selected = str(target.get("scenario_id") or target.get("object_id") or "").strip()
         revision = str(target.get("candidate_id") or target.get("revision") or "").strip()
         if scenario_id and selected and scenario_id != selected:

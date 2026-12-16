@@ -248,6 +248,8 @@ def route_thread(workspace, conversation_id, requested_thread, metadata):
     previous = conversation_store.owned_user_turn(source, webspace_id=workspace, channel_id=conversation_links.BUILDER_CHANNEL_ID,
                                                   owner=conversation_links.BUILDER_OWNER)
     if previous and previous["conversation_id"] == conversation_id:
+        if previous.get("route_resolution"):
+            metadata["builder_route_resolution"] = previous["route_resolution"]
         return previous["thread_id"]
     explicit = None
     selected = metadata.get("builder_selected_target") if actor.startswith("user:") else None
@@ -259,18 +261,18 @@ def route_thread(workspace, conversation_id, requested_thread, metadata):
         try:
             kind, identity = selected["object_type"], selected["object_id"]
             if not isinstance(identity, str) or not identity:
-                return intake
+                raise ValueError("a selected project identity is required")
             if kind != "project":
                 if kind not in {"scenario", "skill"}:
-                    return intake
+                    raise ValueError("invalid Builder component kind")
                 component = f"{kind}:{identity}"
                 owner = compositions.project_for_component(component)
                 if not owner or owner.get("primary_ref") != component:
-                    return intake
+                    raise ValueError("the selected component does not own a Builder topic")
                 identity = owner["id"]
             explicit = _confirmed_project_topic("project:" + identity, user)
         except (TypeError, ValueError, PermissionError, KeyError, FileNotFoundError, compositions.ProjectCompositionError):
-            return intake
+            return retain_unresolved_route(workspace, requested, metadata, reason="selected_project_unavailable")
     saved = conversation_store.last_confirmed_topic(
         conversation_id=conversation_id, webspace_id=workspace, owner=conversation_links.BUILDER_OWNER,
         actor_id=actor, user_ref=user, focus_ref=focus)
@@ -285,16 +287,11 @@ def route_thread(workspace, conversation_id, requested_thread, metadata):
     return explicit or requested
 
 
-def retain_unresolved_route(workspace, requested_thread, metadata):
-    """Retain an authenticated turn without authorizing a stale project target.
-
-    The registry may be rebuilding while the browser has a visible project.
-    Do not execute on that unverified target or fall through to general NLU.
-    A retry is a new turn after the owner can verify the requested destination.
-    """
+def retain_unresolved_route(workspace, requested_thread, metadata, *, reason="registry_busy"):
+    """Retain an authenticated turn while its explicitly requested target is unverified."""
     invocation = current_invocation() or {}
     focus = invocation.get("conversation_focus_ref") or invocation.get("conversation_actor_id")
-    metadata["builder_route_resolution"] = "registry_busy"
+    metadata["builder_route_resolution"] = reason
     metadata["builder_requested_topic"] = str(requested_thread or "")[:180]
     return conversation_links.builder_intake_thread(workspace, focus)
 
@@ -303,7 +300,7 @@ def verified_followup(workspace, text, route_id, metadata):
     """The explicitly addressed Builder channel is not the ambient active agent."""
     source = dialog_source_message_id(workspace)
     if (not source or metadata.get("source_message_id") != source or not metadata.get("thread_id")
-            or metadata.get("builder_route_resolution") == "registry_busy"):
+            or metadata.get("builder_route_resolution")):
         return None
     conversation_id = conversation_links.builder_conversation_id(workspace, metadata.get("conversation_id"))
     meta = {**metadata, "dialog_channel_id": conversation_links.BUILDER_CHANNEL_ID,
@@ -375,6 +372,8 @@ def current_turn() -> dict:
             return _unavailable("source_message_unavailable", "reopen_original_topic")
         if turn.get("route_resolution") == "registry_busy":
             return _unavailable("project_catalog_busy", "retry_after_catalog_ready")
+        if turn.get("route_resolution") == "selected_project_unavailable":
+            return _unavailable("selected_project_unavailable", "open_project_in_builder")
         locale = _turn_locale(meta, user["id"])
     thread = turn["thread_id"]
     base = {**turn, "status": "ready", "actor_ref": actor, "user_ref": "user:" + user["id"],

@@ -101,6 +101,58 @@ def recovery_path_apply(plan_digest: str) -> None:
     _emit(RecoveryPathBinding(from_context().locations.base).apply(plan_digest), json_output=True)
 
 
+@app.command("recovery-rotation-status")
+def recovery_rotation_status() -> None:
+    """Show the Application recovery policy, reviewed candidates and receipt."""
+    from adaos.services.node_maintenance import from_context
+    _emit(from_context().recovery_rotation.status(), json_output=True)
+
+
+@app.command("recovery-rotation-review")
+def recovery_rotation_review() -> None:
+    """Review Application recovery rotation without moving or deleting snapshots."""
+    from adaos.services.node_maintenance import from_context
+    _emit(from_context().recovery_rotation.review(), json_output=True)
+
+
+@app.command("recovery-rotation-apply")
+def recovery_rotation_apply(
+    plan_digest: str,
+    purge: bool = typer.Option(False, "--purge", help="Approve immediate deletion of payload in this exact plan."),
+) -> None:
+    """Approve the reviewed quarantine or explicitly authorize its immediate purge."""
+    from adaos.services.node_maintenance import from_context
+    _emit(from_context().recovery_rotation.apply(plan_digest, actor="user:local", purge=purge), json_output=True)
+
+
+@app.command("recovery-rotation-advance")
+def recovery_rotation_advance(plan_digest: str | None = None, limit: int = typer.Option(1, min=1, max=16)) -> None:
+    """Process bounded slices of due, previously approved quarantine."""
+    from adaos.services.node_maintenance import from_context
+    _emit({"progressed": from_context().recovery_rotation.advance(plan_digest=plan_digest, limit=limit)}, json_output=True)
+
+
+@app.command("recovery-rotation-archive-history")
+def recovery_rotation_archive_history(plan_digest: str, limit: int = typer.Option(16, min=1, max=16)) -> None:
+    """Archive reviewed journals and remove their retired snapshot directories."""
+    from adaos.services.node_maintenance import from_context
+    _emit(from_context().recovery_rotation.archive_history(plan_digest, actor="user:local", limit=limit), json_output=True)
+
+
+@app.command("recovery-rotation-automatic")
+def recovery_rotation_automatic(enable: bool = typer.Option(..., "--enable/--disable")) -> None:
+    """Set whether the active Core automatically approves its daily eligible plan."""
+    from adaos.services.node_maintenance import from_context
+    _emit(from_context().recovery_rotation.set_automatic(enable), json_output=True)
+
+
+@app.command("recovery-rotation-hold")
+def recovery_rotation_hold(point_id: str, reason: str, until: str | None = None) -> None:
+    """Set a point hold until an ISO 8601 timestamp, or release it without --until."""
+    from adaos.services.node_maintenance import from_context
+    _emit(from_context().recovery_rotation.hold(point_id, actor="user:local", reason=reason, until=until), json_output=True)
+
+
 def _emit(payload: dict, *, json_output: bool) -> None:
     if json_output:
         typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))

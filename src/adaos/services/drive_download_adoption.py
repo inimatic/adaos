@@ -6,6 +6,7 @@ import json
 import re
 
 from adaos.services.applications.recovery_storage import ApplicationRecoveryStorage
+from adaos.services.applications.recovery_budget import reserve_recovery
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
 from adaos.services import drive_public_links as drive
 
@@ -109,12 +110,13 @@ def _adopt(owner, lifecycle, source, area):
                     raise ValueError("Overlapping Drive summaries require reconciliation; both journals are retained")
             markers.append(journal_id)
         if not receipt.exists():
-            for name, body in original.items():
-                backup = storage.path(area / name)
-                if backup.exists() and _read(backup) != body:
-                    raise ValueError("Existing Drive recovery copy differs from its source")
-                atomic_write_bytes(backup, body)
-            atomic_write_json(receipt, saved)
+            with reserve_recovery(storage, receipt, sum(map(len, original.values())) + 65536):
+                for name, body in original.items():
+                    backup = storage.path(area / name)
+                    if backup.exists() and _read(backup) != body:
+                        raise ValueError("Existing Drive recovery copy differs from its source")
+                    atomic_write_bytes(backup, body)
+                atomic_write_json(receipt, saved)
         atomic_write_json(summary_path, doc)
         if added:
             combined = sorted(events + added, key=lambda event: event["epoch"])

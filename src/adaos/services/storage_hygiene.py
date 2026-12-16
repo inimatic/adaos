@@ -592,6 +592,13 @@ def _candidate_decision(
         spec.id == "repository_temp" and path.name == ".adaos-scratch-placements.json"
     ):
         return None, "storage_root_control"
+    if spec.id == "repository_temp":
+        try:
+            info = path.lstat()
+        except OSError:
+            return None, "scan_error"
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            return None, "linked_scratch_requires_owner"
     if spec.selector == "rotated_logs":
         name = path.name.lower()
         rotated = bool(

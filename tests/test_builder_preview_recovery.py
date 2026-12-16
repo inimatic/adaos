@@ -6,6 +6,7 @@ import logging
 import pytest
 
 from adaos.services.builder.workbench import BuilderWorkbenchService
+from adaos.services.scenario import webspace_runtime
 from adaos.services.scenario.webspace_components.builder_publication import WebspaceBuilderPublicationService
 
 
@@ -36,6 +37,40 @@ def test_preview_recovery_keeps_project_primary_scenario_and_revision(monkeypatc
     assert service.selected_preview_inputs(
         "desktop-dev", scenario_id="another", operations=None
     ) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,stage,requested,kept", [
+    ("dev", "prototype", "primary", True),
+    ("dev", "automation", "primary", True),
+    ("dev", "prototype", "another", False),
+    ("dev", "trial", "primary", False),
+    ("workspace", "prototype", "primary", False),
+])
+async def test_scenario_reopen_keeps_a_matching_exact_dev_preview(monkeypatch, mode, stage, requested, kept):
+    target = {"stage": stage, "scenario_id": "primary", "revision": "071"}
+    content = {"ui": {"title": "Reviewed source"}}
+    monkeypatch.setattr(BuilderWorkbenchService, "from_context", staticmethod(
+        lambda: SimpleNamespace(existing_preview_target=lambda _webspace: target)))
+    monkeypatch.setattr("adaos.services.builder.dev_dependencies.selected_data_binding", lambda *a, **k: {})
+    monkeypatch.setattr(WebspaceBuilderPublicationService, "preview_content_override", lambda *a, **k: (content, "dev"))
+    captured = {}
+
+    async def rebuild(*args, **kwargs):
+        captured.update(kwargs)
+        return {"ok": True, "accepted": True}
+
+    monkeypatch.setattr(webspace_runtime, "rebuild_webspace_from_sources", rebuild)
+    await webspace_runtime._complete_scenario_switch_rebuild(
+        "preview", scenario_id=requested, scenario_resolution="explicit", skill_source_mode=mode,
+    )
+    assert captured["scenario_id"] == requested
+    if kept:
+        assert captured["scenario_content_override"] == content
+        assert captured["materialization_identity"]["revision"] == "071"
+    else:
+        assert "scenario_content_override" not in captured
+        assert "materialization_identity" not in captured
 
 
 @pytest.mark.asyncio

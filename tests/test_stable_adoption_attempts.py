@@ -1,12 +1,15 @@
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 import json
 
 import pytest
 
 from adaos.services.applications.development import ApplicationDevelopmentCoordinator
 from adaos.services.applications.publication_attempts import reviewed_publication, observed_recovered_adoption
+from adaos.services.applications.recovery_rotation import RecoveryRotation
 from adaos.services.applications.runtime_channel import RuntimeChannelConflict
 from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition, TransitionStep
+from adaos.services.artifact_pipeline.storage import atomic_write_json
 from test_application_data_lifecycle import coordinator, seed, sql
 
 
@@ -100,6 +103,34 @@ def test_interrupted_new_attempt_resumes_original_effect_key_without_repeating_d
         assert resumed.accept_beta(webspace_id="desktop", publish=lambda key: keys.append(key) or {"ok": True})["completed"]
     assert keys[0] == keys[1]
     assert all(s.runtime_root_ref == "workspace" for s in channel.read())
+
+
+def test_archived_stable_attempt_replays_the_same_completion_without_reopening_a_directory(tmp_path):
+    preflight_recovered(tmp_path)
+    with review(tmp_path, "reviewed-finalize"):
+        old = coordinator(tmp_path, 1)
+        old.select_stable_attempt()
+        result_path = old.stable_recovery / "publication-result.json"
+        atomic_write_json(result_path, {"ok": True, "publication": "original"})
+        accepted = old.accept_beta(webspace_id="desktop", publish=lambda _: {"ok": True})
+    replacement = coordinator(tmp_path, 2, stable_manifest=old.components[0].target_manifest)
+    replacement.prepare_beta(webspace_id="desktop", activate=lambda _: {"ok": True})
+    replacement.accept_beta(webspace_id="desktop", publish=lambda _: {"ok": True})
+
+    rotation = RecoveryRotation(tmp_path, clock=lambda: datetime.now(timezone.utc) + timedelta(days=31))
+    plan = rotation.review()
+    rotation.apply(plan["plan_digest"], actor="owner:test", purge=True)
+    while rotation.advance():
+        pass
+    assert not old.recovery.exists()
+    with review(tmp_path, "reviewed-finalize", fresh=False):
+        retry = coordinator(tmp_path, 1)
+        retry.select_stable_attempt()
+        assert retry.stable_operation_id == accepted["operation_id"]
+        replayed = retry.accept_beta(webspace_id="desktop", publish=lambda _: pytest.fail("repeated publication"))
+        assert replayed["completed"] and replayed["operation_id"] == accepted["operation_id"]
+    assert rotation.storage.replay_document(result_path) == {"ok": True, "publication": "original"}
+    assert not old.recovery.exists()
 
 
 def test_old_cancelled_review_cannot_reopen_or_take_over_new_attempt(tmp_path):

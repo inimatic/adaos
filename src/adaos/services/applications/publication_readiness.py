@@ -26,7 +26,7 @@ class PublicationPreconditionFailed(ValueError):
         "CandidateTestSourceUnavailable": "This Beta lacks a verified full-Project test snapshot. Qualify the Project in Builder.",
         "CandidateTestPlanMissing": "The frozen Project is missing a complete executable test plan.",
         "CandidateTestsFailed": "Tests failed for the exact Candidate. Inspect the retained test evidence in Builder.",
-        "CandidateTestEnvironmentChanged": "Core or the test environment changed during validation. Resume publication to repeat checks for this release.",
+        "CandidateTestEnvironmentChanged": "The test environment changed during validation. Resume publication to repeat checks for this release.",
         "CandidateTestExecutionUnavailable": "The full test plan could not run in this environment. Inspect the test execution.",
         "PublicationVerificationRequired": "Verify the exact active Beta for publication and retry.",
         "RecoveryRelocationInProgress": "Application recovery relocation is in progress. The confirmed acceptance will resume after storage admission reopens.",
@@ -97,7 +97,7 @@ def verify_trial_publication(store, activation: dict, *, application_id: str,
 
 
 def verify_candidate_publication_tests(owner, candidate) -> dict[str, Any]:
-    """Qualify before publication effects; health evidence is a separate gate."""
+    """Qualify the published package before channel and Workspace cutover."""
     from .test_acceptance import CandidateTestSourceListChanged, CandidateTestSourceUnavailable, require_candidate_test_acceptance
     from adaos.services.artifact_pipeline.source_validation import (
         SourceValidationEnvironmentChanged, SourceValidationError, SourceValidationTimeout, SourceValidationUnavailable,

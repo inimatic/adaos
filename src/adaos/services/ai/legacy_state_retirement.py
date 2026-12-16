@@ -13,6 +13,8 @@ from contextlib import closing
 from pathlib import Path
 
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
+from adaos.services.applications.recovery_budget import reserve_recovery
+from adaos.services.applications.recovery_storage import ApplicationRecoveryStorage
 
 
 def _settings(path: Path, keys: tuple[str, ...]) -> dict:
@@ -43,6 +45,8 @@ def retire_adopted_legacy_state(owner, lifecycle, *, operation_key: str) -> dict
         authority = getattr(owner, 'authority_context', None) or owner
         principal = 'user:' + current_user_id(authority)
         state = Path(authority.paths.state_dir()).resolve()
+        storage = ApplicationRecoveryStorage(state.parent)
+        receipt_path = storage.path(receipt_path)
         account = state / 'ai' / hashlib.sha256(principal.encode()).hexdigest()
         core = _settings(account / 'ai.sqlite3', ('host_id', 'legacy_adoption'))
         original = _settings(component.stable_root / 'db/context_chat.db', ('host_id',))
@@ -54,7 +58,7 @@ def retire_adopted_legacy_state(owner, lifecycle, *, operation_key: str) -> dict
         if source.absolute() != source.resolve():
             raise ValueError('Linked legacy credential state cannot be retired')
         with mutation_lock(receipt_path.with_suffix('.lock')):
-            backup = area / 'chatgpt-session.enc'
+            backup = storage.path(area / 'chatgpt-session.enc')
             identity = {'schema': 'adaos.ai.legacy_state_retirement.v1',
                 'application_id': lifecycle.application_id, 'candidate_id': lifecycle.candidate_id,
                 'release_digest': lifecycle.release_digest, 'operation_key': operation_key,
@@ -70,9 +74,10 @@ def retire_adopted_legacy_state(owner, lifecycle, *, operation_key: str) -> dict
                 payload = source.read_bytes()
                 if backup.exists() and backup.read_bytes() != payload:
                     raise ValueError('Retained legacy ciphertext changed')
-                atomic_write_bytes(backup, payload)
-                receipt = {'identity': identity, 'digest': hashlib.sha256(payload).hexdigest(), 'status': 'prepared'}
-                atomic_write_json(receipt_path, receipt)
+                with reserve_recovery(storage, backup, len(payload) + 65536):
+                    atomic_write_bytes(backup, payload)
+                    receipt = {'identity': identity, 'digest': hashlib.sha256(payload).hexdigest(), 'status': 'prepared'}
+                    atomic_write_json(receipt_path, receipt)
             if hashlib.sha256(payload).hexdigest() != receipt['digest']:
                 raise ValueError('Retained legacy ciphertext digest changed')
             if source.exists():

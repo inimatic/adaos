@@ -136,7 +136,8 @@ class SupersededTrialRetention:
                             if metadata.st_mtime > cutoff:
                                 raise ValueError("Predecessor data changed after cutover")
 
-    def _protected(self) -> tuple[set[str], set[str]]:
+    def _protected(self, *, as_of=None) -> tuple[set[str], set[str]]:
+        as_of = as_of or datetime.now(timezone.utc)
         channels, pending = ApplicationStore(self.state).runtime_channel_catalog_snapshot(include_pending=True)
         refs = {snapshot.selected_edition.runtime_root_ref for snapshot in channels if snapshot.selected_edition is not None}
         refs.update(item.runtime_root_ref for item in pending)
@@ -150,7 +151,7 @@ class SupersededTrialRetention:
                 if item.get("status") != "active":
                     continue
                 expiry = item.get("expires_at")
-                if expiry and datetime.fromisoformat(str(expiry).replace("Z", "+00:00")) <= datetime.now(timezone.utc):
+                if expiry and datetime.fromisoformat(str(expiry).replace("Z", "+00:00")) <= as_of:
                     continue
                 if item.get("candidate_id"):
                     refs.add("trial:" + str(item["candidate_id"]))
@@ -170,7 +171,7 @@ class SupersededTrialRetention:
         for operation in ApplicationStore(self.state).list_operations(statuses={"planned", "applying", "unknown", "reconciling"}):
             expiry = operation.plan.get("expires_at")
             if (operation.status == "planned" and expiry
-                    and datetime.fromisoformat(str(expiry).replace("Z", "+00:00")) <= datetime.now(timezone.utc)):
+                    and datetime.fromisoformat(str(expiry).replace("Z", "+00:00")) <= as_of):
                 continue
             retain_references(operation.plan)
         return refs, digests

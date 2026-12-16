@@ -25,8 +25,9 @@ from .configuration import ApplicationConfigurationStore, ConfigurationConflict,
 from .blob_data_transition import BlobDataTransition
 from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, decode_runtime_target, same_runtime_selections
 from .runtime_transition import ApplicationRuntimeTransition, TransitionStep, reviewed_source_channel
-from .sqlite_data_transition import SQLiteDataTransition
+from .sqlite_data_transition import SQLiteDataTransition, _MAX_MIGRATION_GROWTH_BYTES
 from .recovery_storage import ApplicationRecoveryStorage, recovery_access
+from .recovery_budget import reserve_recovery, tree_bytes
 
 
 class StableDataDiverged(RuntimeChannelConflict):
@@ -134,14 +135,15 @@ class _SkillMemoryTransition:
             if destination.exists():
                 raise ValueError("Unrecognized skill-memory staging file requires explicit recovery")
             payload, digest = _bounded_json_bytes(source)
-            atomic_write_bytes(destination, payload)
             receipt = {
                 "ok": True,
                 "identity": identity,
                 "digest": digest,
                 "bytes": len(payload),
             }
-            atomic_write_json(receipt_path, receipt)
+            with reserve_recovery(ApplicationRecoveryStorage(self.root), destination, len(payload) + 65536):
+                atomic_write_bytes(destination, payload)
+                atomic_write_json(receipt_path, receipt)
             return receipt
 
     @recovery_access
@@ -218,14 +220,15 @@ class _StateFileTransition:
             if destination.exists():
                 raise ValueError("Unrecognized state-file staging data requires explicit recovery")
             payload, digest = _bounded_state_file_bytes(source, contract)
-            atomic_write_bytes(destination, payload)
             receipt = {
                 "ok": True,
                 "identity": identity,
                 "digest": digest,
                 "bytes": len(payload),
             }
-            atomic_write_json(receipt_path, receipt)
+            with reserve_recovery(ApplicationRecoveryStorage(self.root), destination, len(payload) + 65536):
+                atomic_write_bytes(destination, payload)
+                atomic_write_json(receipt_path, receipt)
             return receipt
 
     @recovery_access
@@ -1082,12 +1085,47 @@ class LocalApplicationDataLifecycle:
             atomic_write_json(marker, intent)
         self.skill_memory.install(staged, target, staged_digest=digest)
 
+    def _recovery_growth(self, mode: str) -> int:
+        def size(path):
+            try:
+                return path.stat().st_size
+            except FileNotFoundError:
+                return 0
+
+        estimate = 256 * 1024
+        for component in self.components:
+            roots = (component.stable_root, component.beta_source_root if mode == "beta" else component.beta_root)
+            databases = self._databases(component)
+            if mode == "beta":
+                estimate += sum(_MAX_MIGRATION_GROWTH_BYTES for migrations in databases.values() if migrations)
+            for root in filter(None, roots):
+                for name in databases:
+                    database = root / name
+                    estimate += 2 * (size(database) + size(database.with_name(database.name + "-wal"))) + 65536
+                for name in self.state_file_contracts[component.component_ref]:
+                    estimate += size(root / name) + 65536
+                if self.skill_memory_contracts[component.component_ref]:
+                    estimate += size(root / _SKILL_MEMORY_PATH) + 65536
+                if self.blob_contracts[component.component_ref]:
+                    estimate += tree_bytes(root / "files") + 65536
+        return estimate
+
     def _run(self, mode: str, webspace_id: str | None, steps, *, allow_beta_data_reset=False):
         path = (self.stable_recovery if mode == "stable" else self.recovery) / f"{mode}.intent.json"
         operation_id = self.stable_operation_id if mode == "stable" else f"application-{mode}:{self.application_id}:{self.candidate_id}"
         from .publication_attempts import current_publication_channel_review
         reviewed = current_publication_channel_review(self.application_id, self.candidate_id) if mode == "stable" else None
-        with mutation_lock(path.with_suffix(".lock")):
+        prior = ApplicationRuntimeTransition(self.channel).get(operation_id)
+        storage = ApplicationRecoveryStorage(self.private)
+        if self.recovery.parent == storage.logical_root and storage.rotation_stage(self.recovery.name) == "purged":
+            target = (prior or {}).get("intent", {}).get("target", {})
+            if (not prior or not prior.get("completed") or prior["intent"]["contract_digest"] != self._contract()
+                    or target.get("webspace_id") != webspace_id):
+                raise RuntimeChannelConflict("The recovery payload of this Candidate was retired")
+            return self._cutover_result(operation_id, True, webspace_id)
+        reservation = (nullcontext() if prior and prior.get("completed") else
+                       reserve_recovery(storage, self.recovery, self._recovery_growth(mode)))
+        with reservation, mutation_lock(path.with_suffix(".lock")):
             contract = self._contract()
             if path.exists():
                 saved = json.loads(path.read_text(encoding="utf-8"))
@@ -1156,12 +1194,17 @@ class LocalApplicationDataLifecycle:
             register_point(self.recovery, application_id=self.application_id, candidate_id=self.candidate_id,
                 release_digest=self.release_digest, operation_id=operation_id,
                 status="completed" if result["completed"] else "pending")
-            observed = self.channel.read_snapshot()
-            placement = observed.placement(webspace_id) if webspace_id else None
-            return {"ok": True, "operation_id": operation_id, "completed": result["completed"],
-                    "runtime_selection": placement.to_dict() if placement else None,
-                    "selected_edition": observed.selected_edition.to_dict() if observed.selected_edition else None,
-                    "runtime_channel_cut": observed.review_payload()}
+            if result["completed"] and (not prior or not prior.get("completed")):
+                storage.note_transition(self.recovery)
+            return self._cutover_result(operation_id, result["completed"], webspace_id)
+
+    def _cutover_result(self, operation_id, completed, webspace_id):
+        observed = self.channel.read_snapshot()
+        placement = observed.placement(webspace_id) if webspace_id else None
+        return {"ok": True, "operation_id": operation_id, "completed": completed,
+                "runtime_selection": placement.to_dict() if placement else None,
+                "selected_edition": observed.selected_edition.to_dict() if observed.selected_edition else None,
+                "runtime_channel_cut": observed.review_payload()}
 
     @recovery_access
     def prepare_beta(self, *, webspace_id: str, activate: Callable[[str], Mapping[str, Any]], allow_beta_data_reset=False,
@@ -1562,9 +1605,11 @@ class LocalApplicationDataLifecycle:
                 self._restore_configuration_after_beta(component)
             return {"ok": True, "overrides_retained": True}
 
-        return runner.abort(operation, contract_digest=self._contract(), steps=[
+        result = runner.abort(operation, contract_digest=self._contract(), steps=[
             TransitionStep("deactivate_configuration", configure), TransitionStep("verify_source", verify_source)],
             source_guard=source_guard)
+        ApplicationRecoveryStorage(self.private).note_transition(self.recovery)
+        return result
 
     @recovery_access
     def abort_stable_adoption_before_effects(
@@ -1666,8 +1711,10 @@ class LocalApplicationDataLifecycle:
             return {"ok": True, "overrides_retained": True}
 
         steps = [TransitionStep("verify_idle_jobs", verify_idle)] if verify_idle else []
-        return runner.reject_completed(operation, contract_digest=self._contract(), steps=steps + [
+        result = runner.reject_completed(operation, contract_digest=self._contract(), steps=steps + [
             TransitionStep("deactivate_configuration", configure),
             TransitionStep("verify_source", verify_source),
         ], source_guard=source_guard, restore_source=restore_source, expected_current=expected_current,
             expected_current_channel=expected_current_channel, restored_source=restored_source)
+        ApplicationRecoveryStorage(self.private).note_transition(self.recovery)
+        return result

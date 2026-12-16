@@ -14,6 +14,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, ValidationError
 
+from adaos.services.ui_audio_timeline import audio_timeline_field_schema, is_audio_timeline
 from adaos.services.ui_capabilities import validate_webui_capabilities
 
 from .prototype_context import prototype_requirement_inventory, prototype_process_constraints
@@ -241,6 +242,8 @@ def _matching_state_records(
 
 def _field_value_is_valid(field: Mapping[str, Any], field_value: Any) -> bool:
     kind = str(field["value_type"])
+    if kind == "audio_timeline":
+        return is_audio_timeline(field_value)
     if kind == "attachment" and field.get("multiple"):
         valid = isinstance(field_value, list) and all(
             isinstance(item, str) for item in field_value
@@ -551,6 +554,8 @@ def _validate_semantic_prototype_v1(
     for field in fields.values():
         if field["id"] == "id" and (field["editable"] or field["value_type"] != "short_text"):
             _fail("the explicit id field is read-only string record metadata; use a business field for editable identifiers")
+        if field["value_type"] == "audio_timeline" and field["editable"]:
+            _fail("An audio_timeline field is read-only playback data")
         options = field.get("options")
         if field["value_type"] in {"choice", "multi_choice"} and not options:
             _fail(f"choice field {field['id']!r} requires options")
@@ -613,6 +618,8 @@ def _validate_semantic_prototype_v1(
         unknown_fields = sorted(set(view["field_refs"]) - set(fields))
         if unknown_fields:
             _fail(f"view {view['id']!r} references unknown fields {unknown_fields}")
+        if any(fields[field_id]["value_type"] == "audio_timeline" for field_id in view["field_refs"]):
+            _fail("Bind audio_timeline through media.timeline_field_ref, outside the visible field list")
         filter_value = view.get("filter")
         if (
             isinstance(filter_value, Mapping)
@@ -902,6 +909,10 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
     if requirement_mode in {"owner_local", "total"} and (version != "v2" or brief is None):
         raise ValueError("Bound evidence output requires an admitted v2 Brief")
     contract = semantic_prototype_candidate_contract(version=version)
+    if _strict_objects:
+        contract["$defs"]["audioTimelineValue"]["required"].append("markers")
+        if version == "v2":
+            contract["$defs"]["media"]["required"].append("timeline_field_ref")
     if version=='v2':
         # Ordinary creation/evolution cannot opt into fixed-point reuse. The
         # pipeline supplies that separate grammar only after exact admission.
@@ -1191,7 +1202,7 @@ def semantic_prototype_generation_guidance() -> dict[str, Any]:
         "state_rules": STATE_EVALUATION_POLICY + " States are test cases of the same UI, not separate resources. Every independent state requirement from the Brief must bind exactly one distinct state proof; binding only a view or field is not state evidence. collection_empty runs that collection with an empty response fixture; keep its normal populated records and declare empty_state. Never clone a resource or add a separate Samples collection just to demonstrate emptiness. Other proofs count normal fixtures satisfying ALL predicates. States do not inherit other states' filters; view.filter is a user-controlled value, not a fixed base predicate. query_empty needs a reachable combination of equality filters with zero matches; choice values must be declared options. Before returning or repairing query_empty, count fixture records satisfying ALL predicates. Replacing an invalid choice literal with a declared option is not a repair when that option matches a fixture. If every option of the existing choice filter matches, add a visible filterable scalar field and query control with an exact typed absent value, or use a reachable multi-filter combination that has zero matches. Do not change query_empty into collection_empty. Predicate fields must be visible. An illustrative result is not a business computation. Choose proofs relevant to the request, not one of each kind.",
         "interactions": "Reuse local CRUD, live relationship selectors, query controls, confirmation and field guards. Commands belong to an editor; selection/details require a collection, but lookup-only resources need no standalone view. Foreign-key collections need a reachable selection_filter when the workflow requires inspecting one selected item's linked records: use effect=filter to narrow a contextual child collection, or effect=emphasize to retain a global pool and mark related rows. A raw list of foreign IDs does not provide that workflow. resource.read_only_when locks matching stored records against update/delete in the UI and local provider, independently of draft edits. Do not generate implementation code for these primitives. Details-only fields provide on-demand disclosure; markdown fields render sanitized formatted text and are edited as plain Markdown source.",
         "external_action_previews": "Collection views may declare preview_actions with id, localized label/description, primary and requirement_ref. These are invokable Prototype-only external action reviews, never local resource commands or production effects. Each requirement_ref must match an automation_requirements entry with reason=external_integration. At most two primary actions per collection; others open through More. Use separate scoped collections when different record kinds have different actions. Automation must replace these previews with real reviewed commands. Do not report an external action as a platform gap merely because its production integration is deferred; retain the exact obligation and demonstrate its review. Editors/details use preview_actions=[].",
-        "media": "A filename field alone never renders media. Use view.media on details for an actual image/video/audio viewer: source_field_ref, optional kind_field_ref (values image/video/audio), optional poster_field_ref. A collection cover must be an image; mixed-media collections should set poster_field_ref to a cover-image field. Built-in fixture references: sample://image, sample://video, sample://document (downloadable text), sample://unavailable. Do not invent local paths for files that do not exist. attachment/attachments fields capture real local bytes, store references and render download links in details; documents do not require mediaKey or an image viewer. Loading/error are native viewer states, not mandatory collection state predicates; do not invent statuses or a proof for native loading.",
+        "media": "A filename field alone never renders media. Use view.media on details for an actual image/video/audio viewer: source_field_ref, optional kind_field_ref (values image/video/audio), optional poster_field_ref. A collection cover must be an image; mixed-media collections should set poster_field_ref to a cover-image field. Built-in fixture references: sample://image, sample://video, sample://document (downloadable text), sample://unavailable. Do not invent local paths for files that do not exist. attachment/attachments fields capture real local bytes, store references and render download links in details; documents do not require mediaKey or an image viewer. Loading/error are native viewer states, not mandatory collection state predicates; do not invent statuses or a proof for native loading. For a seekable audio waveform use media.timeline_field_ref to bind a read-only audio_timeline field outside field_refs. Its value has start_ms, end_ms, real normalized peaks and markers on the same absolute clock. Use an empty markers array in a fixture with no marked ranges.",
         "ux_recommendations": {
             "collection_presentations": "Use list plus presentation_options.draggable=true and order_field_ref for a user-ordered flat collection backed by one editable numeric rank field; filtered, grouped and paginated collections are not reorderable. Use board for lanes of a choice field; board dragging persists moves between lanes, not ordering inside a lane. List/card/board titles use the first projected short_text or long_text field in field_refs (id fallback), not a field-name heuristic. Put the intended card title before other text fields; this view-role choice does not impose an ordering on another table. Use tree for nullable parent record ids, accordion for expandable groups, chart for one numeric point per record (group_field_ref=x, value_field_ref=y). Include rank/lane/group/x/y fields in field_refs; a chart has only x and y. Charts do not calculate aggregates. Plain lists/tables/cards remain valid choices. For a dense CRUD collection that should stay tabular on wide screens and become labeled cards only on narrow screens, use presentation=table with compact_presentation=cards. These are capabilities, not a mandatory checklist. When interface_context.region_content_budgets is present, treat wide_inner_width_px as the real content box, keep tables within max_table_columns, choose only collection_presentations listed for that region, and keep forms within form_columns.",
             "sections": "Plan the requested content partitions before filling views. view.section is a visibility partition, NOT a resource or application category. If the user requests separate views of the same records, give each requested tab its own section.id and title while reusing resource_ref. Views with the SAME section.id are visible TOGETHER; null is visible across ALL tabs. Put contextual details and editor openers in the appropriate section unless intentionally shared. Settings contain real local resources/commands, not automatically implemented external effects; even a single settings record currently needs a collection for selection plus its editor. Do not invent additional sections just to fill the screen.",
@@ -1412,7 +1423,7 @@ def _canonicalize_semantic_prototype_candidate(
         field.setdefault("help_text", None)
         field.setdefault("placeholder", None)
     try:
-        Draft202012Validator(semantic_prototype_provider_contract(locales=_text_locales(candidate["title"]))).validate(
+        Draft202012Validator(semantic_prototype_provider_contract(locales=_text_locales(candidate["title"]), _strict_objects=False)).validate(
             candidate
         )
     except ValidationError as exc:
@@ -2253,6 +2264,9 @@ def _prototype_record_schema(resource: Mapping[str, Any]) -> dict[str, Any]:
     }
     for field in resource["fields"]:
         kind = field["value_type"]
+        if kind == "audio_timeline":
+            properties[field["id"]] = audio_timeline_field_schema()
+            continue
         scalar = "number" if kind == "number" else "boolean" if kind == "boolean" else "string"
         descriptor: dict[str, Any] = {"type": [scalar, "null"]}
         if kind == "multi_choice" or (kind == "attachment" and field.get("multiple")):

@@ -81,7 +81,6 @@ def accept_selected_candidate(owner, application_id: str, *, webspace_id: str | 
         candidate_id=candidate_id, package_digest=candidate_digest,
         release_digest=candidate.release_digest, allow_completed=True)
     from .publication_readiness import verify_candidate_publication_tests
-    test_acceptance = verify_candidate_publication_tests(owner, candidate)
     management = ApplicationAccessManagementService(service)
     publication_verification = management.promote_trial_verification_for_publication(
         application_id, release_digest=candidate.release_digest,
@@ -89,6 +88,7 @@ def accept_selected_candidate(owner, application_id: str, *, webspace_id: str | 
         actor_ref=actor_ref)
     access_verification = management.admit_release_stage(
         application_id, release_digest=candidate.release_digest, stage="publication")
+    test_acceptance = verify_candidate_publication_tests(owner, candidate)
 
     root = RootDeveloperService(ctx=owner)
     if candidate.status != "accepted":

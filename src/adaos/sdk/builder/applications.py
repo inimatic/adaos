@@ -1073,6 +1073,7 @@ def _create_application_effect(
     protection: Mapping[str, Any] | None,
     kind: str,
     owner_application_id: str | None,
+    existing_project_digest: str | None = None,
 ) -> Mapping[str, Any]:
     from adaos.sdk.developer import compositions
 
@@ -1082,7 +1083,11 @@ def _create_application_effect(
     except FileNotFoundError:
         existing = None
     project: Mapping[str, Any] | None = None
-    if existing is None:
+    if existing_project_digest is not None:
+        project = compositions.get(application_id)
+        if project["manifest_digest"] != existing_project_digest:
+            raise ValueError("Project changed before Application registration")
+    elif existing is None:
         try:
             project = compositions.get(application_id)
         except compositions.ProjectCompositionNotFound:
@@ -1104,8 +1109,8 @@ def _create_application_effect(
             and existing.visibility == visibility
             and existing.kind == kind
             and existing.owner_application_id == owner_application_id
-            and existing.display.get("title") == title
-            and existing.display.get("summary") == summary
+            and existing.display.get("title") == title.strip()
+            and existing.display.get("summary") == (summary.strip() or None)
             and tuple(existing.entrypoints) == expected_entrypoints
             and dict(existing.protection) == dict(Application(
                 application_id=application_id,
@@ -1194,6 +1199,7 @@ def create_application(
     capability: str,
     expected_revision: int,
     idempotency_key: str,
+    existing_project_digest: str | None = None,
 ) -> dict[str, Any]:
     """Create a publisher-owned Application with the supplied title, brief and visibility.
 
@@ -1201,6 +1207,7 @@ def create_application(
     status=succeeded, receipt_ref=operation_id and selected_project_ref from the persisted
     result.application.legacy_project_id. Use the reviewed title and visibility='private' for a chat draft.
     A component ID or proposed slug alone is insufficient to identify its owning Project.
+    An existing Project digest requires that exact source and prevents scaffolding a replacement.
     """
     publisher = publisher_context()
     if subnet_ref != publisher["publisher_ref"]:
@@ -1217,6 +1224,8 @@ def create_application(
         "protection": dict(protection or {}),
         "source_webspace_id": str(source_webspace_id or "").strip() or "desktop",
     }
+    if existing_project_digest is not None:
+        intent["existing_project_digest"] = existing_project_digest
 
     def execute() -> Mapping[str, Any]:
         return _create_application_effect(
@@ -1234,6 +1243,7 @@ def create_application(
             expected_revision=expected_revision,
             publisher=publisher,
             protection=protection,
+            existing_project_digest=existing_project_digest,
         )
 
     operation = _execute_development(
@@ -1253,6 +1263,44 @@ def create_application(
         return {**operation, "decision_receipt": {"status": "succeeded", "receipt_ref": operation["operation_id"],
                                                  "selected_project_ref": "project:" + saved["legacy_project_id"]}}
     return operation
+
+
+def register_project_draft(project_id: str, *, primary_ref: str, source_webspace_id: str) -> dict[str, Any]:
+    """Complete an explicit Project creation before handing it to Builder chat."""
+    from adaos.sdk import access
+
+    access.require("applications.develop")
+    project = compositions.get(project_id)
+    primary = [entry["ref"] for entry in project["components"]["owned"] if entry.get("role") == "primary"]
+    owner = compositions.project_for_component(primary_ref)
+    if primary != [primary_ref] or not owner or owner["id"] != project_id or owner["primary_ref"] != primary_ref:
+        raise ValueError("The Project no longer owns the selected primary component")
+
+    application = _application_for_project(project_id)
+    subnet_ref = _local_subnet_ref()
+    if application is not None:
+        if application.publisher_ref != subnet_ref or application.lifecycle != "active":
+            raise PermissionError("The local publisher cannot develop this Application")
+        return {"status": "succeeded", "application_id": application.application_id}
+
+    caller = access.caller()
+    invocation = access.invocation() or {}
+    if not caller or not invocation.get("idempotency_key"):
+        raise PermissionError("Project draft registration requires an authenticated creation request")
+    catalog = project["catalog"]
+    operation = create_application(
+        project_id,
+        title=str(catalog.get("title") or project_id).strip()[:160],
+        summary=str(catalog.get("description") or "").strip()[:500],
+        source_webspace_id=source_webspace_id,
+        actor_ref=f"{caller['kind']}:{caller['id']}",
+        subnet_ref=subnet_ref,
+        capability="applications.develop",
+        expected_revision=0,
+        idempotency_key=f"project-draft:{invocation['idempotency_key']}",
+        existing_project_digest=project["manifest_digest"],
+    )
+    return {"status": operation["status"], "application_id": project_id, "operation_id": operation["operation_id"]}
 
 
 def _delete_application_development_effect(
@@ -2551,6 +2599,7 @@ def _replay_development_operation(operation: Mapping[str, Any]) -> Mapping[str, 
                 if isinstance(intent.get("protection"), Mapping)
                 else None
             ),
+            existing_project_digest=intent.get("existing_project_digest"),
         )
     if action == "update_metadata":
         return _update_application_metadata_effect(
@@ -2700,6 +2749,12 @@ def _replay_development_operation(operation: Mapping[str, Any]) -> Mapping[str, 
             )
             from adaos.services.applications.trial_runtime import reviewed_beta_runtime
 
+            try:
+                verify_candidate_access(application.legacy_project_id, candidate_id,
+                    evidence={"release_scope": "publication"}, actor_ref=actor_ref,
+                    application_id=application_id, publication_webspace_id=intent.get("source_webspace_id"))
+            except ApplicationAccessError as exc:
+                raise PublicationPreconditionFailed("PublicationVerificationRequired") from exc
             publication_stage("testing")
             try:
                 with reviewed_beta_runtime(_ctx(), candidate_id, candidate.release_digest):
@@ -2720,13 +2775,6 @@ def _replay_development_operation(operation: Mapping[str, Any]) -> Mapping[str, 
                 raise PublicationPreconditionFailed(exc.code, evidence={
                     **exc.evidence, "development_ticket_id": ticket,
                 }) from exc
-            publication_stage("verification")
-            try:
-                verify_candidate_access(application.legacy_project_id, candidate_id,
-                    evidence={"release_scope": "publication"}, actor_ref=actor_ref,
-                    application_id=application_id, publication_webspace_id=intent.get("source_webspace_id"))
-            except ApplicationAccessError as exc:
-                raise PublicationPreconditionFailed("PublicationVerificationRequired") from exc
             publication_stage("publishing")
         try:
             distribution.reconcile(candidate_id)

@@ -105,6 +105,7 @@ def start(
     mcp: Mapping[str, Any] | None = None,
     ui_change_authorization: Mapping[str, Any] | None = None,
     companion_manifest_changes: Mapping[str, Any] | None = None,
+    expected_prototype_acceptance_digest: str | None = None,
 ) -> dict[str, Any]:
     """Start or resume implementation from an approved brief."""
 
@@ -137,6 +138,8 @@ def start(
             mcp=mcp,
             ui_change_authorization=ui_change_authorization,
             companion_manifest_changes=companion_manifest_changes,
+            **({"expected_prototype_acceptance_digest": expected_prototype_acceptance_digest}
+               if expected_prototype_acceptance_digest is not None else {}),
         )
         or {}
     )

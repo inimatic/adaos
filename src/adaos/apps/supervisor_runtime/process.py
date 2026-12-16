@@ -10,7 +10,11 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from adaos.apps.supervisor_runtime.source import RuntimeOwnershipConflict, same_node_source_profile
+from adaos.apps.supervisor_runtime.source import (
+    CHECKOUT_SOURCE_MODE,
+    RuntimeOwnershipConflict,
+    same_node_source_profile,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,12 +402,12 @@ class ProcessSupervisor:
                     continue
         reported_instance_id = str(identity.get("runtime_instance_id") or "").strip()
         checkout = getattr(manager, "checkout_source", None)
+        source = identity.get("source")
         if checkout is not None:
             # Checkout adoption is recovery of this supervisor's previous
             # admitted owner, not a way to take over an arbitrary live API.
             profile = persisted.get("source_profile") or {}
             receipt = profile.get("running_checkout") or {}
-            source = identity.get("source") or {}
             expected_profile = manager.source_profile()
             observed_node: dict[str, Any] = {}
             if api_ready and manager.token:
@@ -422,15 +426,16 @@ class ProcessSupervisor:
                     or profile.get("node_id") != expected_profile.get("node_id")
                     or profile.get("subnet_id") != expected_profile.get("subnet_id")
                     or not expected_profile.get("node_id")
+                    or not isinstance(observed_node, dict)
                     or observed_node.get("node_id") != expected_profile.get("node_id")
                     or observed_node.get("subnet_id") != expected_profile.get("subnet_id")
                     or reported_instance_id != persisted.get("runtime_instance_id")
-                    or not receipt.get("commit") or source.get("commit") != receipt.get("commit")
-                    or source.get("mode") != "checkout" or identity.get("slot") is not None
+                    or not isinstance(receipt, dict) or not receipt
+                    or not isinstance(source, dict) or source.get("mode") != CHECKOUT_SOURCE_MODE
+                    or identity.get("slot") is not None
                     or identity.get("transition_role") != "active"
                     or identity.get("shared_state_write_authorized") is not True):
                 raise RuntimeError("checkout_runtime_listener_not_owned; retire the previous owner explicitly")
-            manager._managed_checkout_receipt = dict(receipt)
         if not reported_instance_id:
             managed = operations.proc_details(adopted, cwd_hint=str(adopted.cwd or "").strip() or None)
             expected_executable, expected_cwd, matches_active_slot = manager._managed_runtime_slot_expectations(
@@ -496,6 +501,8 @@ class ProcessSupervisor:
             raise RuntimeOwnershipConflict("runtime_listener_launch_identity_unavailable")
         if reported_instance_id and launch_instance_id and reported_instance_id != launch_instance_id:
             raise RuntimeError(f"runtime listener on {runtime_url} differs from its launched instance")
+        if checkout is not None:
+            manager._managed_checkout_receipt = checkout.runtime_receipt(source)
         manager._process_supervisor.track_active(adopted)
         manager._managed_runtime_instance_id = (
             launch_instance_id or str(identity.get("runtime_instance_id") or "").strip() or None

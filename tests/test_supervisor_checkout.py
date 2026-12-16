@@ -331,19 +331,81 @@ async def test_unknown_checkout_runtime_does_not_touch_sidecar(monkeypatch, chec
     spawn.assert_not_awaited()
 
 
-def test_checkout_identity_proves_exact_admitted_instance(monkeypatch, checkout):
+@pytest.mark.parametrize("boot_commit", ["commit-during-start", None])
+def test_checkout_health_uses_instance_identity_when_head_changes(monkeypatch, checkout, boot_commit):
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
                                            token="test", checkout_source=checkout)
-    manager._managed_checkout_receipt = {**checkout.identity(), "commit": "admitted"}
+    manager._process_supervisor.track_active(SimpleNamespace(pid=4242, poll=lambda: None))
+    manager._managed_checkout_receipt = {**checkout.identity(), "commit": "commit-before-start"}
     manager._managed_runtime_instance_id = "new-boot"
+    manager._managed_transition_role = "active"
+    manager._managed_runtime_boot_pending = True
+    manager._desired_running = True
     identity = {"runtime_instance_id": "new-boot", "slot": None, "transition_role": "active",
-                "shared_state_write_authorized": True, "source": {"mode": "checkout", "commit": "admitted"}}
-    assert manager._refresh_managed_runtime_api_identity(current_slot=None, probe={"runtime": identity}) is True
+                "shared_state_write_authorized": True, "runtime_port": 8877,
+                "source": {"mode": "checkout", "commit": boot_commit, "version": "test", "source_dirty": True}}
+    monkeypatch.setattr(supervisor, "_listener_running", lambda *_: True)
+    monkeypatch.setattr(supervisor, "_runtime_api_probe", lambda *a, **k: {"ready": True, "runtime": identity})
+
+    assert manager._runtime_self_heal_decision() is None
+    assert manager._managed_runtime_api_identity_verified is True
+    assert manager._managed_runtime_boot_pending is False
+    binding = supervisor._read_json(supervisor._supervisor_state_dir() / "realtime-binding.json")
+    assert binding["ready"] is True
+    assert binding["runtime_instance_id"] == "new-boot"
+    status = manager.status()
+    assert status["managed_matches_source"] is True
+    running_checkout = status["source_profile"]["running_checkout"]
+    assert running_checkout == {**checkout.identity(), "commit": boot_commit, "version": "test", "source_dirty": True}
+
     for changes in ({"slot": "B"}, {"runtime_instance_id": "old-boot"},
-                    {"source": {"mode": "checkout", "commit": "different"}},
+                    {"source": {"mode": "managed_slot", "commit": boot_commit}}, {"transition_role": "candidate"},
                     {"shared_state_write_authorized": False}):
         assert manager._refresh_managed_runtime_api_identity(
             current_slot=None, probe={"runtime": {**identity, **changes}}) is False
+    assert manager.source_profile()["running_checkout"] == running_checkout
+
+
+@pytest.mark.parametrize("invalid_proof, retained_commit", [
+    (None, "preflight"), (None, None), ("node", "preflight"), ("instance", "preflight"),
+])
+def test_checkout_adoption_uses_previous_owner_identity(monkeypatch, checkout, invalid_proof, retained_commit):
+    node = {"node_id": "fixture-node", "subnet_id": "fixture-subnet"}
+    monkeypatch.setattr(supervisor, "load_config", lambda: SimpleNamespace(**node))
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
+                                           token="fixture", checkout_source=checkout)
+    running_checkout = checkout.identity()
+    if retained_commit:
+        running_checkout["commit"] = retained_commit
+    profile = {**manager.source_profile(), "running_checkout": running_checkout}
+    persisted = {"source_profile": profile, "runtime_instance_id": "checkout-boot"}
+    proc = SimpleNamespace(pid=4242, cwd=str(checkout.repo_root), launch_instance_id="checkout-boot")
+    identity = {"runtime_instance_id": "other-boot" if invalid_proof == "instance" else "checkout-boot",
+                "transition_role": "active", "shared_state_write_authorized": True, "runtime_port": 8877,
+                "source": {"mode": "checkout", "commit": "boot-commit"}}
+    node_probe = {**node, "node_id": "other-node"} if invalid_proof == "node" else node
+
+    def get(url, **kwargs):
+        response = Mock()
+        response.json.return_value = node_probe if "/api/node/status" in url else {"runtime": identity}
+        return supervisor.contextlib.nullcontext(response)
+
+    monkeypatch.setattr(supervisor, "_listener_owner_pid", lambda *_: proc.pid)
+    monkeypatch.setattr(supervisor, "_runtime_api_ready", lambda *a, **k: True)
+    monkeypatch.setattr(supervisor, "_AdoptedProcess", lambda _pid: proc)
+    monkeypatch.setattr(supervisor, "_read_json", lambda _path: persisted)
+    monkeypatch.setattr(supervisor.requests, "get", get)
+    monkeypatch.setattr(manager, "_reset_memory_baseline_scope", lambda **kwargs: None)
+
+    if invalid_proof:
+        with pytest.raises(RuntimeError, match="checkout_runtime_listener_not_owned"):
+            manager._adopt_active_runtime_listener(reason="test")
+        assert manager._proc is None
+        return
+    assert manager._adopt_active_runtime_listener(reason="test") is True
+    assert manager._proc is proc
+    assert manager._managed_runtime_api_identity_verified is True
+    assert manager.source_profile()["running_checkout"]["commit"] == "boot-commit"
 
 
 def test_installed_package_identity_proves_current_writer_before_first_slot(monkeypatch, tmp_path):
