@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 from collections import Counter, OrderedDict
 import copy
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
@@ -2211,16 +2212,20 @@ class ApplicationStore:
         from .registry_navigation import NavigationProjectionUnavailable
 
         navigation = self._navigation_projection()
-        with read_phase("indexed_references"):
-            references = navigation.access_grant_references(application_id, subject_ref, subject_refs=subject_refs)
-        if references is None:
-            return None
-        with read_phase("native_grant_verification", measure_thread_cpu=True):
-            grants = self._verified_application_access_grants(references)
-        with read_phase("reference_recheck"):
-            if navigation.access_grant_references(application_id, subject_ref, subject_refs=subject_refs) != references:
-                raise NavigationProjectionUnavailable("access_grant_membership_changed")
-        return grants
+        with ExitStack() as observation:
+            with read_phase("indexed_references"):
+                read_references = observation.enter_context(navigation.observe_access_grant_references(
+                    application_id, subject_ref, subject_refs=subject_refs,
+                ))
+                references = read_references()
+            if references is None:
+                return None
+            with read_phase("native_grant_verification", measure_thread_cpu=True):
+                grants = self._verified_application_access_grants(references)
+            with read_phase("reference_recheck"):
+                if read_references() != references:
+                    raise NavigationProjectionUnavailable("access_grant_membership_changed")
+            return grants
 
     def _verified_application_access_grants(
         self, references: tuple[AccessGrantReference, ...],
