@@ -334,11 +334,13 @@ def test_development_browser_keeps_the_owner_scope_and_current_card_cut(reader, 
     secret = "private-development-operation-detail"
     selected_digest = "sha256:" + "1" * 64
     revoke = False
+    enriched_ids = []
 
     def enrich(models, *, development, webspace_id, compact):
         assert compact and webspace_id == "catalog-room"
         for model in models:
             identity = model["application"]["application_id"]
+            enriched_ids.append(identity)
             status = "current" if identity == "alpha" else "degraded"
             model["local_development"] = {**development[identity], "phase": "verify", "source_webspace_id": secret}
             model["attention"] = {"status": status, "message": secret}
@@ -368,8 +370,10 @@ def test_development_browser_keeps_the_owner_scope_and_current_card_cut(reader, 
     continuation = {**query, "cursor": cursor}
     assert client.get(target, params=continuation, headers=owner_node).status_code == 409
     assert client.get(target, params={**continuation, "attention": "current"}, headers=paired).status_code == 409
+    enriched_ids.clear()
     filtered = client.get(target, params={**query, "title": "STRASSE", "attention": "current"}, headers=paired)
     assert [item["application"]["application_id"] for item in filtered.json()["items"]] == ["alpha"]
+    assert enriched_ids == ["alpha"]
     assert not filtered.json()["pagination"]["has_more"]
     assert client.get(target, params={**query, "attention": "not_a_status"}, headers=paired).status_code == 422
 

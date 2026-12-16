@@ -611,7 +611,7 @@ class ApplicationRegistryReadProvider:
             return str((model["application"].get("display") or {}).get("title") or "").casefold()
 
         def observe(offset: int) -> _AddressedPage:
-            models = list_applications(developed_only=True, view="summary", webspace_id=scope.id)
+            models = list_applications(developed_only=True, view="summary", webspace_id=scope.id, query=title)
             models = [model for model in models if title in display_title(model)
                       and (attention == "all" or (model.get("attention") or {}).get("status") == attention)]
             if order == "application":
