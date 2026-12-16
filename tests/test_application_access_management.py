@@ -285,6 +285,37 @@ def test_approved_pending_action_creates_exact_roleless_runtime_grant(
     assert replay.grant_id == grant.grant_id
 
 
+@pytest.mark.parametrize("change", ("unreadable", "revised"))
+def test_pending_action_elevation_rechecks_native_permissions_after_review(tmp_path: Path, change: str) -> None:
+    from adaos.services.applications.store import ApplicationStoreError
+
+    applications = ApplicationService(ApplicationStore(tmp_path / "state"))
+    applications.register(_application())
+    release = _release(applications, roleless=True)
+    management = ApplicationAccessManagementService(applications)
+    applications.store._navigation_projection().rebuild(applications.store)
+    reviewed_digest = release.permission_profile_digest
+    native = applications.store._release_path(release.application_id, release.release_digest)
+    if change == "unreadable":
+        native.write_bytes(b"not a release record")
+        error = ApplicationStoreError
+    else:
+        profile = release.permission_profile.to_dict()
+        profile["required"][0]["purpose"] = "The revised use of this permission"
+        replacement = replace(release, permission_profile=profile)
+        assert replacement.release_digest == release.release_digest
+        native.write_text(json.dumps(replacement.to_dict()), encoding="utf-8")
+        error = ApplicationAccessError
+
+    with pytest.raises(error):
+        management.approve_missing_runtime_grant(
+            application_id=release.application_id, release_digest=release.release_digest,
+            permission_profile_digest=reviewed_digest, subject_ref="user:owner", permission_id="workspace.read",
+            approval_id="pa.runtime_action.stale", issuer_ref="user:owner",
+        )
+    assert applications.store.list_application_access_grants(release.application_id) == ()
+
+
 def test_pending_action_does_not_choose_an_application_role(tmp_path: Path) -> None:
     _, management, release = _services(tmp_path)
 

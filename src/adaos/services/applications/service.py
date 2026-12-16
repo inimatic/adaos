@@ -21,7 +21,12 @@ from adaos.domain.application import (
     utc_now,
 )
 from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest
-from adaos.domain.application_access import access_profile_update_requires_review, classify_access_profile_diff
+from adaos.domain.application_access import (
+    ApplicationPermissionProfile,
+    access_profile_update_requires_review,
+    classify_access_profile_diff,
+    normalize_application_roles,
+)
 from adaos.services.artifact_pipeline.releases import normalize_version_spec
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.trial_activation import (
@@ -30,7 +35,7 @@ from adaos.services.artifact_pipeline.trial_activation import (
 from adaos.services.mutation_lock import mutation_lock
 
 from .lifecycle_contract import INSTALL_ACCESS_REVIEW_REASON
-from .store import ApplicationStore, ReleaseAccessDeclarations
+from .store import ApplicationStore, ApplicationStoreError, ReleaseAccessDeclarations
 from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot
 from .read_observation import read_phase
 
@@ -55,7 +60,7 @@ ApplicationOperationPublisher = Callable[[Mapping[str, Any]], Any]
 # release. Bump this only when the same immutable update intent can produce a
 # materially different reviewed plan (for example after adding native CBS
 # rebinding evidence). Existing operations remain immutable audit records.
-APPLICATION_OPERATION_PLANNER_REVISION = "resolved-dependency-cbs-rebinding-edition-cut.v3"
+APPLICATION_OPERATION_PLANNER_REVISION = "resolved-dependency-cbs-rebinding-edition-cut.v4"
 _OPERATION_LEASE_TIMEOUT = 900.0
 
 
@@ -206,6 +211,12 @@ class ApplicationService:
         """
 
         release = self.store.get_release(application_id, release_digest)
+        return self._ensure_install_access(release, subnet_ref=subnet_ref, issuer_ref=issuer_ref,
+                                           reviewed_permissions=reviewed_permissions)
+
+    def _ensure_install_access(self, release: ApplicationRelease, *, subnet_ref: str, issuer_ref: str,
+                               reviewed_permissions: Iterable[str]) -> dict[str, Any]:
+        application_id, release_digest = release.application_id, release.release_digest
         declarations = (
             *release.permission_profile.required,
             *release.permission_profile.optional,
@@ -1627,6 +1638,7 @@ class ApplicationService:
         return {
             "schema": "adaos.application.permission_review.v1",
             "profile_digest": profile.digest,
+            "role_model_digest": release.role_model_digest,
             "items": items,
             "required": [item.permission_id for item in profile.required],
             "optional": [item.permission_id for item in profile.optional],
@@ -2298,6 +2310,28 @@ class ApplicationService:
                     consumer_application_ids=sorted({item["consumer_application_id"] for item in rebindings}))
         return None
 
+    @staticmethod
+    def _access_declarations_match_review(release: ApplicationRelease, review: Mapping[str, Any]) -> bool:
+        profile_digest = review.get("profile_digest")
+        role_digest = review.get("role_model_digest")
+        if profile_digest is not None and role_digest is not None:
+            return (profile_digest, role_digest) == (release.permission_profile_digest, release.role_model_digest)
+
+        # Older plans omit one or both declaration digests. The exact
+        # ProjectRelease supplies the declarations it bound at review time.
+        project = release.project_release
+        composition = project.composition_lock
+        if profile_digest is None:
+            profile = ApplicationPermissionProfile.from_mapping(
+                composition.permission_profile if composition else None, legacy_permissions=project.permissions,
+            )
+            profile_digest = profile.digest
+        if role_digest is None:
+            roles = normalize_application_roles(composition.application_roles if composition else (),
+                                                known_permissions=project.permissions)
+            role_digest = canonical_payload_digest([role.to_dict() for role in roles])
+        return (profile_digest, role_digest) == (release.permission_profile_digest, release.role_model_digest)
+
     def _apply_reviewed_operation(self, operation: ApplicationOperation) -> ApplicationOperation:
         if operation.kind in {"install", "update", "remove"}:
             try:
@@ -2372,24 +2406,27 @@ class ApplicationService:
             return apply_reviewed_removal(self, operation)
         install_access = None
         if operation.kind in {"install", "update"}:
-            permission_review = operation.plan.get("permission_review")
-            if operation.kind == "update" and isinstance(permission_review, Mapping):
+            review = operation.plan.get("permission_review")
+            permission_review = review if isinstance(review, Mapping) else {}
+            target_digest = str(operation.plan.get("release_digest") or "")
+            try:
+                release = self.store.get_release(operation.application_id, target_digest)
+                declarations_match = self._access_declarations_match_review(release, permission_review)
+            except (OSError, ValueError, ApplicationStoreError):
+                return self._reject_review_change(operation, "application_release_access_unavailable")
+            if not declarations_match:
+                return self._reject_review_change(operation, "application_permission_review_changed")
+            if operation.kind == "update":
                 roles = (permission_review.get("diff") or {}).get("role_changes") or {}
                 remap = set(self._assigned_removed_roles(operation.application_id, roles.get("removed") or ()))
                 if (remap.difference(roles.get("remap_required") or ())
                         or ((remap or roles.get("elevated")) and not permission_review.get("approval_required"))):
                     return self._reject_review_change(operation, "application_role_review_changed")
-            reviewed_permissions = (
-                tuple(permission_review.get("approval_permissions") or ())
-                if isinstance(permission_review, Mapping)
-                else ()
-            )
-            install_access = self.ensure_install_access(
-                operation.application_id,
-                release_digest=str(operation.plan.get("release_digest") or ""),
+            install_access = self._ensure_install_access(
+                release,
                 subnet_ref=operation.subnet_ref,
                 issuer_ref=operation.actor_ref,
-                reviewed_permissions=reviewed_permissions,
+                reviewed_permissions=tuple(permission_review.get("approval_permissions") or ()),
             )
         applying = self._transition_operation(operation, "applying")
         try:

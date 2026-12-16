@@ -557,6 +557,31 @@ def test_healthy_trial_without_complete_test_acceptance_stays_unpublished(verifi
     assert activations.load(candidate.candidate_id)['status'] == 'active'
 
 
+def test_changed_release_permissions_refuse_publication_before_effects(verified_operations, monkeypatch):
+    from adaos.services.applications import candidate_acceptance
+
+    ops, subnet, activations, candidate = verified_operations
+    reviewed = plan(ops, subnet, "promote_stable")
+    release = ops.store.get_release("example", candidate.release_digest)
+    profile = release.permission_profile.to_dict()
+    profile["privacy_labels"] = {**profile["privacy_labels"], "tracking": True}
+    changed = replace(release, permission_profile=profile)
+    assert changed.release_digest == release.release_digest
+    path = ops.store._release_path(release.application_id, release.release_digest)
+    path.write_text(json.dumps(changed.to_dict()), encoding="utf-8")
+    monkeypatch.setattr(candidate_acceptance, "accept_selected_candidate",
+                        lambda *_args, **_kwargs: pytest.fail("a changed permission profile reached publication"))
+
+    result = ops.apply(reviewed["operation_id"], plan_digest=reviewed["plan_digest"],
+                       actor_ref="user:owner", subnet_ref=subnet, capability="applications.publish")
+    assert result["status"] == "failed"
+    assert result["result"]["execution"]["effects_started"] is False
+    assert result["result"]["execution"]["failure"]["code"] == "PublicationVerificationRequired"
+    assert result["result"]["execution"]["failure"]["reason_code"] == "application_permission_review_changed"
+    assert ops.store.get_runtime_selection("desktop", "example").source == "local_trial"
+    assert activations.load(candidate.candidate_id)["status"] == "active"
+
+
 @pytest.mark.parametrize("difference", ["package", "release", "owner", "status"])
 def test_immutable_acceptance_rejects_wrong_candidate_before_effects(operations, monkeypatch, difference):
     from adaos.services.applications.candidate_acceptance import accept_selected_candidate

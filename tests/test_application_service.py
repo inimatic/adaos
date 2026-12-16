@@ -736,6 +736,66 @@ def test_component_placement_changes_are_reviewed_and_revision_guarded(
     ]
 
 
+@pytest.mark.parametrize("kind", ("install", "update"))
+@pytest.mark.parametrize("change", ("missing", "profile", "roles"))
+def test_install_and_update_recheck_exact_access_declarations_before_effects(service, monkeypatch, kind, change):
+    def review(release, operation, revision):
+        return service.plan_operation(
+            "app_recipes", operation, release_digest=release.release_digest, expected_revision=revision,
+            actor_ref="user:owner", subnet_ref="subnet:sn_home", capability="applications.plan",
+            idempotency_key=f"access-declarations-{operation}",
+        )
+
+    if kind == "update":
+        base = service.register_release(_release())
+        assert _apply_reviewed(service, review(base, "install", 0)).status == "succeeded"
+    target = service.register_release(_release(version="1.1.0", package_digest=DIGEST_B))
+    operation = review(target, kind, int(kind == "update"))
+    grants = service.store.list_application_access_grants("app_recipes")
+    installations = service.store.list_installations()
+    path = service.store._release_path(target.application_id, target.release_digest)
+    if change == "missing":
+        path.unlink()
+    else:
+        if change == "profile":
+            profile = target.permission_profile.to_dict()
+            profile["required"][0]["purpose"] = "A different purpose for the same declared permission"
+            changed = replace(target, permission_profile=profile)
+        else:
+            changed = replace(target, application_roles=(
+                {"id": "reader", "title": "Reader", "assignable_to": ["owner"], "grants": ["app.view"]},
+            ))
+        assert changed.release_digest == target.release_digest
+        path.write_text(json.dumps(changed.to_dict()), encoding="utf-8")
+    monkeypatch.setattr(service, "executor", lambda _plan: pytest.fail("an invalid reviewed release reached the executor"))
+    blocked = _apply_reviewed(service, operation)
+    reason = "application_release_access_unavailable" if change == "missing" else "application_permission_review_changed"
+    assert blocked.status == "failed" and blocked.recovery_reason == reason
+    assert blocked.result["effects_started"] is False
+    assert service.store.get_operation(operation.operation_id) == blocked
+    assert service.store.list_application_access_grants("app_recipes") == grants
+    assert service.store.list_installations() == installations
+
+
+def test_older_install_review_accepts_the_declarations_bound_to_the_project_release(service, monkeypatch):
+    target = service.register_release(_release(lifecycle="stable"))
+    permission_review = service._permission_review
+
+    def legacy_review(release, **options):
+        value = permission_review(release, **options)
+        value.pop("role_model_digest")
+        return value
+
+    monkeypatch.setattr(service, "_permission_review", legacy_review)
+    reviewed = service.plan_operation(
+        target.application_id, "install", release_digest=target.release_digest, expected_revision=0,
+        actor_ref="user:owner", subnet_ref="subnet:sn_home", capability="applications.plan",
+        idempotency_key="legacy-install-review-declarations",
+    )
+    assert _apply_reviewed(service, reviewed).status == "succeeded"
+    assert service.store.get_installation(target.application_id).installed_release_digest == target.release_digest
+
+
 def test_update_permission_review_requires_only_added_or_elevated_permissions(
     service: ApplicationService, monkeypatch,
 ) -> None:
