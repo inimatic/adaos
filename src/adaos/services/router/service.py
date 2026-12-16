@@ -1185,7 +1185,7 @@ class RouterService:
                 active_row = None
             if not isinstance(active_row, dict):
                 try:
-                    active_row = conversation_store.latest_dialog_channel_for_webspace(ws)
+                    active_row = conversation_store.latest_dialog_channel_for_webspace(ws, exclude_messenger=True)
                 except Exception:
                     active_row = None
             return active_row
@@ -1203,6 +1203,13 @@ class RouterService:
             except Exception:
                 channel = {}
             channel_meta = channel.get("meta") if isinstance(channel.get("meta"), dict) else {}
+            active_meta = active_row.get("meta") if isinstance(active_row.get("meta"), dict) else {}
+            route_id = str(
+                active_row.get("route_id") or active_meta.get("route_id")
+                or channel.get("route_id") or channel_meta.get("route_id") or "voice_chat"
+            ).strip() or "voice_chat"
+            if route_id.lower() in {"telegram", "max"}:
+                return None
             agent_id = str(
                 active_row.get("active_agent_id")
                 or channel.get("active_agent_id")
@@ -1278,7 +1285,7 @@ class RouterService:
                         or ""
                     ).strip()
                     or None,
-                    route_id=str(channel.get("route_id") or channel_meta.get("route_id") or "voice_chat").strip() or "voice_chat",
+                    route_id=route_id,
                     source="router.dialog.restore",
                 )
             except Exception:

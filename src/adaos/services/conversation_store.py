@@ -4523,7 +4523,10 @@ def get_active_dialog_channel(webspace_id: str) -> dict[str, Any] | None:
     }
 
 
-def latest_dialog_channel_for_webspace(webspace_id: str) -> dict[str, Any] | None:
+def latest_dialog_channel_for_webspace(
+    webspace_id: str, *, exclude_messenger: bool = False
+) -> dict[str, Any] | None:
+    """Find a historical selection, optionally excluding messenger-scoped turns."""
     if not ensure_schema():
         return None
     ws = str(webspace_id or "").strip() or "default"
@@ -4535,10 +4538,11 @@ def latest_dialog_channel_for_webspace(webspace_id: str) -> dict[str, Any] | Non
                    actor_label, actor_icon, route_id, ts
             FROM conversation_messages
             WHERE webspace_id=? AND COALESCE(channel_id, '') <> ''
+              AND (? = 0 OR COALESCE(LOWER(TRIM(route_id)), '') NOT IN ('telegram', 'max'))
             ORDER BY ts DESC, created_at DESC
             LIMIT 1
             """,
-            (ws,),
+            (ws, exclude_messenger),
         ).fetchone()
     if not row:
         return None
